@@ -6732,6 +6732,13 @@ func test_update_version_and_paths() -> bool:
 	var zipped := PackedStringArray(["pkg-1/exe", "pkg-1/lib.so"])
 	eq(Updater.common_root(zipped), "pkg-1", "识别公共顶层目录")
 	eq(Updater.common_root(PackedStringArray(["exe", "lib.so"])), "", "顶层混放不剥")
+	# 下载地址优先用 API 资产地址：browser_download_url 的跨域 302 在 Godot 的
+	# HTTPRequest 上连接失败（进度条永远 0），API 地址 + octet-stream 正常。
+	eq(Updater.asset_url({"url": "https://api.github.com/repos/a/b/releases/assets/1",
+		"browser_download_url": "https://github.com/a/b/releases/download/v1/x.zip"}),
+		"https://api.github.com/repos/a/b/releases/assets/1", "首选 API 资产地址")
+	eq(Updater.asset_url({"browser_download_url": "https://github.com/a/b/x.zip"}),
+		"https://github.com/a/b/x.zip", "没有 API 地址时退回 browser_download_url")
 	return true
 
 
