@@ -283,6 +283,7 @@ func _initialize() -> void:
 		"test_alpha_command_save_load_chain",
 		"test_anchor_band_width",
 		"test_group_timing_sync",
+		"test_osu_search_ranking",
 	]
 	var only := OS.get_environment("RUN_ONLY")
 	for test_name in tests:
@@ -6486,6 +6487,48 @@ func test_note_fall_curves_match_tap() -> bool:
 
 
 ## 所见即所得：窄 Seek 认光标那一侧箭头的上下；整圈上下都认。
+
+
+func test_osu_search_ranking() -> bool:
+	var mk := func(id: int, title: String, artist: String, creator: String, ranked: int, plays: int, stars: float, date: String) -> Dictionary:
+		return {
+			"id": id, "title": title, "artist": artist, "creator": creator, "ranked": ranked,
+			"play_count": plays, "favourite_count": 0, "ranked_date": date,
+			"beatmaps": [{"mode_int": 0, "difficulty_rating": stars}],
+		}
+	# 去重：同一曲名/艺术家/谱师的重复返回只留玩得最多的那个。
+	var dup_a: Dictionary = mk.call(1, "Song", "artist", "mapper", 1, 10, 5.0, "2020-01-01")
+	var dup_b: Dictionary = mk.call(2, "Song", "artist", "mapper", 1, 999, 5.0, "2020-01-01")
+	var other_mapper: Dictionary = mk.call(3, "Song", "artist", "someone else", 1, 50, 5.0, "2020-01-01")
+	var deduped := OsuBrowser.rank_entries([dup_a, dup_b, other_mapper], ["song"] as Array[String], 0)
+	eq(deduped.size(), 2, "重复套装去重，不同谱师版本保留")
+	ok(deduped.any(func(e: Dictionary) -> bool: return int(e.get("id", 0)) == 2), "去重时留下玩得最多的那个")
+	# 墓地谱在有可玩结果时完全不出现。
+	var graveyard: Dictionary = mk.call(4, "FREEDOM DiVE", "xi", "g", -2, 9000000, 9.0, "2024-01-01")
+	var ranked: Dictionary = mk.call(5, "FREEDOM DiVE", "xi", "r", 1, 200000, 7.5, "2020-05-05")
+	var clean := OsuBrowser.rank_entries([graveyard, ranked], ["freedom", "dive"] as Array[String], 0)
+	eq(clean.size(), 1, "有 ranked 结果时墓地谱不显示")
+	eq(int(clean[0].get("id", 0)), 5, "留下的是 ranked 那条")
+	# 一条可玩的都没有时退回显示，pending 排在墓地前。
+	var pending: Dictionary = mk.call(6, "Rare Song", "x", "p", -1, 10, 8.0, "2024-02-01")
+	var only_bad := OsuBrowser.rank_entries([graveyard, pending], ["rare"] as Array[String], 0)
+	eq(only_bad.size(), 2, "没有可玩结果时退回显示 pending / 墓地")
+	eq(int(only_bad[0].get("id", 0)), 6, "pending 排在墓地前")
+	# 排序档位。
+	var loved: Dictionary = mk.call(7, "Freedom Dive (Remix)", "someone", "l", 4, 1000, 6.0, "2022-01-01")
+	eq(int(OsuBrowser.rank_entries([ranked, loved], ["freedom"] as Array[String], 1)[0].get("id", 0)), 5, "最热按播放数")
+	eq(int(OsuBrowser.rank_entries([ranked, loved], ["freedom"] as Array[String], 2)[0].get("id", 0)), 7, "最新按日期")
+	eq(int(OsuBrowser.rank_entries([ranked, loved], ["freedom"] as Array[String], 3)[0].get("id", 0)), 5, "星数按最高难度")
+	var exact: Dictionary = mk.call(8, "Freedom Dive", "xi", "e", 1, 50, 5.0, "2021-01-01")
+	var noisy: Dictionary = mk.call(9, "Sakura Freedom", "xi", "n", 1, 60, 5.0, "2021-01-01")
+	eq(int(OsuBrowser.rank_entries([noisy, exact], ["freedom", "dive"] as Array[String], 0)[0].get("id", 0)), 8, "标题前缀命中优先")
+	# 罗马字补查。
+	eq(OsuBrowser.romaji_query("千本桜"), "senbonzakura", "别名表命中")
+	eq(OsuBrowser.romaji_query("せんぼんざくら"), "senbonzakura", "假名转写")
+	eq(OsuBrowser.romaji_query("ヨルニカケル"), "yorunikakeru", "片假名也能转")
+	eq(OsuBrowser.romaji_query("freedom dive"), "", "纯拉丁查询不重复请求")
+	eq(OsuBrowser.romaji_query("駆ける"), "", "转写后还剩汉字就不补查")
+	return true
 
 
 func test_group_timing_sync() -> bool:
