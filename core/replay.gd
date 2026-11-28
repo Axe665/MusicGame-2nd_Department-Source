@@ -188,15 +188,66 @@ func save_to(path: String) -> Error:
 	return OK
 
 
+## 分块容器（"GCPF"）：magic + 版本 + 块大小 + 原文总长 + 每块的压缩长度 +
+## 逐块 gzip + 结尾再写一次 magic。大回放边录边写，不需要一次性拼出整段 JSON。
+const CONTAINER_MAGIC := "GCPF"
+const CONTAINER_VERSION := 3
+const CONTAINER_MAX_TOTAL := 256 * 1024 * 1024
+const CONTAINER_MAX_CHUNK := 1024 * 1024
+
+
 static func load_from(path: String) -> Replay:
 	if not FileAccess.file_exists(path):
 		return null
-	var file := FileAccess.open_compressed(path, FileAccess.READ, FileAccess.COMPRESSION_GZIP)
+	var file := FileAccess.open(path, FileAccess.READ)
 	if file == null:
 		return null
-	var text := file.get_as_text()
+	var head := file.get_buffer(4)
 	file.close()
+	if head.size() == 4 and head.get_string_from_ascii() == CONTAINER_MAGIC:
+		return from_container(FileAccess.get_file_as_bytes(path))
+	var gz := FileAccess.open_compressed(path, FileAccess.READ, FileAccess.COMPRESSION_GZIP)
+	if gz == null:
+		return null
+	var text := gz.get_as_text()
+	gz.close()
 	var parsed: Variant = JSON.parse_string(text)
 	if parsed is not Dictionary:
+		return null
+	return from_dict(parsed)
+
+
+## 读 "GCPF" 分块容器；解析失败返回 null，交给调用方提示。
+static func from_container(bytes: PackedByteArray) -> Replay:
+	if bytes.size() < 16 or bytes.slice(0, 4).get_string_from_ascii() != CONTAINER_MAGIC:
+		return null
+	var version := bytes.decode_u32(4)
+	if version < 1 or version > CONTAINER_VERSION:
+		return null
+	var chunk_size := bytes.decode_u32(8)
+	var total := bytes.decode_u32(12)
+	if chunk_size <= 0 or chunk_size > CONTAINER_MAX_CHUNK \
+			or total <= 0 or total > CONTAINER_MAX_TOTAL:
+		return null
+	var count := (total + chunk_size - 1) / chunk_size
+	var offset := 16
+	# 头部先列出每一块的压缩长度（可能和块大小不同）。
+	var sizes: Array[int] = []
+	for i in count:
+		if offset + 4 > bytes.size():
+			return null
+		sizes.append(bytes.decode_u32(offset))
+		offset += 4
+	var text_bytes := PackedByteArray()
+	for size in sizes:
+		if size <= 0 or offset + size > bytes.size():
+			return null
+		var piece := bytes.slice(offset, offset + size).decompress_dynamic(chunk_size, FileAccess.COMPRESSION_GZIP)
+		if piece.is_empty():
+			return null
+		text_bytes.append_array(piece)
+		offset += size
+	var parsed: Variant = JSON.parse_string(text_bytes.get_string_from_utf8())
+	if not (parsed is Dictionary):
 		return null
 	return from_dict(parsed)
