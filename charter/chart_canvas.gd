@@ -3,6 +3,7 @@ extends Control
 
 signal hover_changed(u: float, beat: float)
 signal notice(message: String, level: String)
+signal group_note_hint(group_id: int, screen_pos: Vector2)
 
 const LEFT_MARGIN := 58.0
 const TOP_MARGIN := 24.0
@@ -85,7 +86,9 @@ var _sorted_max_duration: float = 0.0
 var _ghost_layer = null
 var _clipboard_notes: Array[Note] = []
 var _clipboard_reference_beat: float = 0.0
+var _clipboard_reference_u: float = 0.0
 var _clipboard_mouse_beat: float = 0.0
+var _clipboard_mouse_u: float = 0.0
 var _clipboard_active: bool = false
 var _clipboard_cut: bool = false
 var _ghost_last_scroll: float = -INF
@@ -107,6 +110,7 @@ func _ready() -> void:
 		_app.chart_changed.connect(_on_chart_changed)
 		_app.chart_replaced.connect(_clear_clipboard_on_chart_replace)
 		_app.chart_live_changed.connect(_on_chart_live_changed)
+		_app.ring_changed.connect(_on_chart_live_changed)
 		_app.playhead_changed.connect(_on_playhead_changed)
 		_app.selection_changed.connect(_on_selection_changed)
 		_app.tool_changed.connect(_on_tool_changed)
@@ -263,7 +267,10 @@ func copy_selection(cut: bool = false) -> void:
 	copies.sort_custom(func(a: Note, b: Note) -> bool: return a.beat < b.beat)
 	_clipboard_notes = copies
 	_clipboard_reference_beat = first_beat
+	var reference := copies[0] if not copies.is_empty() else null
+	_clipboard_reference_u = _note_u(reference) if reference != null else 0.0
 	_clipboard_mouse_beat = _current_mouse_beat()
+	_clipboard_mouse_u = _x_to_u(_mouse_pos.x) if _plot_rect().has_point(_mouse_pos) else _clipboard_reference_u
 	_clipboard_active = true
 	_clipboard_cut = cut
 	if cut:
@@ -289,14 +296,32 @@ func paste_clipboard(mirror: bool = false) -> bool:
 	if _app == null or _app.chart == null or not has_clipboard():
 		notice.emit("剪贴板为空：先 Ctrl+C 复制或 Ctrl+X 剪切。", "warning")
 		return false
-	return _paste_at(_clipboard_mouse_beat, mirror)
+	return _paste_at(_clipboard_mouse_beat, mirror, _clipboard_mouse_u)
 
 
 ## 把剪贴板整段落在 beat（最早那颗的拍）上。Path 链的 id 在这里整体重映射——
 ## 照抄旧 id 会让新 part 指向原链，于是预览/试玩/存盘都把它当子部件跳过。
-func _paste_at(beat: float, mirror: bool = false) -> bool:
+func _paste_at(beat: float, mirror: bool = false, drop_u: float = NAN) -> bool:
 	var chart: Chart = _app.chart
 	var delta := beat - _clipboard_reference_beat
+	var target_u := drop_u if is_finite(drop_u) else _clipboard_mouse_u
+	var reference_u := (1.0 - _clipboard_reference_u) if mirror else _clipboard_reference_u
+	# Avoid dropping a copy on top of an existing note: walk to the next rail.
+	var divisions := maxi(2, int(_app.angle_divisions))
+	for _attempt in 24:
+		var angle := fposmod(target_u * 360.0, 360.0)
+		var clear := true
+		for other in chart.notes:
+			if absf(other.beat - maxf(0.0, beat)) > 0.01:
+				continue
+			var other_u := _note_u(other)
+			if absf(JudgeMath.angle_delta(angle, other_u * 360.0)) <= 2.0:
+				clear = false
+				break
+		if clear:
+			break
+		target_u = fposmod(target_u + 1.0 / float(divisions), 1.0)
+	var delta_u := target_u - reference_u
 	var id_map := {}
 	var copies: Array[Note] = []
 	_app.begin_edit()
@@ -308,6 +333,7 @@ func _paste_at(beat: float, mirror: bool = false) -> bool:
 			copy.end_beat = maxf(copy.beat + 0.25, note.end_beat + delta)
 		if mirror:
 			copy.mirror_u()
+		copy.rotate_u(delta_u * 360.0)
 		id_map[note.id] = copy
 		copies.append(copy)
 	for copy in copies:
@@ -323,6 +349,8 @@ func _paste_at(beat: float, mirror: bool = false) -> bool:
 	var new_ids: Array[int] = []
 	for copy in copies:
 		chart.notes.append(copy)
+	chart.reassign_note_ids()
+	for copy in copies:
 		new_ids.append(copy.id)
 	_app.finish_edit()
 	_app.select_notes(new_ids)
@@ -365,6 +393,14 @@ func cancel_clipboard(show_notice: bool = true) -> void:
 		_ghost_layer.queue_redraw()
 	if show_notice and had_clipboard:
 		notice.emit("已取消复制/剪切预览；已剪切的音符可用 Ctrl+Z 恢复。", "info")
+
+
+func _note_u(note: Note) -> float:
+	if note == null:
+		return 0.0
+	if note.type == "bell":
+		return fposmod(note.center_u, 1.0)
+	return fposmod(note.angle, 360.0) / 360.0
 
 
 func _current_mouse_beat() -> float:
@@ -549,12 +585,8 @@ func _refresh_waveform() -> void:
 	if not path.begins_with("res://") and not path.begins_with("user://") and not path.is_absolute_path():
 		if _app.chart_path != "":
 			resolved = ChartIO.resolve_path(_app.chart_path, path)
-	var stream: AudioStream = null
-	if resolved.get_extension().to_lower() == "wav":
-		var absolute := resolved if resolved.is_absolute_path() else ProjectSettings.globalize_path(resolved)
-		stream = AudioStreamWAV.load_from_file(absolute)
-	else:
-		stream = ChartIO.audio_stream_from_path(resolved)
+	# 导出后的 res:// 里只有导入资源，raw .wav 不在包内；统一走 load() 那条路。
+	var stream: AudioStream = ChartIO.audio_stream_from_path(resolved)
 	if stream is AudioStreamWAV:
 		var wav := stream as AudioStreamWAV
 		if wav.format != AudioStreamWAV.FORMAT_16_BITS:
@@ -720,12 +752,16 @@ func _draw_grid(plot: Rect2) -> void:
 				label_step *= 2
 	var first_beat := maxi(0, floori(top_beat) - 1)
 	var last_beat := ceili(bottom_beat) + 1
+	# 缩到 4px/拍 以下时拍线已经糊成一片，只留小节线，省掉成百上千条线。
+	var hide_beat_lines := beat_px < 4.0
 	for beat in range(first_beat, last_beat + 1):
+		var bpb := chart.timing.beats_per_bar_at(float(beat))
+		var is_bar := beat % bpb == 0
+		if hide_beat_lines and not is_bar:
+			continue
 		var y := _beat_to_y(float(beat))
 		if y < plot.position.y - 2.0 or y > plot.end.y + 2.0:
 			continue
-		var bpb := chart.timing.beats_per_bar_at(float(beat))
-		var is_bar := beat % bpb == 0
 		var bar_index := int(beat / bpb) if bpb > 0 else 0
 		var accent := is_bar and uniform_bpb > 0 and bar_index % BAR_ACCENT_EVERY == 0
 		var width := 3.2 if accent else beat_line_width(is_bar, emphasize)
@@ -751,7 +787,7 @@ func _draw_grid(plot: Rect2) -> void:
 		draw_line(Vector2(plot.position.x, limit_y), Vector2(plot.end.x, limit_y), Color(1, 1, 1, 0.22), 1.5)
 	_draw_beat_subdivisions(plot, emphasize)
 	_draw_vertical_lines(plot)
-	for point in chart.timing.points:
+	for point in chart.group_bpm_points_for(chart.current_group):
 		if point.beat < top_beat or point.beat > bottom_beat:
 			continue
 		var y := _beat_to_y(point.beat)
@@ -764,6 +800,8 @@ func _draw_grid(plot: Rect2) -> void:
 
 func _draw_beat_subdivisions(plot: Rect2, emphasize: bool) -> void:
 	if _app == null:
+		return
+	if _effective_px_per_beat() < 4.0:
 		return
 	var offsets := TimingMap.beat_subdivision_offsets(int(_app.beat_subdivisions))
 	if offsets.is_empty():
@@ -828,17 +866,17 @@ func _draw_regions(plot: Rect2) -> void:
 			var x1 := _u_to_x(interval.y)
 			var rect := Rect2(Vector2(x0, top), Vector2(maxf(2.0, x1 - x0), height))
 			draw_rect(rect, Color(color.r, color.g, color.b, 0.16))
-			draw_rect(rect, Color(color.r, color.g, color.b, 0.55), false, 1.0)
+			_draw_rect_outline(rect, Color(color.r, color.g, color.b, 0.55), 1.0)
 			draw_string(UITheme.mono_font(), Vector2(x0 + 4, top + 12), "LIMIT %d" % region.id, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, color)
 		if _is_region_selected(region.id):
-			draw_rect(Rect2(Vector2(_u_to_x(0.0), top), Vector2(plot.size.x, height)), Color(1, 1, 1, 0.35), false, 1.0)
+			_draw_rect_outline(Rect2(Vector2(_u_to_x(0.0), top), Vector2(plot.size.x, height)), Color(1, 1, 1, 0.35), 1.0)
 			# 宽度手柄：上下两条边上各画一对，抓到任意一条都能改宽度。
 			for interval in _u_intervals(region.angle, region.width):
 				for y in [top, top + height]:
 					for x in [_u_to_x(interval.x), _u_to_x(interval.y)]:
 						var handle := Rect2(Vector2(x - 6.0, y - 6.0), Vector2(12.0, 12.0))
 						draw_rect(handle, UITheme.INK)
-						draw_rect(handle, UITheme.BG, false, 1.5)
+						_draw_rect_outline(handle, UITheme.BG, 1.5)
 
 
 func _draw_events(plot: Rect2) -> void:
@@ -858,7 +896,7 @@ func _draw_events(plot: Rect2) -> void:
 		var x1 := _u_to_x(event.target_u1)
 		var rect := Rect2(Vector2(x0, top), Vector2(maxf(2.0, x1 - x0), height))
 		draw_rect(rect, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.07))
-		draw_rect(rect, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.30), false, 1.0)
+		_draw_rect_outline(rect, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.30), 1.0)
 		if height > 14.0:
 			draw_string(UITheme.mono_font(), Vector2(x0 + 3, top + 10), "%s → %s" % [event.from_shape, event.to_shape], HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.7))
 
@@ -876,7 +914,10 @@ func _draw_notes(plot: Rect2) -> void:
 		for note in chart.notes:
 			var note_end := note.end_beat if note.type in ["hold", "path"] else note.beat
 			if note.beat <= last_beat and note_end >= first_beat:
-				_draw_note(note, plot)
+				if note.group_id != chart.current_group:
+					_draw_other_group_note(note)
+				else:
+					_draw_note(note, plot)
 	else:
 		if _sorted_dirty or _sorted_chart != chart or _sorted_count != chart.notes.size():
 			_sorted_chart = chart
@@ -904,7 +945,10 @@ func _draw_notes(plot: Rect2) -> void:
 			var note_end := note.end_beat if note.type in ["hold", "path"] else note.beat
 			if note_end < first_beat:
 				continue
-			_draw_note(note, plot)
+			if note.group_id != chart.current_group:
+				_draw_other_group_note(note)
+			else:
+				_draw_note(note, plot)
 	if _pending_path != null:
 		var head := Vector2(_u_to_x(_pending_path.angle / 360.0), _beat_to_y(_pending_path.beat))
 		var tail := Vector2(_u_to_x(_hover_u), _beat_to_y(_hover_beat))
@@ -927,6 +971,29 @@ func _draw_note(note: Note, plot: Rect2) -> void:
 			_draw_bell(note)
 
 
+## Other groups stay visible in the editor, but only as 25% markers.
+func _draw_other_group_note(note: Note) -> void:
+	var tint := Color(UITheme.MUTED.r, UITheme.MUTED.g, UITheme.MUTED.b, 0.25)
+	var y := _beat_to_y(note.beat)
+	match note.type:
+		"tap":
+			for interval in _u_intervals(note.angle, note.arc_width()):
+				draw_line(Vector2(_u_to_x(interval.x), y), Vector2(_u_to_x(interval.y), y), tint, 3.0, true)
+		"hold", "path":
+			var y2 := _beat_to_y(note.end_beat)
+			var head := Vector2(_u_to_x(fposmod(note.angle, 360.0) / 360.0), y)
+			var tail_angle := note.tail_angle if note.type == "path" else note.angle
+			var tail := Vector2(_u_to_x(fposmod(tail_angle, 360.0) / 360.0), y2)
+			draw_line(head, tail, tint, 2.0, true)
+			_draw_dot(head, 4.0, tint)
+		"seek":
+			draw_line(Vector2(_u_to_x(0.0), y), Vector2(_u_to_x(1.0), y), tint, 2.0, true)
+		"anchor":
+			_draw_dot(Vector2(_u_to_x(fposmod(note.angle, 360.0) / 360.0), y), 4.0, tint)
+		"bell":
+			_draw_dot(Vector2(_u_to_x(fposmod(note.angle, 360.0) / 360.0), y), 4.0, tint)
+
+
 func _draw_tap(note: Note) -> void:
 	var y := _beat_to_y(note.beat)
 	var selected := _is_note_selected(note.id)
@@ -936,8 +1003,8 @@ func _draw_tap(note: Note) -> void:
 		if x1 - x0 < 1.0:
 			continue
 		draw_line(Vector2(x0, y), Vector2(x1, y), Color(UITheme.CORAL.r, UITheme.CORAL.g, UITheme.CORAL.b, 0.92), 10.0, true)
-		draw_circle(Vector2(x0, y), 5.0, UITheme.CORAL)
-		draw_circle(Vector2(x1, y), 5.0, UITheme.CORAL)
+		_draw_dot(Vector2(x0, y), 5.0, UITheme.CORAL)
+		_draw_dot(Vector2(x1, y), 5.0, UITheme.CORAL)
 		var tick_x := x0 + 5.0
 		while tick_x < x1 - 4.0:
 			draw_line(Vector2(tick_x, y - 4.0), Vector2(tick_x, y + 4.0), Color(0, 0, 0, 0.24), 1.0)
@@ -947,7 +1014,7 @@ func _draw_tap(note: Note) -> void:
 			draw_line(Vector2(x0, y + 7.0), Vector2(x1, y + 7.0), UITheme.INK, 1.0)
 	var center_x := _u_to_x(fposmod(note.angle, 360.0) / 360.0)
 	draw_line(Vector2(center_x, y - 8.0), Vector2(center_x, y + 8.0), UITheme.INK, 2.0)
-	draw_circle(Vector2(center_x, y), 2.2, UITheme.INK)
+	_draw_dot(Vector2(center_x, y), 2.2, UITheme.INK)
 	_draw_width_handles(note, y)
 	if _show_type_label(note):
 		_draw_type_label("TAP", Vector2(center_x + 8.0, y + 12.0), UITheme.CORAL)
@@ -971,14 +1038,14 @@ func _draw_hold(note: Note) -> void:
 			continue
 		var rect := Rect2(Vector2(x0, top), Vector2(x1 - x0, height))
 		draw_rect(rect, Color(color.r, color.g, color.b, 0.32))
-		draw_rect(rect, Color(color.r, color.g, color.b, 0.95), false, 1.5)
+		_draw_rect_outline(rect, Color(color.r, color.g, color.b, 0.95), 1.5)
 	_draw_hexagon(Vector2(x, y0), 9.0 if selected else 8.0, color)
 	_draw_ring(Vector2(x, y1), 6.0, color)
 	_draw_width_handles(note, y0)
 	if selected:
 		# 尾巴手柄：拖它只改结束拍。
-		draw_circle(Vector2(x, y1), 6.0, UITheme.INK)
-		draw_arc(Vector2(x, y1), 6.0, 0.0, TAU, 16, UITheme.BG, 1.5, true)
+		_draw_dot(Vector2(x, y1), 6.0, UITheme.INK)
+		_draw_ring_at(Vector2(x, y1), 6.0, 1.5, UITheme.BG)
 	if _show_type_label(note):
 		_draw_type_label("HOLD", Vector2(x + 11.0, y0 + 12.0), color)
 
@@ -1010,8 +1077,10 @@ func _draw_path(note: Note) -> void:
 		tail_draw_angle = rad_to_deg(atan2(tail_local.y, tail_local.x))
 	var x1 := _u_to_x(fposmod(tail_draw_angle, 360.0) / 360.0)
 	var selected := _is_note_selected(note.id)
-	var tail_color := PATH_CHAIN_BLUE if note.path_next_id >= 0 else UITheme.GOLD
-	var head_color := PATH_CHAIN_BLUE if note.path_part > 0 else UITheme.CORAL
+	var fallback_head := PATH_CHAIN_BLUE if note.path_part > 0 else UITheme.CORAL
+	var head_color := note.resolved_color(_app.chart, fallback_head) if _app != null and _app.chart != null else fallback_head
+	var trail_color := note.resolved_trail_color(_app.chart, UITheme.CYAN) if _app != null and _app.chart != null else UITheme.CYAN
+	var tail_color := PATH_CHAIN_BLUE if note.path_next_id >= 0 else trail_color
 	var runs: Array[PackedVector2Array] = []
 	var run := PackedVector2Array()
 	# 采样点数按屏幕长度走：缩小看时 41 点已经是每像素一个点，白算。
@@ -1032,23 +1101,23 @@ func _draw_path(note: Note) -> void:
 		for i in piece.size() - 1:
 			_append_dashes(piece[i], piece[i + 1], 5.0, dashes)
 		if dashes.size() > 1:
-			draw_multiline(dashes, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.90), 2.0)
+			draw_multiline(dashes, Color(trail_color.r, trail_color.g, trail_color.b, 0.90), 2.0)
 		for fraction in [0.33, 0.66]:
 			var sample := _polyline_sample(piece, fraction)
-			_draw_arrowhead(sample["point"], sample["direction"], UITheme.CYAN)
+			_draw_arrowhead(sample["point"], sample["direction"], trail_color)
 	for point in note.visual_pts:
 			var local := float(point.get("db", 0.0))
 			if note.erased_at(local):
 				continue
-			draw_circle(_path_screen_point(note, local), 2.5, UITheme.CYAN)
+			_draw_dot(_path_screen_point(note, local), 2.5, trail_color)
 	_draw_width_band(head_draw_angle, note.width, y0, UITheme.CYAN)
 	_draw_width_band(tail_draw_angle, note.tail_width, y1, tail_color)
 	_draw_star(Vector2(x0, y0), 9.0 if selected else 8.0, head_color)
 	_draw_donut(Vector2(x1, y1), 7.0, tail_color)
 	if selected:
 		# 头/尾都能拖：白圈标出可抓的位置（宽度手柄只在 Tap/Hold 上）。
-		draw_arc(Vector2(x0, y0), 11.0, 0.0, TAU, 24, UITheme.INK, 1.5, true)
-		draw_arc(Vector2(x1, y1), 11.0, 0.0, TAU, 24, UITheme.INK, 1.5, true)
+		_draw_ring_at(Vector2(x0, y0), 11.0, 1.5, UITheme.INK)
+		_draw_ring_at(Vector2(x1, y1), 11.0, 1.5, UITheme.INK)
 	if _show_type_label(note):
 		_draw_type_label("PATH", Vector2(x0 + 11.0, y0 + 12.0), UITheme.CYAN)
 
@@ -1066,38 +1135,121 @@ func _append_dashes(a: Vector2, b: Vector2, dash: float, out: PackedVector2Array
 		cursor += dash * 2.0
 
 
+## draw_circle / draw_arc / 描边 draw_rect 每次都要现建多边形（实测 6–19µs/次），
+## 时间轴上每颗音符要画 1–6 个。改成按尺寸烘焙、1:1 贴图染色（~0.2µs/次）——和试玩 overlay
+## 的圆头同一个思路。缓存键按半径取整，一次运行最多十几张几十像素的小图。
+static var _disc_cache: Dictionary = {}
+static var _ring_cache: Dictionary = {}
+
+static func _bake_alpha(n: int, alpha_at: Callable) -> ImageTexture:
+	var img := Image.create(n, n, false, Image.FORMAT_RGBA8)
+	var c := float(n) * 0.5
+	for y in n:
+		for x in n:
+			var d := Vector2(float(x) + 0.5 - c, float(y) + 0.5 - c).length()
+			var a := clampf(float(alpha_at.call(d)), 0.0, 1.0)
+			if a > 0.0:
+				img.set_pixel(x, y, Color(1.0, 1.0, 1.0, a))
+	return ImageTexture.create_from_image(img)
+
+static func _disc_texture(radius: float) -> Texture2D:
+	var key := int(round(radius * 4.0))
+	if _disc_cache.has(key):
+		return _disc_cache[key]
+	if _disc_cache.size() > 400:
+		_disc_cache.clear()
+	var n := maxi(4, int(ceil(radius * 2.0 + 2.0)))
+	var tex := _bake_alpha(n, func(d: float) -> float:
+		return 1.0 - smoothstep(radius - 0.7, radius + 0.7, d))
+	_disc_cache[key] = tex
+	return tex
+
+static func _ring_texture(radius: float, thickness: float) -> Texture2D:
+	var key := "%d_%d" % [int(round(radius * 4.0)), int(round(thickness * 4.0))]
+	if _ring_cache.has(key):
+		return _ring_cache[key]
+	if _ring_cache.size() > 400:
+		_ring_cache.clear()
+	var half := maxf(thickness, 0.5) * 0.5
+	var n := maxi(4, int(ceil(radius + half)) * 2 + 2)
+	var outer := radius + half
+	var inner := radius - half
+	var tex := _bake_alpha(n, func(d: float) -> float:
+		return smoothstep(inner - 0.6, inner + 0.6, d) * (1.0 - smoothstep(outer - 0.6, outer + 0.6, d)))
+	_ring_cache[key] = tex
+	return tex
+
+func _draw_dot(point: Vector2, radius: float, color: Color) -> void:
+	if radius <= 0.0:
+		return
+	var tex := _disc_texture(radius)
+	var half := Vector2(tex.get_size()) * 0.5
+	draw_texture_rect(tex, Rect2(point - half, half * 2.0), false, color)
+
+## 圆环：按 (半径, 线宽) 烘焙，保证和原来的 draw_arc 一样粗，不随半径缩放。
+func _draw_ring_at(point: Vector2, radius: float, thickness: float, color: Color) -> void:
+	if radius <= 0.0:
+		return
+	var tex := _ring_texture(radius, thickness)
+	var half := Vector2(tex.get_size()) * 0.5
+	draw_texture_rect(tex, Rect2(point - half, half * 2.0), false, color)
+
+## 描边矩形：draw_rect(filled=false) 也是现建多边形（6µs/次），四条实心矩形只要 0.6µs。
+func _draw_rect_outline(rect: Rect2, color: Color, width: float) -> void:
+	var w := minf(width, minf(rect.size.x, rect.size.y))
+	if w <= 0.0 or rect.size.x <= 0.0 or rect.size.y <= 0.0:
+		return
+	var grown := rect.grow(width * 0.5)
+	draw_rect(Rect2(grown.position, Vector2(grown.size.x, w)), color)
+	draw_rect(Rect2(grown.position + Vector2(0.0, grown.size.y - w), Vector2(grown.size.x, w)), color)
+	draw_rect(Rect2(grown.position + Vector2(0.0, w), Vector2(w, grown.size.y - w * 2.0)), color)
+	draw_rect(Rect2(grown.position + Vector2(grown.size.x - w, w), Vector2(w, grown.size.y - w * 2.0)), color)
+
+
 func _draw_donut(point: Vector2, radius: float, color: Color) -> void:
-	draw_circle(point, radius, color)
-	draw_circle(point, radius * 0.48, UITheme.BG)
+	_draw_dot(point, radius, color)
+	_draw_dot(point, radius * 0.48, UITheme.BG)
 
 
 func _draw_seek(note: Note) -> void:
 	var y := _beat_to_y(note.beat)
 	var selected := _is_note_selected(note.id)
-	var x0 := _u_to_x(0.0)
-	var x1 := _u_to_x(1.0)
 	var color := UITheme.INK
 	if not note.seek_pending:
-		color = UITheme.SEEK_OUT if note.seek_orien == 0 else UITheme.SEEK_IN
+		var fallback := UITheme.SEEK_OUT if note.seek_orien == 0 else UITheme.SEEK_IN
+		color = note.resolved_color(_app.chart, fallback) if _app != null and _app.chart != null else fallback
 	var width := 3.0 if selected else 1.6
-	draw_line(Vector2(x0, y), Vector2(x1, y), Color(color.r, color.g, color.b, 0.95), width, true)
-	if selected:
-		draw_line(Vector2(x0, y), Vector2(x1, y), Color(1, 1, 1, 0.25), width + 2.0, true)
+	var span := note.seek_width()
+	# 窄 Seek 只画自己那段弧；整圈仍是贯穿整行。
+	var intervals := _u_intervals(note.angle, span)
+	for interval in intervals:
+		var x0 := _u_to_x(interval.x)
+		var x1 := _u_to_x(interval.y)
+		if x1 <= x0 + 0.5:
+			continue
+		draw_line(Vector2(x0, y), Vector2(x1, y), Color(color.r, color.g, color.b, 0.95), width, true)
+		if selected:
+			draw_line(Vector2(x0, y), Vector2(x1, y), Color(1, 1, 1, 0.25), width + 2.0, true)
 	if note.seek_pending:
 		return
 	# 外在上、里在下；尖端指向滚轮方向（外 = 上滑）。
 	var direction := -1.0 if note.seek_orien == 0 else 1.0
-	var count := 12
-	for i in range(1, count):
-		var x := lerpf(x0, x1, float(i) / float(count))
-		var tip := Vector2(x, y + 4.5 * direction)
-		draw_colored_polygon(PackedVector2Array([
-			tip,
-			Vector2(x - 2.5, y + 1.2 * direction),
-			Vector2(x + 2.5, y + 1.2 * direction),
-		]), color)
+	var count := clampi(int(span / 15.0), 2, 12)
+	for interval in intervals:
+		var x0 := _u_to_x(interval.x)
+		var x1 := _u_to_x(interval.y)
+		for i in range(1, count):
+			var x := lerpf(x0, x1, float(i) / float(count))
+			var tip := Vector2(x, y + 4.5 * direction)
+			draw_colored_polygon(PackedVector2Array([
+				tip,
+				Vector2(x - 2.5, y + 1.2 * direction),
+				Vector2(x + 2.5, y + 1.2 * direction),
+			]), color)
+	_draw_width_handles(note, y)
 	if _show_type_label(note):
-		_draw_type_label("SEEK OUT" if note.seek_orien == 0 else "SEEK IN", Vector2(x0 + 6.0, y - 6.0), color)
+		var first := intervals[0] if not intervals.is_empty() else Vector2(0.0, 1.0)
+		_draw_type_label("SEEK OUT" if note.seek_orien == 0 else "SEEK IN", Vector2(_u_to_x(first.x) + 6.0, y - 6.0), color)
 
 
 func _draw_anchor(note: Note) -> void:
@@ -1108,15 +1260,17 @@ func _draw_anchor(note: Note) -> void:
 		var partner := chart.anchor_partner(note)
 		if partner != null and note.id < partner.id:
 			var q := Vector2(_u_to_x(fposmod(partner.angle, 360.0) / 360.0), _beat_to_y(partner.beat))
-			draw_line(p, q, Color(UITheme.VIOLET.r, UITheme.VIOLET.g, UITheme.VIOLET.b, 0.55), 1.2, true)
+			var pair_tint := note.resolved_color(_app.chart, UITheme.VIOLET) if _app != null and _app.chart != null else UITheme.VIOLET
+			draw_line(p, q, Color(pair_tint.r, pair_tint.g, pair_tint.b, 0.55), 1.2, true)
 	var selected := _is_note_selected(note.id)
-	_draw_diamond(p, 8.0 if selected else 6.5, UITheme.VIOLET)
-	draw_line(p + Vector2(0, -2), p + Vector2(0, 4), UITheme.VIOLET, 1.2, true)
-	draw_line(p + Vector2(0, 4), p + Vector2(4, 6), UITheme.VIOLET, 1.2, true)
+	var tint := note.resolved_color(_app.chart, UITheme.VIOLET) if _app != null and _app.chart != null else UITheme.VIOLET
+	_draw_diamond(p, 8.0 if selected else 6.5, tint)
+	draw_line(p + Vector2(0, -2), p + Vector2(0, 4), tint, 1.2, true)
+	draw_line(p + Vector2(0, 4), p + Vector2(4, 6), tint, 1.2, true)
 	if not note.pair_id.is_empty():
-		draw_string(UITheme.mono_font(), p + Vector2(9, 12), "A %s" % note.pair_id, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(UITheme.VIOLET.r, UITheme.VIOLET.g, UITheme.VIOLET.b, 0.85))
+		draw_string(UITheme.mono_font(), p + Vector2(9, 12), "A %s" % note.pair_id, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(tint.r, tint.g, tint.b, 0.85))
 	if _show_type_label(note):
-		_draw_type_label("ANCHOR", p + Vector2(9, -9), UITheme.VIOLET)
+		_draw_type_label("ANCHOR", p + Vector2(9, -9), tint)
 
 
 func _draw_bell(note: Note) -> void:
@@ -1126,20 +1280,21 @@ func _draw_bell(note: Note) -> void:
 	var span := _bell_span(note)
 	var half := 7.0 if selected else 6.0
 	var tip := 4.5
+	var tint := note.resolved_color(_app.chart, UITheme.KEY_YELLOW) if _app != null and _app.chart != null else UITheme.KEY_YELLOW
 	if selected:
-		draw_circle(p, span * 0.5 + 9.0, Color(UITheme.KEY_YELLOW.r, UITheme.KEY_YELLOW.g, UITheme.KEY_YELLOW.b, 0.16))
+		_draw_dot(p, span * 0.5 + 9.0, Color(tint.r, tint.g, tint.b, 0.16))
 	_bell_bar(p, span + 4.0, half + 2.0, Color(0, 0, 0, 0.5))
 	_bell_bar(p, span, half, Color(1, 1, 1, 0.94))
-	_bell_bar(p, span, half * 0.62, UITheme.KEY_YELLOW)
+	_bell_bar(p, span, half * 0.62, tint)
 	if selected:
 		for x in [p.x - span * 0.5, p.x + span * 0.5]:
 			var handle := Rect2(Vector2(x - 6.0, p.y - 6.0), Vector2(12.0, 12.0))
 			draw_rect(handle, UITheme.INK)
-			draw_rect(handle, UITheme.BG, false, 1.5)
+			_draw_rect_outline(handle, UITheme.BG, 1.5)
 
 
 	if _show_type_label(note):
-		_draw_type_label("BELL", p + Vector2(span * 0.5 + 10.0, 4.0), UITheme.KEY_YELLOW)
+		_draw_type_label("BELL", p + Vector2(span * 0.5 + 10.0, 4.0), tint)
 
 
 ## 金键在时间线上的可见长度（像素）：和检测/绘制共用，手柄才抓得准。
@@ -1149,8 +1304,8 @@ func _bell_span(note: Note) -> float:
 
 func _bell_bar(p: Vector2, span: float, half: float, color: Color) -> void:
 	draw_rect(Rect2(p + Vector2(-span * 0.5, -half), Vector2(span, half * 2.0)), color)
-	draw_circle(p + Vector2(-span * 0.5, 0.0), half, color)
-	draw_circle(p + Vector2(span * 0.5, 0.0), half, color)
+	_draw_dot(p + Vector2(-span * 0.5, 0.0), half, color)
+	_draw_dot(p + Vector2(span * 0.5, 0.0), half, color)
 
 
 func _show_type_label(note: Note) -> bool:
@@ -1164,7 +1319,7 @@ func _draw_type_label(text: String, pos: Vector2, color: Color) -> void:
 func _draw_star(p: Vector2, r: float, color: Color) -> void:
 	var points := _scaled_polygon(_unit_star(), p, r)
 	draw_polyline(points, color, 2.0, true)
-	draw_circle(p, 1.8, color)
+	_draw_dot(p, 1.8, color)
 
 
 ## 单位多边形只算一次：每帧几十个 Star/Hold 图标，重复算三角函数不值。
@@ -1209,12 +1364,12 @@ static func _scaled_polygon(unit: PackedVector2Array, p: Vector2, r: float) -> P
 func _draw_hexagon(p: Vector2, r: float, color: Color) -> void:
 	draw_colored_polygon(_scaled_polygon(_unit_hex_fill(), p, r), color)
 	draw_polyline(_scaled_polygon(_unit_hex_outline(), p, r), UITheme.BG, 1.5, true)
-	draw_circle(p, r * 0.35, UITheme.BG)
+	_draw_dot(p, r * 0.35, UITheme.BG)
 
 
 func _draw_ring(p: Vector2, r: float, color: Color) -> void:
-	draw_arc(p, r, 0.0, TAU, 28, color, 2.0, true)
-	draw_circle(p, 1.6, color)
+	_draw_ring_at(p, r, 2.0, color)
+	_draw_dot(p, 1.6, color)
 
 
 func _draw_arrowhead(p: Vector2, direction: Vector2, color: Color) -> void:
@@ -1260,13 +1415,13 @@ func _draw_width_handles(note: Note, y: float) -> void:
 		for x in [_u_to_x(interval.x), _u_to_x(interval.y)]:
 			var rect := Rect2(Vector2(x - 6.0, y - 6.0), Vector2(12.0, 12.0))
 			draw_rect(rect, UITheme.INK)
-			draw_rect(rect, UITheme.BG, false, 1.5)
+			_draw_rect_outline(rect, UITheme.BG, 1.5)
 
 
 func _draw_diamond(p: Vector2, r: float, color: Color) -> void:
 	var points := PackedVector2Array([p + Vector2(0, -r), p + Vector2(r, 0), p + Vector2(0, r), p + Vector2(-r, 0), p + Vector2(0, -r)])
 	draw_polyline(points, color, 2.0, true)
-	draw_circle(p, 2.0, color)
+	_draw_dot(p, 2.0, color)
 
 
 func _u_intervals(angle: float, width: float) -> Array[Vector2]:
@@ -1302,13 +1457,13 @@ func _draw_legend(plot: Rect2) -> void:
 			"path":
 				_draw_star(p, 5.0, color)
 			"seek":
-				draw_arc(p, 4.0, 0.0, TAU, 18, color, 1.6, true)
-				draw_arc(p, 2.2, 0.0, TAU, 14, Color(color.r, color.g, color.b, 0.6), 1.0, true)
+				_draw_ring_at(p, 4.0, 1.6, color)
+				_draw_ring_at(p, 2.2, 1.0, Color(color.r, color.g, color.b, 0.6))
 			"anchor":
 				_draw_diamond(p, 4.0, color)
 			"bell":
-				draw_arc(p, 4.0, 0.0, TAU, 16, color, 1.5, true)
-				draw_circle(p, 1.5, color)
+				_draw_ring_at(p, 4.0, 1.5, color)
+				_draw_dot(p, 1.5, color)
 			"limit":
 				draw_arc(p, 4.0, -PI * 0.8, PI * 0.2, 12, color, 3.0, true)
 		draw_string(UITheme.mono_font(), Vector2(x + 9, y + 4), String(entry["label"]), HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.48))
@@ -1336,6 +1491,7 @@ func _gui_input(event: InputEvent) -> void:
 		hover_changed.emit(_hover_u, _hover_beat)
 		if _clipboard_active:
 			_clipboard_mouse_beat = _hover_beat
+			_clipboard_mouse_u = _x_to_u(event.position.x)
 			_rebuild_ghost()
 		if _pending_hold != null:
 			var end_beat := _snap_beat_to_subdivision(_y_to_beat(event.position.y), _snap_bypass(event))
@@ -1377,6 +1533,7 @@ func _gui_input(event: InputEvent) -> void:
 		_hover_beat = _y_to_beat(event.position.y)
 		if _clipboard_active:
 			_clipboard_mouse_beat = _hover_beat
+			_clipboard_mouse_u = _x_to_u(event.position.x)
 			_rebuild_ghost()
 		if event.button_index == MOUSE_BUTTON_WHEEL_UP or event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
 			if event.pressed:
@@ -1434,6 +1591,11 @@ func _gui_input(event: InputEvent) -> void:
 					accept_event()
 					return
 				grab_focus()
+				var other_group := _other_group_note_at(event.position)
+				if other_group >= 0:
+					group_note_hint.emit(other_group, get_global_mouse_position())
+					accept_event()
+					return
 				_on_left_press(event)
 			else:
 				_on_left_release(event)
@@ -1657,7 +1819,7 @@ func _on_left_press(event: InputEventMouseButton) -> void:
 	# 复制后谱面上有半透明幽灵：点一下就把整段（含 Path 链）落在点到的拍上。
 	if has_clipboard():
 		var drop := _snap_note_placement(event.position, _snap_bypass(event))
-		_paste_at(drop.x)
+		_paste_at(drop.x, false, drop.y)
 		return
 	# Ctrl is a selection modifier across all tools: toggle the clicked note
 	# and suppress every placement action while it is held. A pending Path is
@@ -1690,7 +1852,7 @@ func _on_left_press(event: InputEventMouseButton) -> void:
 		"path":
 			_place_path(beat, u)
 		"seek":
-			_create_seek_at(beat)
+			_create_seek_at(beat, u)
 		"limit":
 			_begin_red(beat, u)
 		"boundary":
@@ -1780,6 +1942,21 @@ func _select_press(event: InputEventMouseButton) -> void:
 			_app.select_event(String(hit["id"]))
 
 
+func _other_group_note_at(pos: Vector2) -> int:
+	if _app == null or _app.chart == null:
+		return -1
+	var chart: Chart = _app.chart
+	for note in chart.notes:
+		if note.group_id == chart.current_group:
+			continue
+		for item in _note_positions(note):
+			if (item["point"] as Vector2).distance_to(pos) <= 14.0:
+				return note.group_id
+		if note.type == "seek" and absf(pos.y - _beat_to_y(note.beat)) <= 8.0:
+			return note.group_id
+	return -1
+
+
 ## 命中检测：音符优先，取「离指针最近的部件」；红区/事件只在没点到音符时响应。
 ## 先按指针所在行做纵向剔除——1500 音符的谱面逐个算投影会让按下延迟 20–50ms。
 func _hit_test(pos: Vector2) -> Dictionary:
@@ -1789,6 +1966,8 @@ func _hit_test(pos: Vector2) -> Dictionary:
 	var best := {}
 	var best_distance := 12.0
 	for note in chart.notes:
+		if note.group_id != chart.current_group:
+			continue
 		if _note_off_row(note, pos):
 			continue
 		var hit := _note_hit(note, pos)
@@ -1893,8 +2072,21 @@ func _note_hit(note: Note, pos: Vector2) -> Dictionary:
 			return {}
 		"seek":
 			var y := _beat_to_y(note.beat)
-			if absf(pos.y - y) <= 8.0:
-				return {"part": "body", "distance": absf(pos.y - y)}
+			if absf(pos.y - y) > 8.0:
+				return {}
+			# 端点手柄只在选中时生效（和 Tap / Hold 一致）。
+			if _is_note_selected(note.id):
+				var edge_distance := INF
+				for interval in _u_intervals(note.angle, note.seek_width()):
+					edge_distance = minf(edge_distance,
+						minf(absf(pos.x - _u_to_x(interval.x)), absf(pos.x - _u_to_x(interval.y))))
+				if edge_distance >= 9.0:
+					edge_distance = INF
+				if is_finite(edge_distance):
+					return {"part": "width", "distance": edge_distance}
+			for interval in _u_intervals(note.angle, note.seek_width()):
+				if pos.x >= _u_to_x(interval.x) - 4.0 and pos.x <= _u_to_x(interval.y) + 4.0:
+					return {"part": "body", "distance": absf(pos.y - y)}
 			return {}
 	return {}
 
@@ -2136,6 +2328,8 @@ func _drag_width_update(screen: Vector2) -> void:
 	var width := 0.0
 	if _drag_width_note.type == "bell":
 		width = dragged_bell_width(_drag_width_start, delta_u, _drag_width_side)
+	elif _drag_width_note.type == "seek":
+		width = dragged_seek_width(_drag_width_start, delta_u, _drag_width_side)
 	else:
 		width = dragged_width(
 			_drag_width_start, delta_u, _drag_width_side, _drag_width_note.length_ratio())
@@ -2168,7 +2362,9 @@ func _create_simple(type: String, beat: float, u: float) -> void:
 		added = [note]
 	_app.begin_edit()
 	for item in added:
+		item.group_id = chart.current_group
 		chart.notes.append(item)
+	chart.reassign_note_ids()
 	_app.finish_edit()
 	_app.select_note(added[0].id)
 
@@ -2179,9 +2375,11 @@ func _create_hold(beat: float, u: float) -> void:
 		return
 	var note := Note.new("hold", beat, u * 360.0, 60.0)
 	note.id = chart.next_note_id()
+	note.group_id = chart.current_group
 	note.end_beat = beat + 1.0
 	_app.begin_edit()
 	chart.notes.append(note)
+	chart.reassign_note_ids()
 	_app.select_note(note.id)
 	_pending_hold = note
 	notice.emit("Hold：移动鼠标到结束拍并再次左键单击；Esc 取消。", "info")
@@ -2218,6 +2416,7 @@ func _begin_path_part(parent: Note) -> void:
 	var angle := rad_to_deg(atan2(head.y, head.x))
 	var note := Note.new("path", beat, angle, parent.width)
 	note.id = chart.next_note_id()
+	note.group_id = parent.group_id
 	note.end_beat = beat + 1.0
 	note.tail_angle = angle
 	note.tail_width = parent.tail_width
@@ -2231,6 +2430,7 @@ func _begin_path_part(parent: Note) -> void:
 	note.generate_path_shape()
 	_app.begin_edit()
 	chart.notes.append(note)
+	chart.reassign_note_ids()
 	_app.select_note(note.id)
 	_pending_path = note
 	_pending_path_parent = parent
@@ -2244,6 +2444,7 @@ func _place_path(beat: float, u: float) -> void:
 	if _pending_path == null:
 		var note := Note.new("path", beat, u * 360.0, 60.0)
 		note.id = chart.next_note_id()
+		note.group_id = chart.current_group
 		note.end_beat = beat + 1.0
 		note.tail_angle = u * 360.0
 		note.tail_width = 45.0
@@ -2254,6 +2455,7 @@ func _place_path(beat: float, u: float) -> void:
 		note.generate_path_shape()
 		_app.begin_edit()
 		chart.notes.append(note)
+		chart.reassign_note_ids()
 		_app.finish_edit()
 		_app.select_note(note.id)
 		_pending_path = note
@@ -2275,20 +2477,23 @@ func _place_path(beat: float, u: float) -> void:
 		_pending_path_parent = null
 
 
-func _create_seek_at(beat: float) -> void:
+func _create_seek_at(beat: float, u: float = 0.0) -> void:
 	var chart: Chart = _app.chart
 	if chart == null:
 		return
 	for item in chart.notes:
 		if item.type == "seek" and item.seek_pending:
 			item.seek_pending = false
-	var note := Note.new("seek", beat, 0.0, 360.0)
+	# 整圈 Seek 的角无所谓；窄弧从放下去的位置开始，之后再拖两端。
+	var note := Note.new("seek", beat, fposmod(u * 360.0, 360.0), 360.0)
 	note.id = chart.next_note_id()
+	note.group_id = chart.current_group
 	note.end_beat = beat
 	note.seek_orien = 0
 	note.seek_pending = true
 	_app.begin_edit()
 	chart.notes.append(note)
+	chart.reassign_note_ids()
 	_app.finish_edit()
 	_app.select_note(note.id)
 	notice.emit("Seek：按 W 朝里 / S 朝外；放置期间 W/S 快捷键被屏蔽。", "info")
@@ -2387,6 +2592,11 @@ static func dragged_bell_width(start_width: float, delta_u: float, side: int) ->
 	return clampf(start_width + delta_u * 360.0 * float(side), Note.BELL_MIN_WIDTH, Note.BELL_MAX_WIDTH)
 
 
+## Seek 的弧宽 10–360°，同样是 1:1：画出来多宽就是判定弧多宽。
+static func dragged_seek_width(start_width: float, delta_u: float, side: int) -> float:
+	return clampf(start_width + delta_u * 360.0 * float(side), Note.SEEK_MIN_WIDTH, 360.0)
+
+
 func _begin_red(beat: float, u: float) -> void:
 	var chart: Chart = _app.chart
 	if chart == null:
@@ -2450,6 +2660,8 @@ func _finish_marquee() -> void:
 	var ids: Array[int] = []
 	var chart: Chart = _app.chart
 	for note in chart.notes:
+		if note.group_id != chart.current_group:
+			continue
 		if _note_in_marquee(note):
 			ids.append(note.id)
 	_app.select_notes(ids)
@@ -2561,6 +2773,8 @@ func _select_visible() -> void:
 	var top := scroll_beat
 	var bottom := scroll_beat + _visible_beats()
 	for note in chart.notes:
+		if note.group_id != chart.current_group:
+			continue
 		if note.beat >= top and note.beat <= bottom:
 			ids.append(note.id)
 	_app.select_notes(ids)

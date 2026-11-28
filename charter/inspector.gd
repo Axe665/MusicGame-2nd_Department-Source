@@ -9,7 +9,7 @@ const HoldPreviewScript = preload("res://charter/hold_preview.gd")
 ## 通用「宽度」行：Tap/Hold 的环上弧宽由它 × 长度比例决定。
 ## Bell 用专属「弧宽」；Limit 在区域页。
 static func shows_width_row(note_type: String) -> bool:
-	return note_type in ["tap", "hold"]
+	return note_type in ["tap", "hold", "anchor"]
 
 
 ## 通用「长度 ×l」行只给 Tap；改了就变成大小 Tap。
@@ -68,7 +68,7 @@ func _ready() -> void:
 
 
 func _build_tabs() -> void:
-	for title in ["音符", "区域", "视图", "时间", "谱面"]:
+	for title in ["音符", "区域", "视图", "时间", "组", "谱面"]:
 		var scroll := ScrollContainer.new()
 		scroll.name = title
 		scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -171,6 +171,8 @@ func _rebuild() -> void:
 		3:
 			_build_timing_page(host)
 		4:
+			_build_group_page(host)
+		5:
 			_build_chart_page(host)
 	current_page.add_child(host)
 	if current_tab != 0:
@@ -242,7 +244,9 @@ func _page_key(tab: int) -> String:
 		3:
 			return "%s|timing:%d" % [chart_id, _app.chart.timing.points.size()]
 		4:
-			return "%s|palette:%d|shapes:%d" % [chart_id, _app.chart.palette.size(), _app.chart.shapes.size()]
+			return "%s|palette:%d|shapes:%d|groups:%d|notes:%d|group:%d" % [
+				chart_id, _app.chart.palette.size(), _app.chart.shapes.size(),
+				_app.chart.groups.size(), _app.chart.notes.size(), _app.chart.current_group]
 	return chart_id
 
 
@@ -255,7 +259,8 @@ func refresh_tab_titles() -> void:
 	set_tab_title(1, "区域" if _app.selected_region_id < 0 else "区域 %d" % _app.selected_region_id)
 	set_tab_title(2, "视图")
 	set_tab_title(3, "时间")
-	set_tab_title(4, "谱面")
+	set_tab_title(4, "组")
+	set_tab_title(5, "谱面")
 	if note_count > 0:
 		set_tab_title(0, "音符 %d" % note_count)
 
@@ -496,6 +501,32 @@ func _build_note_page_for(page: VBoxContainer, note: Note) -> void:
 	var id_value := _readonly("")
 	_note_rows["id"] = _row(common, "id", id_value)
 	_note_widgets["id"] = id_value
+	var group_names: Array[String] = []
+	var group_selected := 0
+	for group in _app.chart.groups:
+		group_names.append("组 %d" % int(group.get("id", 0)))
+		if int(group.get("id", 0)) == note.group_id:
+			group_selected = group_names.size() - 1
+	var group_option := _option(common, "所属组", group_names, group_selected, func(index: int) -> void:
+		if _active_note == null or index < 0 or index >= _app.chart.groups.size():
+			return
+		_app.begin_edit()
+		_active_note.group_id = int(_app.chart.groups[index].get("id", 0))
+		_app.finish_edit())
+	group_option.get_popup().max_size = Vector2i(260, 120)
+	_note_widgets["group"] = group_option
+	var note_state := CheckBox.new()
+	note_state.text = "音符状态 True"
+	note_state.button_pressed = note.enabled
+	note_state.toggled.connect(func(value: bool) -> void:
+		if _active_note == null:
+			return
+		_app.begin_edit()
+		_active_note.enabled = value
+		note_state.text = "音符状态 True" if value else "音符状态 False"
+		_app.finish_edit())
+	common.add_child(note_state)
+	_note_widgets["enabled"] = note_state
 	var start_edit := _beat(common, "开始拍", note.beat, func(value: float) -> void:
 		var n := _active_note
 		if n == null:
@@ -514,9 +545,11 @@ func _build_note_page_for(page: VBoxContainer, note: Note) -> void:
 	var end_edit := _beat(common, "结束拍", note.end_beat, func(value: float) -> void:
 		var n := _active_note
 		if n != null:
-			n.end_beat = maxf(n.beat + 0.25, value)
 			if n.type == "path":
-				n.wait_beat = clampf(n.wait_beat, 0.0, maxf(0.0, n.duration() - 0.001))
+				# 改时长不破坏形状：按比例缩放轨迹采样点的时间。
+				n.rescale_path_end(maxf(n.beat + 0.25, value))
+			else:
+				n.end_beat = maxf(n.beat + 0.25, value)
 	)
 	_note_widgets["end"] = end_edit
 	_remember_row("end", end_edit)
@@ -530,7 +563,8 @@ func _build_note_page_for(page: VBoxContainer, note: Note) -> void:
 		if n.type == "bell":
 			n.center_u = fposmod(n.angle / 360.0, 1.0)
 		elif n.type == "path":
-			n.generate_path_shape()
+			if not n.path_custom_shape:
+				n.generate_path_shape()
 			_sync_path_chain(n)
 		# Anchor 整对转：伙伴走同样的角度增量，夹角不变。
 		var partner := _anchor_partner(n)
@@ -540,11 +574,19 @@ func _build_note_page_for(page: VBoxContainer, note: Note) -> void:
 	_note_widgets["angle"] = angle_spin
 	_remember_row("angle", angle_spin)
 	var width_spin := _spin(common, "基础宽度 °", note.width, 0.0, 360.0, 1.0, func(value: float) -> void:
-		if _active_note != null:
-			_active_note.width = value
-			if _active_note.type == "hold" and _note_widgets.has("hold_preview"):
-				_note_widgets["hold_preview"].set_state(_active_note.arc_width(), _active_note.duration())
-			_update_tap_formula()
+		if _active_note == null:
+			return
+		if _active_note.type == "anchor":
+			# Anchor 的宽度就是胶囊（和判定区）的实际弧宽：8–120°，超出直接夹住。
+			var clamped := clampf(value, Note.ANCHOR_MIN_WIDTH, Note.ANCHOR_MAX_WIDTH)
+			_active_note.width = clamped
+			if _note_widgets.has("width") and not is_equal_approx(_note_widgets["width"].value, clamped):
+				_note_widgets["width"].value = clamped
+			return
+		_active_note.width = value
+		if _active_note.type == "hold" and _note_widgets.has("hold_preview"):
+			_note_widgets["hold_preview"].set_state(_active_note.arc_width(), _active_note.duration())
+		_update_tap_formula()
 	)
 	width_spin.tooltip_text = "基础宽度：实际弧宽 = 基础宽度 × 长度倍率；普通 Tap/Hold 60° × 0.50 = 30°"
 	_note_widgets["width"] = width_spin
@@ -600,36 +642,6 @@ func _build_note_page_for(page: VBoxContainer, note: Note) -> void:
 	if note.type == "path":
 		note.derive_path_controls()
 	var path_body := _note_group(page, "path", "Path")
-	# 星星颜色：不设时用统一绿色；有重叠时预览会自动分配互不相同的颜色。
-	var color_row := HBoxContainer.new()
-	path_body.add_child(color_row)
-	var color_label := Label.new()
-	color_label.text = "星星颜色"
-	UITheme.style_mono(color_label, 11, UITheme.MUTED)
-	color_row.add_child(color_label)
-	var picker := ColorPickerButton.new()
-	picker.custom_minimum_size = Vector2(96, 22)
-	picker.edit_alpha = false
-	picker.color = note.custom_color if note.has_custom_color else Note.DEFAULT_PATH_COLOR
-	picker.color_changed.connect(func(chosen: Color) -> void:
-		if _active_note == null:
-			return
-		_apply(func() -> void:
-			_active_note.has_custom_color = true
-			_active_note.custom_color = chosen
-		)
-		_refresh_note_page()
-	)
-	color_row.add_child(picker)
-	var color_reset := Button.new()
-	color_reset.text = "默认绿"
-	color_reset.pressed.connect(func() -> void:
-		if _active_note == null:
-			return
-		_apply(func() -> void: _active_note.has_custom_color = false)
-		_refresh_note_page()
-	)
-	color_row.add_child(color_reset)
 	var tail_display := _path_tail_display(note)
 	var tail_radius := tail_display.x
 	var tail_degrees := tail_display.y
@@ -714,30 +726,116 @@ func _build_note_page_for(page: VBoxContainer, note: Note) -> void:
 	# New, minimal Path editor. The legacy controls above stay built for data
 	# compatibility but are hidden; authors now edit centrifuge + axis + parts.
 	var path_edit := _note_group(page, "path_edit", "Path")
-	var wait_edit := _spin(path_edit, "等待拍数", note.wait_beat, 0.0, maxf(0.0, note.duration() - 0.001), 0.125, func(value: float) -> void:
+	var trail_check := _check(path_edit, "显示轨迹（关闭后等同 Tap，只判头）", note.show_trail, func(value: bool) -> void:
 		if _active_note != null:
-			_active_note.wait_beat = clampf(value, 0.0, maxf(0.0, _active_note.duration() - 0.001))
+			_active_note.show_trail = value
+		_refresh_note_page()
 	)
-	wait_edit.allow_greater = false
-	wait_edit.tooltip_text = "从头部落点到星星起划的拍数；包含在总时长内。0 表示立即起划。"
-	_note_widgets["path_wait"] = wait_edit
-	_label(path_edit, "等待包含在总时长内；增加等待会缩短滑动时间。链式 Path 的启动提示使用 part0 的等待。", 10, UITheme.MUTED)
-	var centrifuge := _spin_slider(path_edit, "尾部离心 centrifuge", note.path_centrifuge, 0.0, 1.0, 0.01, func(value: float) -> void:
+	_note_widgets["path_show_trail"] = trail_check
+	var star_row := HBoxContainer.new()
+	star_row.add_theme_constant_override("separation", 6)
+	var star_label := Label.new()
+	star_label.text = "星星颜色"
+	UITheme.style_mono(star_label, 11, UITheme.MUTED)
+	star_row.add_child(star_label)
+	var star_picker := ColorPickerButton.new()
+	star_picker.custom_minimum_size = Vector2(96, 22)
+	star_picker.edit_alpha = false
+	star_picker.color = note.resolved_color(_app.chart, Note.DEFAULT_PATH_COLOR)
+	star_picker.color_changed.connect(func(chosen: Color) -> void:
+		if _active_note == null:
+			return
+		_apply(func() -> void:
+			_active_note.has_custom_color = true
+			_active_note.custom_color = chosen
+		)
+		_refresh_note_page()
+	)
+	star_row.add_child(star_picker)
+	var star_reset := Button.new()
+	star_reset.text = "默认色"
+	star_reset.pressed.connect(func() -> void:
+		if _active_note == null:
+			return
+		_apply(func() -> void: _active_note.has_custom_color = false)
+		_refresh_note_page()
+	)
+	star_row.add_child(star_reset)
+	path_edit.add_child(star_row)
+	_note_widgets["path_star_color"] = star_picker
+	_note_rows["path_star_color"] = star_row
+	var trail_row := HBoxContainer.new()
+	trail_row.add_theme_constant_override("separation", 6)
+	var trail_label := Label.new()
+	trail_label.text = "轨迹颜色"
+	UITheme.style_mono(trail_label, 11, UITheme.MUTED)
+	trail_row.add_child(trail_label)
+	var trail_picker := ColorPickerButton.new()
+	trail_picker.custom_minimum_size = Vector2(96, 22)
+	trail_picker.edit_alpha = false
+	trail_picker.color = note.resolved_trail_color(_app.chart)
+	trail_picker.color_changed.connect(func(chosen: Color) -> void:
+		if _active_note == null:
+			return
+		_apply(func() -> void:
+			_active_note.has_trail_color = true
+			_active_note.trail_color = chosen
+		)
+		_refresh_note_page()
+	)
+	trail_row.add_child(trail_picker)
+	var trail_reset := Button.new()
+	trail_reset.text = "跟随头部"
+	trail_reset.pressed.connect(func() -> void:
+		if _active_note == null:
+			return
+		_apply(func() -> void: _active_note.has_trail_color = false)
+		_refresh_note_page()
+	)
+	trail_row.add_child(trail_reset)
+	path_edit.add_child(trail_row)
+	_note_widgets["path_trail_color"] = trail_picker
+	_note_rows["path_trail_color"] = trail_row
+	_label(path_edit, "轨迹不单独设色时跟随星星颜色。", 10, UITheme.MUTED)
+
+	var path_time_box := VBoxContainer.new()
+	path_time_box.add_theme_constant_override("separation", 4)
+	path_edit.add_child(path_time_box)
+	_note_widgets["path_time_box"] = path_time_box
+	var wait_edit := _spin(path_time_box, "落点后等待", note.wait_beat, 0.0, maxf(0.0, note.duration() - 0.001), 0.0625, func(value: float) -> void:
+		var n := _active_note
+		if n != null:
+			n.wait_beat = clampf(value, 0.0, maxf(0.0, n.duration() - 0.001))
+			_update_path_time_readout(n)
+	)
+	wait_edit.suffix = "拍"
+	wait_edit.tooltip_text = "星星头落到环上后等待多少拍才开始沿轨迹滑动；等待包含在总时长内，只改滑动速度，不改形状。"
+	_note_widgets["path_wait2"] = wait_edit
+	_note_rows["path_wait2"] = wait_edit.get_parent()
+	var time_readout := _label(path_time_box, "", 10, UITheme.MUTED)
+	_note_widgets["path_time_readout"] = time_readout
+	var chain_hint := _label(path_time_box, "链式 Path 使用 part0 的等待。", 10, UITheme.MUTED)
+	_note_widgets["path_chain_hint"] = chain_hint
+	var path_params := VBoxContainer.new()
+	path_params.add_theme_constant_override("separation", 4)
+	path_edit.add_child(path_params)
+	_note_widgets["path_params"] = path_params
+	var centrifuge := _spin_slider(path_params, "尾部离心 centrifuge", note.path_centrifuge, 0.0, 1.0, 0.01, func(value: float) -> void:
 		var n := _active_note
 		if n != null:
 			n.set_path_centrifuge(value)
 			_sync_path_chain(n)
 	, true)
-	_note_widgets["path_centrifuge"] = centrifuge["spin"]
-	_note_widgets["path_centrifuge_slider"] = centrifuge["slider"]
-	var axis := _spin_slider(path_edit, "轨迹轴长 axis", note.path_axis, -2.0, 2.0, 0.01, func(value: float) -> void:
+	_note_widgets["path_centrifuge2"] = centrifuge["spin"]
+	_note_widgets["path_centrifuge_slider2"] = centrifuge["slider"]
+	var axis := _spin_slider(path_params, "轨迹轴长 axis", note.path_axis, -2.0, 2.0, 0.01, func(value: float) -> void:
 		var n := _active_note
 		if n != null:
 			n.set_path_axis(value)
 			_sync_path_chain(n)
 	, true)
-	_note_widgets["path_axis"] = axis["spin"]
-	_note_widgets["path_axis_slider"] = axis["slider"]
+	_note_widgets["path_axis2"] = axis["spin"]
+	_note_widgets["path_axis_slider2"] = axis["slider"]
 	var axis_bar := Control.new()
 	axis_bar.custom_minimum_size = Vector2(0, 36)
 	axis_bar.mouse_filter = Control.MOUSE_FILTER_STOP
@@ -769,16 +867,37 @@ func _build_note_page_for(page: VBoxContainer, note: Note) -> void:
 						_refresh_note_page()
 					break
 	)
-	path_edit.add_child(axis_bar)
-	_note_widgets["path_axis_bar"] = axis_bar
-	var end_angle := _spin(path_edit, "尾部角度", note.tail_angle, 0.0, 360.0, 0.5, func(value: float) -> void:
+	path_params.add_child(axis_bar)
+	_note_widgets["path_axis_bar2"] = axis_bar
+	var end_angle := _spin(path_params, "尾部角度", note.tail_angle, 0.0, 360.0, 0.5, func(value: float) -> void:
 		var n := _active_note
 		if n != null:
 			n.tail_angle = fposmod(value, 360.0)
 			n.generate_path_shape()
 			_sync_path_chain(n)
 	)
-	_note_widgets["path_end_angle"] = end_angle
+	_note_widgets["path_end_angle2"] = end_angle
+	var custom_box := VBoxContainer.new()
+	custom_box.add_theme_constant_override("separation", 4)
+	path_edit.add_child(custom_box)
+	_note_widgets["path_custom_box"] = custom_box
+	_label(custom_box, "手绘轨迹：参数化滑块已隐藏。改开始/结束拍会按比例缩放时间，形状不变。", 10, UITheme.MUTED)
+	_buttons(custom_box, [{"text": "转为参数化曲线", "callback": func() -> void:
+		var n := _active_note
+		if n == null:
+			return
+		_apply(func() -> void:
+			n.path_custom_shape = false
+			n.path_controls_set = false
+			n.trace_pts.clear()
+			n.visual_pts.clear()
+			n.derive_path_controls()
+			n.path_controls_set = true
+			n.generate_path_shape()
+		)
+		_refresh_note_page()
+	}])
+	_buttons(path_edit, [{"text": "手绘重画", "callback": func() -> void: _app.set_tool("path")}])
 	var part_label := _label(path_edit, "", 11, UITheme.MUTED)
 	_note_widgets["path_part_label"] = part_label
 	_label(path_edit, "右键单击 Path 尾部可在该处新建 part；各 part 可分别编辑，预览中整条链共用 part0 的星星。", 10, UITheme.MUTED)
@@ -792,6 +911,7 @@ func _build_note_page_for(page: VBoxContainer, note: Note) -> void:
 	_note_widgets["hold_preview"] = hold_preview
 
 	var anchor_body := _note_group(page, "anchor", "Anchor")
+	_label(anchor_body, "紫色 Tap 胶囊 + 菱形芯。宽度 8–120°（默认 30°）就是环上的胶囊长度，判定区跟着变长。", 11, UITheme.MUTED)
 	var pair_id := _text(anchor_body, "pairId", note.pair_id, func(value: String) -> void:
 		if _active_note != null:
 			var partner: Note = _app.chart.anchor_partner(_active_note) if _app != null and _app.chart != null else null
@@ -813,7 +933,82 @@ func _build_note_page_for(page: VBoxContainer, note: Note) -> void:
 			_active_note.seek_pending = false
 	)
 	_note_widgets["seek_orien"] = seek_orien
-	_label(seek_body, "外 = 滚轮上滑；里 = 滚轮下滑。", 11, UITheme.MUTED)
+	var seek_w := _spin(seek_body, "弧宽 °", note.seek_width(), Note.SEEK_MIN_WIDTH, 360.0, 1.0,
+		func(value: float) -> void:
+			if _active_note != null:
+				_active_note.width = clampf(value, Note.SEEK_MIN_WIDTH, 360.0)
+	)
+	_note_widgets["seek_w"] = seek_w
+	var seek_a := _spin(seek_body, "中心角 °", fposmod(note.angle, 360.0), 0.0, 360.0, 1.0,
+		func(value: float) -> void:
+			if _active_note != null:
+				_active_note.angle = fposmod(value, 360.0)
+	)
+	_note_widgets["seek_a"] = seek_a
+	_label(seek_body, "外 = 滚轮上滑；里 = 滚轮下滑。360° = 整圈，任意位置滚动即可；小于 360° 时滚轮那一刻光标必须站在这段弧上（±55px），环上会收一圈就位环。", 11, UITheme.MUTED)
+
+	var mods_body := _note_group(page, "mods", "演出修饰")
+	var hs_spin := _spin(mods_body, "下落速度 HS", note.hs, 0.2, 4.0, 0.05, func(value: float) -> void:
+		if _active_note != null:
+			_active_note.hs = clampf(value, 0.2, 4.0)
+	)
+	hs_spin.tooltip_text = "音符自身下落速度倍率；与原版一致，只在音符出生瞬间取一次。"
+	_note_widgets["mod_hs"] = hs_spin
+	_remember_row("mod_hs", hs_spin)
+	hs_spin.get_parent().visible = false
+	var sv_spin := _spin(mods_body, "时间流速 SV", note.sv, 0.25, 4.0, 0.05, func(value: float) -> void:
+		if _active_note != null:
+			_active_note.sv = clampf(value, 0.25, 4.0)
+	)
+	sv_spin.tooltip_text = "时间轴滚动倍率，影响音符与边界靠近判定环的速度。"
+	_note_widgets["mod_sv"] = sv_spin
+	_remember_row("mod_sv", sv_spin)
+	sv_spin.get_parent().visible = false
+	var head_spin := _spin(mods_body, "滑条头部速度", note.head_speed, 0.25, 4.0, 0.05, func(value: float) -> void:
+		if _active_note != null:
+			_active_note.head_speed = clampf(value, 0.25, 4.0)
+	)
+	head_spin.tooltip_text = "只作用于 Hold / Path 的头部（星星）落速；身体与尾巴仍按 SV 走。"
+	_note_widgets["mod_head"] = head_spin
+	_remember_row("mod_head", head_spin)
+	var spawn_ctl := _spin_slider(mods_body, "出生半径 spawn", note.spawn, 0.0, 1.0, 0.01, func(value: float) -> void:
+		if _active_note != null:
+			_active_note.spawn = clampf(value, 0.0, 1.0)
+	, true)
+	_note_widgets["mod_spawn"] = spawn_ctl["spin"]
+	_note_widgets["mod_spawn_slider"] = spawn_ctl["slider"]
+	_remember_row("mod_spawn", spawn_ctl["spin"])
+	var bounce_ctl := _spin_slider(mods_body, "弹跳幅度 bounce", note.bounce, 0.0, 2.0, 0.01, func(value: float) -> void:
+		if _active_note != null:
+			_active_note.bounce = clampf(value, 0.0, 2.0)
+	, true)
+	_note_widgets["mod_bounce"] = bounce_ctl["spin"]
+	_note_widgets["mod_bounce_slider"] = bounce_ctl["slider"]
+	_remember_row("mod_bounce", bounce_ctl["spin"])
+	var bounce_dir := _option(mods_body, "弹跳方向", ["内凹", "外凸"], note.bounce_dir, func(index: int) -> void:
+		if _active_note != null:
+			_active_note.bounce_dir = 1 if index == 1 else 0
+	)
+	_note_widgets["mod_bounce_dir"] = bounce_dir
+	_remember_row("mod_bounce_dir", bounce_dir)
+	_buttons(mods_body, [{"text": "复位修饰", "callback": func() -> void:
+		if _active_note == null:
+			return
+		var n := _active_note
+		_apply(func() -> void:
+			n.hs = 1.0
+			n.sv = 1.0
+			n.head_speed = 1.0
+			n.spawn = 0.0
+			n.bounce = 0.0
+			n.bounce_dir = 0
+			# 旧谱可能还带触摸区字段；虽然不再显示，复位时一并清掉。
+			n.touch_start = ""
+			n.touch_end = ""
+		)
+		_refresh_note_page()
+	}])
+	_label(mods_body, "HS/SV/spawn/bounce 是单音符修饰；判定线、文本与滤镜在「环编辑」工作区的时间轴编辑。", 11, UITheme.MUTED)
 
 	var misc := _note_group(page, "misc", "通用")
 	var color_group := _option(misc, "配色组", ["默认"], 0, func(index: int) -> void:
@@ -889,35 +1084,57 @@ func _refresh_note_page() -> void:
 	if note == null or not _note_page_ready:
 		return
 	_active_note = note
+	_app.chart.ensure_groups()
 	if _note_empty_label != null and is_instance_valid(_note_empty_label):
 		_note_empty_label.visible = false
 	_applying = true
 	_note_widgets["type"].text = note.type
-	_note_widgets["id"].text = str(note.id)
+	_note_widgets["id"].text = str(note.local_id if note.local_id > 0 else note.id)
+	var group_option: OptionButton = _note_widgets["group"]
+	group_option.clear()
+	var selected_group := 0
+	for i in _app.chart.groups.size():
+		var gid := int(_app.chart.groups[i].get("id", 0))
+		group_option.add_item("组 %d" % gid)
+		if gid == note.group_id:
+			selected_group = i
+	group_option.selected = clampi(selected_group, 0, maxi(0, group_option.item_count - 1))
+	_note_widgets["enabled"].button_pressed = note.enabled
+	_note_widgets["enabled"].text = "音符状态 True" if note.enabled else "音符状态 False"
 	_note_widgets["start"].text = _app.chart.timing.format_beat(note.beat)
 	_note_widgets["end"].text = _app.chart.timing.format_beat(note.end_beat)
 	_note_widgets["angle"].value = note.angle
-	_note_widgets["width"].value = note.width
+	_note_widgets["width"].value = note.anchor_width() if note.type == "anchor" else note.width
+	_note_widgets["width"].tooltip_text = ("Anchor 宽度：" + str(Note.ANCHOR_MIN_WIDTH) + "–" + str(Note.ANCHOR_MAX_WIDTH)
+		+ "°，没设置时按 " + str(Note.ANCHOR_DEFAULT_WIDTH) + "°；判定区跟随胶囊长度") if note.type == "anchor" \
+		else "基础宽度：实际弧宽 = 基础宽度 × 长度倍率；普通 Tap/Hold 60° × 0.50 = 30°"
 	_note_widgets["length"].value = note.length_ratio()
 	_update_tap_formula()
 	var is_bell := note.type == "bell"
 	_note_rows["end"].visible = note.type in ["hold", "path"]
-	_note_rows["angle"].visible = note.type in ["tap", "hold", "path", "anchor", "bell"]
+	var start_label := _note_rows["start"].get_child(0) as Label
+	if start_label != null:
+		start_label.text = "显示拍" if note.type == "path" else "开始拍"
+	_note_rows["angle"].visible = note.type in ["tap", "hold", "path", "anchor", "bell"] \
+		and not (note.type == "path" and note.path_custom_shape)
 	_note_rows["width"].visible = shows_width_row(note.type)
 	_note_rows["length"].visible = shows_length_row(note.type)
 	_note_groups["common"].visible = true
 	_note_groups["misc"].visible = true
 	var can_color := note.supports_custom_color()
-	var group_option: OptionButton = _note_widgets["color_group"]
-	group_option.clear()
-	group_option.add_item("默认")
+	var color_option: OptionButton = _note_widgets["color_group"]
+	color_option.clear()
+	color_option.add_item("默认")
 	for index in range(_app.chart.palette.size()):
-		group_option.add_item(_app.chart.palette_name(index + 1))
-	group_option.selected = clampi(note.color, 0, maxi(0, group_option.item_count - 1))
+		color_option.add_item(_app.chart.palette_name(index + 1))
+	color_option.selected = clampi(note.color, 0, maxi(0, color_option.item_count - 1))
 	_note_widgets["color_group"].get_parent().visible = can_color
 	_note_rows["custom_color"].visible = can_color
 	var fallback := UITheme.PINK if note.type == "tap" else (UITheme.GOLD if note.type == "hold" else Note.DEFAULT_PATH_COLOR)
 	_note_widgets["custom_color"].color = note.resolved_color(_app.chart, fallback)
+	var custom_label := _note_rows["custom_color"].get_child(0) as Label
+	if custom_label != null:
+		custom_label.text = "星星颜色" if note.type == "path" else "自定义色"
 	# 锁定是 _check 直接挂在组体上的；恢复显示，不改组体。
 	_note_widgets["lock"].visible = true
 	_note_groups["tapsize"].visible = shows_length_row(note.type)
@@ -927,6 +1144,19 @@ func _refresh_note_page() -> void:
 	_note_groups["hold"].visible = note.type == "hold"
 	_note_groups["seek"].visible = note.type == "seek"
 	_note_groups["anchor"].visible = note.type == "anchor"
+	_note_groups["mods"].visible = true
+	_note_widgets["mod_hs"].value = note.hs
+	_note_widgets["mod_sv"].value = note.sv
+	_note_widgets["mod_head"].value = note.head_speed
+	_note_widgets["mod_spawn"].value = note.spawn
+	_note_widgets["mod_spawn_slider"].value = note.spawn
+	_note_widgets["mod_bounce"].value = note.bounce
+	_note_widgets["mod_bounce_slider"].value = note.bounce
+	_note_widgets["mod_bounce_dir"].selected = 1 if note.bounce_dir == 1 else 0
+	_note_rows["mod_head"].visible = note.type in ["hold", "path"]
+	_note_widgets["mod_bounce_dir"].get_parent().visible = note.bounce > 0.0001
+	_note_widgets["seek_w"].value = note.seek_width()
+	_note_widgets["seek_a"].value = fposmod(note.angle, 360.0)
 	_note_widgets["bell_u"].value = note.center_u
 	_note_widgets["bell_w"].value = note.bell_width()
 	_note_widgets["bell_preview"].set_arc_width(note.bell_width())
@@ -943,14 +1173,25 @@ func _refresh_note_page() -> void:
 		_note_widgets["path_counts"].text = "中间判定点：%d 个；平面点：%d 个" % [note.path_sample_beats().size(), note.trace_pts.size()]
 		_fill_visual_list(_note_widgets["path_list"], note)
 		_note_widgets["path_erase"].value = _path_erase_width(note) * 100.0
-		_note_widgets["path_wait"].max_value = maxf(0.0, note.duration() - 0.001)
-		_note_widgets["path_wait"].value = note.wait_beat
-		_note_widgets["path_centrifuge"].value = note.path_centrifuge
-		_note_widgets["path_centrifuge_slider"].value = note.path_centrifuge
-		_note_widgets["path_axis"].value = note.path_axis
-		_note_widgets["path_axis_slider"].value = note.path_axis
-		_note_widgets["path_axis_bar"].queue_redraw()
-		_note_widgets["path_end_angle"].value = note.tail_angle
+		_note_widgets["path_show_trail"].button_pressed = note.show_trail
+		_note_widgets["path_star_color"].color = note.resolved_color(_app.chart, Note.DEFAULT_PATH_COLOR)
+		_note_rows["path_trail_color"].visible = note.show_trail
+		_note_widgets["path_trail_color"].color = note.resolved_trail_color(_app.chart)
+		_note_widgets["path_params"].visible = not note.path_custom_shape
+		_note_widgets["path_custom_box"].visible = note.path_custom_shape
+		var first_part := note.path_prev_id < 0
+		_note_rows["path_wait2"].visible = first_part
+		_note_widgets["path_time_readout"].visible = first_part
+		_note_widgets["path_chain_hint"].visible = not first_part
+		_note_widgets["path_wait2"].max_value = maxf(0.0, note.duration() - 0.001)
+		_note_widgets["path_wait2"].value = note.wait_beat
+		_update_path_time_readout(note)
+		_note_widgets["path_centrifuge2"].value = note.path_centrifuge
+		_note_widgets["path_centrifuge_slider2"].value = note.path_centrifuge
+		_note_widgets["path_axis2"].value = note.path_axis
+		_note_widgets["path_axis_slider2"].value = note.path_axis
+		_note_widgets["path_axis_bar2"].queue_redraw()
+		_note_widgets["path_end_angle2"].value = note.tail_angle
 		var relation := ""
 		if note.path_prev_id >= 0:
 			relation += " ｜ 上一段 #%d" % note.path_prev_id
@@ -965,6 +1206,17 @@ func _refresh_note_page() -> void:
 		_note_widgets["anchor_pair_id"].text = note.pair_id
 	_note_widgets["lock"].button_pressed = note.lock
 	_applying = false
+
+
+func _update_path_time_readout(note: Note) -> void:
+	var label: Label = _note_widgets.get("path_time_readout")
+	if not is_instance_valid(label) or _app == null or _app.chart == null:
+		return
+	var slide := maxf(0.0, note.duration() - note.wait_beat)
+	label.text = "起划 %s ｜ 滑动 %s 拍" % [
+		_app.chart.timing.format_beat(note.beat + note.wait_beat),
+		str(snappedf(slide, 0.001)),
+	]
 
 
 func _update_tap_formula() -> void:
@@ -1047,7 +1299,8 @@ func _sync_path_chain(parent: Note) -> void:
 		child.path_head_local = head
 		child.path_prev_id = parent.id
 		child.angle = rad_to_deg(atan2(head.y, head.x))
-		child.generate_path_shape()
+		if not child.path_custom_shape:
+			child.generate_path_shape()
 		parent = child
 		next_id = child.path_next_id
 		guard += 1
@@ -1117,17 +1370,6 @@ func _build_view_page(page: VBoxContainer) -> void:
 		_app.appearance_changed.emit()
 		_app.notice.emit("音符皮肤：%s" % skin_labels[index], "info")
 	)
-	var fx_presets := Preview3D.hit_fx_presets()
-	var fx_keys: Array = fx_presets.keys()
-	var fx_labels: Array[String] = []
-	for key in fx_keys:
-		fx_labels.append(String(fx_presets[key]))
-	_setting_option(page, "打击特效", fx_labels, maxi(0, fx_keys.find(_app.hit_fx_style)), func(index: int) -> void:
-		_app.hit_fx_style = String(fx_keys[index])
-		_app.save_settings()
-		_app.appearance_changed.emit()
-		_app.notice.emit("打击特效：%s" % fx_labels[index], "info")
-	)
 	var sfx_keys: Array[String] = ["default", "crisp", "deep", "mute"]
 	var sfx_labels: Array[String] = ["原声", "清脆", "厚重", "静音"]
 	_setting_option(page, "打击音效", sfx_labels, maxi(0, sfx_keys.find(_app.hit_sfx_style)), func(index: int) -> void:
@@ -1137,7 +1379,7 @@ func _build_view_page(page: VBoxContainer) -> void:
 		_app.preview_sfx.emit()
 		_app.notice.emit("打击音效：%s" % sfx_labels[index], "info")
 	)
-	_label(page, "试玩中 F6 换皮肤、F7 换特效；打击音色在选择器里，「开头音效」和「Path 启动音」在 编辑 → 设置 → 音频。", 11, UITheme.MUTED)
+	_label(page, "试玩中 F6 换皮肤；音效只改打击音色，不改判定。「开头音效」和「Path 启动音」在 编辑 → 设置 → 音频。", 11, UITheme.MUTED)
 	_section(page, "显示")
 	_setting_option(page, "Path 启动指示", App.PATH_WAIT_LABELS, maxi(0, App.PATH_WAIT_MODES.find(_app.path_wait_indicator)), func(index: int) -> void:
 		_app.path_wait_indicator = App.PATH_WAIT_MODES[index]
@@ -1186,6 +1428,89 @@ func _build_view_page(page: VBoxContainer) -> void:
 	_spin(page, "videoOffset ms", _app.chart.video_offset_ms, -10000.0, 10000.0, 1.0, func(value: float) -> void: _app.chart.video_offset_ms = value)
 	_spin(page, "不透明度", _app.chart.video_opacity, 0.0, 1.0, 0.01, func(value: float) -> void: _app.chart.video_opacity = value)
 	_label(page, "RingState 关键帧在「视图 → 环编辑」里用滚轮/菱形调。", 11, UITheme.MUTED)
+
+
+func _build_group_page(page: VBoxContainer) -> void:
+	var chart: Chart = _app.chart
+	if chart == null:
+		return
+	chart.ensure_groups()
+	_section(page, "组")
+	_label(page, "当前组：组 %d。编辑区只允许编辑当前组；其他组以 25% 标记显示。" % chart.current_group, 12, UITheme.MUTED)
+	for group in chart.groups:
+		var gid := int(group.get("id", 0))
+		var box := VBoxContainer.new()
+		box.add_theme_constant_override("separation", 4)
+		page.add_child(box)
+		var head_row := HBoxContainer.new()
+		head_row.add_theme_constant_override("separation", 6)
+		var heading := Button.new()
+		heading.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		heading.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		heading.text = "%s组 %d  ·  %d 音符%s" % ["▶ " if gid == chart.current_group else "", gid,
+			chart.group_note_count(gid), "" if bool(group.get("enabled", true)) else "  [False]"]
+		heading.pressed.connect(func() -> void:
+			chart.current_group = gid
+			_app.clear_selection()
+			_app.chart_changed.emit()
+		)
+		head_row.add_child(heading)
+		var remove_button := Button.new()
+		remove_button.text = "－"
+		remove_button.tooltip_text = "删除组 %d 及其全部音符" % gid
+		remove_button.custom_minimum_size = Vector2(32, 0)
+		remove_button.pressed.connect(_remove_group.bind(gid))
+		head_row.add_child(remove_button)
+		box.add_child(head_row)
+		var bpm_spin := _spin(box, "基准 BPM", float(group.get("bpm", chart.timing.bpm_at(0.0))), 20.0, 1000.0, 0.001,
+			func(value: float) -> void:
+				_app.begin_edit()
+				group["bpm"] = value
+				var pts: Array[TimingPoint] = chart.group_bpm_points_for(gid)
+				if not pts.is_empty():
+					pts[0].bpm = value
+					chart.sync_group_bpm_points(gid, pts)
+				_app.finish_edit())
+		bpm_spin.editable = gid == chart.current_group
+		var alpha_spin := _spin(box, "组透明度", float(group.get("alpha", 255)), 0.0, 255.0, 1.0,
+			func(value: float) -> void:
+				_app.begin_edit()
+				group["alpha"] = clampi(int(value), 0, 255)
+				_app.finish_edit())
+		alpha_spin.editable = gid == chart.current_group
+		var state := CheckBox.new()
+		state.text = "音符状态 True"
+		state.button_pressed = bool(group.get("enabled", true))
+		state.disabled = gid != chart.current_group
+		state.toggled.connect(func(value: bool) -> void:
+			_app.begin_edit()
+			group["enabled"] = value
+			state.text = "音符状态 True" if value else "音符状态 False"
+			_app.finish_edit())
+		box.add_child(state)
+		var spacer := HSeparator.new()
+		page.add_child(spacer)
+	_buttons(page, [{
+		"text": "新建组",
+		"callback": func() -> void:
+			_app.begin_edit()
+			var gid := chart.add_group()
+			chart.current_group = gid
+			_app.finish_edit()
+			_app.clear_selection()
+	}])
+
+
+func _remove_group(group_id: int) -> void:
+	if _app == null or _app.chart == null:
+		return
+	if _app.chart.groups.size() <= 1:
+		_app.notice.emit("至少要保留一个组。", "warning")
+		return
+	_app.begin_edit()
+	_app.chart.remove_group(group_id)
+	_app.finish_edit()
+	_app.clear_selection()
 
 
 func _build_chart_page(page: VBoxContainer) -> void:
@@ -1285,21 +1610,40 @@ func _timing_row_text(chart: Chart, index: int, point: TimingPoint) -> String:
 
 func _build_timing_page(page: VBoxContainer) -> void:
 	var chart: Chart = _app.chart
+	chart.ensure_groups()
+	var current_group_data: Dictionary = chart.group_data(chart.current_group)
+	_section(page, "当前组 BPM")
+	_label(page, ("组 0 是默认组，下落速度固定 1 秒；组 BPM 差速只对组 1 起生效。" if chart.current_group == 0
+		else "组 %d 的基准 BPM。切换组时这里和音符速度会一起切换。" % chart.current_group), 11, UITheme.MUTED)
+	_spin(page, "当前组 BPM", float(current_group_data.get("bpm", chart.timing.bpm_at(0.0))), 20.0, 600.0, 0.001,
+		func(value: float) -> void:
+			_app.begin_edit()
+			current_group_data["bpm"] = value
+			var pts: Array[TimingPoint] = chart.group_bpm_points_for(chart.current_group)
+			if not pts.is_empty():
+				pts[0].bpm = value
+				chart.sync_group_bpm_points(chart.current_group, pts)
+			_app.finish_edit())
 	_section(page, "速度与偏移")
 	_label(page, "BPM 点按拍定位；offset = 第 0 拍对应的音频时刻（正数 = 音频整体延后）。", 11, UITheme.MUTED)
-	var points := chart.timing.points
+	var points: Array[TimingPoint] = chart.group_bpm_points_for(chart.current_group)
 	if points.is_empty():
 		_label(page, "没有 BPM 点，先添加一个。", 12, UITheme.RED)
 		_buttons(page, [{"text": "在播放头添加 BPM", "callback": func() -> void: _add_timing_point()}])
 		return
 	_timing_chart = chart
 	var base: TimingPoint = points[0]
-	_timing_base_spin = _spin(page, "基准 BPM", base.bpm, 20.0, 600.0, 0.1, func(value: float) -> void:
-		_apply_timing_bpm(chart.timing.points[0], value)
+	_timing_base_spin = _spin(page, "组基准 BPM", base.bpm, 0.01, 600.0, 0.01, func(value: float) -> void:
+		var first: TimingPoint = points[0]
+		first.bpm = value
+		var group: Dictionary = chart.group_data(chart.current_group)
+		group["bpm"] = value
+		chart.sync_group_bpm_points(chart.current_group, points)
+		_refresh_timing_list_text()
 	)
 	_buttons(page, [
-		{"text": "×2", "callback": func() -> void: _scale_timing_bpm(chart.timing.points[0], 2.0)},
-		{"text": "÷2", "callback": func() -> void: _scale_timing_bpm(chart.timing.points[0], 0.5)},
+		{"text": "×2", "callback": func() -> void: _scale_timing_bpm(points[0], 2.0)},
+		{"text": "÷2", "callback": func() -> void: _scale_timing_bpm(points[0], 0.5)},
 	])
 	_offset_spin = _spin(page, "音频 offset (ms)", chart.offset_ms, -10000.0, 10000.0, 1.0, func(value: float) -> void:
 		_set_offset(value)
@@ -1336,19 +1680,21 @@ func _build_timing_page(page: VBoxContainer) -> void:
 	if _selected_timing < list.item_count:
 		list.select(_selected_timing)
 	var refresh_list := func() -> void:
-		for i in chart.timing.points.size():
+		for i in points.size():
 			if i >= list.item_count:
 				break
-			list.set_item_text(i, _timing_row_text(chart, i, chart.timing.points[i]))
+			list.set_item_text(i, _timing_row_text(chart, i, points[i]))
 	list.item_selected.connect(func(index: int) -> void:
 		_selected_timing = index
 		_rebuild()
 	)
 	list.item_activated.connect(func(index: int) -> void:
-		if index >= 0 and index < chart.timing.points.size():
-			_app.set_playhead(chart.timing.points[index].beat)
+		if index >= 0 and index < points.size():
+			_app.set_playhead(points[index].beat)
 	)
 	page.add_child(list)
+	var sync_points := func() -> void:
+		chart.sync_group_bpm_points(chart.current_group, points)
 	_buttons(page, [
 		{"text": "在播放头添加", "callback": func() -> void: _add_timing_point()},
 		{"text": "删除选中", "callback": func() -> void: _delete_timing_point()},
@@ -1359,10 +1705,12 @@ func _build_timing_page(page: VBoxContainer) -> void:
 			refresh_list.call()
 		_beat(page, "生效位置（拍）", point.beat, func(value: float) -> void:
 			point.beat = value
-			chart.timing.sort_points()
+			points.sort_custom(func(a: TimingPoint, b: TimingPoint) -> bool: return a.beat < b.beat)
+			sync_points.call()
 			refresh_item.call()
 		)
-		_spin(page, "BPM", point.bpm, 20.0, 600.0, 0.1, func(value: float) -> void:
+		var point_max := maxf(0.01, base.bpm * 10.0)
+		_spin(page, "BPM", point.bpm, 0.01, point_max, 0.01, func(value: float) -> void:
 			_apply_timing_bpm(point, value)
 			refresh_item.call()
 		)
@@ -1372,7 +1720,8 @@ func _build_timing_page(page: VBoxContainer) -> void:
 		])
 		_spin(page, "每小节拍数 (x/4)", point.beats_per_bar, 1.0, 16.0, 1.0, func(value: float) -> void:
 			point.beats_per_bar = int(value)
-			chart.timing.sort_points()
+			points.sort_custom(func(a: TimingPoint, b: TimingPoint) -> bool: return a.beat < b.beat)
+			sync_points.call()
 			refresh_item.call()
 		)
 		_buttons(page, [
@@ -1384,7 +1733,6 @@ func _build_timing_page(page: VBoxContainer) -> void:
 	_label(page, "列表按拍排序；双击一行跳到该点。逐点改 BPM 不会移动已放置的音符（音符存的是拍位）。", 11, UITheme.MUTED)
 
 
-## 改 offset：只动音频与拍线的对齐，不动音符拍位。
 func _set_offset(value: float) -> void:
 	if _app == null or _app.chart == null:
 		return
@@ -1426,7 +1774,6 @@ func _build_offset_strip(page: VBoxContainer, chart: Chart) -> void:
 			_set_offset(clampf(float(strip.get_meta("start_offset")) - dx * ms_per_px, -10000.0, 10000.0))
 			strip.accept_event()
 	)
-	# 滚轮不归波形条管：留给外层 ScrollContainer 翻页。
 	page.add_child(strip)
 	_offset_strip = strip
 
@@ -1467,7 +1814,6 @@ func _draw_offset_strip(strip: Control, chart: Chart) -> void:
 	var ms_per_px := OFFSET_STRIP_SEC * 1000.0 / width
 	var px_per_ms := 1.0 / ms_per_px
 	var offset := chart.offset_ms
-	# 拍 0 的竖线固定在 40% 处；波形按 offset 平移。
 	var zero_x := width * 0.4
 	strip.draw_line(Vector2(zero_x, 0.0), Vector2(zero_x, bounds.y), Color(UITheme.ACCENT.r, UITheme.ACCENT.g, UITheme.ACCENT.b, 0.85), 2.0)
 	if not _offset_peaks.is_empty():
@@ -1483,15 +1829,21 @@ func _draw_offset_strip(strip: Control, chart: Chart) -> void:
 	strip.draw_string(UITheme.mono_font(), Vector2(6.0, bounds.y - 6.0), "offset %+.0f ms" % offset, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, UITheme.MUTED)
 
 
-## 改某一拍上的 BPM；“保持毫秒位置”开着时，后面的内容按新旧 BPM 比例重排拍位。
+## 改当前组某一拍上的 BPM；“保持毫秒位置”开着时，后面的内容按新旧 BPM 比例重排拍位。
 func _apply_timing_bpm(point: TimingPoint, value: float) -> void:
-	var target := clampf(value, 20.0, 600.0)
+	var chart: Chart = _app.chart
+	var base_bpm := float(chart.group_data(chart.current_group).get("bpm", 120.0))
+	var target := clampf(value, 0.01, maxf(0.01, base_bpm * 10.0))
 	_apply(func() -> void:
 		var old := point.bpm
 		point.bpm = target
 		if _app.bpm_lock_ms and old > 0.0 and not is_equal_approx(old, target):
-			_app.chart.scale_beats_after(point.beat, target / old)
-		_app.chart.timing.sort_points()
+			chart.scale_beats_after(point.beat, target / old)
+		var points: Array[TimingPoint] = chart.group_bpm_points_for(chart.current_group)
+		points.sort_custom(func(a: TimingPoint, b: TimingPoint) -> bool: return a.beat < b.beat)
+		if not points.is_empty() and points[0] == point:
+			chart.group_data(chart.current_group)["bpm"] = target
+		chart.sync_group_bpm_points(chart.current_group, points)
 	)
 	_refresh_timing_list_text()
 
@@ -1501,12 +1853,14 @@ func _scale_timing_bpm(point: TimingPoint, factor: float) -> void:
 
 
 func _set_timing_beat(point: TimingPoint) -> void:
+	var points: Array[TimingPoint] = _app.chart.group_bpm_points_for(_app.chart.current_group)
 	_apply(func() -> void:
 		point.beat = _app.snap_beat(_app.playhead_beat)
-		_app.chart.timing.sort_points()
+		points.sort_custom(func(a: TimingPoint, b: TimingPoint) -> bool: return a.beat < b.beat)
+		_app.chart.sync_group_bpm_points(_app.chart.current_group, points)
 	)
-	for i in _app.chart.timing.points.size():
-		if _app.chart.timing.points[i] == point:
+	for i in points.size():
+		if points[i] == point:
 			_selected_timing = i
 			break
 	_rebuild()
@@ -1515,15 +1869,18 @@ func _set_timing_beat(point: TimingPoint) -> void:
 func _add_timing_point() -> void:
 	var chart: Chart = _app.chart
 	var beat: float = _app.snap_beat(_app.playhead_beat)
-	var bpm := chart.timing.bpm_at(beat)
+	var points: Array[TimingPoint] = chart.group_bpm_points_for(chart.current_group)
+	var bpm: float = chart.group_bpm_at(chart.current_group, beat)
 	var bpb := chart.timing.beats_per_bar_at(beat)
 	_app.begin_edit()
-	chart.timing.points.append(TimingPoint.new(beat, bpm, bpb))
-	chart.timing.sort_points()
+	var point := TimingPoint.new(beat, bpm, bpb)
+	points.append(point)
+	points.sort_custom(func(a: TimingPoint, b: TimingPoint) -> bool: return a.beat < b.beat)
+	chart.sync_group_bpm_points(chart.current_group, points)
 	_app.finish_edit()
 	_selected_timing = 0
-	for i in chart.timing.points.size():
-		if is_equal_approx(chart.timing.points[i].beat, beat):
+	for i in points.size():
+		if points[i] == point:
 			_selected_timing = i
 			break
 	_rebuild()
@@ -1532,23 +1889,36 @@ func _add_timing_point() -> void:
 func _refresh_timing_list_text() -> void:
 	if _timing_list == null or _timing_chart == null:
 		return
-	var count := mini(_timing_list.item_count, _timing_chart.timing.points.size())
+	var points: Array[TimingPoint] = _timing_chart.group_bpm_points_for(_timing_chart.current_group)
+	var count := mini(_timing_list.item_count, points.size())
 	for i in count:
-		_timing_list.set_item_text(i, _timing_row_text(_timing_chart, i, _timing_chart.timing.points[i]))
+		_timing_list.set_item_text(i, _timing_row_text(_timing_chart, i, points[i]))
+
+
+## 焦点在时间页的 BPM 列表上时，Delete/Backspace 归 BPM 点，不能连带删掉选中音符。
+func delete_timing_if_focused() -> bool:
+	if _timing_list == null or not is_instance_valid(_timing_list):
+		return false
+	if not _timing_list.has_focus() or not _timing_list.is_visible_in_tree():
+		return false
+	_delete_timing_point()
+	return true
 
 
 func _delete_timing_point() -> void:
 	var chart: Chart = _app.chart
-	if chart.timing.points.size() <= 1:
+	var points: Array[TimingPoint] = chart.group_bpm_points_for(chart.current_group)
+	if points.size() <= 1:
 		_app.notice.emit("至少要保留 1 个 BPM 点（它定义开头速度）。", "warning")
 		return
-	if _selected_timing < 0 or _selected_timing >= chart.timing.points.size():
+	if _selected_timing < 0 or _selected_timing >= points.size():
 		return
 	_app.begin_edit()
-	chart.timing.points.remove_at(_selected_timing)
-	chart.timing.sort_points()
+	points.remove_at(_selected_timing)
+	points.sort_custom(func(a: TimingPoint, b: TimingPoint) -> bool: return a.beat < b.beat)
+	chart.sync_group_bpm_points(chart.current_group, points)
 	_app.finish_edit()
-	_selected_timing = clampi(_selected_timing, 0, chart.timing.points.size() - 1)
+	_selected_timing = clampi(_selected_timing, 0, points.size() - 1)
 	_rebuild()
 
 
@@ -1638,6 +2008,7 @@ func _duplicate_note(note: Note) -> void:
 	_app.begin_edit()
 	for copy in copies:
 		_app.chart.notes.append(copy)
+	_app.chart.reassign_note_ids()
 	_app.finish_edit()
 	_app.select_note(copies[0].id)
 

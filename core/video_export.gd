@@ -26,7 +26,9 @@ var mirror_mode := "off"
 
 var _running := false
 var _cancel := false
-var _chosen: Dictionary = {}
+## 编码器探测要真编码一帧（~2s）。缓存跨实例复用：同一台机器反复导出不必重探。
+static var _chosen: Dictionary = {}
+static var _listed: Dictionary = {}
 
 
 ## 当前机器上能用的编码器（先真编码一帧，结果缓存）。
@@ -84,19 +86,23 @@ static func _candidates() -> Array:
 
 
 func _ffmpeg() -> String:
-	# 必须用 MediaIO.exe() 的解析结果：设置里的 "ffmpeg" 会解析到内置 tools/ 目录，
-	# 直接拿原始字符串在 PATH 没有 ffmpeg 的机器上会静默失败（打击音轨整个丢掉）。
+	# 必须走 exe()：ffmpeg_exe 只是「用户手动指定」的设置值，默认是哨兵 "ffmpeg"。
+	# 直接返回它的话，装了内置 ffmpeg 但 PATH 里没有 ffmpeg 的机器会拿到一个执行不起来的字符串，
+	# 打击音轨会静默丢掉。
 	return MediaIO.exe() if MediaIO.has_ffmpeg() else ""
 
 
 func _list_encoders(ffmpeg: String) -> Dictionary:
+	if not _listed.is_empty():
+		return _listed
 	var out: Array = []
 	OS.execute(ffmpeg, ["-hide_banner", "-encoders"], out, true, false)
 	var text := "\n".join(out)
 	var names := {}
 	for cand in _candidates():
 		names[String(cand["name"])] = text.contains(String(cand["name"]))
-	return names
+	_listed = names
+	return _listed
 
 
 ## VAAPI 的设备名各机器不同，逐个 renderD* 试一遍。
@@ -398,7 +404,7 @@ func _render_sfx(events: Array, style: String, start_ms: float, span_ms: float, 
 		return false
 	var rate := 44100
 	var total := maxi(1, int(ceil(span_ms / 1000.0 * float(rate))))
-	# 按「采样文件」缓存，而不是按 kind：自定义开头音效会让 don/kat/path 共用同一个文件。
+	# 按「采样文件」缓存，而不是按 kind：自定义开头音效会让 don/path 共用同一个文件。
 	var pcm_cache := {}
 	for event in events:
 		var path := _sfx_path_for(String(event.get("k", "")), head_path, slide_path)
@@ -474,7 +480,7 @@ func _render_sfx(events: Array, style: String, start_ms: float, span_ms: float, 
 	return true
 
 
-## 某个 kind 在导出时该用的采样路径：开头音（don/kat/path）与 Path 启动音（slide）
+## 某个 kind 在导出时该用的采样路径：开头音（don/path）与 Path 启动音（slide）
 ## 若选了自定义文件就用它。
 func _sfx_path_for(kind: String, head_path: String, slide_path: String) -> String:
 	if _uses_custom_head(kind, head_path):
@@ -558,6 +564,8 @@ func _fail(stdin: FileAccess, viewport: SubViewport, playtest: Node, temp: Strin
 func _write_frame(stdin: FileAccess, data: PackedByteArray) -> bool:
 	var offset := 0
 	var start := Time.get_ticks_msec()
+	# 4KB 一块不是性能选择：管道一次 store_buffer 只吃下有限字节且返回值不报
+	# 实际写入量，块再大就会悄悄丢帧（实测 256KB 只写进 565KB/2.7MB）。
 	while offset < data.size():
 		var chunk := data.slice(offset, mini(offset + 4096, data.size()))
 		if stdin.store_buffer(chunk):

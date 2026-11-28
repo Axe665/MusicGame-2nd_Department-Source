@@ -130,7 +130,7 @@ func _run() -> void:
 		playtest._judge_path(note, 1000.0, 2.0, point)
 		_check(playtest._sfx._index == before + 1, "Path head hit triggers exactly one sound")
 		var player: AudioStreamPlayer = playtest._sfx._players[before % playtest._sfx._players.size()]
-		_check(player.stream == playtest._sfx._streams[HitSfx.kind_for_note(note)], "Path head uses same sound as matching Tap")
+		_check(player.stream == playtest._sfx._streams["don"], "Path head uses the tap sound")
 		_check(await _await_peak(capture) > 0.001, "Path head hit reaches SFX bus")
 		playtest._judge_path(note, 1010.0, 2.02, point)
 		_check(playtest._sfx._index == before + 1, "judged Path head never repeats its sound")
@@ -138,7 +138,7 @@ func _run() -> void:
 		_check(playtest._sfx._index == before + 2 and bool(playtest._states[note.id]["slide_cued"]), "waiting still ends with a separate slide cue")
 		app.set_chart(chart, "", false)
 		editor._build_sfx_events()
-		_check(editor._sfx_events[0]["kind"] == HitSfx.kind_for_note(note), "editor Path head matches Tap sound too")
+		_check(editor._sfx_events[0]["kind"] == "don", "editor Path head matches the tap sound too")
 	# 自定义「音符开头」音效：只换 tap/hold/path 头用的采样，其它 kind 和音量基准不动。
 	var fixture_wav := _write_test_wav("user://sfx_custom_head_test.wav")
 	_check(not fixture_wav.is_empty(), "custom hit wav fixture written")
@@ -202,7 +202,7 @@ func _run() -> void:
 		player.stop()
 	editor._sfx.play("don")
 	var chord_a: AudioStreamPlayer = _last_player(editor._sfx)
-	editor._sfx.play("kat")
+	editor._sfx.play("path")
 	var chord_b: AudioStreamPlayer = _last_player(editor._sfx)
 	_check(chord_a != chord_b and chord_a.playing, "same-frame chord keeps both head sfx")
 	# 尾音不参与截停：path 尾再响一次，前一声不该被停。

@@ -6,6 +6,8 @@ const TOOL_ORDER := [
 	["event", "事件 E"],
 ]
 
+const AsyncChartLoad = preload("res://core/async_chart_load.gd")
+
 var _app: Node = null
 var _preview: Preview3D
 var _preview_box: VBoxContainer
@@ -25,10 +27,11 @@ var _preview_drag_start_x: float = 0.0
 var _preview_drag_width: float = 340.0
 var _preview_manual_open: bool = false
 var _audio_popup: PopupPanel = null
-## 静止降帧：没有任何输入/播放/试玩 1.5 秒后把帧率压到 10，
+## 静止降帧：前台静置 3 秒压到 60fps，后台 1.5 秒压到 30fps，
 ## 避免窗口以 120fps 重画同一张静止画面（GPU 空转的主量级）。
 var _last_activity_ms: int = 0
-var _idle_capped: bool = false
+## 当前生效的空闲限帧（-1 = 不干预，跟随用户设置）。
+var _idle_cap_fps: int = -1
 var _playtest_validation_pending: bool = false
 var _settings_dialog: AcceptDialog = null
 ## 设置 → 音频里的「开头音效」文件名（设置窗口只建一次，选完要手动刷新）。
@@ -40,13 +43,14 @@ var _hud_widgets: Dictionary = {}
 
 ## 画质菜单：每项一行子菜单，行标题带当前值，子项打勾。只影响渲染，不碰判定。
 const QUALITY_OPTIONS := [
-	{"key": "preset", "label": "预设", "choices": [["极高（4× 抗锯齿）", 80], ["高（2× 抗锯齿）", 81], ["中", 82], ["低", 83]]},
+	{"key": "preset", "label": "预设", "choices": [["极高（4× 抗锯齿）", 80], ["高（2× 抗锯齿）", 81], ["中", 82], ["低", 83], ["自动（按实测帧时间）", 84]]},
 	{"key": "frame_cap", "label": "帧率上限", "choices": [["60", 90], ["120", 91], ["144", 92], ["240", 93], ["垂直同步", 94], ["不限", 95]]},
 	{"key": "aa_2d_level", "label": "2D 抗锯齿", "choices": [["关", 60], ["MSAA 2×", 61], ["MSAA 4×", 62], ["MSAA 8×", 84]]},
 	{"key": "msaa_3d_level", "label": "3D 抗锯齿", "choices": [["关", 150], ["MSAA 2×", 151], ["MSAA 4×", 152], ["MSAA 8×", 153], ["FXAA（便宜）", 154], ["TAA（平滑，可能拖影）", 155], ["MSAA 2× + FXAA", 156], ["MSAA 4× + FXAA", 157]]},
 	{"key": "use_3d_ring", "label": "3D 环", "choices": [["开", 158], ["关", 159]]},
 	{"key": "note_detail_fine", "label": "音符精细度", "choices": [["全画质", 63], ["省电", 64]]},
 	{"key": "note_glow", "label": "音符光晕", "choices": [["开", 65], ["关", 66]]},
+	{"key": "perfect_fx", "label": "PERFECT 特效", "choices": [["开", 73], ["关", 74]]},
 	{"key": "path_style", "label": "Path 画法", "choices": [["履带（粗，默认）", 180], ["丝带（半透明）", 181]]},
 	{"key": "cursor_trail", "label": "光标拖尾", "choices": [["长", 67], ["短", 68], ["关", 69]]},
 	{"key": "fx_budget", "label": "命中特效", "choices": [["完整", 70], ["精简", 71], ["关", 72]]},
@@ -55,6 +59,7 @@ const QUALITY_OPTIONS := [
 	{"key": "background_brightness", "label": "背景明暗", "choices": [["关", 96], ["25%", 97], ["50%", 98], ["75%", 99], ["100%（默认）", 100]]},
 	{"key": "show_storyboard", "label": "故事板", "choices": [["开", 166], ["关", 167]]},
 	{"key": "show_storyboard_background", "label": "故事板背景层", "choices": [["开", 168], ["关", 169]]},
+	{"key": "renderer_backend", "label": "渲染后端（重启生效）", "choices": [["自动", 176], ["Vulkan", 177], ["OpenGL 兼容", 178]]},
 	{"key": "video_encoder", "label": "视频导出编码器", "choices": [["自动（优先硬件）", 170], ["NVENC", 171], ["QSV", 172], ["VideoToolbox", 173], ["VAAPI（Linux）", 174], ["libx264（软件）", 175]]},
 ]
 
@@ -64,6 +69,7 @@ const HUD_OPTIONS := [
 	{"key": "hud_combo_mode", "label": "连击", "choices": [["屏幕中心", 123], ["右侧", 124], ["关", 125]]},
 	{"key": "hud_progress_style", "label": "进度仪表", "choices": [["环外弧", 126], ["关", 127]]},
 	{"key": "hud_judge_position", "label": "判定字位置", "choices": [["跟音符", 128], ["环内", 129], ["环外", 130], ["屏幕中心", 146], ["关", 147]]},
+	{"key": "hud_judge_filter", "label": "判定字显示", "choices": [["全部", 210], ["PERFECT 以下", 211], ["GREAT 以下", 212], ["GOOD 以下", 213], ["仅 MISS", 214]]},
 	{"key": "hud_opacity", "label": "HUD 透明度", "choices": [["100%", 133], ["85%", 134], ["70%", 135]]},
 	{"key": "hud_show_title", "label": "左上：曲名", "choices": [["显示", 136], ["隐藏", 137]]},
 	{"key": "hud_show_difficulty", "label": "左上：难度", "choices": [["显示", 138], ["隐藏", 139]]},
@@ -90,6 +96,8 @@ var _status_shape: Label
 var _status_error: Label
 var _toast_label: Label
 var _toast_timer: Timer
+var _group_hint_popup: PopupPanel = null
+var _group_hint_label: Label = null
 var _last_transport_msec: int = 0
 
 var _tool_buttons: Dictionary = {}
@@ -105,10 +113,6 @@ var _stretch_syncing: bool = false
 var _audio: AudioStreamPlayer
 var _audio_path: String = ""
 var _audio_token: int = 0
-## 当前 _audio.stream 的时间伸缩倍率（1 = 原始；>1 = 已经 atempo 过）。
-var _audio_stream_rate: float = 1.0
-## 当前流是按哪个倍速准备的；倍速变了要重新加载。
-var _audio_rate_key: float = 1.0
 var _audio_loading := false
 var _playing: bool = false
 ## 正在拖底部进度条。
@@ -118,6 +122,7 @@ var _last_audio_rebase_msec: int = 0
 var _loop_enabled: bool = false
 var _loop_start: float = 0.0
 var _loop_end: float = 0.0
+## 试玩倍速：只传给 Playtest，编辑器试听固定 1×。
 var _rate: float = 1.0
 var _loop: bool = false
 var _metronome: bool = true
@@ -145,6 +150,12 @@ var _lbp_dialog: FileDialog
 var _report_dialog: AcceptDialog
 var _difficulty_dialog: ConfirmationDialog
 var _difficulty_list: ItemList
+var _difficulty_edit: ConfirmationDialog = null
+var _difficulty_name_edit: LineEdit = null
+var _difficulty_stars_spin: SpinBox = null
+var _difficulty_confirm: ConfirmationDialog = null
+var _difficulty_delete_index: int = -1
+var _save_all_dialog: FileDialog = null
 var _pending_osz: String = ""
 var _pending_kind: String = "osu"
 var _import_dir_dialog: FileDialog
@@ -160,6 +171,13 @@ var _osu_browser: OsuBrowser
 ## 设置里「转码缓存」体积显示。
 var _cache_label: Label = null
 var _import_progress: AcceptDialog = null
+## 单谱异步解析：遮罩 + 进度，避免打开大谱时卡住主线程。
+var _load_task: RefCounted = null
+var _load_overlay: Control = null
+var _load_label: Label = null
+var _load_bar: ProgressBar = null
+## 解析通常 20–40ms：超过这个时间才弹遮罩，避免闪一下。
+var _load_show_at_msec: int = 0
 var _import_progress_label: Label = null
 var _import_progress_bar: ProgressBar = null
 var _new_dialog: NewChartDialog
@@ -176,6 +194,7 @@ var _playtest_mirror: OptionButton = null
 var _playtest_dynamic: CheckBox = null
 var _playtest_auto: CheckBox = null
 var _playtest_mouse: CheckBox = null
+var _playtest_perfect_fx: CheckBox = null
 var _playtest_bias: Label = null
 ## 试玩设置底部的「从头开始玩」按钮（试玩中隐藏）。
 var _playtest_start_button: Button = null
@@ -188,12 +207,34 @@ var _editor_flow_spin: SpinBox = null
 ## 制谱界面保留的「星显」输入框，和试玩设置共用同一个值。
 var _cursor_u: float = 0.0
 var _issues: Array = []
+var _validation_target: String = ""
+var _validation_popup_layer: Control = null
+var _validation_popups: Array[Dictionary] = []
+var _validation_popup_key: String = ""
+const VALIDATION_POPUP_WIDTH := 360.0
+const VALIDATION_POPUP_GAP := 8.0
+const VALIDATION_POPUP_LIFETIME := 5.0
 ## 所有音量滑条（编辑器音频弹窗 + 设置 + 试玩设置），打开面板时统一同步。
 var _volume_sliders: Array = []
 
 
 func _ready() -> void:
+	if OS.is_debug_build():
+		print("[hw] gpu=%s vendor=%s api=%s" % [
+			RenderingServer.get_video_adapter_name(),
+			RenderingServer.get_video_adapter_vendor(),
+			RenderingServer.get_video_adapter_api_version(),
+		])
 	_app = get_node_or_null("/root/App")
+	# 标题要在主窗口进树之后再改：autoload 的 _ready 会被 project.godot 的
+	# config/name 覆盖回去。
+	# 改 Window.title 而不是 DisplayServer：根窗口的属性还是 project.godot 的
+	# config/name，之后任何一次标题刷新都会把 DisplayServer 的改动盖回去。
+	if _app != null and DisplayServer.get_name() != "headless":
+		get_window().title = "Tamaki₃ 制谱器 %s" % _app.APP_VERSION
+	# 保存的渲染后端和当前进程不一致时，先重启到目标后端再建界面。
+	if _apply_saved_renderer():
+		return
 	# 启动就算「刚活动过」，否则开局直接进 10fps 静止档。
 	_last_activity_ms = Time.get_ticks_msec()
 	theme = UITheme.build()
@@ -212,9 +253,11 @@ func _ready() -> void:
 	_sfx.set_custom_slide(String(_app.path_sfx_custom) if _app != null else "")
 	_build_dialogs()
 	_build_audio_popup()
+	call_deferred("_check_gpu_crash_loop")
 	if _app != null:
 		_app.chart_changed.connect(_on_chart_changed)
 		_app.chart_live_changed.connect(_on_chart_live_changed)
+		_app.ring_changed.connect(_on_ring_changed)
 		_app.playhead_changed.connect(_on_playhead_changed)
 		_app.seek_requested.connect(_on_seek_requested)
 		_app.selection_changed.connect(_update_status)
@@ -250,6 +293,109 @@ func _ready() -> void:
 	for arg in OS.get_cmdline_user_args():
 		if arg.begins_with("--replay="):
 			call_deferred("_open_replay_file", arg.get_slice("=", 1))
+
+
+## ── 渲染后端与 GPU 崩溃回退（仿 Estella 的 RendererFallback）──────────────
+## 记录跨进程的启动状态：上一进程没走到 _exit_tree（崩溃/掉驱动）且存活不足 20 秒，
+## 就累计一次；连续两次就在下次启动时提示改用 OpenGL 兼容模式。
+const GPU_STATE_PATH := "user://gpu_state.json"
+const GPU_SHORT_RUN_SEC := 20
+
+
+func _renderer_driver() -> String:
+	var args := OS.get_cmdline_args()
+	for i in args.size() - 1:
+		if args[i] == "--rendering-driver":
+			return args[i + 1]
+	return ""
+
+
+## 保存的后端和当前进程不一致时重启一次；由 --renderer-applied 防止循环。
+func _apply_saved_renderer() -> bool:
+	var applied := "--renderer-applied" in OS.get_cmdline_args()
+	if applied or _app == null:
+		return false
+	var want := String(_app.renderer_mode)
+	var want_driver := ""
+	if want == "opengl3":
+		want_driver = "opengl3"
+	elif want == "vulkan":
+		want_driver = "vulkan"
+	if want_driver.is_empty() or want_driver == _renderer_driver():
+		return false
+	return _relaunch_with_driver(want_driver)
+
+
+func _relaunch_with_driver(driver: String) -> bool:
+	if driver.is_empty():
+		return false
+	var args: Array[String] = ["--rendering-driver", driver, "--renderer-applied", "--"]
+	args.append_array(OS.get_cmdline_user_args())
+	var pid := OS.create_process(OS.get_executable_path(), args)
+	if pid <= 0:
+		push_warning("重启失败：无法启动新进程")
+		return false
+	get_tree().quit()
+	return true
+
+
+func _check_gpu_crash_loop() -> void:
+	var state := {}
+	if FileAccess.file_exists(GPU_STATE_PATH):
+		var f := FileAccess.open(GPU_STATE_PATH, FileAccess.READ)
+		if f != null:
+			var parsed: Variant = JSON.parse_string(f.get_as_text())
+			f.close()
+			if parsed is Dictionary:
+				state = parsed
+	var now := int(Time.get_unix_time_from_system())
+	var short_runs := int(state.get("short_runs", 0))
+	if bool(state.get("running", false)):
+		var started := int(state.get("started_at", 0))
+		short_runs = short_runs + 1 if now - started < GPU_SHORT_RUN_SEC else 0
+	_write_gpu_state({"running": true, "started_at": now, "short_runs": short_runs})
+	if short_runs < 2 or _renderer_driver() == "opengl3":
+		return
+	_show_gpu_fallback_dialog(short_runs)
+
+
+func _write_gpu_state(state: Dictionary) -> void:
+	var f := FileAccess.open(GPU_STATE_PATH, FileAccess.WRITE)
+	if f == null:
+		return
+	f.store_string(JSON.stringify(state))
+	f.close()
+
+
+func _show_gpu_fallback_dialog(short_runs: int) -> void:
+	var dlg := ConfirmationDialog.new()
+	dlg.title = "显卡兼容提示"
+	dlg.dialog_text = "上次启动在 %d 秒内退出了 %d 次，可能是显卡驱动或渲染后端不稳定。\n\n要改用 OpenGL 兼容模式重启吗？" % [GPU_SHORT_RUN_SEC, short_runs]
+	dlg.ok_button_text = "改用 OpenGL 并重启"
+	dlg.cancel_button_text = "继续使用当前设置"
+	dlg.confirmed.connect(func() -> void:
+		_app.renderer_mode = "opengl3"
+		_app.save_settings()
+		_relaunch_with_driver("opengl3"))
+	dlg.canceled.connect(func() -> void: _write_gpu_state({"running": true, "started_at": int(Time.get_unix_time_from_system()), "short_runs": 0}))
+	add_child(dlg)
+	dlg.popup_centered()
+
+
+func _offer_renderer_restart(driver: String) -> void:
+	var dlg := ConfirmationDialog.new()
+	dlg.title = "渲染后端"
+	dlg.dialog_text = "切换渲染后端需要重启制谱器。现在重启吗？"
+	dlg.ok_button_text = "立即重启"
+	dlg.cancel_button_text = "稍后"
+	dlg.confirmed.connect(func() -> void: _relaunch_with_driver(driver))
+	add_child(dlg)
+	dlg.popup_centered()
+
+
+## 正常退出：清掉“正在运行”标记和崩溃计数。
+func _exit_tree() -> void:
+	_write_gpu_state({"running": false, "started_at": 0, "short_runs": 0})
 
 
 ## 无人值守性能基准：载入 Apollo 谱，从扫圈段自动打 25 秒后退出。
@@ -489,6 +635,12 @@ func _build_ui() -> void:
 		["新建", 0], ["打开", 1], ["保存", 2], ["另存为", 3], ["-", 0],
 		["导入", [["歌曲 / 识别 BPM…", 9], ["导入视频…", 19], ["谱面 (.osz/.zip/.txt)", 6], ["舞萌文件夹", 8], ["在线舞萌谱面…", 15], ["故事板 (.osb)…", 28], ["在线 osu! 谱面…", 18], ["回放 (.replay)…", 57]]],
 		["导出", [["导出 .lbp", 7]]],
+		["难度", [
+			["新建空白难度", 58], ["复制当前难度", 16], ["-", 0],
+			["重命名…", 59], ["星数…", 60], ["-", 0],
+			["上移", 62], ["下移", 63], ["-", 0],
+			["删除当前难度", 61], ["保存全部难度", 17],
+		]],
 		["-", 0], ["恢复自动保存", 4], ["-", 0], ["退出", 5],
 	]))
 	brand_row.add_child(_menu("编辑", [
@@ -750,6 +902,7 @@ func _build_ui() -> void:
 	_canvas.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_canvas.hover_changed.connect(_on_hover_changed)
 	_canvas.notice.connect(_show_toast)
+	_canvas.group_note_hint.connect(_show_group_hint)
 	center.add_child(_canvas)
 	_event_track.canvas = _canvas
 
@@ -790,6 +943,16 @@ func _build_ui() -> void:
 	_validation_label.add_theme_font_size_override("font_size", 11)
 	_validation_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_validation_label.custom_minimum_size = Vector2(0, 30)
+	_validation_label.mouse_filter = Control.MOUSE_FILTER_STOP
+	_validation_label.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_validation_label.tooltip_text = "点击跳到对应音符"
+	_validation_label.gui_input.connect(func(event: InputEvent) -> void:
+		if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+			_jump_to_validation_target()
+	)
+	# 校验状态常驻：没验证过之前先显示占位，验证跑完就变成通过/警告/错误。
+	_validation_label.text = "● 校验 —"
+	_validation_label.add_theme_color_override("font_color", UITheme.MUTED)
 	inspector_wrap.add_child(_validation_label)
 	_inspector = Inspector.new()
 	_inspector.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -867,8 +1030,8 @@ func _build_ui() -> void:
 	flow_spin.suffix = "×"
 	flow_spin.custom_minimum_size = Vector2(92, 0)
 	flow_spin.tooltip_text = "音符从出现到判定环的时间 = 1 秒 ÷ 这个倍率（0.05–3.0）。不随 BPM 变；试玩在「试玩设置」里单独设"
-	flow_spin.focus_mode = Control.FOCUS_NONE
-	flow_spin.get_line_edit().focus_mode = Control.FOCUS_NONE
+	flow_spin.focus_mode = Control.FOCUS_ALL
+	flow_spin.get_line_edit().focus_mode = Control.FOCUS_ALL
 	flow_spin.value_changed.connect(func(value: float) -> void:
 		_app.flow_scale = clampf(value, 0.05, 3.0)
 		_preview.flow_scale = _app.flow_scale
@@ -910,8 +1073,15 @@ func _build_ui() -> void:
 	_status_sel = _status_label("选中 0")
 	_status_shape = _status_label("边界 S0")
 	_status_error = _status_label("校验 —")
+	_status_error.mouse_filter = Control.MOUSE_FILTER_STOP
+	_status_error.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_status_error.gui_input.connect(func(event: InputEvent) -> void:
+		if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+			_jump_to_validation_target()
+	)
 	for label in [_status_u, _status_beat, _status_snap, _status_sel, _status_shape, _status_error]:
 		status_row.add_child(label)
+	_status_error.visible = false
 	var status_spacer := Control.new()
 	status_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	status_row.add_child(status_spacer)
@@ -1169,6 +1339,8 @@ func _hud_index(key: String) -> int:
 			return ["ring", "off"].find(_app.hud_progress_style)
 		"hud_judge_position":
 			return ["note", "ring_in", "ring_out", "center", "off"].find(_app.hud_judge_position)
+		"hud_judge_filter":
+			return ["all", "below_perfect", "below_great", "below_good", "miss_only"].find(_app.hud_judge_filter)
 		"hud_opacity":
 			return [100, 85, 70].find(_app.hud_opacity)
 		"hud_show_title":
@@ -1194,6 +1366,8 @@ func _set_hud_index(key: String, index: int) -> void:
 			_app.hud_progress_style = ["ring", "off"][clampi(index, 0, 1)]
 		"hud_judge_position":
 			_app.hud_judge_position = ["note", "ring_in", "ring_out", "center", "off"][clampi(index, 0, 4)]
+		"hud_judge_filter":
+			_app.hud_judge_filter = ["all", "below_perfect", "below_great", "below_good", "miss_only"][clampi(index, 0, 4)]
 		"hud_opacity":
 			_app.hud_opacity = [100, 85, 70][clampi(index, 0, 2)]
 		"hud_show_title":
@@ -1212,7 +1386,7 @@ func _set_hud_index(key: String, index: int) -> void:
 func _quality_index(key: String) -> int:
 	match key:
 		"preset":
-			return ["ultra", "high", "mid", "low"].find(_app.quality_preset)
+			return ["ultra", "high", "mid", "low", "auto"].find(_app.quality_preset)
 		"frame_cap":
 			return ["60", "120", "144", "240", "vsync", "unlimited"].find(_app.frame_cap)
 		"aa_2d_level":
@@ -1225,8 +1399,10 @@ func _quality_index(key: String) -> int:
 			return 0 if _app.note_detail_fine else 1
 		"note_glow":
 			return 0 if _app.note_glow else 1
+		"perfect_fx":
+			return 0 if _app.show_perfect_fx else 1
 		"path_style":
-			return 0 if _app.path_style == "tread" else 1
+			return Preview3D.PATH_STYLES.find(_app.path_style)
 		"cursor_trail":
 			return ["long", "short", "off"].find(_app.cursor_trail)
 		"fx_budget":
@@ -1243,14 +1419,22 @@ func _quality_index(key: String) -> int:
 			return 0 if _app.show_storyboard_background else 1
 		"video_encoder":
 			return ["auto", "nvenc", "qsv", "videotoolbox", "vaapi", "libx264"].find(_app.video_encoder)
+		"renderer_backend":
+			return ["auto", "vulkan", "opengl3"].find(_app.renderer_mode)
 	return -1
 
 
 func _set_quality_index(key: String, index: int) -> void:
 	if key == "preset":
-		_app.apply_quality_preset(["ultra", "high", "mid", "low"][clampi(index, 0, 3)])
+		_app.apply_quality_preset(["ultra", "high", "mid", "low", "auto"][clampi(index, 0, 4)])
 		return
 	match key:
+		"renderer_backend":
+			_app.renderer_mode = ["auto", "vulkan", "opengl3"][clampi(index, 0, 2)]
+			_app.save_settings()
+			if _app.renderer_mode != "auto":
+				_offer_renderer_restart(_app.renderer_mode)
+			return
 		"frame_cap":
 			_app.frame_cap = ["60", "120", "144", "240", "vsync", "unlimited"][clampi(index, 0, 5)]
 			_app.apply_frame_cap()
@@ -1265,8 +1449,13 @@ func _set_quality_index(key: String, index: int) -> void:
 			_app.note_detail_fine = index == 0
 		"note_glow":
 			_app.note_glow = index == 0
+		"perfect_fx":
+			_app.show_perfect_fx = index == 0
+			# 试玩中途改设置要立刻生效；回放按录制时的快照走，不覆盖。
+			if _playtest != null and is_instance_valid(_playtest) and not _playtest.replay_mode:
+				_playtest._preview.show_perfect_fx = _app.show_perfect_fx
 		"path_style":
-			_app.path_style = "tread" if index == 0 else "ribbon"
+			_app.path_style = Preview3D.PATH_STYLES[clampi(index, 0, Preview3D.PATH_STYLES.size() - 1)]
 			# 画法只影响画面，不该把「预设」打成自定义。
 			_apply_visual_options()
 			return
@@ -1305,37 +1494,35 @@ func _apply_visual_options() -> void:
 	_app.apply_visual_quality()
 	if _preview == null:
 		return
-	_preview.use_3d_ring = _app.use_3d_ring
 	_preview.note_detail_fine = _app.note_detail_fine
 	_preview.note_glow = _app.note_glow
+	_preview.show_perfect_fx = _app.show_perfect_fx
 	_preview.path_style = _app.path_style
 	_preview.cursor_trail_mode = _app.cursor_trail
 	_preview.fx_budget = _app.fx_budget
-	_preview.ring_3d_scale = _app.ring_3d_scale
-	_preview.msaa_3d_level = _app.msaa_3d_level
 	_preview.bar_lines_visible = _app.bar_lines
 	_preview.hud_options = _app.hud_options()
 	_preview.show_storyboard = _app.show_storyboard
 	_preview.show_storyboard_background = _app.show_storyboard_background
 	_preview.set_storyboard_visible(_app.show_storyboard)
 	_preview._refresh_background_layering()
-	_preview.apply_ring_quality()
+	_preview.apply_playfield_quality(_app)
 	_preview.request_redraw()
 	# 试玩里有自己的 Preview3D：局内改画质要同时推给它。
 	if _playtest != null and _playtest._preview != null:
 		var inner: Preview3D = _playtest._preview
 		inner.note_detail_fine = _app.note_detail_fine
 		inner.note_glow = _app.note_glow
+		inner.show_perfect_fx = _app.show_perfect_fx
 		inner.path_style = _app.path_style
 		inner.cursor_trail_mode = _app.cursor_trail
 		inner.fx_budget = _app.fx_budget
-		inner.ring_3d_scale = _app.ring_3d_scale
 		inner.bar_lines_visible = _app.bar_lines
 		inner.hud_options = _app.hud_options()
 		inner.show_storyboard = _app.show_storyboard
 		inner.show_storyboard_background = _app.show_storyboard_background
 		inner._refresh_background_layering()
-		inner.apply_ring_quality()
+		inner.apply_playfield_quality(_app)
 		inner.request_redraw()
 
 
@@ -1383,7 +1570,7 @@ func _build_quality_rows(parent: Control) -> void:
 		if key == "preset":
 			pick.add_item("自定义")
 		pick.item_selected.connect(func(index: int) -> void:
-			if key == "preset" and index > 3:
+			if key == "preset" and index > 4:
 				return
 			_set_quality_index(key, index)
 			_app.save_settings()
@@ -1415,6 +1602,8 @@ func _build_hud_rows(parent: Control) -> void:
 		grid.add_child(label)
 		var pick := OptionButton.new()
 		pick.add_theme_font_size_override("font_size", 11)
+		if key == "hud_judge_filter":
+			pick.tooltip_text = "PERFECT 以下 = 隐藏 PERFECT，只显示 GREAT 及更低档；GREAT 以下同理。"
 		for choice in option["choices"]:
 			pick.add_item(String(choice[0]))
 		pick.item_selected.connect(func(index: int) -> void:
@@ -1588,29 +1777,29 @@ func _build_audio() -> void:
 
 func _build_dialogs() -> void:
 	_open_dialog = FileDialog.new()
-	_open_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILE
+	_open_dialog.file_mode = FileDialog.FILE_MODE_OPEN_ANY
 	_open_dialog.access = FileDialog.ACCESS_FILESYSTEM
 	_open_dialog.filters = PackedStringArray(["*.json,*.lbp ; Tamaki 谱面 / 谱面包"])
-	_open_dialog.title = "打开谱面"
-	_open_dialog.file_selected.connect(func(path: String) -> void:
+	_open_dialog.title = "打开谱面文件夹 / 单文件 / 谱面包"
+	var open_selected := func(path: String) -> void:
 		_app.ensure_tab()
+		if _can_async_open(path):
+			_begin_async_open(path)
+			return
 		if _app.load_chart(path):
 			_app.add_tab_from_current()
 			_sync_from_app()
 			_refresh_tabs()
 		else:
 			_app.restore_active_tab()
-	)
+	_open_dialog.dir_selected.connect(open_selected)
+	_open_dialog.file_selected.connect(open_selected)
 	add_child(_open_dialog)
 	_save_dialog = FileDialog.new()
-	_save_dialog.file_mode = FileDialog.FILE_MODE_SAVE_FILE
+	_save_dialog.file_mode = FileDialog.FILE_MODE_OPEN_DIR
 	_save_dialog.access = FileDialog.ACCESS_FILESYSTEM
-	_save_dialog.filters = PackedStringArray(["*.json ; Tamaki 谱面"])
-	_save_dialog.title = "另存为"
-	_save_dialog.current_file = "chart.json"
-	_save_dialog.file_selected.connect(func(path: String) -> void:
-		if not path.to_lower().ends_with(".json"):
-			path += ".json"
+	_save_dialog.title = "另存为谱面文件夹（谱面 + 音频 + 曲绘）"
+	_save_dialog.dir_selected.connect(func(path: String) -> void:
 		_app.save_chart_as(path)
 		_sync_from_app()
 	)
@@ -1703,6 +1892,12 @@ func _build_dialogs() -> void:
 	add_child(_new_dialog)
 	var charts_dir := ProjectSettings.globalize_path("user://charts")
 	DirAccess.make_dir_recursive_absolute(charts_dir)
+	_validation_popup_layer = Control.new()
+	_validation_popup_layer.name = "ValidationPopups"
+	_validation_popup_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_validation_popup_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_validation_popup_layer.z_index = 80
+	add_child(_validation_popup_layer)
 
 
 func _sync_appearance() -> void:
@@ -1711,7 +1906,7 @@ func _sync_appearance() -> void:
 	_preview.note_skin = _app.note_skin
 	_apply_visual_options()
 	_refresh_view_menu()
-	_preview.hit_fx_style = _app.hit_fx_style
+	_preview.show_perfect_fx = _app.show_perfect_fx
 	_preview.cursor_scale = _app.cursor_scale
 	_preview.refresh_style()
 	if _sfx != null:
@@ -1732,7 +1927,7 @@ func _sync_from_app() -> void:
 	_preview.show_debug = _app.debug_overlay
 	_preview.flow_scale = _app.flow_scale
 	_preview.note_skin = _app.note_skin
-	_preview.hit_fx_style = _app.hit_fx_style
+	_preview.show_perfect_fx = _app.show_perfect_fx
 	_preview.cursor_scale = _app.cursor_scale
 	_sfx.set_style(_app.hit_sfx_style)
 	_sfx.set_custom_head(_app.hit_sfx_custom_head)
@@ -1767,14 +1962,13 @@ func _ensure_audio() -> void:
 	if _app == null or _app.chart == null:
 		return
 	var path: String = _app.chart.audio_path
-	if path == _audio_path and is_equal_approx(_rate, _audio_rate_key):
+	if path == _audio_path:
 		if _audio_loading:
 			# 同一份音频正在准备：等它完成，避免 _start_play 用空流开跑。
 			while _audio_loading:
 				await get_tree().process_frame
 		return
 	_audio_path = path
-	_audio_rate_key = _rate
 	_audio_token += 1
 	var token := _audio_token
 	_audio_loading = true
@@ -1801,33 +1995,8 @@ func _ensure_audio() -> void:
 		_show_toast("音频不可用：%s" % MediaIO.last_error, "warning")
 		return
 	var base := ChartIO.audio_stream_from_path(prepared)
-	var stream := base
-	var stream_rate := 1.0
-	if absf(_rate - 1.0) >= 0.001:
-		if not MediaIO.has_ffmpeg():
-			_show_toast("变速不变调需要 ffmpeg（当前 PATH 找不到）；已回退变调", "warning")
-		else:
-			var cached := MediaIO.rate_audio_cache_path(prepared, _rate)
-			var total_sec := base.get_length() / maxf(0.1, _rate) if base != null else 0.0
-			var stretched := cached if FileAccess.file_exists(cached) else ""
-			if stretched.is_empty():
-				_show_import_progress()
-				stretched = await MediaIO.prepare_audio_at_rate_async(prepared, _rate, get_tree(), func(_ratio: float, seconds: float) -> void:
-					var ratio := clampf(seconds / total_sec, 0.0, 0.99) if total_sec > 0.0 else -1.0
-					_import_progress_text("变速音频：%s（%.2f×）" % [resolved.get_file(), _rate], ratio, seconds))
-				_hide_import_progress()
-				if token != _audio_token:
-					return
-			if not stretched.is_empty():
-				var fast := ChartIO.audio_stream_from_path(stretched)
-				if fast != null:
-					stream = fast
-					stream_rate = _rate
-			if stream_rate == 1.0:
-				_show_toast("变速音频生成失败，已回退变调：%s" % MediaIO.last_error, "warning")
-	_audio.stream = stream if stream is AudioStream else null
-	_audio_stream_rate = stream_rate
-	_audio.pitch_scale = _rate / maxf(0.01, _audio_stream_rate)
+	_audio.stream = base if base is AudioStream else null
+	_audio.pitch_scale = 1.0
 	_audio_loading = false
 	# 音频长度是「谱面终点」的唯一可信来源：加载到就写进谱面，
 	# 老谱面不用重新导入也能得到正确的尾部上限。
@@ -1836,7 +2005,7 @@ func _ensure_audio() -> void:
 		if length_ms > 0.0 and absf(_app.chart.audio_length_ms() - length_ms) > 1.0:
 			_app.chart.editor["audio_length_ms"] = length_ms
 			_app.status_changed.emit()
-	print("[audio] editor ", prepared, " -> ", _audio.stream, " stream_rate=", _audio_stream_rate, " bus=", _audio.bus)
+	print("[audio] editor ", prepared, " -> ", _audio.stream, " bus=", _audio.bus)
 	if _audio.stream == null:
 		_show_toast("音频不可用：预览使用系统时钟。", "warning")
 
@@ -1866,6 +2035,13 @@ func _on_chart_changed() -> void:
 
 
 func _on_chart_live_changed() -> void:
+	_update_transport()
+	_update_status()
+
+
+## 环编辑提交只更新运输条/状态；不重建 SFX 表和音符缓存。
+func _on_ring_changed() -> void:
+	_last_activity_ms = Time.get_ticks_msec()
 	_update_transport()
 	_update_status()
 
@@ -1960,8 +2136,8 @@ func _rebase_playback(beat: float) -> void:
 	_sfx_event_index = _first_sfx_event(beat)
 	_sfx_last_beat = beat - 0.001
 	if _audio.stream != null:
-		_audio.pitch_scale = _rate / maxf(0.01, _audio_stream_rate)
-		var from_sec := maxf(0.0, (_play_start_chart_ms - _app.chart.offset_ms) / 1000.0) / maxf(0.01, _audio_stream_rate)
+		_audio.pitch_scale = 1.0
+		var from_sec := maxf(0.0, (_play_start_chart_ms - _app.chart.offset_ms) / 1000.0)
 		# 拖进度条时每个鼠标事件都重建音频太贵：节流到约 120ms 一次，
 		# 画面和墙钟照旧每次 seek 都对齐。
 		var now := Time.get_ticks_msec()
@@ -2049,11 +2225,11 @@ func _build_sfx_events() -> void:
 	for note in _app.chart.notes:
 		match note.type:
 			"tap":
-				_add_sfx_event(note.beat, HitSfx.kind_for_note(note))
+				_add_sfx_event(note.beat, "don")
 			"hold":
 				_add_sfx_event(note.beat, "don")
 			"path":
-				_add_sfx_event(note.beat, HitSfx.kind_for_note(note))
+				_add_sfx_event(note.beat, "don")
 				_add_sfx_event(note.end_beat, "tail")
 			"anchor":
 				_add_sfx_event(note.beat, "anchor", 1.0)
@@ -2092,35 +2268,42 @@ func _fire_editor_sfx(beat: float) -> void:
 	_sfx_last_beat = beat
 
 
-## 只给后台静止窗口限帧。前台输入继续按用户选择的帧率响应。
+## 静止档：前台静置 3s 降到 60fps（操作手感不变，少烧 90% CPU），
+## 后台 1.5s 降到 30fps。任何输入/播放/试玩都立刻恢复用户设置的帧率。
 func _update_idle_cap() -> void:
 	if _app == null or DisplayServer.get_name() == "headless":
 		return
-	var busy := get_window().has_focus() or _playing or _playtest != null \
-		or Time.get_ticks_msec() - _last_activity_ms < 1500
-	if busy:
-		if _idle_capped:
-			_idle_capped = false
-			_app.apply_frame_cap()
+	var target := -1
+	if _playing or _playtest != null:
+		target = -1
+	else:
+		var idle_ms := Time.get_ticks_msec() - _last_activity_ms
+		if not get_window().has_focus():
+			if idle_ms >= 1500:
+				target = 30
+		elif idle_ms >= 3000:
+			target = 60
+	if target == _idle_cap_fps:
 		return
-	if not _idle_capped:
-		_idle_capped = true
-		Engine.max_fps = 30
+	_idle_cap_fps = target
+	if target < 0:
+		_app.apply_frame_cap()
+	else:
+		Engine.max_fps = target
 
 
 func _process(_delta: float) -> void:
+	_poll_async_open()
 	_update_idle_cap()
 	if _app == null or _app.chart == null:
 		return
 	if _playing:
 		var chart_ms := 0.0
 		if _audio.stream != null and _audio.playing:
-			# 变速音频流里 1 秒 = 谱面 _audio_stream_rate 秒；驱动延迟/混音间隔
-			# 是真实秒，换算成谱面时间要乘倍速。
-			chart_ms = (_audio.get_playback_position() * _audio_stream_rate
-				+ (AudioServer.get_time_since_last_mix() - AudioServer.get_output_latency()) * _rate) * 1000.0 + _app.chart.offset_ms
+			chart_ms = (_audio.get_playback_position()
+				+ AudioServer.get_time_since_last_mix() - AudioServer.get_output_latency()) * 1000.0 + _app.chart.offset_ms
 		else:
-			chart_ms = _play_start_chart_ms + float(Time.get_ticks_usec() - _play_start_usec) / 1000.0 * _rate
+			chart_ms = _play_start_chart_ms + float(Time.get_ticks_usec() - _play_start_usec) / 1000.0
 		var beat: float = _app.chart.timing.chart_ms_to_beat(chart_ms)
 		if _loop_enabled and _loop_end > _loop_start and beat >= _loop_end:
 			_rebase_playback(_loop_start)
@@ -2207,13 +2390,152 @@ func _update_validation(issues: Array) -> void:
 		return
 	var errors: Array = issues.filter(func(item: Dictionary) -> bool: return item.get("level", "") == "error")
 	var warnings: Array = issues.filter(func(item: Dictionary) -> bool: return item.get("level", "") == "warning")
+	_validation_target = ""
+	var shown: Dictionary = {}
 	if not errors.is_empty():
-		_tint_label(_validation_label, UITheme.RED, "● %s" % errors[0].get("message", ""))
+		shown = errors[0]
+		for issue in errors:
+			if String(issue.get("target", "")).begins_with("note:"):
+				shown = issue
+				break
 	elif not warnings.is_empty():
-		_tint_label(_validation_label, UITheme.GOLD, "● %s" % warnings[0].get("message", ""))
+		shown = warnings[0]
+	_validation_target = String(shown.get("target", ""))
+	if not errors.is_empty():
+		_tint_label(_validation_label, UITheme.RED, "● %s" % shown.get("message", ""))
+	elif not warnings.is_empty():
+		_tint_label(_validation_label, UITheme.GOLD, "● %s" % shown.get("message", ""))
 	else:
 		_tint_label(_validation_label, UITheme.GREEN, "● 校验通过")
+	if not errors.is_empty():
+		_show_validation_popup(String(shown.get("message", "")), "error", _validation_target)
+	elif not warnings.is_empty():
+		_show_validation_popup(String(shown.get("message", "")), "warning", _validation_target)
+	else:
+		_validation_popup_key = ""
 	_update_status()
+
+
+func _show_validation_popup(message: String, level: String, target: String) -> void:
+	if _validation_popup_layer == null or _canvas == null or message.is_empty():
+		return
+	var key := "%s|%s|%s" % [level, target, message]
+	if key == _validation_popup_key:
+		return
+	_validation_popup_key = key
+	var color := UITheme.RED if level == "error" else (UITheme.GOLD if level == "warning" else UITheme.CYAN)
+	var rect: Rect2 = _canvas.get_global_rect()
+	# Control 没有 to_local：用画布变换的逆把全局坐标换回弹窗层的局部坐标。
+	var base: Vector2 = _validation_popup_layer.get_global_transform_with_canvas().affine_inverse() * rect.position
+	base.x += maxf(12.0, rect.size.x - VALIDATION_POPUP_WIDTH - 16.0)
+	base.y += 16.0
+	var y: float = base.y
+	for item in _validation_popups:
+		var old_panel: PanelContainer = item.get("panel", null)
+		if is_instance_valid(old_panel):
+			y += old_panel.size.y + VALIDATION_POPUP_GAP
+	var panel := PanelContainer.new()
+	panel.name = "ValidationMessage"
+	panel.custom_minimum_size = Vector2(minf(VALIDATION_POPUP_WIDTH, maxf(220.0, rect.size.x - 40.0)), 0)
+	panel.mouse_filter = Control.MOUSE_FILTER_STOP
+	panel.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	panel.z_index = 100
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(0.035, 0.045, 0.06, 0.97)
+	style.border_color = color
+	style.set_border_width_all(1)
+	style.set_corner_radius_all(6)
+	style.content_margin_left = 10.0
+	style.content_margin_right = 10.0
+	style.content_margin_top = 7.0
+	style.content_margin_bottom = 7.0
+	panel.add_theme_stylebox_override("panel", style)
+	var label := Label.new()
+	label.text = message
+	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	label.add_theme_font_size_override("font_size", 11)
+	label.add_theme_color_override("font_color", color)
+	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	panel.add_child(label)
+	panel.gui_input.connect(func(event: InputEvent) -> void:
+		if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+			_jump_to_validation_target(target)
+	)
+	_validation_popup_layer.add_child(panel)
+	panel.reset_size()
+	var h := maxf(46.0, panel.get_combined_minimum_size().y)
+	panel.size = Vector2(panel.custom_minimum_size.x, h)
+	var entry_pos := Vector2(base.x + 46.0, y)
+	var target_pos := Vector2(base.x, y)
+	panel.position = entry_pos
+	panel.modulate.a = 0.0
+	var entry := {"panel": panel, "exit": entry_pos, "target": target, "home": target_pos}
+	_validation_popups.append(entry)
+	var tween := create_tween()
+	tween.tween_property(panel, "position", target_pos, 0.22).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+	tween.parallel().tween_property(panel, "modulate:a", 1.0, 0.18)
+	tween.tween_interval(maxf(0.0, VALIDATION_POPUP_LIFETIME - 0.22))
+	tween.tween_property(panel, "position", entry_pos, 0.24).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN)
+	tween.parallel().tween_property(panel, "modulate:a", 0.0, 0.24)
+	tween.tween_callback(func() -> void: _remove_validation_popup(entry))
+
+
+func _remove_validation_popup(entry: Dictionary) -> void:
+	_validation_popups.erase(entry)
+	var panel: PanelContainer = entry.get("panel", null)
+	if is_instance_valid(panel):
+		panel.queue_free()
+	_reflow_validation_popups()
+
+
+func _reflow_validation_popups() -> void:
+	if _validation_popup_layer == null or _canvas == null:
+		return
+	var rect: Rect2 = _canvas.get_global_rect()
+	# Control 没有 to_local：用画布变换的逆把全局坐标换回弹窗层的局部坐标。
+	var base: Vector2 = _validation_popup_layer.get_global_transform_with_canvas().affine_inverse() * rect.position
+	base.x += maxf(12.0, rect.size.x - VALIDATION_POPUP_WIDTH - 16.0)
+	base.y += 16.0
+	var y: float = base.y
+	for item in _validation_popups:
+		var panel: PanelContainer = item.get("panel", null)
+		if not is_instance_valid(panel):
+			continue
+		var target := Vector2(base.x, y)
+		item["home"] = target
+		var tween := create_tween()
+		tween.tween_property(panel, "position", target, 0.18).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+		y += panel.size.y + VALIDATION_POPUP_GAP
+
+
+func _jump_to_validation_target(target_override: String = "") -> void:
+	var target := target_override if not target_override.is_empty() else _validation_target
+	if _app == null or _app.chart == null or target.is_empty():
+		return
+	if target.begins_with("note:"):
+		var note_id := int(target.substr(5))
+		for note in _app.chart.notes:
+			if note.id == note_id:
+				_app.select_note(note.id)
+				_app.seek(note.beat)
+				_canvas.grab_focus()
+				return
+	elif target.begins_with("event:"):
+		var event_id := target.substr(6)
+		for event in _app.chart.events:
+			if event.id == event_id:
+				_app.select_event(event.id)
+				_app.seek(event.start_beat)
+				return
+	elif target.begins_with("region:"):
+		var region_id := int(target.substr(7))
+		for region in _app.chart.regions:
+			if region.id == region_id:
+				_app.select_region(region.id)
+				_app.seek(region.start_beat)
+				return
+	elif target.begins_with("beat:"):
+		_app.seek(float(target.substr(5)))
 
 
 func _on_snap_changed(division: int) -> void:
@@ -2437,8 +2759,8 @@ func _on_storyboard_saved(path: String) -> void:
 	_preview._ensure_storyboard(_app.chart)
 	_preview._refresh_background_layering()
 	_preview._overlay.queue_redraw()
-	if _preview._storyboard_bg != null:
-		_preview._storyboard_bg.queue_redraw()
+	# 五个故事板层一起重画：只重画背景层会让前景/覆盖层停在上一版。
+	_preview.refresh_storyboard_layers()
 	_show_toast("故事板已保存：%s" % path.get_file(), "info")
 
 
@@ -2591,6 +2913,97 @@ func _prepare_import_media() -> void:
 	_app.save_set_file()
 
 
+## 只有「单谱 JSON」走异步；工程集/三文件/lbp 还带素材处理，保持原来的同步路径。
+func _can_async_open(path: String) -> bool:
+	if not path.to_lower().ends_with(".json"):
+		return false
+	if _app._is_set_file(path) or ChartIO.is_project_path(path):
+		return false
+	if ChartIO.is_three_file_path(path):
+		return false
+	return true
+
+
+func _begin_async_open(path: String) -> void:
+	if _load_task != null:
+		return
+	_load_task = AsyncChartLoad.new()
+	_load_task.begin(path)
+	_load_show_at_msec = Time.get_ticks_msec() + 120
+	if _load_label != null:
+		_load_label.text = "正在解析 %s…" % path.get_file()
+	if _load_bar != null:
+		_load_bar.value = 0.0
+
+
+func _poll_async_open() -> void:
+	if _load_task == null:
+		return
+	var done: int = _load_task.poll()
+	if done == 0:
+		if _load_overlay == null and Time.get_ticks_msec() >= _load_show_at_msec:
+			_ensure_load_overlay()
+			_load_overlay.visible = true
+		if _load_bar != null:
+			var total := ChartIO.parse_total
+			_load_bar.value = 0.0 if total <= 0 else clampf(float(ChartIO.parse_done) / float(total), 0.0, 1.0) * 100.0
+		return
+	var task := _load_task
+	_load_task = null
+	if _load_overlay != null:
+		_load_overlay.visible = false
+	if task.chart == null:
+		_show_toast("打开失败：%s" % task.error, "error")
+		_app.restore_active_tab()
+		return
+	_app.set_chart(task.chart, task.path)
+	_app.add_tab_from_current()
+	_sync_from_app()
+	_refresh_tabs()
+	_show_toast("已打开 %s" % task.path.get_file())
+
+
+func _ensure_load_overlay() -> void:
+	if _load_overlay != null:
+		return
+	_load_overlay = Control.new()
+	_load_overlay.name = "LoadOverlay"
+	_load_overlay.mouse_filter = Control.MOUSE_FILTER_STOP
+	_load_overlay.visible = false
+	add_child(_load_overlay)
+	_load_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var dim := ColorRect.new()
+	dim.color = Color(0.02, 0.03, 0.05, 0.55)
+	dim.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_load_overlay.add_child(dim)
+	dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var center := CenterContainer.new()
+	center.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_load_overlay.add_child(center)
+	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var panel := PanelContainer.new()
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(0.05, 0.06, 0.08, 0.97)
+	sb.border_color = Color(1, 1, 1, 0.12)
+	sb.set_border_width_all(1)
+	sb.set_corner_radius_all(10)
+	sb.set_content_margin_all(18)
+	panel.add_theme_stylebox_override("panel", sb)
+	panel.custom_minimum_size = Vector2(380, 0)
+	center.add_child(panel)
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 10)
+	panel.add_child(box)
+	_load_label = UITheme.style_label(Label.new(), 13, UITheme.INK)
+	_load_label.text = "正在解析…"
+	box.add_child(_load_label)
+	_load_bar = ProgressBar.new()
+	_load_bar.max_value = 100.0
+	_load_bar.show_percentage = false
+	_load_bar.custom_minimum_size = Vector2(344, 8)
+	box.add_child(_load_bar)
+
+
 func _show_import_progress() -> void:
 	if _import_progress == null:
 		_import_progress = AcceptDialog.new()
@@ -2651,7 +3064,7 @@ func _refresh_import_difficulty() -> void:
 	if _import_diff == null:
 		return
 	var names: Array[String] = _app.difficulty_names() if _app != null else []
-	var show: bool = names.size() > 1
+	var show: bool = names.size() >= 1
 	if _import_diff_label != null:
 		_import_diff_label.visible = show
 	_import_diff.visible = show
@@ -2667,7 +3080,7 @@ func _refresh_import_difficulty() -> void:
 func _add_difficulty_copy() -> void:
 	if _app == null or _app.chart == null:
 		return
-	var index: int = _app.add_difficulty_copy("难度 %d" % (_app.difficulties.size() + 1))
+	var index: int = _app.add_difficulty_copy("")
 	if index < 0:
 		_show_toast("复制难度失败", "error")
 		return
@@ -2675,9 +3088,137 @@ func _add_difficulty_copy() -> void:
 	_show_toast("已新增难度 %s（改完记得「保存全部难度」）" % _app.difficulty_name(index), "info")
 
 
+## 新建空白难度：同曲同音频同 BPM 同边界动画，但不带音符。
+func _add_difficulty_blank() -> void:
+	if _app == null or _app.chart == null:
+		return
+	var index: int = _app.add_difficulty_blank("")
+	if index < 0:
+		_show_toast("新建难度失败", "error")
+		return
+	_sync_from_app()
+	_show_toast("已新建空白难度 %s（改完记得「保存全部难度」）" % _app.difficulty_name(index), "info")
+
+
+func _build_difficulty_dialogs() -> void:
+	if _difficulty_edit != null:
+		return
+	_difficulty_edit = ConfirmationDialog.new()
+	_difficulty_edit.ok_button_text = "应用"
+	_difficulty_edit.cancel_button_text = "取消"
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 6)
+	var name_row := HBoxContainer.new()
+	var name_label := Label.new()
+	name_label.text = "名字"
+	UITheme.style_mono(name_label, 11, UITheme.MUTED)
+	name_row.add_child(name_label)
+	_difficulty_name_edit = LineEdit.new()
+	_difficulty_name_edit.custom_minimum_size = Vector2(240, 24)
+	name_row.add_child(_difficulty_name_edit)
+	box.add_child(name_row)
+	var stars_row := HBoxContainer.new()
+	var stars_label := Label.new()
+	stars_label.text = "星数"
+	UITheme.style_mono(stars_label, 11, UITheme.MUTED)
+	stars_row.add_child(stars_label)
+	_difficulty_stars_spin = SpinBox.new()
+	_difficulty_stars_spin.min_value = 0.0
+	_difficulty_stars_spin.max_value = 20.0
+	_difficulty_stars_spin.step = 0.1
+	_difficulty_stars_spin.custom_minimum_size = Vector2(100, 24)
+	stars_row.add_child(_difficulty_stars_spin)
+	var stars_hint := Label.new()
+	stars_hint.text = "0 = 未知"
+	UITheme.style_mono(stars_hint, 10, UITheme.MUTED)
+	stars_row.add_child(stars_hint)
+	box.add_child(stars_row)
+	_difficulty_edit.add_child(box)
+	_difficulty_edit.confirmed.connect(func() -> void:
+		if _app == null or _app.difficulties.is_empty():
+			return
+		var index := clampi(_app.difficulty_index, 0, _app.difficulties.size() - 1)
+		var name := _difficulty_name_edit.text.strip_edges()
+		if not name.is_empty():
+			_app.rename_difficulty(index, name)
+		_app.set_difficulty_stars(index, _difficulty_stars_spin.value)
+		_sync_from_app()
+	)
+	add_child(_difficulty_edit)
+
+	_difficulty_confirm = ConfirmationDialog.new()
+	_difficulty_confirm.title = "删除难度"
+	_difficulty_confirm.ok_button_text = "删除"
+	_difficulty_confirm.cancel_button_text = "取消"
+	_difficulty_confirm.confirmed.connect(func() -> void:
+		if _app == null or _difficulty_delete_index < 0:
+			return
+		if _app.remove_difficulty(_difficulty_delete_index):
+			_sync_from_app()
+			_show_toast("已删除难度", "info")
+		_difficulty_delete_index = -1
+	)
+	add_child(_difficulty_confirm)
+
+	_save_all_dialog = FileDialog.new()
+	_save_all_dialog.file_mode = FileDialog.FILE_MODE_OPEN_DIR
+	_save_all_dialog.access = FileDialog.ACCESS_FILESYSTEM
+	_save_all_dialog.title = "保存全部难度到工程文件夹"
+	_save_all_dialog.dir_selected.connect(func(path: String) -> void:
+		if _app != null and _app.save_set_file(path):
+			_sync_from_app()
+		elif _app != null:
+			_show_toast("保存难度工程失败", "error")
+	)
+	add_child(_save_all_dialog)
+
+
+func _open_difficulty_edit(edit_name: bool) -> void:
+	if _app == null or _app.difficulties.is_empty():
+		_show_toast("还没有难度组：先用「复制当前难度」或「新建空白难度」建一个", "warning")
+		return
+	_build_difficulty_dialogs()
+	var index := clampi(_app.difficulty_index, 0, _app.difficulties.size() - 1)
+	var entry: Dictionary = _app.difficulties[index]
+	_difficulty_name_edit.text = String(entry.get("name", ""))
+	var stars := float(entry.get("stars", -1.0))
+	_difficulty_stars_spin.value = maxf(0.0, stars)
+	_difficulty_edit.title = "重命名难度（%d / %d）" % [index + 1, _app.difficulties.size()] if edit_name \
+		else "设置星数（%d / %d）" % [index + 1, _app.difficulties.size()]
+	_difficulty_edit.popup_centered()
+	if edit_name:
+		_difficulty_name_edit.grab_focus()
+		_difficulty_name_edit.select_all()
+	else:
+		_difficulty_stars_spin.get_line_edit().grab_focus()
+
+
+func _delete_difficulty() -> void:
+	if _app == null or _app.difficulties.size() <= 1:
+		_show_toast("至少保留一个难度", "warning")
+		return
+	_build_difficulty_dialogs()
+	_difficulty_delete_index = clampi(_app.difficulty_index, 0, _app.difficulties.size() - 1)
+	_difficulty_confirm.dialog_text = "删除难度「%s」？不会动其它难度。" % _app.difficulty_name(_difficulty_delete_index)
+	_difficulty_confirm.popup_centered()
+
+
+func _move_difficulty(delta: int) -> void:
+	if _app == null or _app.difficulties.size() < 2:
+		return
+	if not _app.move_difficulty(_app.difficulty_index, delta):
+		return
+	_sync_from_app()
+	_show_toast("难度顺序已调整（%d / %d）" % [_app.difficulty_index + 1, _app.difficulties.size()], "info")
+
+
 func _save_all_difficulties() -> void:
 	if _app == null or _app.difficulties.is_empty():
 		_show_toast("当前没有多难度组，先导入或新增一个难度", "warning")
+		return
+	if _app.set_path.is_empty():
+		_build_difficulty_dialogs()
+		_save_all_dialog.popup_centered_ratio(0.7)
 		return
 	if _app.save_set_file():
 		_sync_from_app()
@@ -2718,6 +3259,21 @@ func _show_toast(message: String, level: String = "info") -> void:
 		_toast_timer.start()
 
 
+func _show_group_hint(group_id: int, screen_pos: Vector2) -> void:
+	if _group_hint_popup == null:
+		_group_hint_popup = PopupPanel.new()
+		_group_hint_popup.transient = true
+		_group_hint_label = Label.new()
+		_group_hint_label.custom_minimum_size = Vector2(180, 44)
+		_group_hint_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		_group_hint_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		UITheme.style_mono(_group_hint_label, 12, UITheme.INK)
+		_group_hint_popup.add_child(_group_hint_label)
+		add_child(_group_hint_popup)
+	_group_hint_label.text = "该音符属于组 %d" % group_id
+	_group_hint_popup.popup(Rect2i(Vector2i(screen_pos) + Vector2i(14, 14), Vector2i(190, 48)))
+
+
 func _format_ms(ms: float) -> String:
 	var value := maxi(0, int(ms))
 	var minutes := value / 60000
@@ -2744,6 +3300,18 @@ func _on_menu(id: int) -> void:
 			_add_difficulty_copy()
 		17:
 			_save_all_difficulties()
+		58:
+			_add_difficulty_blank()
+		59:
+			_open_difficulty_edit(true)
+		60:
+			_open_difficulty_edit(false)
+		61:
+			_delete_difficulty()
+		62:
+			_move_difficulty(-1)
+		63:
+			_move_difficulty(1)
 		4:
 			_app.load_autosave()
 			_sync_from_app()
@@ -2816,6 +3384,12 @@ func _on_menu(id: int) -> void:
 
 
 func _save() -> void:
+	if _app == null or _app.chart == null:
+		return
+	# 多难度但还没存过整组：必须走「保存全部难度」，否则其余难度会丢。
+	if _app.difficulties.size() > 1 and _app.set_path.is_empty():
+		_save_all_difficulties()
+		return
 	if _app.chart_path.is_empty():
 		_save_dialog.popup_centered_ratio(0.75)
 	else:
@@ -2878,6 +3452,8 @@ func _open_playtest_setup(from_start: bool) -> void:
 		_playtest_auto.button_pressed = bool(_app.playtest_auto)
 	if _playtest_mouse != null:
 		_playtest_mouse.button_pressed = bool(_app.mouse_keys)
+	if _playtest_perfect_fx != null:
+		_playtest_perfect_fx.button_pressed = bool(_app.show_perfect_fx)
 	if _playtest_latency != null:
 		_playtest_latency.value = float(_app.audio_latency_ms)
 	if _playtest_sfx != null:
@@ -2887,7 +3463,7 @@ func _open_playtest_setup(from_start: bool) -> void:
 	if _playtest_bias != null:
 		_playtest_bias.text = "上次平均偏差 %+.1fms" % float(_app.last_bias_ms)
 	_sync_volume_sliders()
-	_playtest_dialog.popup_centered(Vector2i(470, 520))
+	_playtest_dialog.popup_centered(Vector2i(520, 640))
 
 
 ## 统一设置窗口：画质 / 界面 / 音频 / 校准。视图菜单只留显示开关。
@@ -3067,7 +3643,7 @@ func _refresh_sfx_head_label() -> void:
 		return
 	var path: String = _app.hit_sfx_custom_head
 	_sfx_head_label.text = _sfx_head_text(path)
-	_sfx_head_label.tooltip_text = path if not path.is_empty() else "未选择时使用内置 don / kat / path。"
+	_sfx_head_label.tooltip_text = path if not path.is_empty() else "未选择时使用内置 don / path。"
 
 
 func _refresh_sfx_slide_label() -> void:
@@ -3080,7 +3656,7 @@ func _refresh_sfx_slide_label() -> void:
 
 func _sfx_head_text(path: String) -> String:
 	if path.is_empty():
-		return "内置（don / kat / path）"
+		return "内置（don / path）"
 	# 文件被手动删掉时如实说明：HitSfx 会退回内置音。
 	if not FileAccess.file_exists(path):
 		return "%s（文件缺失，使用内置音）" % path.get_file()
@@ -3165,18 +3741,20 @@ func _build_playtest_dialog() -> void:
 	_playtest_dialog = AcceptDialog.new()
 	_playtest_dialog.title = "试玩设置"
 	_playtest_dialog.ok_button_text = "开始"
-	_playtest_dialog.min_size = Vector2i(360, 220)
+	_playtest_dialog.min_size = Vector2i(420, 260)
 	# 选项越加越多，内容放进滚动区，小窗口也不会把按钮挤出屏幕。
 	var scroll := ScrollContainer.new()
-	scroll.custom_minimum_size = Vector2(400, 350)
+	scroll.custom_minimum_size = Vector2(440, 520)
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	_playtest_dialog.add_child(scroll)
 	var box := VBoxContainer.new()
 	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	box.add_theme_constant_override("separation", 10)
+	box.add_theme_constant_override("separation", 8)
 	scroll.add_child(box)
+
+	_playtest_section(box, "游玩")
 	_playtest_rate = _playtest_spin_row(box, "倍速", 0.5, 2.0, 0.05, 1.0, "×")
-	_playtest_rate.tooltip_text = "试玩和编辑器试听都按这个速度走；声音不变调（每个新倍速首次生成缓存）；局中修改在重开本局后生效；只对本次运行有效"
+	_playtest_rate.tooltip_text = "只对试玩生效，编辑器试听始终 1×；声音不变调（每个新倍速首次生成缓存）；局中修改在重开本局后生效；只对本次运行有效"
 	_playtest_flow = _playtest_spin_row(box, "音符速度", 0.05, 3.0, 0.01, 1.0, "×")
 	_playtest_flow.tooltip_text = "音符从出现到该打的时间 = 1 秒 ÷ 这个倍率；和 BPM 无关，越高越快"
 	_playtest_cursor = _playtest_spin_row(box, "光标大小", 0.5, 2.0, 0.05, 1.0, "×")
@@ -3194,19 +3772,6 @@ func _build_playtest_dialog() -> void:
 	_playtest_mirror.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	mirror_row.add_child(_playtest_mirror)
 	box.add_child(mirror_row)
-	_playtest_offset = _playtest_spin_row(box, "判定偏移", -200.0, 200.0, 1.0, 0.0, "ms")
-	_playtest_latency = _playtest_spin_row(box, "输出延迟", 0.0, 250.0, 1.0, 0.0, "ms")
-	_playtest_latency.tooltip_text = "0 = 用驱动报告值；>0 = 强制覆盖（可升可降）。驱动明显不准时才手动填"
-	var calib_hint := Label.new()
-	calib_hint.text = "判定偏移校准在「设置 → 校准」里（8 次点击后自动写回）"
-	calib_hint.add_theme_font_size_override("font_size", 11)
-	calib_hint.add_theme_color_override("font_color", UITheme.MUTED)
-	calib_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	box.add_child(calib_hint)
-	_playtest_dynamic = CheckBox.new()
-	_playtest_dynamic.text = "动态 offset（局内自动校准，≤±50ms）"
-	_playtest_dynamic.tooltip_text = "至少 8 次命中后，每次命中按偏差的 5% 自动微调判定偏移"
-	box.add_child(_playtest_dynamic)
 	_playtest_auto = CheckBox.new()
 	_playtest_auto.text = "AUTO 自动演示（游戏内 F8 切换）"
 	_playtest_auto.tooltip_text = "自动完美演奏所有音符，用来快速看谱面；结算会标注 AUTO"
@@ -3215,16 +3780,34 @@ func _build_playtest_dialog() -> void:
 	_playtest_mouse.text = "鼠标左右键算 Tap"
 	_playtest_mouse.tooltip_text = "关掉后左右键不参与判定；鼠标移动、滚轮 Seek 照常（暂停菜单也能改）"
 	box.add_child(_playtest_mouse)
+	_playtest_perfect_fx = CheckBox.new()
+	_playtest_perfect_fx.text = "显示 PERFECT 特效"
+	_playtest_perfect_fx.tooltip_text = "关闭后 PERFECT 命中不再出爆点、环外光扇和碎屑，只留判定字；默认开启"
+	box.add_child(_playtest_perfect_fx)
+
+	box.add_child(HSeparator.new())
+	_playtest_section(box, "判定与校准")
+	_playtest_offset = _playtest_spin_row(box, "判定偏移", -200.0, 200.0, 1.0, 0.0, "ms")
+	_playtest_latency = _playtest_spin_row(box, "输出延迟", 0.0, 250.0, 1.0, 0.0, "ms")
+	_playtest_latency.tooltip_text = "0 = 用驱动报告值；>0 = 强制覆盖（可升可降）。驱动明显不准时才手动填"
+	_playtest_dynamic = CheckBox.new()
+	_playtest_dynamic.text = "动态 offset（局内自动校准，≤±50ms）"
+	_playtest_dynamic.tooltip_text = "至少 8 次命中后，每次命中按偏差的 5% 自动微调判定偏移"
+	box.add_child(_playtest_dynamic)
 	_playtest_bias = Label.new()
 	_playtest_bias.text = "上次平均偏差 +0.0ms"
 	_playtest_bias.add_theme_font_size_override("font_size", 11)
 	_playtest_bias.add_theme_color_override("font_color", UITheme.MUTED)
 	box.add_child(_playtest_bias)
-	# 音频：和编辑器「音频」弹窗、设置窗口共用 Music / SFX 总线与持久化字段。
-	var audio_title := Label.new()
-	audio_title.text = "音频"
-	audio_title.add_theme_font_size_override("font_size", 12)
-	box.add_child(audio_title)
+	var calib_hint := Label.new()
+	calib_hint.text = "判定偏移校准在「设置 → 校准」里（8 次点击后自动写回）"
+	calib_hint.add_theme_font_size_override("font_size", 11)
+	calib_hint.add_theme_color_override("font_color", UITheme.MUTED)
+	calib_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	box.add_child(calib_hint)
+
+	box.add_child(HSeparator.new())
+	_playtest_section(box, "音频")
 	box.add_child(_volume_slider("音乐", "Music"))
 	box.add_child(_volume_slider("音效", "SFX"))
 	var sfx_row := HBoxContainer.new()
@@ -3247,7 +3830,9 @@ func _build_playtest_dialog() -> void:
 	)
 	sfx_row.add_child(_playtest_sfx)
 	box.add_child(sfx_row)
+
 	box.add_child(HSeparator.new())
+	_playtest_section(box, "更多")
 	var open_settings := Button.new()
 	open_settings.text = "画质 / 界面 / 音频 / 校准设置…"
 	open_settings.tooltip_text = "统一设置窗口：画质、界面、音频与校准"
@@ -3266,6 +3851,14 @@ func _build_playtest_dialog() -> void:
 	)
 	# × 或 Esc 关闭时同样保留设置（只保存，不开始试玩）。
 	_playtest_dialog.canceled.connect(_commit_playtest_settings)
+
+
+func _playtest_section(parent: VBoxContainer, title: String) -> void:
+	var label := Label.new()
+	label.text = title
+	label.add_theme_font_size_override("font_size", 12)
+	label.add_theme_font_override("font", UITheme.bold_font())
+	parent.add_child(label)
 
 
 func _playtest_spin_row(parent: VBoxContainer, label_text: String, lo: float, hi: float, step: float, value: float, suffix: String) -> SpinBox:
@@ -3314,12 +3907,16 @@ func _commit_playtest_settings() -> void:
 		_app.playtest_auto = _playtest_auto.button_pressed
 	if _playtest_mouse != null:
 		_app.mouse_keys = _playtest_mouse.button_pressed
+	if _playtest_perfect_fx != null:
+		_app.show_perfect_fx = _playtest_perfect_fx.button_pressed
 	if _playtest_mirror != null:
 		_app.playtest_mirror = ["off", "lr", "rot180"][clampi(_playtest_mirror.selected, 0, 2)]
 	_app.save_settings()
 	_preview.flow_scale = _app.flow_scale
-	_preview.playback_rate = _rate
+	# 编辑器试听始终按原速，试玩倍速只影响 Playtest。
+	_preview.playback_rate = 1.0
 	_preview.cursor_scale = _app.cursor_scale
+	_preview.show_perfect_fx = _app.show_perfect_fx
 	_preview.request_redraw()
 	# 试玩中从暂停菜单改设置：直接应用到正在跑的预览。
 	if _playtest != null:
@@ -3327,6 +3924,7 @@ func _commit_playtest_settings() -> void:
 		_playtest.next_playback_rate = _rate
 		_playtest._preview.flow_scale = _app.flow_scale
 		_playtest._preview.cursor_scale = _app.cursor_scale
+		_playtest._preview.show_perfect_fx = _app.show_perfect_fx
 		_playtest._preview.request_redraw()
 	if _editor_flow_spin != null:
 		_editor_flow_spin.value = _app.flow_scale
@@ -3356,12 +3954,15 @@ func _open_replay_file(path: String) -> void:
 		_show_toast("读不出回放文件：%s" % path.get_file(), "error")
 		return
 	var chart_path := data.chart_path
-	if chart_path.is_empty() or not FileAccess.file_exists(chart_path):
+	if not ChartIO.chart_path_exists(chart_path):
 		_show_toast("回放对应的谱面不存在：%s\n（没有谱面就没法回放，请先打开/导入那张谱）" % chart_path, "error")
 		return
-	# 套组：按内容 hash 匹配到具体难度，而不是「用当前页面那张谱」。
+	# 套组 / TMC 工程：按内容 hash 匹配到具体难度，而不是「用当前页面那张谱」。
 	if chart_path.to_lower().ends_with(".set.json"):
 		_open_replay_from_set(data, chart_path)
+		return
+	if ChartIO.is_project_path(chart_path):
+		_open_replay_from_project(data, chart_path)
 		return
 	var chart: Chart = ChartIO.load_chart(chart_path)
 	if chart == null:
@@ -3388,32 +3989,9 @@ func _open_replay_from_set(data: Replay, set_path: String) -> void:
 		_show_toast("回放对应的难度套组打不开：%s" % String(loaded.get("error", "")), "error")
 		return
 	var entries: Array = loaded.get("entries", [])
-	var matched := -1
-	var names: Array[String] = []
-	for i in entries.size():
-		var chart: Chart = (entries[i] as Dictionary).get("chart", null)
-		if chart == null:
-			continue
-		names.append(String(chart.metadata.get("version", "?")))
-		if matched < 0 and data.chart_hash == Replay.hash_chart(chart):
-			matched = i
-	# 旧镜像回放的 hash 是按镜像副本算的：按原谱找不到时反推镜像再匹配一次。
+	var matched := Replay.match_chart_entry(entries, data)
 	if matched < 0:
-		for i in entries.size():
-			var chart: Chart = (entries[i] as Dictionary).get("chart", null)
-			if chart == null:
-				continue
-			var inferred := Replay.infer_mirror(data, chart)
-			if not inferred.is_empty():
-				matched = i
-				data.settings["mirror"] = inferred
-				break
-	if matched < 0:
-		var want_title := String(data.settings.get("title", ""))
-		var want_diff := String(data.settings.get("version", ""))
-		var want := want_title if want_diff.is_empty() else ("%s [%s]" % [want_title, want_diff])
-		_show_toast("回放对应的难度在套组里找不到%s\n套组里的难度：%s" % [
-			("" if want.is_empty() else "（录制时是 %s）" % want), ", ".join(names)], "error")
+		_show_replay_match_error(data, entries, "难度套组")
 		return
 	if not _app.open_set_file(set_path):
 		_show_toast("回放对应的难度套组打不开：%s" % set_path.get_file(), "error")
@@ -3423,6 +4001,40 @@ func _open_replay_from_set(data: Replay, set_path: String) -> void:
 		return
 	_sync_from_app()
 	_start_replay(data)
+
+
+## TMC 谱面工程可能包含多个难度：先按 hash 找到录制时的那个，再切过去。
+func _open_replay_from_project(data: Replay, project_path: String) -> void:
+	var loaded := ChartIO.load_project(project_path)
+	if not bool(loaded.get("ok", false)):
+		_show_toast("回放对应的谱面工程打不开：%s" % String(loaded.get("error", "")), "error")
+		return
+	var entries: Array = loaded.get("entries", [])
+	var matched := Replay.match_chart_entry(entries, data)
+	if matched < 0:
+		_show_replay_match_error(data, entries, "谱面工程")
+		return
+	if not _app.open_project(project_path):
+		_show_toast("回放对应的谱面工程打不开：%s" % project_path.get_file(), "error")
+		return
+	if not _app.switch_difficulty(matched):
+		_show_toast("切换到难度 %d 失败" % matched, "error")
+		return
+	_sync_from_app()
+	_start_replay(data)
+
+
+func _show_replay_match_error(data: Replay, entries: Array, container: String) -> void:
+	var names: Array[String] = []
+	for entry in entries:
+		var chart: Chart = (entry as Dictionary).get("chart", null)
+		if chart != null:
+			names.append(String(chart.metadata.get("version", "?")))
+	var want_title := String(data.settings.get("title", ""))
+	var want_diff := String(data.settings.get("version", ""))
+	var want := want_title if want_diff.is_empty() else ("%s [%s]" % [want_title, want_diff])
+	_show_toast("回放对应的难度在%s里找不到%s\n%s里的难度：%s" % [
+		container, ("" if want.is_empty() else "（录制时是 %s）" % want), container, ", ".join(names)], "error")
 
 
 func _start_playtest(from_start: bool) -> void:
@@ -3450,6 +4062,9 @@ func _start_playtest(from_start: bool) -> void:
 	editor_root.hide()
 	editor_root.process_mode = Node.PROCESS_MODE_DISABLED
 	_preview.set_suspended(true)
+	if _app.quality_preset == "auto" and not _app.auto_quality_measured:
+		_app.auto_quality_preset = _app.recommend_quality_tier()
+		_app.apply_quality_preset("auto")
 	_playtest = Playtest.new()
 	_playtest.bench_mode = "--bench" in OS.get_cmdline_user_args()
 	_playtest.auto_play = bool(_app.playtest_auto) or "--auto" in OS.get_cmdline_user_args()
@@ -3473,6 +4088,8 @@ func _start_replay(data: Replay) -> void:
 		return
 	if _playtest != null:
 		_end_playtest()
+	# 回放可能是在编辑器正在播放时导入的：不先停掉，编辑器音乐会一直垫在回放下面。
+	_stop_play()
 	var editor_root := get_node("Root") as Control
 	editor_root.hide()
 	editor_root.process_mode = Node.PROCESS_MODE_DISABLED
@@ -3525,6 +4142,16 @@ func _input(event: InputEvent) -> void:
 			typing = true
 		if typing and event.keycode != KEY_F5 and event.keycode != KEY_F6:
 			return
+		var spin_focus := focus is SpinBox or (focus is LineEdit and focus.get_parent() is SpinBox)
+		# A focused numeric field owns the keyboard entirely; shortcuts must not
+		# mutate the chart or other fields while the user is typing a value.
+		if spin_focus and event.keycode not in [KEY_F5, KEY_F6]:
+			return
+		# 焦点在时间页的 BPM 列表上时，Delete/Backspace 删 BPM 点，不删选中音符。
+		if event.keycode in [KEY_DELETE, KEY_BACKSPACE] and _inspector != null \
+				and _inspector.delete_timing_if_focused():
+			accept_event()
+			return
 		# 环编辑器打开时，主画布是隐藏的：Delete/Backspace 不能再删下面那层
 		# 仍然存在的选中音符；K 也不能把环编辑器重新打开一遍。
 		if _app != null and _app.ring_editor_open and event.keycode in [KEY_DELETE, KEY_BACKSPACE, KEY_K]:
@@ -3532,12 +4159,6 @@ func _input(event: InputEvent) -> void:
 		if _canvas != null and _canvas.has_pending_seek() and event.keycode in [KEY_W, KEY_S]:
 			_canvas.set_pending_seek_orientation(1 if event.keycode == KEY_W else 0)
 			accept_event()
-			return
-		# While a numeric editor (SpinBox or its inner LineEdit) has focus, let
-		# 1–7 reach the field instead of switching the note tool. Returning
-		# without accept_event is important: GUI input still receives the digit.
-		var spin_focus := focus is SpinBox or (focus is LineEdit and focus.get_parent() is SpinBox)
-		if spin_focus and event.keycode in [KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7]:
 			return
 		match event.keycode:
 			KEY_SPACE:

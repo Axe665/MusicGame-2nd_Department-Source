@@ -28,8 +28,10 @@ func _run() -> void:
 	if app != null:
 		app.playtest_offset_ms = 0.0
 	await _test_playtest()
+	await _test_tap_like_path()
 	await _test_bell_judgement()
 	await _test_bell_chain()
+	await _test_seek_wysiwyg()
 	await _test_press_interval()
 	await _test_real_motion()
 	print("Path judgement: %d passed, %d failed" % [passed, failed])
@@ -455,6 +457,34 @@ func _test_playtest() -> void:
 
 
 ## 金键：窗口内光标在场只预备，到判定线才结算；越界才是 MISS，且不进 BIA。
+func _test_tap_like_path() -> void:
+	var chart := _chart()
+	var note := chart.notes[0]
+	note.show_trail = false
+	var run := Playtest.new()
+	run.path_input_logging = false
+	root.add_child(run)
+	await process_frame
+	run.setup(chart, 0.0, "")
+	run.set_process(false)
+	run._preview.mouse_tilt = false
+	var tms := chart.timing.beat_to_chart_ms(note.beat)
+	run._states[note.id]["head_judged"] = false
+	run._press_assignments[note.id] = {"time": tms, "lo": tms, "hi": tms}
+	run._judge_path(note, tms, note.beat, Vector2.INF)
+	check(bool(run._states[note.id]["done"]), "tap-like path completes at the head")
+	check(bool(run._states[note.id]["tail_judged"]), "tap-like path has no tail phase")
+	check(int(run._tier_counts["PERFECT"]) == 1, "tap-like path scores one head judgement")
+	check(run._preview.path_cuts.is_empty(), "tap-like path never erases a trail")
+	run.setup(chart, 0.0, "")
+	run.set_process(false)
+	run._states[note.id]["head_judged"] = false
+	var late := tms + 500.0
+	run._judge_path(note, late, chart.timing.chart_ms_to_beat(late), Vector2.INF)
+	check(bool(run._states[note.id]["done"]) and not bool(run._states[note.id]["head_hit"]), "tap-like path misses after the head window")
+	run.queue_free()
+
+
 func _test_bell_judgement() -> void:
 	var chart := DemoChart.make_empty({"title": "bell judgement", "bpm": 120.0})
 	chart.notes.clear()
@@ -508,10 +538,10 @@ func _test_bell_judgement() -> void:
 		"a fast sweep across the gold band counts")
 	check(not run._preview.bell_swept_contains(band, beat, inner, point + inward * 300.0),
 		"a sweep that stays away from the band does not count")
-	run._judge_bell(band, target - 129.0, beat, inner)
+	run._judge_bell(band, target - 109.0, beat, inner)
 	check(not bool(run._states[1]["armed"]), "a cursor away from the gold note does not arm it")
 	# 一帧内从内侧跨到外侧：采样点没落在金键上，但扫过的线段穿过了。
-	run._judge_bell(band, target - 125.0, beat, outer)
+	run._judge_bell(band, target - 105.0, beat, outer)
 	check(bool(run._states[1]["armed"]) and not bool(run._states[1]["done"]),
 		"a single frame sweeping across the gold note arms it")
 	run._judge_bell(band, target, beat, point)
@@ -530,10 +560,10 @@ func _test_bell_judgement() -> void:
 	miss.set_process(false)
 	miss._preview.prepare_playtest_frame(beat, 0.0)
 	var far := point + (point - center) * 2.0
-	miss._judge_bell(band, target - 131.0, beat, far)
-	miss._judge_bell(band, target + 129.0, beat, far)
+	miss._judge_bell(band, target - 111.0, beat, far)
+	miss._judge_bell(band, target + 109.0, beat, far)
 	check(not bool(miss._states[1]["done"]), "the late window is still open")
-	miss._judge_bell(band, target + 131.0, beat, far)
+	miss._judge_bell(band, target + 111.0, beat, far)
 	check(bool(miss._states[1]["done"]) and miss._miss_count == 1, "an absent gold note misses after the window")
 	check(int(miss._tier_counts["MISS"]) == 1, "a missed gold note is judged")
 	check(miss._combo == 0, "a missed gold note breaks combo")
@@ -572,8 +602,8 @@ func _test_bell_chain() -> void:
 	var last_target: float = run._states[last.id]["target_ms"]
 	run._preview.prepare_playtest_frame(last.beat, 0.0)
 	var point: Vector2 = run._preview.bell_screen(last, last.beat)["center"]
-	var early := first_target - 120.0
-	check(early < last_target - 130.0, "the early contact is outside the note's own window")
+	var early := first_target - 100.0
+	check(early < last_target - 110.0, "the early contact is outside the note's own window")
 	run._judge_bell(last, early, last.beat, point)
 	check(bool(run._states[last.id]["armed"]), "a sweep chain arms later bells early")
 	run._judge_bell(last, last_target, last.beat, point)
@@ -594,6 +624,43 @@ func _test_bell_chain() -> void:
 	check(bool(run._states[chain_bell.id]["armed"]), "a chain bell tolerates 70px off the band")
 	run._judge_bell(far, far_target - 100.0, far.beat, far_point + (center - far_point).normalized() * 70.0)
 	check(not bool(run._states[far.id]["armed"]), "a bell outside the chain keeps the 55px band")
+	run.queue_free()
+	await process_frame
+
+
+
+## Seek 所见即所得：上侧弧认下滑、拒绝上滑；整圈两向都认。
+func _test_seek_wysiwyg() -> void:
+	var chart := DemoChart.make_empty({"bpm": 120.0})
+	chart.notes.clear()
+	var top := Note.new("seek", 2.0, 90.0)
+	top.id = 1
+	top.width = 60.0
+	top.seek_orien = 0
+	var full := Note.new("seek", 4.0, 0.0)
+	full.id = 2
+	full.width = 360.0
+	full.seek_orien = 0
+	chart.notes.assign([top, full])
+	var run := Playtest.new()
+	run.path_input_logging = false
+	root.add_child(run)
+	await process_frame
+	run.setup(chart, 0.0, "")
+	run.set_process(false)
+	run._preview.prepare_playtest_frame(2.0, 0.0)
+	var target := float(run._states[1]["target_ms"])
+	var point: Vector2 = run._preview.seek_screen(top, 2.0)
+	run._seek_presses.append({"time": target, "orien": 0, "mouse": point})
+	run._judge_seek(top, target, 2.0)
+	check(not bool(run._states[1]["done"]), "an upper seek rejects an up scroll")
+	run._seek_presses.append({"time": target, "orien": 1, "mouse": point})
+	run._judge_seek(top, target, 2.0)
+	check(bool(run._states[1]["done"]), "an upper seek accepts a down scroll")
+	var full_target := float(run._states[2]["target_ms"])
+	run._seek_presses.append({"time": full_target, "orien": 1})
+	run._judge_seek(full, full_target, 4.0)
+	check(bool(run._states[2]["done"]), "a full-circle seek accepts either scroll direction")
 	run.queue_free()
 	await process_frame
 

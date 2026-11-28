@@ -14,6 +14,13 @@ const HOLD_HEAD_LENGTH_SCALE := 0.5
 ## 旧谱和导出的 Bell 都是 45°，载入时统一收敛，避免一条金键比 Tap 长 45%。
 const BELL_MIN_WIDTH := 24.0
 const BELL_MAX_WIDTH := 30.0
+## Seek 的弧宽下限：再窄就分不清「要站在弧上」了。
+const SEEK_MIN_WIDTH := 10.0
+## Anchor 画成 Tap 胶囊后的弧宽：默认和普通 Tap 到达环时一样长（30°），
+## 8° 以下分不清是胶囊还是点，120° 以上一条会盖住很大一段环。
+const ANCHOR_DEFAULT_WIDTH := 30.0
+const ANCHOR_MIN_WIDTH := 8.0
+const ANCHOR_MAX_WIDTH := 120.0
 ## 舞萌星星的默认深蓝色。
 const DEFAULT_PATH_COLOR := Color(0.55, 0.75, 1.0)
 const SIZED_TAP_MIN := 0.0
@@ -36,7 +43,6 @@ var wait_beat: float = 0.0
 var tail_angle: float = 0.0
 var tail_width: float = 45.0
 var hold: bool = true
-var hold_style: String = "straight"
 var radius: float = 44.0
 var tolerance: float = 0.24
 var samples_per_beat: float = 4.0
@@ -62,9 +68,22 @@ var trace_pts: Array[Dictionary] = []
 var anchor_pair: int = -1
 var pair_id: String = ""
 var color: int = 0
-## 谱师自定义的星星颜色（只对 Path 生效）；默认 false 表示用统一绿色。
+## Note group and decorative (false) state. False notes are counted by the
+## editor/group but ignored by gameplay judgement and accuracy.
+var group_id: int = 0
+var enabled: bool = true
+## ID used inside a group block; `id` stays globally unique for editor lookups.
+var local_id: int = 0
+## 谱师自定义的颜色；默认 false 表示用类型默认色。
 var has_custom_color: bool = false
 var custom_color: Color = DEFAULT_PATH_COLOR
+## Path 的轨迹颜色与头部颜色分开设置；未设置时跟随头部。
+var has_trail_color: bool = false
+var trail_color: Color = DEFAULT_PATH_COLOR
+## Path 是否画轨迹；关掉后只画星头，判定也按 Tap 只判头。
+var show_trail: bool = true
+## 手绘 / 外部导入的轨迹：为 true 时 centrifuge / axis 不覆盖它。
+var path_custom_shape: bool = false
 var lock: bool = false
 var center_u: float = 0.25
 ## Seek: 0 = outward (wheel up), 1 = inward (wheel down).
@@ -73,6 +92,31 @@ var seek_orien: int = 0
 var seek_pending: bool = false
 ## 兼容字段：所有 Bell 都在判定环上（舞萌 C 触也并入外环），读取旧谱时统一归 1.0。
 var bell_radius: float = 1.0
+
+# ---------------------------------------------------------------- 演出修饰
+## 以下字段对应 MajdataPlay 的 note 级指令，全部按 note 旁挂持久化，
+## 旧版本打开时会被忽略（不会破坏紧凑代码）。
+
+## 音符自身下落速度倍率（出生时取一次，之后不再变）。
+var hs: float = 1.0
+## 该音符所在时间段的滚动倍率（SV）；只影响观感与时间轴提示。
+var sv: float = 1.0
+## Slide / Path 头部速度倍率：头部早点或晚点到环上。
+var head_speed: float = 1.0
+## 出生位置：0 = 圆心，1 = 判定环（默认 0，和其它音符一致）。
+var spawn: float = 0.0
+## 飞行途中的弹跳幅度（0 = 不弹），按 1 - q² 曲线偏离。
+var bounce: float = 0.0
+## 弹跳方向：0 = 向环内凹，1 = 向环外凸。
+var bounce_dir: int = 0
+## 旧版触摸区字段：只为读取旧谱往返保留，当前版本不参与判定/预览，也不在编辑器里暴露。
+var touch_start: String = ""
+var touch_end: String = ""
+
+## 33 路触摸传感器的区首索引：A 左 0–7、B 右 8–15、C 中 16、D 左下 17–24、E 右下 25–32。
+const TOUCH_ZONE_BASE := {"A": 0, "B": 8, "C": 16, "D": 17, "E": 25}
+const TOUCH_ZONES := ["A", "B", "C", "D", "E"]
+const TOUCH_SENSOR_COUNT := 33
 
 
 func _init(p_type: String = "tap", p_beat: float = 0.0, p_angle: float = 0.0, p_width: float = 60.0) -> void:
@@ -105,14 +149,126 @@ func length_ratio() -> float:
 	return 1.0
 
 
+## Anchor 的可见/判定弧宽：没存过宽度（0）按 30° 渲染，和普通 Tap 同级。
+func anchor_width() -> float:
+	if width <= 0.001:
+		return ANCHOR_DEFAULT_WIDTH
+	return clampf(width, ANCHOR_MIN_WIDTH, ANCHOR_MAX_WIDTH)
+
+
 ## 到判定环时的实际角度宽度。绘制与判定都走这里，保证"看到多长 = 能打多长"。
 func arc_width() -> float:
+	if type == "anchor":
+		return anchor_width()
 	return maxf(0.0, width * length_ratio())
 
 
 ## 金键的有效弧宽。数据已收敛，这里再兜底一次，编辑器直接改 width 也不会越界。
 func bell_width() -> float:
 	return clampf(width, BELL_MIN_WIDTH, BELL_MAX_WIDTH)
+
+
+## Seek 的判定弧宽（度）：10–360。360 = 整圈，不要求光标先站到弧上。
+func seek_width() -> float:
+	if width <= 0.0:
+		return 360.0
+	return clampf(width, SEEK_MIN_WIDTH, 360.0)
+
+
+# ---------------------------------------------------------------- 演出修饰取值
+
+
+## 下落速度倍率：HS 影响出生后的飞行，0 会让音符定住，下限取 0.2。
+func speed_scale() -> float:
+	return clampf(hs, 0.2, 4.0)
+
+
+## 头部速度倍率：只对 hold 头 / path 头有意义。
+func head_speed_scale() -> float:
+	return clampf(head_speed, 0.2, 4.0)
+
+
+func is_touch_slide() -> bool:
+	return not touch_start.is_empty() or not touch_end.is_empty()
+
+
+## 起点触摸传感器（0..32）；没有触摸区写法时返回 -1。
+func touch_head_sensor() -> int:
+	return touch_sensor(touch_start)
+
+
+func touch_tail_sensor() -> int:
+	return touch_sensor(touch_end)
+
+
+## "A1" → 0..32；"C" → 16。非法写法返回 -1。
+static func touch_sensor(position: String) -> int:
+	var text := position.strip_edges().to_upper()
+	if text.is_empty():
+		return -1
+	var zone := text.substr(0, 1)
+	if not TOUCH_ZONE_BASE.has(zone):
+		return -1
+	var base: int = TOUCH_ZONE_BASE[zone]
+	if zone == "C":
+		# C 是固定中区，只接受 "C" / "C1"。
+		if text.length() <= 2:
+			return base
+		return -1
+	if text.length() != 2:
+		return -1
+	var digit := text.substr(1, 1)
+	if not digit.is_valid_int():
+		return -1
+	var index := int(digit)
+	if index < 1 or index > 8:
+		return -1
+	return base + index - 1
+
+
+## 合法写法：A1..A8 / B1..B8 / C（或 C1）/ D1..D8 / E1..E8。
+static func is_touch_position(position: String) -> bool:
+	return touch_sensor(position) >= 0
+
+
+## 左右镜像时触摸区互换：A↔B、D↔E，中区 C 不变。
+static func mirror_touch(position: String) -> String:
+	var text := position.strip_edges().to_upper()
+	if text.is_empty():
+		return ""
+	var zone := text.substr(0, 1)
+	var rest := text.substr(1)
+	match zone:
+		"A":
+			return "B" + rest
+		"B":
+			return "A" + rest
+		"D":
+			return "E" + rest
+		"E":
+			return "D" + rest
+	return text
+
+
+## 出生半径比例：0 = 圆心，1 = 判定环。
+func spawn_radius() -> float:
+	return clampf(spawn, 0.0, 1.0)
+
+
+## 弹跳后的半径比例。progress 0..1 是飞行进度，end_radius 是正常落点半径。
+## 和 MajdataPlay 一致：q = 2p-1，delta = (end-start)*(1-q²)；
+## 方向 0 从内侧补回来（凹），方向 1 向环外凸出去。
+func bounce_radius(progress: float, end_radius: float = 1.0) -> float:
+	var amount := clampf(bounce, 0.0, 1.0)
+	if amount <= 0.0001:
+		return end_radius
+	var start := spawn_radius()
+	var p := clampf(progress, 0.0, 1.0)
+	var q := 2.0 * p - 1.0
+	var delta := (end_radius - start) * (1.0 - q * q) * amount
+	if bounce_dir <= 0:
+		return end_radius - delta
+	return end_radius + delta
 
 
 ## 大小 Tap 只允许 Tap 使用；给编辑器一个统一的入口。
@@ -180,6 +336,14 @@ func path_head_point() -> Vector2:
 	if path_part > 0 and path_head_local.is_finite():
 		return path_head_local
 	return _unit_from_angle(angle)
+
+
+## 星头实际角度：手绘/导入轨迹以第一个采样点为准，参数化轨迹回退到 angle。
+func path_head_angle() -> float:
+	var head := path_head_point()
+	if head.length_squared() > 0.000001:
+		return fposmod(rad_to_deg(atan2(head.y, head.x)), 360.0)
+	return angle
 
 
 ## Fills the new editor values from the current trace for legacy charts. It does
@@ -351,6 +515,8 @@ func mirror_lr() -> void:
 		point["da"] = -float(point.get("da", 0.0))
 	if path_part > 0 and path_head_local.is_finite():
 		path_head_local = Vector2(-path_head_local.x, path_head_local.y)
+	touch_start = mirror_touch(touch_start)
+	touch_end = mirror_touch(touch_end)
 
 
 func mirror_u() -> void:
@@ -366,6 +532,63 @@ func mirror_u() -> void:
 		point["y"] = -float(point.get("y", 0.0))
 	if path_part > 0 and path_head_local.is_finite():
 		path_head_local = -path_head_local
+	touch_start = mirror_touch(touch_start)
+	touch_end = mirror_touch(touch_end)
+
+
+## Rotate the whole note around the ring by a signed angle. Used when pasting
+## at a new ring position so the copied group follows the drop point.
+func rotate_u(degrees: float) -> void:
+	angle = fposmod(angle + degrees, 360.0)
+	tail_angle = fposmod(tail_angle + degrees, 360.0)
+	center_u = fposmod(center_u + degrees / 360.0, 1.0)
+	var rad := deg_to_rad(degrees)
+	var c := cos(rad)
+	var s := sin(rad)
+	for point in trace_pts:
+		var x := float(point.get("x", 0.0))
+		var y := float(point.get("y", 0.0))
+		point["x"] = x * c - y * s
+		point["y"] = x * s + y * c
+	if path_part > 0 and path_head_local.is_finite():
+		path_head_local = Vector2(path_head_local.x * c - path_head_local.y * s,
+			path_head_local.x * s + path_head_local.y * c)
+
+
+## 演出修饰的序列化：只写非默认值，写进 note_extras / JSON 的 "mods"。
+func mods_to_dict() -> Dictionary:
+	var mods := {}
+	if not is_equal_approx(hs, 1.0):
+		mods["hs"] = snappedf(hs, 0.001)
+	if not is_equal_approx(sv, 1.0):
+		mods["sv"] = snappedf(sv, 0.001)
+	if not is_equal_approx(head_speed, 1.0):
+		mods["head_speed"] = snappedf(head_speed, 0.001)
+	if not is_equal_approx(spawn, 0.0):
+		mods["spawn"] = snappedf(spawn, 0.001)
+	if not is_equal_approx(bounce, 0.0):
+		mods["bounce"] = snappedf(bounce, 0.001)
+	if bounce_dir != 0:
+		mods["bounce_dir"] = 1 if bounce_dir > 0 else 0
+	if not touch_start.is_empty():
+		mods["touch_start"] = touch_start
+	if not touch_end.is_empty():
+		mods["touch_end"] = touch_end
+	return mods
+
+
+## 读回演出修饰；缺省字段保持当前值，非法触摸区写法直接丢弃。
+func apply_mods(raw: Dictionary) -> void:
+	hs = clampf(float(raw.get("hs", hs)), 0.2, 4.0)
+	sv = clampf(float(raw.get("sv", sv)), 0.05, 8.0)
+	head_speed = clampf(float(raw.get("head_speed", head_speed)), 0.2, 4.0)
+	spawn = clampf(float(raw.get("spawn", spawn)), 0.0, 1.0)
+	bounce = clampf(float(raw.get("bounce", bounce)), 0.0, 1.0)
+	bounce_dir = 1 if int(raw.get("bounce_dir", bounce_dir)) > 0 else 0
+	var start := String(raw.get("touch_start", touch_start)).strip_edges().to_upper()
+	var tail := String(raw.get("touch_end", touch_end)).strip_edges().to_upper()
+	touch_start = start if is_touch_position(start) else ""
+	touch_end = tail if is_touch_position(tail) else ""
 
 
 func to_dict() -> Dictionary:
@@ -377,7 +600,12 @@ func to_dict() -> Dictionary:
 		"width": snappedf(width, 0.001),
 		"color": color,
 		"lock": lock,
+		"group": group_id,
+		"local_id": local_id,
+		"enabled": enabled,
 	}
+	if has_custom_color:
+		data["rgb"] = [int(round(custom_color.r * 255.0)), int(round(custom_color.g * 255.0)), int(round(custom_color.b * 255.0))]
 	match type:
 		"tap":
 			if sized:
@@ -386,14 +614,15 @@ func to_dict() -> Dictionary:
 		"hold":
 			data["end_beat"] = snappedf(end_beat, 0.001)
 			data["hold"] = hold
-			if hold_style != "straight":
-				data["hold_style"] = hold_style
 			if not visual_pts.is_empty():
 				data["visual"] = _points_to_dict(visual_pts)
 		"path":
-			# 谱师自定义的星星颜色（RGB 0–255）；不写就用默认绿。
-			if has_custom_color:
-				data["rgb"] = [int(round(custom_color.r * 255.0)), int(round(custom_color.g * 255.0)), int(round(custom_color.b * 255.0))]
+			if has_trail_color:
+				data["trail_rgb"] = [int(round(trail_color.r * 255.0)), int(round(trail_color.g * 255.0)), int(round(trail_color.b * 255.0))]
+			if not show_trail:
+				data["show_trail"] = false
+			if path_custom_shape:
+				data["custom_shape"] = true
 			data["space"] = "plane"
 			data["end_beat"] = snappedf(end_beat, 0.001)
 			if wait_beat > 0.0:
@@ -404,8 +633,6 @@ func to_dict() -> Dictionary:
 			data["samples"] = snappedf(samples_per_beat, 0.001)
 			if path_speed != 1.0:
 				data["speed"] = snappedf(path_speed, 0.001)
-			if path_style != "arc":
-				data["path_style"] = path_style
 			if not path_gaps.is_empty():
 				data["path_gaps"] = _ranges_to_array(path_gaps)
 			if not visual_pts.is_empty():
@@ -424,6 +651,9 @@ func to_dict() -> Dictionary:
 				data["head_y"] = snappedf(path_head_local.y, 0.0001)
 		"seek":
 			data["orien"] = 1 if seek_orien == 1 else 0
+			if not is_equal_approx(seek_width(), 360.0):
+				data["width"] = snappedf(seek_width(), 0.001)
+				data["angle"] = snappedf(fposmod(angle, 360.0), 0.001)
 		"anchor":
 			if anchor_pair >= 0:
 				data["pair"] = anchor_pair
@@ -434,30 +664,37 @@ func to_dict() -> Dictionary:
 			data["radius"] = snappedf(radius, 0.001)
 			if absf(bell_radius - 1.0) > 0.0001:
 				data["bell_radius"] = snappedf(bell_radius, 0.001)
+	var mods := mods_to_dict()
+	if not mods.is_empty():
+		data["mods"] = mods
 	return data
 
 
 static func from_dict(raw: Dictionary) -> Note:
+	var kind := String(raw.get("type", "tap"))
+	# Anchor 以前没存过宽度：缺字段时按 0（= 默认 30°）读，而不是像 Tap 那样默认 60°。
+	var default_width := 0.0 if kind == "anchor" else 60.0
 	var note := Note.new(
-		String(raw.get("type", "tap")),
+		kind,
 		float(raw.get("beat", 0.0)),
 		float(raw.get("angle", 0.0)),
-		float(raw.get("width", 60.0))
+		float(raw.get("width", default_width))
 	)
 	note.id = int(raw.get("id", 1))
 	note.color = int(raw.get("color", 0))
 	note.lock = bool(raw.get("lock", false))
+	note.group_id = int(raw.get("group", 0))
+	note.local_id = int(raw.get("local_id", 0))
+	note.enabled = bool(raw.get("enabled", true))
 	note.end_beat = float(raw.get("end_beat", note.beat))
 	note.wait_beat = float(raw.get("wait", 0.0))
 	note.tail_angle = float(raw.get("tail_angle", note.angle))
 	note.tail_width = float(raw.get("tail_width", note.width))
 	note.hold = bool(raw.get("hold", true))
-	note.hold_style = String(raw.get("hold_style", "straight"))
 	note.radius = float(raw.get("radius", 24.0))
 	note.tolerance = float(raw.get("tolerance", 0.24))
 	note.samples_per_beat = float(raw.get("samples", 4.0))
 	note.path_speed = float(raw.get("speed", 1.0))
-	note.path_style = String(raw.get("path_style", "arc"))
 	note.space = "plane" if note.type == "path" else "ring"
 	note.anchor_pair = int(raw.get("pair", -1))
 	note.pair_id = String(raw.get("pair_id", ""))
@@ -470,18 +707,30 @@ static func from_dict(raw: Dictionary) -> Note:
 		if rgb.size() >= 3:
 			note.custom_color = Color(float(rgb[0]) / 255.0, float(rgb[1]) / 255.0, float(rgb[2]) / 255.0)
 			note.has_custom_color = true
+	if raw.has("trail_rgb"):
+		var trail: Array = raw.get("trail_rgb", [])
+		if trail.size() >= 3:
+			note.trail_color = Color(float(trail[0]) / 255.0, float(trail[1]) / 255.0, float(trail[2]) / 255.0)
+			note.has_trail_color = true
+	note.show_trail = bool(raw.get("show_trail", true))
+	note.path_custom_shape = bool(raw.get("custom_shape", false))
 	if raw.has("visual"):
 		note.visual_pts = _points_from_array(raw.get("visual", []))
 	if raw.has("path_gaps"):
 		note.path_gaps = _ranges_from_array(raw.get("path_gaps", []))
 	if raw.has("trace"):
 		note.trace_pts = _points_from_array(raw.get("trace", []))
+	if raw.has("mods") and raw["mods"] is Dictionary:
+		note.apply_mods(raw["mods"])
 	if note.type == "seek":
 		note.seek_orien = 1 if int(raw.get("orien", 0)) == 1 else 0
-		note.angle = 0.0
-		note.width = 360.0
+		note.angle = fposmod(float(raw.get("angle", 0.0)), 360.0)
+		note.width = clampf(float(raw.get("width", 360.0)), SEEK_MIN_WIDTH, 360.0)
 		note.end_beat = note.beat
 	if note.type == "path":
+		if raw.has("trace") and not raw.has("centrifuge") and not raw.has("axis"):
+			# 老谱的手绘 / 导入轨迹没有显式标记，按自定义形状保护。
+			note.path_custom_shape = true
 		if raw.has("centrifuge"):
 			note.path_centrifuge = clampf(float(raw.get("centrifuge", 0.72)), 0.0, 1.0)
 			note.path_controls_set = true
@@ -500,7 +749,6 @@ static func from_dict(raw: Dictionary) -> Note:
 			note.path_controls_set = true
 			note.path_legacy = true
 			note.visual_pts.clear()
-			note.path_style = "arc"
 			if note.trace_pts.is_empty():
 				# Legacy angle-only Path: migrate it immediately to the new
 				# axis/centrifuge representation. Explicit legacy traces keep
@@ -542,25 +790,34 @@ static func _code_num(value: float) -> String:
 func to_code() -> String:
 	var b := _code_num(beat)
 	var a := _code_num(angle)
+	var cid := local_id if local_id > 0 else id
 	match type:
 		"tap":
 			# 旧格式 [id]tap(beat,angle)；宽度/大小 Tap 只在非默认时追加。
 			if sized:
-				return "[%d]tap(%s,%s,%s,1,%s)" % [id, b, a, _code_num(width), _code_num(size_ratio)]
+				return "[%d]tap(%s,%s,%s,1,%s)" % [cid, b, a, _code_num(width), _code_num(size_ratio)]
 			if not is_equal_approx(width, 60.0):
-				return "[%d]tap(%s,%s,%s)" % [id, b, a, _code_num(width)]
-			return "[%d]tap(%s,%s)" % [id, b, a]
+				return "[%d]tap(%s,%s,%s)" % [cid, b, a, _code_num(width)]
+			return "[%d]tap(%s,%s)" % [cid, b, a]
 		"hold":
 			# 旧格式 [id]hold(beat,end,angle)；非默认宽度追加第 4 段。
 			if not is_equal_approx(width, 60.0):
-				return "[%d]hold(%s,%s,%s,%s)" % [id, b, _code_num(end_beat), a, _code_num(width)]
-			return "[%d]hold(%s,%s,%s)" % [id, b, _code_num(end_beat), a]
+				return "[%d]hold(%s,%s,%s,%s)" % [cid, b, _code_num(end_beat), a, _code_num(width)]
+			return "[%d]hold(%s,%s,%s)" % [cid, b, _code_num(end_beat), a]
 		"seek":
-			return "[%d]seek(%s,%d)" % [id, b, 1 if seek_orien == 1 else 0]
+			# 旧格式 [id]seek(beat,orien) = 整圈；窄弧再追加弧宽和中心角。
+			if not is_equal_approx(seek_width(), 360.0):
+				return "[%d]seek(%s,%d,%s,%s)" % [cid, b, 1 if seek_orien == 1 else 0,
+					_code_num(seek_width()), _code_num(fposmod(angle, 360.0))]
+			return "[%d]seek(%s,%d)" % [cid, b, 1 if seek_orien == 1 else 0]
 		"anchor":
+			# 宽度只在显式设置时追加（第 5 段）；旧格式 anchor(beat,angle,pair_id[,pair]) 仍然可用。
+			if width > 0.001:
+				return "[%d]anchor(%s,%s,%s,%d,%s)" % [cid, b, a, pair_id,
+					maxi(anchor_pair, 0), _code_num(anchor_width())]
 			if anchor_pair >= 0:
-				return "[%d]anchor(%s,%s,%s,%d)" % [id, b, a, pair_id, anchor_pair]
-			return "[%d]anchor(%s,%s,%s)" % [id, b, a, pair_id]
+				return "[%d]anchor(%s,%s,%s,%d)" % [cid, b, a, pair_id, anchor_pair]
+			return "[%d]anchor(%s,%s,%s)" % [cid, b, a, pair_id]
 		"bell":
 			# 旧格式 [id]bell(beat,angle)；弧宽/半径非默认时追加，半径需要宽度占位。
 			var bell_width_value := bell_width()
@@ -568,14 +825,14 @@ func to_code() -> String:
 			var has_width := not is_equal_approx(bell_width_value, BELL_MAX_WIDTH)
 			var has_radius := not is_equal_approx(bell_radius_value, 26.0)
 			if has_width and has_radius:
-				return "[%d]bell(%s,%s,%s,%s)" % [id, b, a, _code_num(bell_width_value), _code_num(bell_radius_value)]
+				return "[%d]bell(%s,%s,%s,%s)" % [cid, b, a, _code_num(bell_width_value), _code_num(bell_radius_value)]
 			if has_width:
-				return "[%d]bell(%s,%s,%s)" % [id, b, a, _code_num(bell_width_value)]
+				return "[%d]bell(%s,%s,%s)" % [cid, b, a, _code_num(bell_width_value)]
 			if has_radius:
-				return "[%d]bell(%s,%s,%s,%s)" % [id, b, a, _code_num(BELL_MAX_WIDTH), _code_num(bell_radius_value)]
-			return "[%d]bell(%s,%s)" % [id, b, a]
+				return "[%d]bell(%s,%s,%s,%s)" % [cid, b, a, _code_num(BELL_MAX_WIDTH), _code_num(bell_radius_value)]
+			return "[%d]bell(%s,%s)" % [cid, b, a]
 		"path":
-			return "[%d]path{%s}" % [id, path_part_code()]
+			return "[%d]path{%s}" % [cid, path_part_code()]
 	return ""
 
 
@@ -611,6 +868,7 @@ static func from_code(code: String) -> Note:
 	var parts := body.split(",", true)
 	var note := Note.new(kind, 0.0, 0.0, 60.0)
 	note.id = id
+	note.local_id = id
 	match kind:
 		"tap":
 			note.beat = float(parts[0]) if parts.size() > 0 else 0.0
@@ -631,8 +889,10 @@ static func from_code(code: String) -> Note:
 			note.beat = float(parts[0]) if parts.size() > 0 else 0.0
 			note.end_beat = note.beat
 			note.seek_orien = 1 if parts.size() > 1 and int(parts[1]) == 1 else 0
-			note.angle = 0.0
 			note.width = 360.0
+			if parts.size() > 2:
+				note.width = clampf(float(parts[2]), SEEK_MIN_WIDTH, 360.0)
+			note.angle = fposmod(float(parts[3]), 360.0) if parts.size() > 3 else 0.0
 		"anchor":
 			note.beat = float(parts[0]) if parts.size() > 0 else 0.0
 			note.end_beat = note.beat
@@ -641,6 +901,8 @@ static func from_code(code: String) -> Note:
 			note.width = 0.0
 			if parts.size() > 3:
 				note.anchor_pair = int(parts[3])
+			if parts.size() > 4:
+				note.width = clampf(float(parts[4]), ANCHOR_MIN_WIDTH, ANCHOR_MAX_WIDTH)
 		"bell":
 			note.beat = float(parts[0]) if parts.size() > 0 else 0.0
 			note.end_beat = note.beat
@@ -725,7 +987,7 @@ static func _points_from_array(raw: Array) -> Array[Dictionary]:
 
 
 func supports_custom_color() -> bool:
-	return type in ["tap", "hold", "path"]
+	return type in ["tap", "hold", "path", "bell", "seek", "anchor"]
 
 
 ## 最终显示色：单音符覆盖 > 配色组 > 类型默认色。
@@ -737,6 +999,31 @@ func resolved_color(chart: Chart, fallback: Color) -> Color:
 		if picked.a > 0.0:
 			return picked
 	return fallback
+
+
+## Path 轨迹色：单独设置时用自己的，否则跟随头部。
+func resolved_trail_color(chart: Chart, fallback: Color = DEFAULT_PATH_COLOR) -> Color:
+	if has_trail_color:
+		return trail_color
+	return resolved_color(chart, fallback)
+
+
+## 改 Path 总时长而不改形状：按比例缩放轨迹采样点的时间；
+## 没有采样点时才用 centrifuge / axis 重算。
+func rescale_path_end(value: float) -> void:
+	var target := maxf(beat + 0.001, value)
+	var old_total := maxf(0.001, duration())
+	var ratio := (target - beat) / old_total
+	end_beat = target
+	if trace_pts.is_empty():
+		if path_controls_set:
+			generate_path_shape()
+	else:
+		for point in trace_pts:
+			point["db"] = float(point.get("db", 0.0)) * ratio
+		for point in visual_pts:
+			point["db"] = float(point.get("db", 0.0)) * ratio
+	wait_beat = clampf(wait_beat, 0.0, maxf(0.0, duration() - 0.001))
 
 
 static func relative_luminance(color: Color) -> float:

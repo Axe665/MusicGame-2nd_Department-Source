@@ -4,7 +4,7 @@ extends Node
 ## Shared hit-sound pool for editor playback and playtest.
 
 const VOLUME_DB := -3.0
-const KIND_DB := {"don": -3.0, "kat": -3.5, "hold_end": -4.0, "path": -3.5, "anchor": -2.0, "bell": -4.0, "tail": -3.5, "slide": 0.0}
+const KIND_DB := {"don": -3.0, "hold_end": -4.0, "path": -3.5, "anchor": -2.0, "bell": -4.0, "tail": -3.5, "slide": 0.0}
 const STYLE_PITCH := {"default": 1.0, "crisp": 1.18, "deep": 0.84}
 const STYLE_DB := {"default": 0.0, "crisp": -1.0, "deep": 1.5}
 const PATHS := {
@@ -12,15 +12,14 @@ const PATHS := {
 	"hold_end": "res://audio/sfx/hold_end.ogg",
 	"path": "res://audio/sfx/path.wav",
 	"anchor": "res://audio/sfx/anchor.wav",
-	"kat": "res://audio/sfx/tap_kat.wav",
 	"bell": "res://audio/sfx/bell.ogg",
 	"tail": "res://audio/sfx/path_tail.wav",
 	# 星星可以开始划的提示音（比 path 头音更高更亮）。
 	"slide": "res://audio/sfx/slide.wav",
 }
-## 自定义「音符开头」音效（用户口中的 hit）覆盖的 kind：tap（don/kat）、hold 头、path 头。
+## 自定义「音符开头」音效（用户口中的 hit）覆盖的 kind：tap（don）、hold 头、path 头。
 ## 尾音、锚点、滑键提示音、铃音不在其中。
-const HEAD_KINDS := ["don", "kat", "path"]
+const HEAD_KINDS := ["don", "path"]
 ## 音符开头音效的「截停」：新命中直接停掉上一声（Majdata 的 restart 行为）。
 ## 同一帧内的合键（间隔 ≤ 这个毫秒数）不互相截断，否则双押等同时按下的音符只响一个。
 const HIT_CUT_GRACE_MS := 8
@@ -29,7 +28,7 @@ var _streams: Dictionary = {}
 var _players: Array[AudioStreamPlayer] = []
 var _index: int = 0
 var style: String = "default"
-## 自定义开头音效（user:// 路径）。空 = 用内置 don/kat/path；加载失败也退回内置。
+## 自定义开头音效（user:// 路径）。空 = 用内置 don/path；加载失败也退回内置。
 var custom_head_path: String = ""
 var _custom_head: AudioStream = null
 var _custom_head_key: String = ""
@@ -150,13 +149,10 @@ func play(kind: String, pitch: float = 1.0) -> void:
 		_last_head_player = player
 		_last_head_ms = now
 	player.stream = stream
-	# 自定义开头音效统一用一个音量基准，避免 don/kat/path 三档不同音量把同一采样拆成三种响度；
+	# 自定义开头音效统一用一个音量基准，避免 don/path 两档不同音量把同一采样拆成两种响度；
 	# Path 启动音只有 slide 一种 kind，仍用它的 0dB 基准，换采样不改变提示音的响度。
 	var base_db: float = VOLUME_DB if custom else float(KIND_DB.get(kind, VOLUME_DB))
 	player.volume_db = base_db + float(STYLE_DB.get(style, 0.0))
 	player.pitch_scale = pitch * float(STYLE_PITCH.get(style, 1.0))
 	player.play()
 
-
-static func kind_for_note(note: Note) -> String:
-	return "kat" if note.width >= 70.0 and note.width < 85.0 else "don"

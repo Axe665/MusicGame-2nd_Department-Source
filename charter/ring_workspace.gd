@@ -382,7 +382,8 @@ class ShapePadOverlay:
 		elif event is InputEventMouseMotion and _drag_vertex >= 0:
 			var local: Vector2 = (event.position - _center()) / maxf(0.0001, _scale())
 			shape.set_vertex(_drag_vertex, local)
-			workspace._app.touch_chart()
+			# 只改环形状：别让音符缓存和音符轨缓存每帧重建。
+			workspace._app.touch_ring_chart()
 			# 3D 网格只认 _mesh_dirty：不标它，拖顶点时环不会跟着变形。
 			if workspace._preview != null:
 				workspace._preview._mesh_dirty = true
@@ -539,7 +540,10 @@ func _ready() -> void:
 				_timeline.on_chart_changed()
 				_rebuild_thumbs()
 				_sync_time_tool()
+				if _inspector != null:
+					_inspector.call_deferred("refresh")
 		)
+		_app.ring_changed.connect(_on_ring_changed)
 		_app.playhead_changed.connect(func(_beat: float) -> void:
 			var window_moved := _follow_playhead()
 			_sync_time_tool()
@@ -696,9 +700,10 @@ func _build() -> void:
 	if _inspector != null:
 		_inspector.timeline = _timeline
 		# 延迟到当前信号结束后重建，避免在按钮的 pressed 回调里释放按钮。
-		_timeline.selection_changed.connect(func() -> void: _inspector.call_deferred("refresh", true))
+		_timeline.selection_changed.connect(func() -> void: _inspector.call_deferred("refresh_selection"))
 	# 选中变化时立即更新标题（镜头帧/形状帧），不等下一次跨拍。
 	_timeline.selection_changed.connect(func() -> void: _sync_time_tool(true))
+	_timeline.selection_changed.connect(_sync_preview_selection)
 
 
 ## 复用主预览：把同一个 Preview3D 挪进来，省掉第二个 3D 视口。
@@ -716,6 +721,9 @@ func open_workspace(preview: Preview3D = null, restore: Callable = Callable()) -
 		_preview = preview
 		_restore_preview = restore
 	if _preview != null:
+		if not _preview.command_selected.is_connected(_on_preview_command_selected):
+			_preview.command_selected.connect(_on_preview_command_selected)
+		_sync_preview_selection()
 		_preview.ring_edit_mode = true
 		_preview.show_hud = false
 		_preview.use_3d_ring = _app.use_3d_ring
@@ -760,6 +768,21 @@ func close_workspace() -> void:
 
 func chart() -> Chart:
 	return _app.chart if _app != null else null
+
+
+## 时间轴选中的指令同步给预览：文本拖动和滤镜区域描边都靠它。
+func _sync_preview_selection() -> void:
+	if _preview == null:
+		return
+	_preview.selected_command = _timeline.selected_command() if _timeline != null else null
+	_preview.queue_redraw()
+	if _preview._overlay != null:
+		_preview._overlay.queue_redraw()
+
+
+func _on_preview_command_selected(command: AlphaCommand) -> void:
+	if _timeline != null:
+		_timeline.select_command(command, false)
 
 
 ## 拖动期间使用冻结值；松手后重新扫描一次。
@@ -917,6 +940,17 @@ func current_key() -> Dictionary:
 	return chart_data.shape_key_at(playhead())
 
 
+## 环编辑提交：只刷新环相关面板，不碰音符缓存和 SFX 表。
+func _on_ring_changed() -> void:
+	if not visible:
+		return
+	_timeline.on_chart_changed()
+	_rebuild_thumbs()
+	_sync_time_tool()
+	if _inspector != null:
+		_inspector.refresh()
+
+
 func _refresh() -> void:
 	if _app == null or _app.chart == null:
 		return
@@ -1008,8 +1042,11 @@ func _sync_time_tool(force: bool = false) -> void:
 	var key := current_key()
 	if _title != null:
 		var view: ViewState = _timeline.primary_view() if _timeline != null else null
+		var command: AlphaCommand = _timeline.selected_command() if _timeline != null else null
 		var suffix := "无关键帧"
-		if view != null:
+		if command != null:
+			suffix = "指令 " + command.label()
+		elif view != null:
 			suffix = "镜头帧 %d" % view.id
 		elif not key.is_empty():
 			suffix = "形状帧 " + String(key.get("shape_id", ""))
@@ -1318,12 +1355,15 @@ func _insert_key_snapshot() -> void:
 	var chart_data := chart()
 	if chart_data == null:
 		return
-	var beat := _free_beat(playhead(), "shape")
+	var beat := playhead()
+	# 播放头已有帧才顺延到下一格；空拍上插入应该落在播放头本身。
+	if not chart_data.shape_key_at(beat).is_empty():
+		beat = _free_beat(beat, "shape")
+		if not is_equal_approx(beat, playhead()):
+			seek(beat)
 	if not chart_data.shape_key_at(beat).is_empty():
 		_set_hint("附近没有空拍可插；先拖时间轴到别的拍。")
 		return
-	if not is_equal_approx(beat, playhead()):
-		seek(beat)
 	var shape := _snapshot_shape(beat)
 	_app.mutate_ring(func() -> void:
 		chart_data.shapes[shape.id] = shape
@@ -1344,12 +1384,15 @@ func _insert_key_with_shape(shape_id: String) -> void:
 	var chart_data := chart()
 	if chart_data == null or chart_data.get_shape(shape_id) == null:
 		return
-	var beat := _free_beat(playhead(), "shape")
+	var beat := playhead()
+	# 播放头已有帧才顺延到下一格；空拍上插入应该落在播放头本身。
+	if not chart_data.shape_key_at(beat).is_empty():
+		beat = _free_beat(beat, "shape")
+		if not is_equal_approx(beat, playhead()):
+			seek(beat)
 	if not chart_data.shape_key_at(beat).is_empty():
 		_set_hint("附近没有空拍可插；先拖时间轴到别的拍。")
 		return
-	if not is_equal_approx(beat, playhead()):
-		seek(beat)
 	_app.mutate_ring(func() -> void:
 		chart_data.shape_keys.append({"beat": beat, "shape_id": shape_id, "easing": "linear",
 			"morph": 0.0, "id": chart_data.next_key_id()})
@@ -1608,7 +1651,8 @@ func drag_to(beat: float) -> void:
 			_drag_key["beat"] = maxf(0.0, target)
 		"view":
 			_drag_view.beat = maxf(0.0, target)
-	_app.touch_chart()
+	# 拖形状/镜头不动音符：用 ring-only 提交，否则 1 万音符缓存每帧重建。
+	_app.touch_ring_chart()
 	_timeline.invalidate()
 
 
