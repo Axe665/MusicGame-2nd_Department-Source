@@ -41,6 +41,14 @@ static func platform_suffix() -> String:
 	return "-windows.zip" if OS.get_name() == "Windows" else "-linux.zip"
 
 
+## 下载地址优先用 GitHub API 的资产地址。browser_download_url 会 302 到
+## release-assets.githubusercontent.com，Godot 的 HTTPRequest 在这条跨域跳转上
+## 连接失败（result=2 / HTTP 0），进度条永远 0；API 地址 + octet-stream 正常。
+static func asset_url(asset: Dictionary) -> String:
+	var api := String(asset.get("url", ""))
+	return api if not api.is_empty() else String(asset.get("browser_download_url", ""))
+
+
 ## "v0.1-beta.3" → 3；"v0.1-beta" → 0；解析不出 → -1。
 static func parse_build(tag: String) -> int:
 	var value := tag.strip_edges()
@@ -132,11 +140,11 @@ func check() -> Dictionary:
 		var asset: Dictionary = raw
 		var name := String(asset.get("name", ""))
 		if name.ends_with(suffix):
-			info["asset_url"] = String(asset.get("browser_download_url", ""))
+			info["asset_url"] = asset_url(asset)
 			info["asset_name"] = name
 			info["size"] = int(asset.get("size", 0))
 		elif name == SUMS_ASSET:
-			info["sha_url"] = String(asset.get("browser_download_url", ""))
+			info["sha_url"] = asset_url(asset)
 	if String(info["asset_url"]).is_empty():
 		info["ok"] = false
 		info["error"] = "这个版本没有 %s 的更新包" % suffix
@@ -167,7 +175,7 @@ func download_and_stage(info: Dictionary) -> bool:
 	# 有 SHA256SUMS 就必须对得上；没有就只靠文件大小，失败不动用户文件。
 	var sha_url := String(info.get("sha_url", ""))
 	if not sha_url.is_empty():
-		var sums := await _request_text(sha_url)
+		var sums := await _request_text(sha_url, "application/octet-stream")
 		if sums.is_empty() or not _verify_sha(sums, String(info.get("asset_name", "")), target):
 			last_error = "更新包校验失败（SHA256 对不上）"
 			state_changed.emit("failed", last_error)
@@ -227,13 +235,13 @@ func apply_and_restart() -> bool:
 
 # ---------------------------------------------------------------- 网络
 
-func _request_text(url: String) -> String:
+func _request_text(url: String, accept: String = "application/vnd.github+json") -> String:
 	var http := HTTPRequest.new()
 	http.timeout = 30.0
 	add_child(http)
 	var headers := PackedStringArray([
 		"User-Agent: %s" % USER_AGENT,
-		"Accept: application/vnd.github+json",
+		"Accept: %s" % accept,
 	])
 	if http.request(url, headers) != OK:
 		http.queue_free()
@@ -259,18 +267,22 @@ func _request_text(url: String) -> String:
 
 func _download(url: String, target_abs: String) -> bool:
 	var http := HTTPRequest.new()
-	http.timeout = 600.0
+	http.timeout = 1200.0
 	http.download_file = target_abs
 	add_child(http)
-	var headers := PackedStringArray(["User-Agent: %s" % USER_AGENT])
+	var headers := PackedStringArray([
+		"User-Agent: %s" % USER_AGENT,
+		"Accept: application/octet-stream",
+	])
 	if http.request(url, headers) != OK:
 		http.queue_free()
 		last_error = "下载请求失败"
 		return false
-	var state := {"done": false, "code": 0}
-	http.request_completed.connect(func(_result: int, code: int, _headers: PackedStringArray, _body: PackedByteArray) -> void:
+	var state := {"done": false, "code": 0, "result": 0}
+	http.request_completed.connect(func(result: int, code: int, _headers: PackedStringArray, _body: PackedByteArray) -> void:
 		state["done"] = true
 		state["code"] = code
+		state["result"] = result
 	)
 	var last_report := 0
 	while not state["done"]:
@@ -284,7 +296,7 @@ func _download(url: String, target_abs: String) -> bool:
 			progress_changed.emit(got, http.get_body_size())
 	http.queue_free()
 	if int(state["code"]) != 200 or not FileAccess.file_exists(target_abs):
-		last_error = "下载失败（HTTP %d）" % int(state["code"])
+		last_error = "下载失败（HTTP %d，连接结果 %d）" % [int(state["code"]), int(state["result"])]
 		return false
 	return true
 
