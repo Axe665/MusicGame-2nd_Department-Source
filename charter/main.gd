@@ -217,6 +217,15 @@ const VALIDATION_POPUP_LIFETIME := 5.0
 ## 所有音量滑条（编辑器音频弹窗 + 设置 + 试玩设置），打开面板时统一同步。
 var _volume_sliders: Array = []
 
+## 自动更新：启动静默检查 + 手动检查共用同一个 Updater 实例。
+var _updater: Updater
+var _update_dialog: AcceptDialog
+var _update_notes: RichTextLabel
+var _update_status_label: Label
+var _update_progress: ProgressBar
+var _update_action: Button
+var _pending_update: Dictionary = {}
+
 
 func _ready() -> void:
 	if OS.is_debug_build():
@@ -253,7 +262,9 @@ func _ready() -> void:
 	_sfx.set_custom_slide(String(_app.path_sfx_custom) if _app != null else "")
 	_build_dialogs()
 	_build_audio_popup()
+	_setup_updater()
 	call_deferred("_check_gpu_crash_loop")
+	call_deferred("_maybe_check_updates")
 	if _app != null:
 		_app.chart_changed.connect(_on_chart_changed)
 		_app.chart_live_changed.connect(_on_chart_live_changed)
@@ -641,7 +652,7 @@ func _build_ui() -> void:
 			["上移", 62], ["下移", 63], ["-", 0],
 			["删除当前难度", 61], ["保存全部难度", 17],
 		]],
-		["-", 0], ["恢复自动保存", 4], ["-", 0], ["退出", 5],
+		["-", 0], ["恢复自动保存", 4], ["-", 0], ["检查更新…", 65], ["退出", 5],
 	]))
 	brand_row.add_child(_menu("编辑", [
 		["撤销", 10], ["重做", 11], ["-", 0], ["删除", 12], ["取消选择", 13], ["全选可见", 14],
@@ -3284,6 +3295,8 @@ func _format_ms(ms: float) -> String:
 
 func _on_menu(id: int) -> void:
 	match id:
+		65:
+			_check_updates_now()
 		26:
 			_open_settings()
 		52:
@@ -3492,6 +3505,8 @@ func _open_settings() -> void:
 		_build_cache_rows(box)
 		box.add_child(HSeparator.new())
 		_build_calibration_rows(box)
+		box.add_child(HSeparator.new())
+		_build_update_rows(box)
 		add_child(_settings_dialog)
 	_refresh_view_menu()
 	_sync_volume_sliders()
@@ -3669,6 +3684,193 @@ func _sfx_slide_text(path: String) -> String:
 	if not FileAccess.file_exists(path):
 		return "%s（文件缺失，使用内置音）" % path.get_file()
 	return path.get_file()
+
+
+# ---------------------------------------------------------------- 自动更新
+
+func _setup_updater() -> void:
+	_updater = Updater.new()
+	_updater.name = "Updater"
+	add_child(_updater)
+	_updater.state_changed.connect(func(_state: String, message: String) -> void:
+		if _update_status_label != null and is_instance_valid(_update_status_label):
+			_update_status_label.text = message
+	)
+	_updater.progress_changed.connect(_on_update_progress)
+	_updater.update_ready.connect(func(info: Dictionary) -> void:
+		_pending_update = info
+		_refresh_update_dialog()
+	)
+	# 上次已经下载好但没重启：启动时把按钮直接换成「重启完成更新」。
+	if _updater.staged_update_exists():
+		_pending_update = _updater.staged_info()
+
+
+## 启动后静默检查：开关关着、非导出成品、24 小时内查过，都直接跳过。
+func _maybe_check_updates() -> void:
+	if _updater == null or _app == null:
+		return
+	if not _updater.is_supported() or not bool(_app.auto_update):
+		return
+	var now := int(Time.get_unix_time_from_system() * 1000.0)
+	if now - int(_app.update_last_check_ms) < Updater.CHECK_INTERVAL_MS:
+		return
+	_app.update_last_check_ms = now
+	_app.save_settings()
+	var info := await _updater.check()
+	if not bool(info.get("ok", false)) or not bool(info.get("newer", false)):
+		return
+	_pending_update = info
+	_ensure_update_dialog()
+	_refresh_update_dialog()
+	_update_dialog.popup_centered(Vector2i(560, 460))
+
+
+func _check_updates_now() -> void:
+	if _updater == null:
+		return
+	_ensure_update_dialog()
+	_pending_update = {}
+	if not _updater.is_supported():
+		_update_notes.text = "只有导出的成品才能自动更新。\n源码运行时请用 git pull 更新。"
+		_update_status_label.text = "当前运行的是源码（编辑器模式）"
+		_update_action.disabled = true
+		_update_dialog.popup_centered(Vector2i(560, 360))
+		return
+	_app.update_last_check_ms = int(Time.get_unix_time_from_system() * 1000.0)
+	_app.save_settings()
+	_update_action.disabled = true
+	_update_notes.text = "正在向 GitHub 查最新版本…"
+	_refresh_update_dialog()
+	_update_dialog.popup_centered(Vector2i(560, 460))
+	var info := await _updater.check()
+	_update_action.disabled = false
+	if not bool(info.get("ok", false)):
+		_update_status_label.text = "检查失败"
+		_update_notes.text = "%s\n\n网络不通、GitHub 限流都会这样，稍后再试。" % String(info.get("error", "未知错误"))
+		return
+	_pending_update = info
+	_refresh_update_dialog()
+
+
+func _ensure_update_dialog() -> void:
+	if _update_dialog != null:
+		return
+	_update_dialog = AcceptDialog.new()
+	_update_dialog.title = "检查更新"
+	_update_dialog.ok_button_text = "关闭"
+	var box := VBoxContainer.new()
+	box.custom_minimum_size = Vector2(520, 0)
+	box.add_theme_constant_override("separation", 10)
+	_update_dialog.add_child(box)
+	_update_status_label = Label.new()
+	_update_status_label.add_theme_font_size_override("font_size", 14)
+	box.add_child(_update_status_label)
+	_update_notes = RichTextLabel.new()
+	_update_notes.bbcode_enabled = false
+	_update_notes.fit_content = false
+	_update_notes.scroll_active = true
+	_update_notes.custom_minimum_size = Vector2(520, 240)
+	_update_notes.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	box.add_child(_update_notes)
+	_update_progress = ProgressBar.new()
+	_update_progress.max_value = 100.0
+	_update_progress.custom_minimum_size = Vector2(0, 8)
+	_update_progress.visible = false
+	box.add_child(_update_progress)
+	_update_action = Button.new()
+	_update_action.pressed.connect(_on_update_action)
+	box.add_child(_update_action)
+	add_child(_update_dialog)
+
+
+func _refresh_update_dialog() -> void:
+	if _update_dialog == null:
+		return
+	var staged: bool = _updater != null and _updater.staged_update_exists()
+	var current := "%s（build %d）" % [_app.APP_VERSION, _app.APP_BUILD]
+	var build := int(_pending_update.get("build", 0))
+	var tag := String(_pending_update.get("tag", ""))
+	if _pending_update.is_empty():
+		_update_status_label.text = "当前版本 %s" % current
+		_update_action.text = "检查更新"
+		_update_action.disabled = false
+	elif staged:
+		_update_status_label.text = "更新已下载（build %d），重启后生效" % build
+		_update_action.text = "重启完成更新"
+		_update_action.disabled = false
+	elif bool(_pending_update.get("newer", false)):
+		var mb := float(_pending_update.get("size", 0)) / 1048576.0
+		_update_status_label.text = "当前 %s → 新版本 %s（%.1f MB）" % [current, tag, mb]
+		_update_action.text = "下载并安装"
+		_update_action.disabled = false
+	else:
+		_update_status_label.text = "已经是最新版本（%s）" % current
+		_update_action.text = "重新检查"
+		_update_action.disabled = false
+	var notes := String(_pending_update.get("notes", "")).strip_edges()
+	if not notes.is_empty():
+		if notes.length() > 1600:
+			notes = notes.substr(0, 1600) + "…"
+		_update_notes.text = notes
+
+
+func _on_update_action() -> void:
+	if _update_action == null or _updater == null:
+		return
+	if _updater.staged_update_exists():
+		_update_action.disabled = true
+		if not _updater.apply_and_restart():
+			_update_action.disabled = false
+			_show_toast(_updater.last_error, "error")
+		return
+	if _pending_update.is_empty() or String(_pending_update.get("asset_url", "")).is_empty():
+		_check_updates_now()
+		return
+	_update_action.disabled = true
+	_update_progress.visible = true
+	_update_progress.value = 0.0
+	var ok := await _updater.download_and_stage(_pending_update)
+	_update_progress.visible = false
+	_update_action.disabled = false
+	if not ok:
+		_update_notes.text = "更新失败：%s\n\n旧版本没有改动，可以直接继续用。" % _updater.last_error
+		return
+	_refresh_update_dialog()
+
+
+func _on_update_progress(got: int, total: int) -> void:
+	if _update_progress == null or not is_instance_valid(_update_progress):
+		return
+	if total > 0:
+		_update_progress.value = clampf(float(got) / float(total) * 100.0, 0.0, 100.0)
+		_update_status_label.text = "正在下载 %s / %s" % [_format_bytes(got), _format_bytes(total)]
+
+
+func _build_update_rows(parent: Control) -> void:
+	var title := Label.new()
+	title.text = "更新"
+	title.add_theme_font_size_override("font_size", 12)
+	parent.add_child(title)
+	var version := Label.new()
+	version.text = "当前版本 %s（build %d）" % [_app.APP_VERSION, _app.APP_BUILD]
+	version.add_theme_font_size_override("font_size", 11)
+	version.add_theme_color_override("font_color", UITheme.MUTED)
+	parent.add_child(version)
+	var toggle := CheckBox.new()
+	toggle.text = "启动时检查更新（每天最多一次）"
+	toggle.button_pressed = bool(_app.auto_update)
+	toggle.tooltip_text = "只有导出的成品会真的下载；源码运行时只提示去 git pull"
+	toggle.disabled = _updater == null or not _updater.is_supported()
+	toggle.toggled.connect(func(on: bool) -> void:
+		_app.auto_update = on
+		_app.save_settings()
+	)
+	parent.add_child(toggle)
+	var check := Button.new()
+	check.text = "立即检查更新…"
+	check.pressed.connect(_check_updates_now)
+	parent.add_child(check)
 
 
 func _build_cache_rows(parent: Control) -> void:

@@ -39,6 +39,10 @@ var sfx_volume: float = 100.0
 ## 音符速度倍率：飞行时长 = Chart.NOTE_FALL_MS / flow_scale（和 BPM 无关）。
 var flow_scale: float = 1.0
 var ffmpeg_path: String = "ffmpeg"
+## 启动时静默查新版（只有导出成品生效，默认关）。
+var auto_update: bool = false
+## 上次检查的时间（Unix 毫秒），24 小时内不重复查。
+var update_last_check_ms: int = 0
 ## Path 等待阶段的启动提示（全局外观设置，不参与判定）。
 const PATH_WAIT_MODES: Array[String] = ["off", "progress", "shrink"]
 const PATH_WAIT_LABELS: Array[String] = ["关闭", "环形进度", "淡蓝收缩圆环"]
@@ -692,7 +696,9 @@ func _update_window_title() -> void:
 
 ## 发行版号，只影响窗口标题；不放进 project.godot 的 config/name，否则 user://
 ## 目录会跟着改名，用户已有的设置、曲库、故事板会像丢了一样。
-const APP_VERSION := "0.1beta"
+## 自动更新比较的是 APP_BUILD（见 core/version.gd），显示版本保持不变。
+const APP_VERSION := AppVersion.NAME
+const APP_BUILD := AppVersion.BUILD
 const SETTINGS_PATH := "user://settings.json"
 ## 自定义音效单独放一个目录：不跟 user://audio/ 里导入的歌曲音频混在一起，避免同名覆盖。
 const CUSTOM_SFX_DIR := "user://sfx"
@@ -716,6 +722,8 @@ func _load_settings() -> void:
 			angle_divisions = divisions if TimingMap.is_angle_division(divisions) else 12
 			note_detail_fine = bool(data.get("note_detail_fine", note_detail_fine))
 			note_glow = bool(data.get("note_glow", note_glow))
+			auto_update = bool(data.get("auto_update", auto_update))
+			update_last_check_ms = int(data.get("update_last_check_ms", update_last_check_ms))
 			var style_mode := String(data.get("path_style", path_style))
 			path_style = style_mode if style_mode in Preview3D.PATH_STYLES else Preview3D.PATH_STYLES[0]
 			bpm_lock_ms = bool(data.get("bpm_lock_ms", bpm_lock_ms))
@@ -979,7 +987,8 @@ func save_settings() -> void:
 		"hud_show_watermark": hud_show_watermark,
 		"mouse_keys": mouse_keys, "use_3d_ring": use_3d_ring,
 		"show_storyboard": show_storyboard, "show_storyboard_background": show_storyboard_background,
-		"preview_width": preview_width, "inspector_width": inspector_width, "preview_collapsed": preview_collapsed}
+		"preview_width": preview_width, "inspector_width": inspector_width, "preview_collapsed": preview_collapsed,
+		"auto_update": auto_update, "update_last_check_ms": update_last_check_ms}
 	var file := FileAccess.open(SETTINGS_PATH, FileAccess.WRITE)
 	if file != null:
 		file.store_string(JSON.stringify(data, "\t"))

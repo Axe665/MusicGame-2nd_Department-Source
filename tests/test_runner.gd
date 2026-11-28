@@ -284,6 +284,7 @@ func _initialize() -> void:
 		"test_anchor_band_width",
 		"test_group_timing_sync",
 		"test_osu_search_ranking",
+		"test_update_version_and_paths",
 	]
 	var only := OS.get_environment("RUN_ONLY")
 	for test_name in tests:
@@ -6528,6 +6529,28 @@ func test_osu_search_ranking() -> bool:
 	eq(OsuBrowser.romaji_query("ヨルニカケル"), "yorunikakeru", "片假名也能转")
 	eq(OsuBrowser.romaji_query("freedom dive"), "", "纯拉丁查询不重复请求")
 	eq(OsuBrowser.romaji_query("駆ける"), "", "转写后还剩汉字就不补查")
+	return true
+
+
+func test_update_version_and_paths() -> bool:
+	# 版本比较：tag 尾部的数字才是构建号，老 tag 当作 0。
+	eq(Updater.parse_build("v0.1-beta.3"), 3, "带构建号的 tag")
+	eq(Updater.parse_build("v0.1-beta"), 0, "没有构建号的老 tag")
+	eq(Updater.parse_build("v0.12.30"), 30, "纯数字尾巴")
+	eq(Updater.parse_build(""), -1, "空 tag")
+	ok(Updater.parse_build("v0.1-beta.3") > Updater.parse_build("v0.1-beta"), "新 tag 比老 tag 大")
+	eq(AppVersion.next_tag(), "v0.1-beta.%d" % AppVersion.BUILD, "下一个 tag 用当前构建号")
+	# 更新包路径安全：来自网络的 zip 不能写出到目录外。
+	ok(Updater.safe_relative("Tamaki3-ChartEditor.exe"), "普通文件名")
+	ok(Updater.safe_relative("sub/dir/file.dll"), "子目录")
+	ok(not Updater.safe_relative("../evil.sh"), "拒绝 ..")
+	ok(not Updater.safe_relative("a/../../evil"), "拒绝夹在中间的 ..")
+	ok(not Updater.safe_relative("/etc/passwd"), "拒绝绝对路径")
+	ok(not Updater.safe_relative("C:/Windows/x"), "拒绝盘符")
+	# 解压时剥掉发布包的外层目录，但顶层就是文件时不剥。
+	var zipped := PackedStringArray(["pkg-1/exe", "pkg-1/lib.so"])
+	eq(Updater.common_root(zipped), "pkg-1", "识别公共顶层目录")
+	eq(Updater.common_root(PackedStringArray(["exe", "lib.so"])), "", "顶层混放不剥")
 	return true
 
 
