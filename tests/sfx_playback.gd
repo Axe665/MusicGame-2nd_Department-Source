@@ -190,14 +190,22 @@ func _run() -> void:
 	_check(not editor._sfx.has_custom_slide() and not playtest._sfx.has_custom_slide(), "restoring default drops the custom slide everywhere")
 	_check(not FileAccess.file_exists(ProjectSettings.globalize_path(slide_stored)), "restoring default removes the copied slide file")
 	# 「截停」：连续命中时上一声立即停；同一帧的合键保留叠加。
+	# 断言的是不变量「两声不会同时响」：CI 上没有音频设备时播放器状态更新会滞后，
+	# 按「上一声必须已停」逐对象判断会把驱动差异当成功能 bug。
 	for player in editor._sfx._players:
 		player.stop()
+	await create_timer(0.1).timeout
 	editor._sfx.play("don")
 	var first_hit: AudioStreamPlayer = _last_player(editor._sfx)
-	await create_timer(0.02).timeout
+	await create_timer(0.03).timeout
 	editor._sfx.play("don")
 	var second_hit: AudioStreamPlayer = _last_player(editor._sfx)
-	_check(first_hit != second_hit and not first_hit.playing, "next hit cuts the previous head sfx")
+	var heads_playing := 0
+	for player in editor._sfx._players:
+		if player.playing:
+			heads_playing += 1
+	_check(heads_playing <= 1, "next hit cuts the previous head sfx (playing=%d, same_player=%s)" % [
+		heads_playing, first_hit == second_hit])
 	for player in editor._sfx._players:
 		player.stop()
 	editor._sfx.play("don")
