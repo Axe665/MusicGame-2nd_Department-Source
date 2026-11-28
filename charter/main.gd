@@ -4156,8 +4156,16 @@ func _open_replay_file(path: String) -> void:
 		_show_toast("读不出回放文件：%s" % path.get_file(), "error")
 		return
 	var chart_path := data.chart_path
-	if not ChartIO.chart_path_exists(chart_path):
-		_show_toast("回放对应的谱面不存在：%s\n（没有谱面就没法回放，请先打开/导入那张谱）" % chart_path, "error")
+	if chart_path.is_empty() or not ChartIO.chart_path_exists(chart_path):
+		# 导出的谱面包 / 移动过的谱面：回放里可能没有可用路径。
+		# 先用当前打开的内容按 hash 匹配，匹配上就直接回放，不让用户去找原路径。
+		if _start_replay_on_current(data):
+			return
+		var recorded := String(data.settings.get("title", ""))
+		var version := String(data.settings.get("version", ""))
+		var label := recorded if version.is_empty() else "%s [%s]" % [recorded, version]
+		_show_toast("回放和当前打开的谱面对不上%s。\n先打开录制时的那张谱面（或对应的 .lbp / 难度套组）再导入回放。" % (
+			"" if label.is_empty() else "（录制时是 %s）" % label), "error")
 		return
 	# 套组 / TMC 工程：按内容 hash 匹配到具体难度，而不是「用当前页面那张谱」。
 	if chart_path.to_lower().ends_with(".set.json"):
@@ -4180,6 +4188,31 @@ func _open_replay_file(path: String) -> void:
 	_app.set_chart(chart, chart_path, false)
 	_sync_from_app()
 	_start_replay(data)
+
+
+## 回放没有可用谱面路径时，在当前文档里按内容 hash 找录制时那张谱。
+func _start_replay_on_current(data: Replay) -> bool:
+	if _app == null or _app.chart == null:
+		return false
+	var entries: Array = _app.difficulties
+	if not entries.is_empty():
+		var matched := Replay.match_chart_entry(entries, data)
+		if matched < 0:
+			return false
+		if not _app.switch_difficulty(matched):
+			return false
+		_sync_from_app()
+		_start_replay(data)
+		return true
+	if data.chart_hash.is_empty() or data.chart_hash == Replay.hash_chart(_app.chart):
+		_start_replay(data)
+		return true
+	var inferred := Replay.infer_mirror(data, _app.chart)
+	if inferred.is_empty():
+		return false
+	data.settings["mirror"] = inferred
+	_start_replay(data)
+	return true
 
 
 ## 从难度套组里按 hash 找对应的难度再回放；找不到就报错，不拿别的难度凑合。

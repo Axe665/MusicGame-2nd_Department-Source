@@ -264,6 +264,7 @@ func _initialize() -> void:
 		"test_chart_offset_for_bias",
 		"test_audio_buffer_override",
 		"test_bell_center_merges",
+		"test_replay_gcpf_container",
 		"test_replay_round_trip",
 		"test_replay_match_project_entry",
 		"test_replay_dispatch",
@@ -7380,6 +7381,76 @@ func test_judge_scatter() -> bool:
 	eq(chart.hits.size(), 0, "clearing the plot works")
 	chart.free()
 	return true
+
+## .replay 的两种容器：纯 gzip JSON，和 "GCPF" 分块容器
+##（magic + 版本 + 块大小 + 原文总长 + 每块压缩长度 + 逐块 gzip + 结尾 magic）。
+func test_replay_gcpf_container() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 150.0, 4)]
+	var note := Note.new("tap", 1.0, 90.0, 60.0)
+	note.id = 0
+	chart.notes.append(note)
+	var replay := Replay.new()
+	replay.coords = Replay.COORDS_UNIT
+	replay.chart_hash = Replay.hash_chart(chart)
+	replay.settings = {"title": "Container", "version": "Hard"}
+	replay.add_move(100.0, Vector2(0.25, 0.5))
+	replay.add_press(150.0, 140.0, 160.0, 1, Vector2(0.4, 0.4), 90.0, 0.2, true)
+
+	var payload := JSON.stringify(replay.to_dict()).to_utf8_buffer()
+	var chunk_size := 4096
+	var u32 := func(value: int) -> PackedByteArray:
+		var buf := PackedByteArray()
+		buf.resize(4)
+		buf.encode_u32(0, value)
+		return buf
+	var chunks: Array[PackedByteArray] = []
+	var start := 0
+	while start < payload.size():
+		chunks.append(payload.slice(start, mini(start + chunk_size, payload.size())).compress(FileAccess.COMPRESSION_GZIP))
+		start += chunk_size
+	var bytes := PackedByteArray()
+	bytes.append_array("GCPF".to_ascii_buffer())
+	bytes.append_array(u32.call(3))
+	bytes.append_array(u32.call(chunk_size))
+	bytes.append_array(u32.call(payload.size()))
+	for chunk in chunks:
+		bytes.append_array(u32.call(chunk.size()))
+	for chunk in chunks:
+		bytes.append_array(chunk)
+	bytes.append_array("GCPF".to_ascii_buffer())
+
+	var back := Replay.from_container(bytes)
+	ok(back != null, "gcpf container decodes")
+	if back == null:
+		return false
+	eq(back.chart_hash, replay.chart_hash, "gcpf keeps the chart hash")
+	eq(back.event_count(), 2, "gcpf keeps every event")
+	eq(String(back.settings.get("version", "")), "Hard", "gcpf keeps settings")
+	ok(Replay.from_container(PackedByteArray([71, 67, 80, 70])) == null, "truncated container is rejected")
+
+	var path := "user://test_replay_container.replay"
+	var file := FileAccess.open(path, FileAccess.WRITE)
+	file.store_buffer(bytes)
+	file.close()
+	var loaded := Replay.load_from(path)
+	ok(loaded != null, "load_from detects the gcpf container")
+	if loaded != null:
+		eq(loaded.chart_hash, replay.chart_hash, "container file keeps the hash")
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+
+	# 普通 gzip 回放仍然能读。
+	var gz_path := "user://test_replay_plain.replay"
+	eq(replay.save_to(gz_path), OK, "plain gzip replay saves")
+	var gz_back := Replay.load_from(gz_path)
+	ok(gz_back != null and gz_back.event_count() == 2, "plain gzip replay still loads")
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(gz_path))
+
+	# 容器里的 hash 能匹配到当前难度组里那张谱（没有 chart_path 也能回放）。
+	var entries: Array = [{"name": "Hard", "stars": -1.0, "chart": chart}]
+	eq(Replay.match_chart_entry(entries, back), 0, "container replay matches the chart by hash")
+	return true
+
 
 func test_replay_round_trip() -> bool:
 	var replay := Replay.new()
