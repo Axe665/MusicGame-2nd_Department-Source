@@ -1,5 +1,7 @@
 extends SceneTree
 
+const MainScript := preload("res://charter/main.gd")
+
 var passed := 0
 var failed := 0
 
@@ -265,6 +267,7 @@ func _initialize() -> void:
 		"test_audio_buffer_override",
 		"test_bell_center_merges",
 		"test_cursor_trail_is_time_based",
+		"test_dropped_file_kinds",
 		"test_replay_gcpf_container",
 		"test_replay_round_trip",
 		"test_replay_match_project_entry",
@@ -7394,6 +7397,20 @@ func test_judge_scatter() -> bool:
 
 ## .replay 的两种容器：纯 gzip JSON，和 "GCPF" 分块容器
 ##（magic + 版本 + 块大小 + 原文总长 + 每块压缩长度 + 逐块 gzip + 结尾 magic）。
+## 拖拽打开：按扩展名分派，未知类型不能当成谱面硬开。
+func test_dropped_file_kinds() -> bool:
+	eq(MainScript.dropped_kind("a.lbp"), "chart", ".lbp opens as a chart")
+	eq(MainScript.dropped_kind("a.JSON"), "chart", "json is case insensitive")
+	eq(MainScript.dropped_kind("a.tmc"), "chart", "tmc opens as a chart")
+	eq(MainScript.dropped_kind("a.osz"), "import", "osz imports")
+	eq(MainScript.dropped_kind("a.zip"), "import", "zip imports")
+	eq(MainScript.dropped_kind("maidata.txt"), "import", "maidata imports")
+	eq(MainScript.dropped_kind("run.replay"), "replay", "replay opens")
+	eq(MainScript.dropped_kind("story.osb"), "storyboard", "osb attaches a storyboard")
+	eq(MainScript.dropped_kind("song.mp3"), "unsupported", "audio files are not charts")
+	return true
+
+
 ## 光标拖尾按「秒」决定长度：高回报率鼠标 / 高帧率不能把拖尾变短。
 func test_cursor_trail_is_time_based() -> bool:
 	eq(Preview3D.trail_lifetime("long", false), Preview3D.TRAIL_LIFE_LONG, "long trail keeps its time span")

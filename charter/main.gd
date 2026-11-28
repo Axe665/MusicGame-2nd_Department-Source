@@ -253,6 +253,8 @@ func _ready() -> void:
 	_build_ui()
 	resized.connect(_on_editor_resized)
 	get_window().size_changed.connect(_on_editor_resized)
+	# 桌面拖拽：把支持的文件直接拖进窗口就能打开/导入。
+	get_window().files_dropped.connect(_on_files_dropped)
 	call_deferred("_on_editor_resized")
 	_build_audio()
 	_sfx = HitSfx.new()
@@ -3410,6 +3412,68 @@ func _save() -> void:
 	else:
 		_app.save_chart()
 		_sync_from_app()
+
+
+## 拖拽文件的分类（扩展名 → 处理方式）。
+static func dropped_kind(path: String) -> String:
+	match path.get_extension().to_lower():
+		"lbp", "json", "tmc":
+			return "chart"
+		"osz", "zip", "txt":
+			return "import"
+		"replay":
+			return "replay"
+		"osb":
+			return "storyboard"
+	return "unsupported"
+
+
+## 桌面拖拽：谱面 / 谱面包 / osu 或舞萌来源 / 回放 / 故事板。
+func _on_files_dropped(files: PackedStringArray) -> void:
+	if files.is_empty() or _app == null:
+		return
+	# 一次只处理第一个：拖一堆谱面进来会同时开十几个标签页。
+	var path := String(files[0])
+	if DirAccess.dir_exists_absolute(path):
+		if _open_chart_path(path):
+			return
+		var maidata := path.path_join("maidata.txt")
+		if FileAccess.file_exists(maidata):
+			_on_import_osz_selected(maidata)
+			return
+		_show_toast("拖入的文件夹里没有谱面或 maidata.txt", "warning")
+		return
+	if not FileAccess.file_exists(path):
+		_show_toast("文件不存在：%s" % path, "error")
+		return
+	match dropped_kind(path):
+		"chart":
+			if not _open_chart_path(path):
+				_show_toast("打不开 %s：%s" % [path.get_file(), ChartIO.last_error], "error")
+		"import":
+			_on_import_osz_selected(path)
+		"replay":
+			_open_replay_file(path)
+		"storyboard":
+			if _app.chart == null:
+				_show_toast("先打开一张谱面，再拖入 .osb 故事板", "error")
+			else:
+				_attach_storyboard(path)
+		_:
+			_show_toast("不支持的文件类型：%s" % path.get_file(), "warning")
+
+
+## 打开拖进来的谱面 / 谱面包（和「文件 → 打开」走同一条路）。
+func _open_chart_path(path: String) -> bool:
+	if _can_async_open(path):
+		_begin_async_open(path)
+		return true
+	if not _app.load_chart(path):
+		return false
+	_app.add_tab_from_current()
+	_sync_from_app()
+	_refresh_tabs()
+	return true
 
 
 func _open_calibration(return_to: String = "") -> void:

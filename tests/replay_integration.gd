@@ -37,12 +37,43 @@ func _ready() -> void:
 	_check(is_equal_approx(run.playback_rate, 1.25), "replay uses the recorded speed")
 	_check(run._preview.custom_cursor_visible, "replay keeps the custom cursor visible")
 	_check(run._preview.auto_cursor.is_finite(), "replay uses the recorded cursor")
+	# 回放拖动：先快进到 0.8，再拖回 0.3，时钟必须真的跟回去（不能停在前面的位置）。
+	run._seek_replay(0.8)
+	await get_tree().process_frame
+	var forward_ms: float = run._replay_ms
+	run._seek_replay(0.3)
+	await get_tree().process_frame
+	var backwards_target: float = run._replay_start_ms + 0.3 * (run._replay_total_ms - run._replay_start_ms)
+	_check(run._replay_ms < forward_ms - 100.0, "scrubbing backwards moves the replay clock backwards")
+	_check(absf(run._replay_ms - backwards_target) < 120.0,
+		"scrubbing backwards lands near the requested position")
+
 	run._seek_replay(1.0)
 	await get_tree().process_frame
 	_check(run._finished, "replay reaches the results screen")
 	_check(int(run._tier_counts.get("PERFECT", 0)) == 1, "recorded press judges as PERFECT")
 	_check(run._replay_index == 2, "events up to the end are dispatched once")
-	_check(is_equal_approx(run._replay_ms, run._replay_total_ms), "replay ends at the chart end")
+	_check(is_equal_approx(run._replay_ms, run._replay_total_ms),
+		"replay ends at the chart end (ms=%.1f total=%.1f)" % [run._replay_ms, run._replay_total_ms])
+	# 从播放头继续：头判窗口已经过去的音符直接跳过，不能一进局就判 MISS。
+	var mid_chart := Chart.new()
+	mid_chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	var long_hold := Note.new("hold", 1.0, 90.0, 60.0)
+	long_hold.end_beat = 100.0
+	long_hold.id = 0
+	mid_chart.notes.append(long_hold)
+	var later_tap := Note.new("tap", 40.0, 90.0, 60.0)
+	later_tap.id = 1
+	mid_chart.notes.append(later_tap)
+	mid_chart.refresh_ids()
+	var mid := Playtest.new()
+	add_child(mid)
+	await get_tree().process_frame
+	mid._build_ui()
+	await mid.setup(mid_chart, 30.0, "")
+	_check(bool(mid._states[long_hold.id]["done"]), "a note whose head already passed is skipped")
+	_check(not bool(mid._states[later_tap.id]["done"]), "a note after the start point is still judged")
+
 	if _failed > 0:
 		push_error("replay_integration: %d failed" % _failed)
 	get_tree().quit(1 if _failed > 0 else 0)

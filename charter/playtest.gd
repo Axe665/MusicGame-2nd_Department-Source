@@ -313,7 +313,8 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String) -> void:
 	# 回放自带录制时的镜像：不能沿用「当前设置」，否则镜像局回放/导出的音符和输入全对不上。
 	mirror_mode = replay_mirror(replay_source, mirror_mode, p_chart)
 	chart = p_chart.mirrored_copy(mirror_mode) if p_chart != null else null
-	start_beat = p_start_beat
+	# 播放头可能停在末尾/越界：起点拍夹进谱面范围，否则会算出一个没有音符可玩的局。
+	start_beat = clampf(p_start_beat, 0.0, chart.duration_beats()) if chart != null else 0.0
 	chart_path = p_chart_path
 	playback_rate = replay_playback_rate(replay_source, next_playback_rate)
 	_finished = false
@@ -1025,9 +1026,12 @@ func _init_states() -> void:
 		_states[other.id]["anchor_pair_id"] = owner.id
 		_anchor_owner_ids.append(owner.id)
 	# 从读头/回退点之后开始：起点之前的音符不判、不计分，避免一进局就一串 MISS。
+	# 头判窗口已经过去的也要跳过——长 Hold / Path 的头在起点前时，玩家根本
+	# 不可能按到，AUTO 也不该去补按一颗早就过期的音符。
 	for note in _ordered_notes:
 		var state: Dictionary = _states[note.id]
-		if float(state["end_ms"]) < _timeline_start_ms - 1.0:
+		if float(state["end_ms"]) < _timeline_start_ms - 1.0 \
+				or float(state["target_ms"]) + HIT_WINDOW_MS < _timeline_start_ms - 1.0:
 			state["done"] = true
 	_judge_from = 0
 	while _judge_from < _ordered_notes.size() and bool(_states[_ordered_notes[_judge_from].id]["done"]):
@@ -1446,21 +1450,26 @@ func _seek_replay(fraction: float) -> void:
 		_path_motion_samples.clear()
 		_prune_input_queues(judge_ms)
 	_sim_silent = false
-	_last_chart_ms = _replay_ms
-	_judge_ms_now = _replay_ms + _active_offset()
-	var beat_now := chart.timing.chart_ms_to_beat(_replay_ms)
+	# 先重锚时钟，再刷新 HUD/画面：_update_hud_state() 会经过 _chart_ms()，
+	# 旧时钟会把 _replay_ms 又推回原来的位置，后退就白拖了。
+	var target_ms := _replay_ms
+	var beat_now := chart.timing.chart_ms_to_beat(target_ms)
+	_clock = AudioClock.new()
+	_clock.start(target_ms, Time.get_ticks_usec())
+	_replay_ms = target_ms
+	_last_chart_ms = target_ms
+	_judge_ms_now = target_ms + _active_offset()
 	# 暂停中拖动时 _process 不跑，这里手动把画面刷新到目标时刻。
 	_preview.playing = true
 	_preview.time_beat = beat_now
 	_preview.prepare_playtest_frame(beat_now, 0.0)
 	_update_hud_state()
 	_update_replay_bar()
-	_seek_audio_to(_replay_ms)
-	# 时钟重新从目标位置起锚：AudioClock 会把大跨度回跳当坏数据丢掉，
-	# 不重置的话往回拖之后进度条会卡在原处。
-	_clock = AudioClock.new()
-	_clock.start(_replay_ms, Time.get_ticks_usec())
-	_last_chart_ms = _replay_ms
+	# HUD 刷新可能经过 _chart_ms() 把时钟往前带 0.1–0.3ms；落点要以目标为准。
+	_replay_ms = target_ms
+	_last_chart_ms = target_ms
+	_judge_ms_now = target_ms + _active_offset()
+	_seek_audio_to(target_ms)
 	if target >= _replay_total_ms - 1.0:
 		_finish()
 
