@@ -222,6 +222,12 @@ func _ready() -> void:
 			RenderingServer.get_video_adapter_api_version(),
 		])
 	_app = get_node_or_null("/root/App")
+	# 标题要在主窗口进树之后再改：autoload 的 _ready 会被 project.godot 的
+	# config/name 覆盖回去。
+	# 改 Window.title 而不是 DisplayServer：根窗口的属性还是 project.godot 的
+	# config/name，之后任何一次标题刷新都会把 DisplayServer 的改动盖回去。
+	if _app != null and DisplayServer.get_name() != "headless":
+		get_window().title = "Tamaki₃ 制谱器 %s" % _app.APP_VERSION
 	# 保存的渲染后端和当前进程不一致时，先重启到目标后端再建界面。
 	if _apply_saved_renderer():
 		return

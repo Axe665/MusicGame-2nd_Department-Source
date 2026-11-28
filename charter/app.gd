@@ -683,9 +683,12 @@ func _update_window_title() -> void:
 	var title := String(chart.metadata.get("title", "Tamaki₃ 制谱器"))
 	var version := difficulty_name(difficulty_index)
 	var suffix := "  %s" % version if not version.is_empty() else ""
-	DisplayServer.window_set_title("Tamaki₃ 制谱器  —  %s%s" % [title, suffix])
+	get_window().title = "Tamaki₃ 制谱器 %s  —  %s%s" % [APP_VERSION, title, suffix]
 
 
+## 发行版号，只影响窗口标题；不放进 project.godot 的 config/name，否则 user://
+## 目录会跟着改名，用户已有的设置、曲库、故事板会像丢了一样。
+const APP_VERSION := "0.1beta"
 const SETTINGS_PATH := "user://settings.json"
 ## 舞台底色（project.godot 的 default_clear_color），用于对比度提示。
 const STAGE_BACKGROUND := Color(0.043137, 0.047059, 0.062745)
