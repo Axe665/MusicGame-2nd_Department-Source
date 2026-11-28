@@ -167,6 +167,8 @@ Tap 和 Path 头的宽度按相邻音符的角度差和时间差自动加宽，�
 
 应用里导出的是**单个 zip 谱面包**（`LBPIO.export_package`）：`manifest.json` + 完整 `chart.json`（可往返）+ `assets/` 里的音频、曲绘、视频和故事板；素材缺失时会给警告而不是写出坏包。
 
+- 从难度组（导入的 osu / 舞萌谱面、新建的多难度）导出时，**整组难度都打进包**：`charts/*.json` 各存一份，`manifest.difficulties` 记名字、星数和当前难度。重新打开这个 `.lbp` 时顶部难度下拉还在，可以直接切换。
+- 谱面包是只读来源：打开后按「保存」（Ctrl+S）不会写回 zip，会走「另存为」/「保存全部难度」。
 - 保留五角星 Path、Trace 的二维点、Bell、Anchor 配对以及颜色和锁定选项。
 - Tap 和 Hold 写入实际的弧宽；Bell 的行尾带 `width=` 选项（`chart.json` 里同样的字段）。
 

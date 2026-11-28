@@ -3722,7 +3722,58 @@ func test_lbp_package() -> bool:
 	if back != null:
 		eq(back.notes.size(), chart.notes.size(), "lbp package keeps notes")
 		eq(back.timing.points.size(), chart.timing.points.size(), "lbp package keeps timing")
+		eq(back.difficulty, chart.difficulty, "lbp package keeps difficulty")
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+
+	# 难度组：导入的 osu / 舞萌谱面都是整组打开，导出再重开必须还在（否则只剩下
+	# 当前那一个难度，顶部下拉框消失）。
+	var audio := "user://lbp_set_audio.wav"
+	var f := FileAccess.open(audio, FileAccess.WRITE)
+	f.store_buffer(PackedByteArray([82, 73, 70, 70]))
+	f.close()
+	var entries: Array = []
+	for i in 3:
+		var c := Chart.new()
+		c.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+		c.difficulty = "D%d" % i
+		c.metadata["version"] = "Lv.%d" % i
+		c.metadata["title"] = "Set Test"
+		c.audio_path = audio
+		var note := Note.new("tap", float(i), 90.0, 60.0)
+		note.id = 0
+		c.notes.append(note)
+		entries.append({"name": "Lv.%d" % i, "stars": float(i + 1), "chart": c})
+	var set_path := "user://test_package_set.lbp"
+	eq(LBPIO.export_package(entries[1]["chart"], set_path, entries, 1), OK, "lbp set export ok")
+	var pack := LBPIO.read_package(set_path)
+	eq(int(pack.get("index", -1)), 1, "lbp set keeps current difficulty index")
+	var got: Array = pack.get("entries", [])
+	eq(got.size(), 3, "lbp set keeps every difficulty")
+	if got.size() == 3:
+		eq(String(got[2].get("name", "")), "Lv.2", "lbp set keeps difficulty name")
+		eq(float(got[2].get("stars", 0.0)), 3.0, "lbp set keeps stars")
+		eq((got[2].get("chart") as Chart).notes.size(), 1, "lbp set keeps notes per difficulty")
+		eq((got[2].get("chart") as Chart).difficulty, "D2", "lbp set keeps chart difficulty")
+	var current := LBPIO.import_package(set_path)
+	ok(current != null and String(current.metadata.get("version", "")) == "Lv.1",
+		"lbp set import returns the current difficulty")
+	# 重开后再导出：内容没变就复用同一个素材目录（也能验证 version 覆盖是稳定的）。
+	var set_path2 := "user://test_package_set2.lbp"
+	eq(LBPIO.export_package(got[1]["chart"], set_path2, got, 1), OK, "lbp set re-export ok")
+	var twice := LBPIO.read_package(set_path2)
+	eq((twice.get("entries", []) as Array).size(), 3, "lbp set re-export keeps every difficulty")
+	if current != null and twice.get("entries", []).size() == 3:
+		var again: Chart = twice["entries"][1]["chart"]
+		eq(again.audio_path.get_base_dir(), current.audio_path.get_base_dir(),
+			"same lbp set content reuses the import folder")
+	var bases: Array = []
+	if current != null:
+		bases.append(current.audio_path.get_base_dir().get_base_dir())
+	for item in [set_path, set_path2, audio]:
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(item))
+	for base in bases:
+		if String(base).begins_with("user://imports/lbp_"):
+			_remove_test_tree(ProjectSettings.globalize_path(base))
 	return true
 
 

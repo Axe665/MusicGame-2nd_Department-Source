@@ -1554,14 +1554,23 @@ func load_chart(path: String) -> bool:
 		return true
 	if ChartIO.is_project_path(path):
 		return open_project(path)
-	# .lbp 包：单个 zip（谱面 JSON + 音频/曲绘/视频/故事板）。
+	# .lbp 包：单个 zip（谱面 JSON + 音频/曲绘/视频/故事板）；导出自难度组时带回整组。
 	if path.to_lower().ends_with(".lbp") and LBPIO.is_package(path):
-		var packed := LBPIO.import_package(path)
-		if packed == null:
+		var pack := LBPIO.read_package(path)
+		if pack.is_empty():
 			notice.emit("打开失败：%s" % LBPIO.last_error, "error")
 			return false
-		set_chart(packed, path)
-		notice.emit("已打开谱面包 %s" % path.get_file(), "info")
+		var entries: Array = pack.get("entries", [])
+		difficulties.clear()
+		for entry in entries:
+			difficulties.append(entry)
+		# 谱面包是只读来源：保存走「另存为」/「保存全部难度」，不能把 zip 写成 JSON。
+		chart_path = ""
+		set_path = ""
+		if not switch_difficulty(int(pack.get("index", 0))):
+			notice.emit("打开失败：谱面包里没有可用难度", "error")
+			return false
+		notice.emit("已打开谱面包 %s（%d 个难度）" % [path.get_file(), entries.size()], "info")
 		return true
 	var loaded := ChartIO.load_chart(path)
 	if loaded == null:
@@ -1755,14 +1764,16 @@ func import_maimai(path: String, difficulty_index: int = 0) -> bool:
 func export_lbp(path: String) -> bool:
 	if chart == null:
 		return false
-	var err := LBPIO.export_package(chart, path)
+	var err := LBPIO.export_package(chart, path, difficulties, difficulty_index)
 	if err != OK:
 		notice.emit("导出 .lbp 失败：%s" % LBPIO.last_error, "error")
 		return false
+	# 从难度组导出的包会把整组带走，重开时难度下拉还在。
+	var count := maxi(1, difficulties.size())
 	if not LBPIO.last_warning.is_empty():
-		notice.emit("已导出 %s，但%s" % [path.get_file(), LBPIO.last_warning], "warning")
+		notice.emit("已导出 %s（%d 个难度），但%s" % [path.get_file(), count, LBPIO.last_warning], "warning")
 	else:
-		notice.emit("已导出 %s" % path.get_file(), "info")
+		notice.emit("已导出 %s（%d 个难度）" % [path.get_file(), count], "info")
 	return true
 
 

@@ -243,51 +243,71 @@ static func _clean(value: String) -> String:
 # ── 可解压的 .lbp 包 ────────────────────────────────────────────────────────
 # 单个 zip：manifest.json + chart.json（完整 JSON，能往返）+ assets/（音频/曲绘/
 # 视频/故事板）。纯文本 LBP 是有损旁路，这里只负责“能带走、能读回来”。
+# v2：从难度组导出时整组都打进包（charts/*.json + manifest.difficulties），
+# 重开还是整组；v1 单谱包照旧能读。
 const PACK_FORMAT := "tamaki3-pack"
-const PACK_VERSION := 1
+const PACK_VERSION := 2
 const PACK_CHART := "chart.json"
 const PACK_MANIFEST := "manifest.json"
+const PACK_CHARTS := "charts/"
 
 
-static func export_package(chart: Chart, path: String) -> Error:
+## [param entries] App.difficulties：多于一个难度时整组打包，重开恢复难度下拉。
+## [param index] 当前编辑的是第几个难度（包里的 chart.json 写这一份）。
+static func export_package(chart: Chart, path: String, entries: Array = [], index: int = 0) -> Error:
 	if chart == null:
 		last_error = "没有谱面"
 		return ERR_INVALID_PARAMETER
-	var data := ChartIO.chart_to_dict(chart)
-	var general: Dictionary = data.get("general", {})
-	var metadata: Dictionary = data.get("metadata", {})
-	# chart_to_dict 优先写 metadata.audio_source（原始文件）；它可能已经被移走，
-	# 而 chart.audio_path 指向项目内还存在的副本。导出必须打包实际能读到的那个。
-	var audio := String(general.get("audio", ""))
-	if not FileAccess.file_exists(audio) and not chart.audio_path.is_empty() \
-			and FileAccess.file_exists(chart.audio_path):
-		general["audio"] = chart.audio_path
-	# 包是自包含的：不把可能失效的原始路径带进去，导入后再导出也不会再丢音频。
-	metadata["audio_source"] = ""
+	# 难度组：entries 有缺项就退回单谱包，不赌索引对得上。
+	var rows: Array[Dictionary] = []
+	for item in entries:
+		var other: Chart = (item as Dictionary).get("chart", null) if item is Dictionary else null
+		if other == null:
+			rows.clear()
+			break
+		rows.append({
+			"name": String((item as Dictionary).get("name", other.metadata.get("version", "难度"))),
+			"stars": float((item as Dictionary).get("stars", -1.0)),
+			"chart": other,
+		})
+	if rows.size() < 2:
+		rows = [{"name": String(chart.metadata.get("version", chart.difficulty)), "stars": -1.0, "chart": chart}]
+		index = 0
+	else:
+		index = 0
+		for i in rows.size():
+			if rows[i]["chart"] == chart:
+				index = i
+	var datas: Array[Dictionary] = []
+	for row in rows:
+		datas.append(_pack_dict(row["chart"]))
 	last_warning = ""
 	var missing: Array[String] = []
 	var files: Array[String] = []
-	for key in ["audio", "video"]:
-		var value := String(general.get(key, ""))
-		if value.is_empty():
-			continue
-		if FileAccess.file_exists(value):
-			files.append(value)
-		else:
-			missing.append(value.get_file())
-	var cover := String(metadata.get("background", ""))
-	if not cover.is_empty():
-		if FileAccess.file_exists(cover):
-			files.append(cover)
-		else:
-			missing.append(cover.get_file())
-	var sb_dir := String(metadata.get("storyboard", ""))
-	var sb_files: Array[Dictionary] = []
-	if not sb_dir.is_empty():
-		if DirAccess.dir_exists_absolute(sb_dir):
-			_pack_walk(sb_dir, "assets/sb/", sb_files)
-		else:
-			missing.append(sb_dir.get_file())
+	var sb_dirs: Array[String] = []
+	for data in datas:
+		var general: Dictionary = data.get("general", {})
+		var metadata: Dictionary = data.get("metadata", {})
+		for key in ["audio", "video"]:
+			var value := String(general.get(key, ""))
+			if value.is_empty() or files.has(value):
+				continue
+			if FileAccess.file_exists(value):
+				files.append(value)
+			elif not missing.has(value.get_file()):
+				missing.append(value.get_file())
+		var cover := String(metadata.get("background", ""))
+		if not cover.is_empty() and not files.has(cover):
+			if FileAccess.file_exists(cover):
+				files.append(cover)
+			elif not missing.has(cover.get_file()):
+				missing.append(cover.get_file())
+		var sb_dir := String(metadata.get("storyboard", ""))
+		if not sb_dir.is_empty() and not sb_dirs.has(sb_dir):
+			if DirAccess.dir_exists_absolute(sb_dir):
+				sb_dirs.append(sb_dir)
+			elif not missing.has(sb_dir.get_file()):
+				missing.append(sb_dir.get_file())
 	if not missing.is_empty():
 		last_warning = "素材文件不在磁盘上，没有打进包：%s" % ", ".join(missing)
 
@@ -299,20 +319,22 @@ static func export_package(chart: Chart, path: String) -> Error:
 		last_error = "无法写入 %s：%s" % [path, error_string(err)]
 		return err
 
-	var index := 0
+	# 素材按绝对路径去重后统一映射，所有难度共用同一份。
+	var file_map := {}
+	var file_index := 0
 	for src in files:
-		var dst := "assets/%02d_%s" % [index, _pack_name(src.get_file())]
-		index += 1
+		var dst := "assets/%02d_%s" % [file_index, _pack_name(src.get_file())]
+		file_index += 1
 		if _pack_write(packer, dst, FileAccess.get_file_as_bytes(src)) != OK:
 			packer.close()
 			last_error = "打包失败：%s" % src.get_file()
 			return ERR_CANT_CREATE
-		for key in ["audio", "video"]:
-			if String(general.get(key, "")) == src:
-				general[key] = dst
-		if cover == src:
-			metadata["background"] = dst
-	if not sb_files.is_empty():
+		file_map[src] = dst
+	var sb_map := {}
+	for i in sb_dirs.size():
+		var dst_dir := "assets/sb" if i == 0 else "assets/sb%d" % (i + 1)
+		var sb_files: Array[Dictionary] = []
+		_pack_walk(sb_dirs[i], dst_dir + "/", sb_files)
 		for item in sb_files:
 			var src := String(item.get("src", ""))
 			if _pack_write(packer, String(item.get("dst", "")),
@@ -320,18 +342,43 @@ static func export_package(chart: Chart, path: String) -> Error:
 				packer.close()
 				last_error = "打包故事板失败：%s" % src.get_file()
 				return ERR_CANT_CREATE
-		metadata["storyboard"] = "assets/sb"
-	data["general"] = general
-	data["metadata"] = metadata
+		sb_map[sb_dirs[i]] = dst_dir
+	for data in datas:
+		var general: Dictionary = data.get("general", {})
+		var metadata: Dictionary = data.get("metadata", {})
+		for key in ["audio", "video"]:
+			var value := String(general.get(key, ""))
+			if file_map.has(value):
+				general[key] = file_map[value]
+		var cover := String(metadata.get("background", ""))
+		if file_map.has(cover):
+			metadata["background"] = file_map[cover]
+		var sb_dir := String(metadata.get("storyboard", ""))
+		if sb_map.has(sb_dir):
+			metadata["storyboard"] = sb_map[sb_dir]
 
 	var manifest := {
 		"format": PACK_FORMAT,
 		"version": PACK_VERSION,
 		"chart": PACK_CHART,
-		"title": String(metadata.get("title", "")),
+		"title": String((datas[index].get("metadata", {}) as Dictionary).get("title", "")),
 		"difficulty": chart.difficulty,
 	}
-	if _pack_write(packer, PACK_CHART, JSON.stringify(data, "\t").to_utf8_buffer()) != OK \
+	if datas.size() > 1:
+		var rows_meta: Array[Dictionary] = []
+		for i in datas.size():
+			var name := "%s%02d.json" % [PACK_CHARTS, i]
+			rows_meta.append({"name": String(rows[i]["name"]), "stars": float(rows[i]["stars"]), "chart": name})
+			# 包里的 version 和难度名保持一致（.set.json 读回来也是这么覆盖的），
+			# 这样「导出 → 重开 → 再导出」的内容哈希不会变。
+			(datas[i].get("metadata", {}) as Dictionary)["version"] = String(rows[i]["name"])
+			if _pack_write(packer, name, JSON.stringify(datas[i], "\t").to_utf8_buffer()) != OK:
+				packer.close()
+				last_error = "打包失败：写不进谱面"
+				return ERR_CANT_CREATE
+		manifest["difficulties"] = rows_meta
+		manifest["index"] = index
+	if _pack_write(packer, PACK_CHART, JSON.stringify(datas[index], "\t").to_utf8_buffer()) != OK \
 			or _pack_write(packer, PACK_MANIFEST, JSON.stringify(manifest, "\t").to_utf8_buffer()) != OK:
 		packer.close()
 		last_error = "打包失败：写不进谱面"
@@ -345,22 +392,39 @@ static func export_package(chart: Chart, path: String) -> Error:
 	return err
 
 
-static func import_package(path: String) -> Chart:
+## 单份谱面 → 包内 JSON：优先打包实际读得到的音频（audio_source 可能已失效）。
+static func _pack_dict(chart: Chart) -> Dictionary:
+	var data := ChartIO.chart_to_dict(chart)
+	var general: Dictionary = data.get("general", {})
+	# chart_to_dict 优先写 metadata.audio_source（原始文件）；它可能已经被移走，
+	# 而 chart.audio_path 指向项目内还存在的副本。导出必须打包实际能读到的那个。
+	var audio := String(general.get("audio", ""))
+	if not FileAccess.file_exists(audio) and not chart.audio_path.is_empty() \
+			and FileAccess.file_exists(chart.audio_path):
+		general["audio"] = chart.audio_path
+	# 包是自包含的：不把可能失效的原始路径带进去，导入后再导出也不会再丢音频。
+	var metadata: Dictionary = data.get("metadata", {})
+	metadata["audio_source"] = ""
+	return data
+
+
+## 读包：{"entries": [{"name", "stars", "chart"}], "index": int}；打不开返回空字典。
+static func read_package(path: String) -> Dictionary:
 	last_error = ""
 	var zip := ZIPReader.new()
 	if zip.open(path) != OK:
 		last_error = "不是可读的谱面包：%s" % path.get_file()
-		return null
+		return {}
 	var manifest = JSON.parse_string(zip.read_file(PACK_MANIFEST).get_string_from_utf8())
 	if not (manifest is Dictionary) or String((manifest as Dictionary).get("format", "")) != PACK_FORMAT:
 		zip.close()
 		last_error = "不是 Tamaki 谱面包"
-		return null
-	var data = JSON.parse_string(zip.read_file(PACK_CHART).get_string_from_utf8())
-	if not (data is Dictionary):
+		return {}
+	var current = JSON.parse_string(zip.read_file(PACK_CHART).get_string_from_utf8())
+	if not (current is Dictionary):
 		zip.close()
 		last_error = "谱面包里的谱面损坏"
-		return null
+		return {}
 	# 按包内容取目录：同一份谱重复导出/导入（哪怕文件名前缀变了）仍然落到同一个目录，
 	# 素材换过则内容 hash 变化，自动换新目录，不会沿用旧素材。
 	var stamp := _pack_stamp(zip)
@@ -370,7 +434,8 @@ static func import_package(path: String) -> Chart:
 		stamp = path.md5_text()
 	var base := "user://imports/lbp_%s" % stamp.substr(0, 8)
 	for name in zip.get_files():
-		if name == PACK_MANIFEST or name == PACK_CHART or not _pack_safe(name):
+		if name == PACK_MANIFEST or name == PACK_CHART or name.begins_with(PACK_CHARTS) \
+				or not _pack_safe(name):
 			continue
 		var target := base + "/" + name
 		DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(target.get_base_dir()))
@@ -378,20 +443,67 @@ static func import_package(path: String) -> Chart:
 		if file != null:
 			file.store_buffer(zip.read_file(name))
 			file.close()
-	zip.close()
 
+	# 难度组：manifest 带 difficulties 时整组读回来；没有就读 chart.json 这一份。
+	var datas: Array[Dictionary] = []
+	var names: Array[String] = []
+	var stars: Array[float] = []
+	var index := 0
+	var rows: Variant = (manifest as Dictionary).get("difficulties", [])
+	if rows is Array and (rows as Array).size() > 1:
+		var wanted := int((manifest as Dictionary).get("index", 0))
+		for item in (rows as Array):
+			if not (item is Dictionary):
+				continue
+			var file := String((item as Dictionary).get("chart", ""))
+			if file.is_empty() or not _pack_safe(file) or not zip.file_exists(file):
+				continue
+			var raw = JSON.parse_string(zip.read_file(file).get_string_from_utf8())
+			if not (raw is Dictionary):
+				continue
+			if datas.size() == wanted:
+				index = datas.size()
+			datas.append(raw)
+			names.append(String((item as Dictionary).get("name", "难度")))
+			stars.append(float((item as Dictionary).get("stars", -1.0)))
+	if datas.is_empty():
+		datas.append(current)
+		names.append(String((manifest as Dictionary).get("difficulty", "")))
+		stars.append(-1.0)
+		index = 0
+	zip.close()
+	var entries: Array = []
+	for i in datas.size():
+		var chart := ChartIO.chart_from_dict(_unpack_dict(datas[i], base))
+		if chart == null:
+			continue
+		var name := names[i] if not names[i].is_empty() else String(chart.metadata.get("version", "难度"))
+		# 不覆盖 metadata.version：单谱包要保持原样才能「导出 → 重开 → 再导出」稳定；
+		# 难度组包在导出时已经把 version 写成难度名了。
+		entries.append({"name": name, "stars": stars[i], "chart": chart})
+	if entries.is_empty():
+		last_error = "谱面包里的谱面无法解析"
+		return {}
+	return {"entries": entries, "index": clampi(index, 0, entries.size() - 1)}
+
+
+static func import_package(path: String) -> Chart:
+	var pack := read_package(path)
+	if pack.is_empty():
+		return null
+	var entries: Array = pack["entries"]
+	return entries[clampi(int(pack["index"]), 0, entries.size() - 1)]["chart"]
+
+
+## 包内素材路径统一指向本次解包目录。
+static func _unpack_dict(data: Dictionary, base: String) -> Dictionary:
 	var general: Dictionary = data.get("general", {})
 	for key in ["audio", "video"]:
 		general[key] = _unpack_path(String(general.get(key, "")), base)
 	var metadata: Dictionary = data.get("metadata", {})
 	metadata["background"] = _unpack_path(String(metadata.get("background", "")), base)
 	metadata["storyboard"] = _unpack_path(String(metadata.get("storyboard", "")), base)
-	data["general"] = general
-	data["metadata"] = metadata
-	var chart := ChartIO.chart_from_dict(data)
-	if chart == null:
-		last_error = "谱面包里的谱面无法解析"
-	return chart
+	return data
 
 
 static func is_package(path: String) -> bool:
