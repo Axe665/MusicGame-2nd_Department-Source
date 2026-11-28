@@ -225,6 +225,7 @@ var _update_status_label: Label
 var _update_progress: ProgressBar
 var _update_action: Button
 var _pending_update: Dictionary = {}
+var _update_checking := false
 
 
 func _ready() -> void:
@@ -485,7 +486,7 @@ func _on_preview_menu(id: int) -> void:
 		return
 	match id:
 		0:
-			_app.hud_visible = not _app.hud_visible
+			_app.set_hud_visible(not _app.hud_visible)
 			_preview.show_hud = _app.hud_visible
 		1:
 			_app.debug_overlay = not _app.debug_overlay
@@ -1322,6 +1323,7 @@ func _apply_stretch(value: float) -> void:
 	if _app == null or is_equal_approx(_app.vertical_stretch, stretched):
 		return
 	_app.vertical_stretch = stretched
+	_app.queue_save_settings()
 	if _canvas != null:
 		_canvas.queue_redraw()
 	if _event_track != null:
@@ -3364,7 +3366,7 @@ func _on_menu(id: int) -> void:
 		14:
 			_canvas._select_visible()
 		20:
-			_app.hud_visible = not _app.hud_visible
+			_app.set_hud_visible(not _app.hud_visible)
 			_preview.show_hud = _app.hud_visible
 		21:
 			_app.debug_overlay = not _app.debug_overlay
@@ -3730,6 +3732,15 @@ func _check_updates_now() -> void:
 	if _updater == null:
 		return
 	_ensure_update_dialog()
+	# 窗口关掉又打开：检查/下载已经在跑，只把当前状态显示回来。
+	if _update_checking:
+		_update_status_label.text = "正在检查更新…"
+		_update_dialog.popup_centered(Vector2i(560, 460))
+		return
+	if _updater.is_downloading():
+		_refresh_update_dialog()
+		_update_dialog.popup_centered(Vector2i(560, 460))
+		return
 	_pending_update = {}
 	if not _updater.is_supported():
 		_update_notes.text = "只有导出的成品才能自动更新。\n源码运行时请用 git pull 更新。"
@@ -3743,7 +3754,9 @@ func _check_updates_now() -> void:
 	_update_notes.text = "正在向 GitHub 查最新版本…"
 	_refresh_update_dialog()
 	_update_dialog.popup_centered(Vector2i(560, 460))
+	_update_checking = true
 	var info := await _updater.check()
+	_update_checking = false
 	_update_action.disabled = false
 	if not bool(info.get("ok", false)):
 		_update_status_label.text = "检查失败"
@@ -3788,6 +3801,13 @@ func _refresh_update_dialog() -> void:
 	if _update_dialog == null:
 		return
 	var staged: bool = _updater != null and _updater.staged_update_exists()
+	# 下载中（窗口关掉又打开）只把进度显示回来，不允许再点出第二个下载。
+	if not staged and _updater != null and _updater.is_downloading():
+		_update_status_label.text = "正在下载更新…"
+		_update_action.text = "正在下载…"
+		_update_action.disabled = true
+		_update_progress.visible = true
+		return
 	var current := "%s（build %d）" % [_app.APP_VERSION, _app.APP_BUILD]
 	var build := int(_pending_update.get("build", 0))
 	var tag := String(_pending_update.get("tag", ""))
@@ -3818,13 +3838,16 @@ func _refresh_update_dialog() -> void:
 func _on_update_action() -> void:
 	if _update_action == null or _updater == null:
 		return
+	if _updater.is_downloading():
+		return
 	if _updater.staged_update_exists():
 		_update_action.disabled = true
 		if not _updater.apply_and_restart():
 			_update_action.disabled = false
 			_show_toast(_updater.last_error, "error")
 		return
-	if _pending_update.is_empty() or String(_pending_update.get("asset_url", "")).is_empty():
+	# 已经是最新版 / 检查结果不完整时，按钮只负责重新检查，不能下载同一个包。
+	if not Updater.wants_download(_pending_update):
 		_check_updates_now()
 		return
 	_update_action.disabled = true
@@ -4437,7 +4460,7 @@ func _input(event: InputEvent) -> void:
 				_inspector.current_tab = 3
 				accept_event()
 			KEY_H:
-				_app.hud_visible = not _app.hud_visible
+				_app.set_hud_visible(not _app.hud_visible)
 				_preview.show_hud = _app.hud_visible
 				_update_status()
 				accept_event()
