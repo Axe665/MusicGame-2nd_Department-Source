@@ -19,6 +19,17 @@ const GENRES := ["任何", "电子游戏", "动画", "J-Pop", "J-Rock", "同人"
 const LANGUAGES := ["任何", "英语", "中文", "日语", "韩语", "西班牙语", "法语", "德语", "意大利语", "俄语", "波兰语", "葡萄牙语"]
 const LANGUAGE_OTHER := -1
 const PAGE_SIZE := 30
+## 本页排序档位；镜像不支持 sort 参数（传了会返回错误对象），只能本地排。
+const SORTS := ["相关度", "最热", "最新", "星数"]
+## 汉字曲名没法机械转罗马字，只给最常见的几个；其余靠假名转写。
+const ROMAJI_ALIASES := {
+	"千本桜": "senbonzakura", "千本樱": "senbonzakura",
+	"夜に駆ける": "yoru ni kakeru", "夜驱": "yoru ni kakeru",
+	"初音ミク": "hatsune miku", "初音未来": "hatsune miku",
+	"紅蓮華": "gurenge", "红莲华": "gurenge",
+	"残酷な天使のテーゼ": "zankoku na tenshi no teeze",
+	"only my railgun": "",
+}
 const CARD_HEIGHT := 118.0
 const CARD_SEP := 10.0
 const COVER_SIZE := 88.0
@@ -41,6 +52,12 @@ var _query := ""
 ## 当前页（0 起）；搜索结果按页缓存，翻回去不重新请求。
 var _page := 0
 var _page_items: Dictionary = {}
+## 每页的原始候选（排序前），换排序档位时重新排，不重新请求。
+var _page_raw: Dictionary = {}
+## 本页没有足够多的可玩谱时，退回显示 pending / 草稿谱。
+var _graveyard_fallback := false
+var _sort_box: OptionButton
+var _sort_mode := 0
 ## 拉到不满一页就说明到底了。
 var _exhausted := false
 var _fetch_error := false
@@ -114,6 +131,15 @@ func _build() -> void:
 	filter_icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_filter_button.add_child(filter_icon)
 	filter_icon.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_sort_box = OptionButton.new()
+	_sort_box.custom_minimum_size = Vector2(104, 34)
+	_sort_box.focus_mode = Control.FOCUS_NONE
+	_sort_box.tooltip_text = "本页排序：相关度 / 最热 / 最新 / 星数（镜像接口不支持排序，这里是本地排）"
+	for i in SORTS.size():
+		_sort_box.add_item(String(SORTS[i]))
+	_sort_box.select(0)
+	_sort_box.item_selected.connect(_on_sort_selected)
+	row.add_child(_sort_box)
 	row.add_child(_filter_button)
 
 	# 筛选行：类型 / 语言 / 标签 / 只看收藏（默认收起）
@@ -226,6 +252,18 @@ func _build() -> void:
 	page_row.add_child(_next_button)
 
 
+## 当前搜索词切出来的比对 token（和标签筛选共用一套切法）。
+func _query_tokens() -> Array[String]:
+	return tag_tokens(_query)
+
+
+func _on_sort_selected(index: int) -> void:
+	_sort_mode = clampi(index, 0, SORTS.size() - 1)
+	for key in _page_raw.keys():
+		_page_items[key] = rank_entries(_page_raw[key], _query_tokens(), _sort_mode)
+	_fill_cards()
+
+
 func _on_filter_toggled(on: bool) -> void:
 	_filter_open = on
 	_filters_row.visible = on
@@ -279,6 +317,7 @@ func _refresh() -> void:
 	_page = 0
 	_exhausted = false
 	_page_items.clear()
+	_page_raw.clear()
 	_favorites_only = false
 	_cards_box_clear()
 	_status.text = "正在加载最新上架…" if query.is_empty() else "正在搜索「%s」…" % query
@@ -323,6 +362,25 @@ func _open_direct(direct: Dictionary) -> void:
 ## 拉第 page 页（0 起）并缓存；返回本页条目。失败时置 _fetch_error 并返回空数组。
 func _fetch_page(query: String, page: int) -> Array:
 	_fetch_error = false
+	var entries := await _fetch_raw_page(query, page)
+	if _fetch_error:
+		return []
+	# 原词几乎没有可玩的谱时，用别名/假名罗马字再捞一次：镜像对汉字曲名匹配还行，
+	# 但会漏「千本桜」这种，补一次的代价只有一次请求。
+	if playable_count(entries) < 3:
+		var alt := romaji_query(query)
+		if not alt.is_empty():
+			var extra := await _fetch_raw_page(alt, page)
+			if not _fetch_error:
+				entries.append_array(extra)
+	_page_raw[page] = entries
+	_page_items[page] = rank_entries(entries, tag_tokens(query), _sort_mode)
+	_graveyard_fallback = playable_count(entries) == 0 and not entries.is_empty()
+	return _page_items[page]
+
+
+## 真正打镜像的那一层：只做“取回 + 丢掉没有 osu!std 难度的套装”。
+func _fetch_raw_page(query: String, page: int) -> Array:
 	var url := SEARCH_URL % query.uri_encode()
 	url = url.replace("amount=25", "amount=%d" % PAGE_SIZE) + "&offset=%d" % (page * PAGE_SIZE)
 	var bytes := await _http_get(url, "搜索 osu!")
@@ -342,7 +400,6 @@ func _fetch_page(query: String, page: int) -> Array:
 		if osu_std_count(item) <= 0:
 			continue
 		entries.append(item)
-	_page_items[page] = entries
 	_exhausted = raw < PAGE_SIZE
 	return entries
 
@@ -431,7 +488,8 @@ func _update_status() -> void:
 		return
 	var suffix := "，筛选掉 %d 个" % _filtered_count if _filtered_count > 0 else ""
 	var prefix := "最新上架， " if _query.is_empty() and not _favorites_only else ""
-	_status.text = "%s%d 个谱面包%s，第 %d 页（点卡片看详情）" % [prefix, _shown_count, suffix, _page + 1]
+	var fallback := "（没有 ranked 结果，显示 pending / 草稿谱）" if _graveyard_fallback else ""
+	_status.text = "%s%d 个谱面包%s，第 %d 页（点卡片看详情）%s" % [prefix, _shown_count, suffix, _page + 1, fallback]
 
 
 func _cards_box_clear() -> void:
@@ -1142,6 +1200,221 @@ static func matches_filters(entry: Dictionary, genre_id: int, language_id: int, 
 		if not hay.contains(String(token).to_lower()):
 			return false
 	return true
+
+
+# ---------------------------------------------------------------- 本地排序
+
+## osu! 谱面状态：1 ranked / 2 approved / 3 qualified / 4 loved 算“能玩”；
+## 0 = needs update，-1 = pending/WIP，-2 = graveyard。
+static func status_tier(ranked: int) -> int:
+	if ranked >= 1:
+		return 2
+	if ranked == 0:
+		return 1
+	return 0
+
+
+static func playable_count(entries: Array) -> int:
+	var count := 0
+	for entry in entries:
+		if entry is Dictionary and status_tier(int((entry as Dictionary).get("ranked", -2))) >= 2:
+			count += 1
+	return count
+
+
+## 套装里最高的 osu!std 星数。
+static func star_max(entry: Dictionary) -> float:
+	var best := 0.0
+	for map in entry.get("beatmaps", []):
+		if map is Dictionary and int((map as Dictionary).get("mode_int", 0)) == 0:
+			best = maxf(best, float((map as Dictionary).get("difficulty_rating", 0.0)))
+	return best
+
+
+static func entry_date(entry: Dictionary) -> String:
+	var ranked := String(entry.get("ranked_date", ""))
+	return ranked if not ranked.is_empty() else String(entry.get("submitted_date", ""))
+
+
+## 同一个「曲名 + 艺术家 + 谱师」只留一个套装：镜像会把同一个套装在结果里
+## 重复返回（同谱师同名），留状态最好、玩得最多的那个；不同谱师的版本保留。
+static func dedupe_key(entry: Dictionary) -> String:
+	return "%s|%s|%s" % [
+		String(entry.get("title", "")).strip_edges().to_lower(),
+		String(entry.get("artist", "")).strip_edges().to_lower(),
+		String(entry.get("creator", "")).strip_edges().to_lower(),
+	]
+
+
+## 相关度：标题整词命中 > 标题前缀 > 标题包含 > 艺术家 > 标签，再叠一层对数热度。
+static func relevance_score(entry: Dictionary, tokens: Array) -> float:
+	var title := (String(entry.get("title", "")) + " " + String(entry.get("title_unicode", ""))).to_lower()
+	var artist := (String(entry.get("artist", "")) + " " + String(entry.get("artist_unicode", ""))).to_lower()
+	var tags := String(entry.get("tags", "")).to_lower()
+	var score := 0.0
+	for raw in tokens:
+		var token := String(raw).to_lower().strip_edges()
+		if token.is_empty():
+			continue
+		if title == token:
+			score += 260.0
+		elif title.begins_with(token):
+			score += 150.0
+		elif title.contains(token):
+			score += 100.0
+		if artist.contains(token):
+			score += 45.0
+		elif tags.contains(token):
+			score += 12.0
+	score += log(1.0 + float(entry.get("play_count", 0))) * 6.0
+	score += log(1.0 + float(entry.get("favourite_count", 0))) * 8.0
+	return score
+
+
+static func _better_entry(candidate: Dictionary, current: Dictionary) -> bool:
+	var a := status_tier(int(candidate.get("ranked", -2)))
+	var b := status_tier(int(current.get("ranked", -2)))
+	if a != b:
+		return a > b
+	return float(candidate.get("play_count", 0)) > float(current.get("play_count", 0))
+
+
+static func _compare_entry(a: Dictionary, b: Dictionary, tokens: Array, sort_mode: int) -> bool:
+	# 先按状态分档：能玩的一定排在墓地前面（只有全是墓地时才会看到它们）。
+	var ta := status_tier(int(a.get("ranked", -2)))
+	var tb := status_tier(int(b.get("ranked", -2)))
+	if ta != tb:
+		return ta > tb
+	if sort_mode == 1:
+		var pa := float(a.get("play_count", 0))
+		var pb := float(b.get("play_count", 0))
+		if not is_equal_approx(pa, pb):
+			return pa > pb
+	elif sort_mode == 2:
+		var da := entry_date(a)
+		var db := entry_date(b)
+		if da != db:
+			return da > db
+	elif sort_mode == 3:
+		var sa := star_max(a)
+		var sb := star_max(b)
+		if not is_equal_approx(sa, sb):
+			return sa > sb
+	return relevance_score(a, tokens) > relevance_score(b, tokens)
+
+
+## 去重 + 状态分档 + 本地排序。没有可玩的谱时才放出 pending / 墓地。
+static func rank_entries(entries: Array, tokens: Array, sort_mode: int) -> Array:
+	var seen: Dictionary = {}
+	for entry in entries:
+		if not entry is Dictionary:
+			continue
+		var key := dedupe_key(entry)
+		if not seen.has(key):
+			seen[key] = entry
+		elif _better_entry(entry, seen[key]):
+			seen[key] = entry
+	var playable: Array = []
+	var rest: Array = []
+	for entry in seen.values():
+		if status_tier(int((entry as Dictionary).get("ranked", -2))) >= 2:
+			playable.append(entry)
+		else:
+			rest.append(entry)
+	var pool: Array = playable if not playable.is_empty() else rest
+	pool.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		return _compare_entry(a, b, tokens, sort_mode))
+	return pool
+
+
+# ---------------------------------------------------------------- 罗马字补查
+
+## 平假名 / 片假名 → 罗马字（Hepburn 近似）。只用于“搜不出来时再查一次”，
+## 所以长音、促音按搜索结果友好处理：ー 丢掉，っ 叠下一个辅音。
+const KANA_ROMAJI := {
+	"あ": "a", "い": "i", "う": "u", "え": "e", "お": "o",
+	"か": "ka", "き": "ki", "く": "ku", "け": "ke", "こ": "ko",
+	"さ": "sa", "し": "shi", "す": "su", "せ": "se", "そ": "so",
+	"た": "ta", "ち": "chi", "つ": "tsu", "て": "te", "と": "to",
+	"な": "na", "に": "ni", "ぬ": "nu", "ね": "ne", "の": "no",
+	"は": "ha", "ひ": "hi", "ふ": "fu", "へ": "he", "ほ": "ho",
+	"ま": "ma", "み": "mi", "む": "mu", "め": "me", "も": "mo",
+	"や": "ya", "ゆ": "yu", "よ": "yo",
+	"ら": "ra", "り": "ri", "る": "ru", "れ": "re", "ろ": "ro",
+	"わ": "wa", "を": "o", "ん": "n", "ゔ": "vu",
+	"が": "ga", "ぎ": "gi", "ぐ": "gu", "げ": "ge", "ご": "go",
+	"ざ": "za", "じ": "ji", "ず": "zu", "ぜ": "ze", "ぞ": "zo",
+	"だ": "da", "ぢ": "ji", "づ": "zu", "で": "de", "ど": "do",
+	"ば": "ba", "び": "bi", "ぶ": "bu", "べ": "be", "ぼ": "bo",
+	"ぱ": "pa", "ぴ": "pi", "ぷ": "pu", "ぺ": "pe", "ぽ": "po",
+	"きゃ": "kya", "きゅ": "kyu", "きょ": "kyo",
+	"しゃ": "sha", "しゅ": "shu", "しょ": "sho",
+	"ちゃ": "cha", "ちゅ": "chu", "ちょ": "cho",
+	"にゃ": "nya", "にゅ": "nyu", "にょ": "nyo",
+	"ひゃ": "hya", "ひゅ": "hyu", "ひょ": "hyo",
+	"みゃ": "mya", "みゅ": "myu", "みょ": "myo",
+	"りゃ": "rya", "りゅ": "ryu", "りょ": "ryo",
+	"ぎゃ": "gya", "ぎゅ": "gyu", "ぎょ": "gyo",
+	"じゃ": "ja", "じゅ": "ju", "じょ": "jo",
+	"びゃ": "bya", "びゅ": "byu", "びょ": "byo",
+	"ぴゃ": "pya", "ぴゅ": "pyu", "ぴょ": "pyo",
+}
+
+
+## 片假名折成平假名，其余原样保留（小写）。
+static func hiragana(text: String) -> String:
+	var out := ""
+	for i in text.length():
+		var code := text.unicode_at(i)
+		if code >= 0x30A1 and code <= 0x30F6:
+			out += String.chr(code - 0x60)
+		else:
+			out += String.chr(code)
+	return out.to_lower()
+
+
+static func romaji_of(text: String) -> String:
+	var src := hiragana(text)
+	var out := ""
+	var i := 0
+	while i < src.length():
+		var pair := src.substr(i, 2)
+		if KANA_ROMAJI.has(pair):
+			out += String(KANA_ROMAJI[pair])
+			i += 2
+			continue
+		var one := src.substr(i, 1)
+		if one == "っ":
+			var next := src.substr(i + 1, 2)
+			var rom := String(KANA_ROMAJI.get(next, KANA_ROMAJI.get(src.substr(i + 1, 1), "")))
+			if not rom.is_empty():
+				out += rom.substr(0, 1)
+			i += 1
+			continue
+		if KANA_ROMAJI.has(one):
+			out += String(KANA_ROMAJI[one])
+		elif one != "ー":
+			out += one
+		i += 1
+	return out.strip_edges()
+
+
+## 搜不到东西时用的备用查询：先查别名表，再试假名转写；转不出来就返回空。
+static func romaji_query(query: String) -> String:
+	var value := query.strip_edges()
+	if value.is_empty():
+		return ""
+	var lower := value.to_lower()
+	if ROMAJI_ALIASES.has(lower):
+		return String(ROMAJI_ALIASES[lower])
+	var converted := romaji_of(value)
+	if converted.is_empty() or converted == lower:
+		return ""
+	# 转写后还剩汉字（如「駆ける」里的 駆），镜像也搜不出更好的结果，不白花一次请求。
+	for i in converted.length():
+		if converted.unicode_at(i) > 0x2E7F:
+			return ""
+	return converted
 
 
 ## 一个谱面包里有几个 osu!std 难度（taiko / mania / catch 不算）。
