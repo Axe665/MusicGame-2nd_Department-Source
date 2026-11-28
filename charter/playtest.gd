@@ -296,6 +296,8 @@ func _ready() -> void:
 
 func _sync_sfx_style() -> void:
 	_sfx.set_style(String(_app.hit_sfx_style) if _app != null else "default")
+	_sfx.set_custom_head(String(_app.hit_sfx_custom_head) if _app != null else "")
+	_sfx.set_custom_slide(String(_app.path_sfx_custom) if _app != null else "")
 
 
 ## 回放倍速：优先用录制时记下的；老回放没有 rate 字段就按 1×。
@@ -1277,6 +1279,10 @@ func _start_recording() -> void:
 		"perfect_fx": _preview.show_perfect_fx,
 		# 上游新加的「打击音色」：回放时沿用录制时的，声音才对得上。
 		"hit_sfx": String(_app.hit_sfx_style) if _app != null else "default",
+		# 自定义「音符开头」音效同理：回放/导出要能听到录制时的那一份。
+		"hit_sfx_custom": _sfx.custom_head_path if _sfx != null else "",
+		# 「Path 启动音」也一起记，回放时不会突然换回内置提示音。
+		"path_sfx_custom": _sfx.custom_slide_path if _sfx != null else "",
 		# 录制倍速：回放按当时的倍速重演，而不是掉回 1×。
 		"rate": playback_rate,
 		# 光标坐标是相对试玩窗口记的；导出 1280x720 时要用它换算倾斜。
@@ -1325,6 +1331,10 @@ func _enter_replay(data: Replay) -> void:
 		_preview.show_perfect_fx = bool(data.settings["perfect_fx"])
 	if data.settings.has("hit_sfx") and _sfx != null:
 		_sfx.set_style(String(data.settings["hit_sfx"]))
+	if data.settings.has("hit_sfx_custom") and _sfx != null:
+		_sfx.set_custom_head(String(data.settings["hit_sfx_custom"]))
+	if data.settings.has("path_sfx_custom") and _sfx != null:
+		_sfx.set_custom_slide(String(data.settings["path_sfx_custom"]))
 	for event in _replay_events:
 		if String(event.get("k", "")) == "move":
 			_replay_cursor = _replay_point(float(event.get("x", 0.0)), float(event.get("y", 0.0)))

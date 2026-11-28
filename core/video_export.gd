@@ -87,7 +87,8 @@ static func _candidates() -> Array:
 
 func _ffmpeg() -> String:
 	# 必须走 exe()：ffmpeg_exe 只是「用户手动指定」的设置值，默认是哨兵 "ffmpeg"。
-	# 直接返回它的话，装了内置 ffmpeg 但 PATH 里没有 ffmpeg 的机器会拿到一个执行不起来的字符串。
+	# 直接返回它的话，装了内置 ffmpeg 但 PATH 里没有 ffmpeg 的机器会拿到一个执行不起来的字符串，
+	# 打击音轨会静默丢掉。
 	return MediaIO.exe() if MediaIO.has_ffmpeg() else ""
 
 
@@ -268,6 +269,8 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 	}
 	var sfx_events: Array = playtest.sfx_capture if playtest.sfx_capture != null else []
 	var sfx_style := String(playtest._sfx.style) if playtest._sfx != null else "default"
+	var sfx_head := String(playtest._sfx.custom_head_path) if playtest._sfx != null else ""
+	var sfx_slide := String(playtest._sfx.custom_slide_path) if playtest._sfx != null else ""
 	playtest.queue_free()
 	viewport.queue_free()
 	_running = false
@@ -291,7 +294,7 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 	var sfx := ""
 	if not sfx_events.is_empty():
 		sfx = out_path.get_basename() + ".sfx.wav"
-		if not _render_sfx(sfx_events, sfx_style, start_ms, span, sfx):
+		if not _render_sfx(sfx_events, sfx_style, start_ms, span, sfx, sfx_head, sfx_slide):
 			sfx = ""
 	var audio := _audio_source(chart)
 	if not audio.is_empty() or not sfx.is_empty():
@@ -394,33 +397,53 @@ func _mux_audio(video: String, audio: String, sfx: String, out: String, start_ms
 
 ## 离线判定不发声：把捕获到的打击音事件按 HitSfx 的音量/音高混成一条 wav 音轨。
 ## 源素材统一交给 ffmpeg 转成 44.1k 单声道（.ogg 在 GDScript 里没法解码）。
-func _render_sfx(events: Array, style: String, start_ms: float, span_ms: float, out_path: String) -> bool:
+func _render_sfx(events: Array, style: String, start_ms: float, span_ms: float, out_path: String,
+		head_path: String = "", slide_path: String = "") -> bool:
 	# 「打击音效 → 静音」在游戏里就是不播，导出也要一致。
 	if style == "mute":
 		return false
 	var rate := 44100
 	var total := maxi(1, int(ceil(span_ms / 1000.0 * float(rate))))
-	var samples := {}
+	# 按「采样文件」缓存，而不是按 kind：自定义开头音效会让 don/path 共用同一个文件。
+	var pcm_cache := {}
 	for event in events:
-		var kind := String(event.get("k", ""))
-		if samples.has(kind):
+		var path := _sfx_path_for(String(event.get("k", "")), head_path, slide_path)
+		if path.is_empty() or pcm_cache.has(path):
 			continue
-		samples[kind] = _sfx_pcm(kind)
+		pcm_cache[path] = _sfx_pcm(path)
 	var mix := PackedFloat32Array()
 	mix.resize(total)
+	# 复刻游戏里的「截停」：下一声符开头命中会把上一声打断（同帧合键除外）。
+	var cut_at := {}
+	var prev_head := -1
+	for ei in events.size():
+		if String(events[ei].get("k", "")) not in HitSfx.HEAD_KINDS:
+			continue
+		var t := float(events[ei].get("t", 0.0))
+		if prev_head >= 0 and t - float(events[prev_head].get("t", 0.0)) > float(HitSfx.HIT_CUT_GRACE_MS):
+			cut_at[prev_head] = int(round((t - start_ms) / 1000.0 * float(rate)))
+		prev_head = ei
 	var played := false
-	for event in events:
+	for ei in events.size():
+		var event: Dictionary = events[ei]
 		var kind := String(event.get("k", ""))
-		var buf: PackedFloat32Array = samples.get(kind, PackedFloat32Array())
+		var path := _sfx_path_for(kind, head_path, slide_path)
+		var buf: PackedFloat32Array = pcm_cache.get(path, PackedFloat32Array())
 		if buf.size() < 2:
 			continue
 		var step := maxf(0.05, float(event.get("p", 1.0)) * float(HitSfx.STYLE_PITCH.get(style, 1.0)))
-		var gain := db_to_linear(float(HitSfx.KIND_DB.get(kind, HitSfx.VOLUME_DB))
-			+ float(HitSfx.STYLE_DB.get(style, 0.0)))
+		# 自定义开头音效用一个音量基准，和 HitSfx.play() 保持一致。
+		var base_db: float = float(HitSfx.KIND_DB.get(kind, HitSfx.VOLUME_DB))
+		if _uses_custom_head(kind, head_path):
+			base_db = HitSfx.VOLUME_DB
+		var gain := db_to_linear(base_db + float(HitSfx.STYLE_DB.get(style, 0.0)))
 		var start := int(round((float(event.get("t", 0.0)) - start_ms) / 1000.0 * float(rate)))
+		var end := total
+		if cut_at.has(ei):
+			end = mini(end, int(cut_at[ei]))
 		var pos := 0.0
 		var i := 0
-		while pos < float(buf.size() - 1) and start + i < total:
+		while pos < float(buf.size() - 1) and start + i < end:
 			if start + i >= 0:
 				var index := int(pos)
 				mix[start + i] += lerpf(buf[index], buf[index + 1], pos - float(index)) * gain
@@ -457,13 +480,27 @@ func _render_sfx(events: Array, style: String, start_ms: float, span_ms: float, 
 	return true
 
 
+## 某个 kind 在导出时该用的采样路径：开头音（don/path）与 Path 启动音（slide）
+## 若选了自定义文件就用它。
+func _sfx_path_for(kind: String, head_path: String, slide_path: String) -> String:
+	if _uses_custom_head(kind, head_path):
+		return head_path
+	if kind == "slide" and not slide_path.is_empty():
+		return slide_path
+	return String(HitSfx.PATHS.get(kind, ""))
+
+
+func _uses_custom_head(kind: String, head_path: String) -> bool:
+	return not head_path.is_empty() and kind in HitSfx.HEAD_KINDS
+
+
 ## 打击音的 PCM 数据（-1..1）。导出本来就要外部 ffmpeg，借它统一采样率/声道。
-func _sfx_pcm(kind: String) -> PackedFloat32Array:
-	var path := String(HitSfx.PATHS.get(kind, ""))
+func _sfx_pcm(path: String) -> PackedFloat32Array:
 	var ffmpeg := _ffmpeg()
 	if path.is_empty() or ffmpeg.is_empty():
 		return PackedFloat32Array()
-	var tmp := "user://.sfx_%s.wav" % kind
+	# 自定义音效可能是 wav/ogg/mp3/flac，临时文件按路径哈希命名，避免互相踩。
+	var tmp := "user://.sfx_%d.wav" % absi(path.hash())
 	var code := OS.execute(ffmpeg, ["-hide_banner", "-loglevel", "error", "-y",
 		"-i", ProjectSettings.globalize_path(path), "-ac", "1", "-ar", "44100",
 		ProjectSettings.globalize_path(tmp)], [], true, false)
