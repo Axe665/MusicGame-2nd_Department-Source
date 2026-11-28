@@ -210,6 +210,10 @@ func apply_and_restart() -> bool:
 		DirAccess.rename_absolute(backup, exe)
 		last_error = "写入新版本失败，已保留旧版本"
 		return false
+	# 复制会丢掉执行位（zip 里也不一定保留），装完统一补一次；
+	# 不依赖文件名后缀，发布包改名也不会变成「双击没反应」。
+	if OS.get_name() != "Windows":
+		OS.execute("chmod", ["+x", exe], [], false)
 	_clear_dir(STAGED_DIR)
 	if FileAccess.file_exists(MARKER):
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(MARKER))
