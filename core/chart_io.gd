@@ -427,9 +427,9 @@ static func chart_from_dict(data: Dictionary) -> Chart:
 				chart.groups.append((raw as Dictionary).duplicate(true))
 	chart.current_group = int(data.get("current_group", 0))
 	chart.ensure_groups()
-	# 老文件没有分组 BPM 表（键缺失或为 null）：组 0 就是文件里那条时间轴。
-	# 这里必须用 timing 覆盖，否则 Chart._init() 塞进来的默认 120 会把唯一的
-	# BPM 点（单 BPM 谱很常见）悄悄盖掉，时间页的 BPM 列表显示 120。
+	# 组 0 的 BPM 点就是全谱时间轴。文件里没有分组 BPM 表（键缺失或为 null）时，
+	# 组 0 必须用文件里的 timing 反填：Chart._init() 塞进来的默认 120 会把唯一的
+	# BPM 点（单 BPM 谱很常见）悄悄盖掉，时间页的 BPM 列表就只剩 120。
 	var bpm_groups: Variant = data.get("group_bpm_points", {})
 	if bpm_groups is Dictionary and not (bpm_groups as Dictionary).is_empty():
 		chart.group_bpm_points.clear()
@@ -441,14 +441,28 @@ static func chart_from_dict(data: Dictionary) -> Chart:
 					rows.append(TimingPoint.from_dict(raw_point))
 			if not rows.is_empty():
 				chart.group_bpm_points[gid] = rows
+		# 文件里的组 0 优先：老版本删点只改了组列表，先交出时间轴再 ensure_groups，
+		# 否则旧谱迁移会拿 timing 把删掉的点补回来。
+		# 例外：单点 120 是 osu / 舞萌导入留下的初始化值，和 timing 的实际 BPM
+		# 不一致时让位给 timing（音频、判定、波形都按 timing 走）。
+		var rows0: Array[TimingPoint] = []
+		var raw0: Variant = chart.group_bpm_points.get(0, [])
+		if raw0 is Array:
+			for item in raw0:
+				if item is TimingPoint:
+					rows0.append(item)
+		if rows0.is_empty() or (rows0.size() == 1 and is_equal_approx(rows0[0].beat, 0.0) \
+				and is_equal_approx(rows0[0].bpm, 120.0) \
+				and not is_equal_approx(chart.timing.bpm_at(0.0), 120.0)):
+			rows0 = chart.timing.points.duplicate()
+		if not rows0.is_empty():
+			chart.sync_group_bpm_points(0, rows0)
 		chart.ensure_groups()
 	else:
 		chart.group_bpm_points.clear()
 		var timeline: Array[TimingPoint] = chart.timing.points.duplicate()
 		chart.sync_group_bpm_points(0, timeline)
 		chart.ensure_groups()
-	# 组 0 的 BPM 点才是全谱时间轴；旧版本删点只改了组列表，这里顺手修复。
-	chart.sync_group_bpm_points(0, chart.group_bpm_points_for(0))
 	chart.default_shape_id = String(data.get("default_shape", "S0"))
 	chart.shapes.clear()
 	var shapes_raw: Variant = data.get("shapes", [])

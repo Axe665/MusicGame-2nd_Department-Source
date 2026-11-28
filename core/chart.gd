@@ -304,6 +304,14 @@ func ensure_note_local_ids() -> void:
 ## 两边共享同一批 TimingPoint，所以改 bpm 这类数值会自动一起变。
 func sync_group_bpm_points(group_id: int, points: Array[TimingPoint]) -> void:
 	group_bpm_points[group_id] = points
+	# 组的基准 BPM 跟着第 0 拍的 BPM 点走：检查器顶部的「当前组 BPM」读的是组字段，
+	# 不同步就会出现“列表写 193、上面写 120”的分裂。
+	for point in points:
+		if point.beat <= 0.0001:
+			var group := group_data(group_id)
+			if not group.is_empty():
+				group["bpm"] = point.bpm
+			break
 	if group_id != 0:
 		return
 	timing.points.clear()

@@ -776,15 +776,26 @@ func index_stats() -> Dictionary:
 
 
 ## 谱面背景图是否被 storyboard 的 Background 层替代（对照 lazer Storyboard.ReplacesBackground）。
+## 谱面包会给素材加 "00_" 前缀避免重名，比较前先剥掉——否则包里的谱面背景永远
+## 被认为“没被替代”，静态底图会垫在故事板下面，黑屏/淡入全被一张图挡住。
 func replaces_background(background_file: String) -> bool:
 	if background_file.is_empty():
 		return false
-	var target := background_file.get_file().to_lower()
+	var target := _asset_base_name(background_file.get_file())
 	for sprite in sprites:
 		var s := sprite as Sprite
-		if s.layer == "Background" and s.path.get_file().to_lower() == target:
+		if s.layer == "Background" and _asset_base_name(s.path.get_file()) == target:
 			return true
 	return false
+
+
+static func _asset_base_name(file_name: String) -> String:
+	var clean := file_name.to_lower()
+	while clean.length() > 3 and clean[2] == "_" \
+			and clean[0] >= "0" and clean[0] <= "9" \
+			and clean[1] >= "0" and clean[1] <= "9":
+		clean = clean.substr(3)
+	return clean
 
 
 ## 从文本解析（.osb 或 .osu 的 [Events] 段都可）。

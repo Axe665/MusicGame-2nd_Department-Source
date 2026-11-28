@@ -28,6 +28,9 @@ static func make_empty(meta: Dictionary) -> Chart:
 		int(meta.get("beats_per_bar", 4))
 	))
 	chart.timing.offset_ms = chart.offset_ms
+	# 组 0 的 BPM 点就是时间轴。不补的话新谱 / 导入谱的组 0 还是 Chart._init() 的
+	# 120，时间页显示的 BPM 和实际播放速度会对不上（单 BPM 的 osu / 舞萌导入必踩）。
+	chart.sync_group_bpm_points(0, chart.timing.points.duplicate())
 	chart.shapes.clear()
 	chart.shapes["S0"] = BoundaryShape.circle("S0", 330.0, 48)
 	chart.default_shape_id = "S0"
