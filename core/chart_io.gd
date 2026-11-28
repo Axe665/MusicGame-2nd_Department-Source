@@ -427,8 +427,11 @@ static func chart_from_dict(data: Dictionary) -> Chart:
 				chart.groups.append((raw as Dictionary).duplicate(true))
 	chart.current_group = int(data.get("current_group", 0))
 	chart.ensure_groups()
+	# 老文件没有分组 BPM 表（键缺失或为 null）：组 0 就是文件里那条时间轴。
+	# 这里必须用 timing 覆盖，否则 Chart._init() 塞进来的默认 120 会把唯一的
+	# BPM 点（单 BPM 谱很常见）悄悄盖掉，时间页的 BPM 列表显示 120。
 	var bpm_groups: Variant = data.get("group_bpm_points", {})
-	if bpm_groups is Dictionary:
+	if bpm_groups is Dictionary and not (bpm_groups as Dictionary).is_empty():
 		chart.group_bpm_points.clear()
 		for raw_gid in bpm_groups.keys():
 			var gid := int(raw_gid)
@@ -438,6 +441,11 @@ static func chart_from_dict(data: Dictionary) -> Chart:
 					rows.append(TimingPoint.from_dict(raw_point))
 			if not rows.is_empty():
 				chart.group_bpm_points[gid] = rows
+		chart.ensure_groups()
+	else:
+		chart.group_bpm_points.clear()
+		var timeline: Array[TimingPoint] = chart.timing.points.duplicate()
+		chart.sync_group_bpm_points(0, timeline)
 		chart.ensure_groups()
 	# 组 0 的 BPM 点才是全谱时间轴；旧版本删点只改了组列表，这里顺手修复。
 	chart.sync_group_bpm_points(0, chart.group_bpm_points_for(0))

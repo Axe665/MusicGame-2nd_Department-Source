@@ -283,6 +283,7 @@ func _initialize() -> void:
 		"test_alpha_command_save_load_chain",
 		"test_anchor_band_width",
 		"test_group_timing_sync",
+		"test_load_legacy_single_bpm",
 		"test_osu_search_ranking",
 		"test_update_version_and_paths",
 	]
@@ -6627,6 +6628,32 @@ func test_group_timing_sync() -> bool:
 	eq(Validator.errors(Validator.validate(back)).size(), 0, "15 BPM is accepted")
 	back.timing.points[1].bpm = 0.5
 	ok(Validator.errors(Validator.validate(back)).size() > 0, "sub-1 BPM is still an error")
+	return true
+
+
+## 老谱（没有 group_bpm_points / groups）只有一个非 120 BPM 点时，加载不能被
+## Chart._init() 的默认 120 覆盖——用户看到的就是时间页 BPM 列表变成 120。
+func test_load_legacy_single_bpm() -> bool:
+	var data := {
+		"format": ChartIO.FORMAT,
+		"version": 1,
+		"general": {"audio": "", "offset_ms": 137.0, "difficulty": "old"},
+		"metadata": {"title": "Old", "version": "old"},
+		"timing": {"offset_ms": 137.0, "points": [{"beat": 0.0, "bpm": 134.0, "beats_per_bar": 4}]},
+		"groups": null,
+		"group_bpm_points": null,
+		"notes": [],
+	}
+	var chart: Chart = ChartIO.chart_from_dict(data)
+	ok(chart != null, "legacy single-bpm chart loads")
+	if chart == null:
+		return false
+	eq(chart.timing.points.size(), 1, "legacy chart keeps its one bpm point")
+	eq(chart.timing.points[0].bpm, 134.0, "legacy chart keeps the file bpm")
+	var points: Array[TimingPoint] = chart.group_bpm_points_for(0)
+	eq(points.size(), 1, "group 0 mirrors the timeline")
+	eq(points[0].bpm, 134.0, "group 0 bpm matches the file")
+	eq(roundi(chart.timing.beat_to_chart_ms(4.0)), 1791, "note time uses the file bpm")
 	return true
 
 
