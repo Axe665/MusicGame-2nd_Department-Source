@@ -231,7 +231,7 @@ static func import_osz(path: String, difficulty_index: int = 0) -> Dictionary:
 	var report: Array[String] = parsed["report"]
 	if charts.size() > 1:
 		report.append("压缩包内有 %d 个难度，已导入第 %d 个：%s" % [charts.size(), difficulty_index + 1, chosen])
-	report.append_array(_extract_assets(zip, files, chart, chosen))
+	report.append_array(_extract_assets(zip, files, chart, chosen, import_dir(charts)))
 	zip.close()
 	chart.refresh_ids()
 	report.append("完成：%d 个音符，%d 个 BPM 点，offset %.0f ms" % [chart.notes.size(), chart.timing.points.size(), chart.offset_ms])
@@ -349,6 +349,9 @@ static func parse_osu(text: String, source_name: String = "") -> Dictionary:
 		chart.offset_ms = -first_time
 		chart.timing.offset_ms = chart.offset_ms
 	chart.timing.sort_points()
+	# 时间轴已经换成谱面自己的 BPM；组 0 的 BPM 点必须跟着走，否则时间页的
+	# BPM 列表还停在 make_empty 时的 120，和实际播放速度对不上。
+	chart.sync_group_bpm_points(0, chart.timing.points.duplicate())
 	var report: Array[String] = []
 	report.append("来源：%s" % source_name)
 	report.append("模式：osu!std")
@@ -844,13 +847,24 @@ static func _slider_velocity_at(time: float, timing_raw: Array[Dictionary]) -> f
 	return maxf(0.01, sv)
 
 
-static func _extract_assets(zip: ZIPReader, files: PackedStringArray, chart: Chart, chosen: String) -> Array[String]:
+## 同一份 .osz 的所有难度共用一个素材目录：音频 / 曲绘 / 故事板只解一次。
+## 按难度分别取目录时，7 个难度会把同一套素材各存一份（用户遇到过 64MB 的导出包）。
+static func import_dir(charts: Array[String]) -> String:
+	var key := ""
+	for name in charts:
+		key += String(name) + "\n"
+	var base := "chart"
+	if not charts.is_empty():
+		base = charts[0].get_file().get_basename().validate_filename()
+	return "user://imports/%s_%s" % [base, key.md5_text().substr(0, 8)]
+
+
+static func _extract_assets(zip: ZIPReader, files: PackedStringArray, chart: Chart, chosen: String, target_dir: String) -> Array[String]:
 	var report: Array[String] = []
 	var main := chosen
 	var text := zip.read_file(main).get_string_from_utf8()
 	var general := _key_values(text, "General")
 	var audio_name := String(general.get("AudioFilename", ""))
-	var target_dir := "user://imports/%s_%s" % [main.get_file().get_basename().validate_filename(), main.md5_text().substr(0, 8)]
 	var found_audio := _find_file(files, audio_name)
 	if not found_audio.is_empty():
 		var target := target_dir + "/" + found_audio.get_file()
@@ -893,6 +907,9 @@ static func _extract_assets(zip: ZIPReader, files: PackedStringArray, chart: Cha
 	if sb_text.is_empty():
 		sb_text = _inline_storyboard(text)
 	var sb_dir := target_dir + "/sb"
+	if sb_name.is_empty():
+		# 内联 [Events] 可能每个难度都不一样：单独放，免得共用目录里互相覆盖。
+		sb_dir = "%s/sb_%s" % [target_dir, chosen.md5_text().substr(0, 8)]
 	if not sb_text.is_empty():
 		var board := Storyboard.parse(sb_text, sb_name)
 		if not board.sprites.is_empty():

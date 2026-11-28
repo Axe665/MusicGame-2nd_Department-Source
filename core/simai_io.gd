@@ -84,6 +84,8 @@ static func import_maidata(path: String, difficulty_index: int = 0) -> Chart:
 	chart.offset_ms = -float(meta.get("first", "0")) * 1000.0
 	var base_bpm := maxf(1.0, float(meta.get("wholebpm", "120")))
 	chart.timing.points = [TimingPoint.new(0.0, base_bpm, 4)]
+	# 舞萌谱也从 Chart.new() 的默认 120 开始：组 0 必须跟着整曲 BPM 走。
+	chart.sync_group_bpm_points(0, chart.timing.points.duplicate())
 	var counts := {"tap": 0, "hold": 0, "path": 0, "bell": 0, "dropped": 0}
 	_parse_notes(inote, chart, counts)
 	chart.merge_center_bells()

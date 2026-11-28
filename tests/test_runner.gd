@@ -138,6 +138,7 @@ func _initialize() -> void:
 		"test_storyboard_command_cursor",
 		"test_storyboard_fast_state_matches_object_state",
 		"test_storyboard_subfolder_asset_path",
+		"test_storyboard_replaces_packaged_background",
 		"test_storyboard_timeline_rows",
 		"test_storyboard_timeline_snap_offset",
 		"test_storyboard_timeline_mouse",
@@ -179,6 +180,7 @@ func _initialize() -> void:
 		"test_hold_stack_alpha",
 		"test_osu_taiko_rejected",
 		"test_osz_difficulties_std_only",
+		"test_osz_shared_import_dir",
 		"test_osu_bpm_change",
 		"test_osu_multi_difficulty",
 		"test_json_roundtrip",
@@ -284,6 +286,7 @@ func _initialize() -> void:
 		"test_anchor_band_width",
 		"test_group_timing_sync",
 		"test_load_legacy_single_bpm",
+		"test_load_group_bpm_mismatch",
 		"test_osu_search_ranking",
 		"test_update_version_and_paths",
 	]
@@ -3363,6 +3366,18 @@ func test_storyboard_close_dialog_unique() -> bool:
 
 ## 宽屏判定：解析后的命令名是 move/x（不是文件里的 M/MX），
 ## 只查大写字母会把宽屏故事板判成 4:3、试玩按 640 裁掉两侧。
+## 谱面包会把背景图改名成 "13_4k.jpg"，故事板里仍写 "4k.jpg"；
+## 判断「故事板替代背景」时必须忽略这个前缀，否则静态底图垫在故事板下面。
+func test_storyboard_replaces_packaged_background() -> bool:
+	var board := Storyboard.parse("[Events]\nSprite,Background,Centre,\"4k.jpg\",320,240\n F,0,0,1000,,1\n", "t.osb")
+	ok(board.replaces_background("user://imports/lbp_x/assets/13_4k.jpg"),
+		"a packaged background (NN_ prefix) still matches")
+	ok(board.replaces_background("user://charts/x/4k.jpg"), "a plain background name still matches")
+	ok(not board.replaces_background("user://charts/x/other.jpg"), "a different background is not replaced")
+	ok(not board.replaces_background(""), "an empty background is never replaced")
+	return true
+
+
 func test_storyboard_wide_detection() -> bool:
 	var narrow := Storyboard.parse("[Events]\nSprite,Background,Centre,\"a.png\",320,240\n F,0,0,1000,,1\n", "t.osb")
 	ok(not Preview3D._detect_wide(narrow), "4:3 storyboard is not wide")
@@ -4246,6 +4261,120 @@ Version: Hard
 		var imported := OsuIO.import_osz(path, int(diffs[0]["index"]))
 		ok(not imported.is_empty(), "the listed index imports the std difficulty")
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	return true
+
+
+## 同一份 .osz 的多个难度共用一份音频 / 曲绘 / 故事板，不按难度各解一份。
+func test_osz_shared_import_dir() -> bool:
+	var path := "user://osz_shared_assets.osz"
+	var packer := ZIPPacker.new()
+	if packer.open(path) != OK:
+		return false
+	var template := """osu file format v14
+
+[General]
+Mode: 0
+AudioFilename: audio.ogg
+
+[Metadata]
+Title: Shared
+Artist: A
+Creator: C
+Version: %s
+
+[Events]
+0,0,"bg.jpg",0,0
+
+[TimingPoints]
+0,300,4,2,0,100,1,0
+
+[HitObjects]
+256,192,0,1,0,0:0:0:0:
+"""
+	for name in ["a.osu", "b.osu"]:
+		packer.start_file(name)
+		packer.write_file((template % name).to_utf8_buffer())
+		packer.close_file()
+	packer.start_file("audio.ogg")
+	packer.write_file(PackedByteArray([1, 2, 3, 4]))
+	packer.close_file()
+	packer.start_file("bg.jpg")
+	packer.write_file(PackedByteArray([9, 9, 9]))
+	packer.close_file()
+	packer.start_file("storyboard.osb")
+	packer.write_file("[Events]\nSprite,Background,Centre,\"bg.jpg\",320,240\n F,0,0,1000,,1\n".to_utf8_buffer())
+	packer.close_file()
+	packer.close()
+	var a: Dictionary = OsuIO.import_osz(path, 0)
+	var b: Dictionary = OsuIO.import_osz(path, 1)
+	ok(not a.is_empty() and not b.is_empty(), "both difficulties import")
+	if not a.is_empty() and not b.is_empty():
+		var ca: Chart = a["chart"]
+		var cb: Chart = b["chart"]
+		eq(ca.audio_path, cb.audio_path, "difficulties share one audio copy")
+		eq(String(ca.metadata.get("background", "")), String(cb.metadata.get("background", "")),
+			"difficulties share one background copy")
+		eq(String(ca.metadata.get("storyboard", "")), String(cb.metadata.get("storyboard", "")),
+			"difficulties share one storyboard copy")
+		ok(FileAccess.file_exists(ca.audio_path), "shared audio exists")
+		eq(ca.timing.bpm_at(0.0), 200.0, "imported timeline keeps the map bpm")
+		eq(ca.group_bpm_points_for(0)[0].bpm, 200.0, "group 0 follows the imported bpm")
+		var dir := ca.audio_path.get_base_dir()
+		for name in ["bg.jpg", "sb/bg.jpg", "sb/storyboard.osb"]:
+			ok(FileAccess.file_exists(dir.path_join(name)), "shared asset %s" % name)
+		_remove_test_tree(ProjectSettings.globalize_path(dir))
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(dir))
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+
+	# 内联 [Events] 的故事板可能每个难度不同：不能共用一个 storyboard.osb。
+	var inline_path := "user://osz_inline_assets.osz"
+	var inline_packer := ZIPPacker.new()
+	if inline_packer.open(inline_path) != OK:
+		return false
+	var inline := """osu file format v14
+
+[General]
+Mode: 0
+AudioFilename: audio.ogg
+
+[Metadata]
+Title: Inline
+Version: %s
+
+[Events]
+0,0,"bg.jpg",0,0
+Sprite,Foreground,Centre,"x.png",320,240
+ F,0,0,1000,,1
+
+[TimingPoints]
+0,500,4,2,0,100,1,0
+
+[HitObjects]
+256,192,0,1,0,0:0:0:0:
+"""
+	for name in ["c.osu", "d.osu"]:
+		inline_packer.start_file(name)
+		inline_packer.write_file((inline % name).to_utf8_buffer())
+		inline_packer.close_file()
+	for asset in ["audio.ogg", "bg.jpg", "x.png"]:
+		inline_packer.start_file(asset)
+		inline_packer.write_file(PackedByteArray([7, 7, 7]))
+		inline_packer.close_file()
+	inline_packer.close()
+	var c: Dictionary = OsuIO.import_osz(inline_path, 0)
+	var d: Dictionary = OsuIO.import_osz(inline_path, 1)
+	if not c.is_empty() and not d.is_empty():
+		var cc: Chart = c["chart"]
+		var cd: Chart = d["chart"]
+		var sb_c := String(cc.metadata.get("storyboard", ""))
+		var sb_d := String(cd.metadata.get("storyboard", ""))
+		ok(not sb_c.is_empty() and not sb_d.is_empty(), "inline storyboards are extracted")
+		ok(sb_c != sb_d, "inline storyboards stay per difficulty")
+		eq(cc.audio_path, cd.audio_path, "inline storyboards still share one audio copy")
+		var base := cc.audio_path.get_base_dir()
+		_remove_test_tree(ProjectSettings.globalize_path(base))
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(base))
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(inline_path))
 	return true
 
 
@@ -6654,6 +6783,39 @@ func test_load_legacy_single_bpm() -> bool:
 	eq(points.size(), 1, "group 0 mirrors the timeline")
 	eq(points[0].bpm, 134.0, "group 0 bpm matches the file")
 	eq(roundi(chart.timing.beat_to_chart_ms(4.0)), 1791, "note time uses the file bpm")
+	return true
+
+
+## 组 0 的 BPM 点和 timing 打架时的取舍：导入留下的默认 120 让位给 timing，
+## 老版本删点只改了组列表的情况仍以组列表为准。
+func test_load_group_bpm_mismatch() -> bool:
+	var data := {
+		"format": ChartIO.FORMAT,
+		"version": 4,
+		"general": {"audio": "", "offset_ms": 0.0, "difficulty": "d"},
+		"metadata": {"title": "t"},
+		"timing": {"offset_ms": 0.0, "points": [{"beat": 0.0, "bpm": 193.0, "beats_per_bar": 4}]},
+		"groups": [{"id": 0, "name": "组 0", "bpm": 120.0, "alpha": 255, "enabled": true}],
+		"group_bpm_points": {"0": [{"beat": 0.0, "bpm": 120.0, "beats_per_bar": 4}]},
+		"notes": [],
+	}
+	var chart: Chart = ChartIO.chart_from_dict(data)
+	eq(chart.timing.bpm_at(0.0), 193.0, "a stale default 120 in group 0 yields to the timeline")
+	eq(chart.group_bpm_points_for(0)[0].bpm, 193.0, "the BPM list follows the timeline")
+	eq(float(chart.group_data(0).get("bpm", 0.0)), 193.0, "the group BPM field follows too")
+
+	var legacy: Dictionary = data.duplicate(true)
+	var legacy_timing: Dictionary = legacy["timing"]
+	legacy_timing["points"] = [
+		{"beat": 0.0, "bpm": 180.0, "beats_per_bar": 4},
+		{"beat": 16.0, "bpm": 200.0, "beats_per_bar": 4},
+	]
+	var legacy_groups: Array = legacy["groups"]
+	legacy_groups[0]["bpm"] = 180.0
+	legacy["group_bpm_points"] = {"0": [{"beat": 0.0, "bpm": 180.0, "beats_per_bar": 4}]}
+	var old: Chart = ChartIO.chart_from_dict(legacy)
+	eq(old.timing.points.size(), 1, "a point deleted in the group list stays deleted")
+	eq(old.timing.points[0].bpm, 180.0, "the group list bpm is kept")
 	return true
 
 
