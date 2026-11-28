@@ -585,12 +585,8 @@ func _refresh_waveform() -> void:
 	if not path.begins_with("res://") and not path.begins_with("user://") and not path.is_absolute_path():
 		if _app.chart_path != "":
 			resolved = ChartIO.resolve_path(_app.chart_path, path)
-	var stream: AudioStream = null
-	if resolved.get_extension().to_lower() == "wav":
-		var absolute := resolved if resolved.is_absolute_path() else ProjectSettings.globalize_path(resolved)
-		stream = AudioStreamWAV.load_from_file(absolute)
-	else:
-		stream = ChartIO.audio_stream_from_path(resolved)
+	# 导出后的 res:// 里只有导入资源，raw .wav 不在包内；统一走 load() 那条路。
+	var stream: AudioStream = ChartIO.audio_stream_from_path(resolved)
 	if stream is AudioStreamWAV:
 		var wav := stream as AudioStreamWAV
 		if wav.format != AudioStreamWAV.FORMAT_16_BITS:
