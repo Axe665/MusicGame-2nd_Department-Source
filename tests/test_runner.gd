@@ -264,6 +264,7 @@ func _initialize() -> void:
 		"test_chart_offset_for_bias",
 		"test_audio_buffer_override",
 		"test_bell_center_merges",
+		"test_cursor_trail_is_time_based",
 		"test_replay_gcpf_container",
 		"test_replay_round_trip",
 		"test_replay_match_project_entry",
@@ -6740,6 +6741,15 @@ func test_update_version_and_paths() -> bool:
 		"https://api.github.com/repos/a/b/releases/assets/1", "首选 API 资产地址")
 	eq(Updater.asset_url({"browser_download_url": "https://github.com/a/b/x.zip"}),
 		"https://github.com/a/b/x.zip", "没有 API 地址时退回 browser_download_url")
+	# 已经是最新版时只重新检查，绝不能顺手下载同一个包。
+	ok(not Updater.wants_download({"ok": true, "newer": false, "asset_url": "https://x/a.zip"}),
+		"an up-to-date result never downloads")
+	ok(not Updater.wants_download({"ok": false, "newer": true, "asset_url": "https://x/a.zip"}),
+		"a failed check never downloads")
+	ok(not Updater.wants_download({"ok": true, "newer": true, "asset_url": ""}),
+		"a result without an asset url never downloads")
+	ok(Updater.wants_download({"ok": true, "newer": true, "asset_url": "https://x/a.zip"}),
+		"a newer result with an asset url downloads")
 	return true
 
 
@@ -7384,6 +7394,17 @@ func test_judge_scatter() -> bool:
 
 ## .replay 的两种容器：纯 gzip JSON，和 "GCPF" 分块容器
 ##（magic + 版本 + 块大小 + 原文总长 + 每块压缩长度 + 逐块 gzip + 结尾 magic）。
+## 光标拖尾按「秒」决定长度：高回报率鼠标 / 高帧率不能把拖尾变短。
+func test_cursor_trail_is_time_based() -> bool:
+	eq(Preview3D.trail_lifetime("long", false), Preview3D.TRAIL_LIFE_LONG, "long trail keeps its time span")
+	eq(Preview3D.trail_lifetime("long", true), Preview3D.TRAIL_LIFE_FAST, "a fast stroke shortens the time span")
+	eq(Preview3D.trail_lifetime("short", false), Preview3D.TRAIL_LIFE_SHORT, "short mode is a shorter time span")
+	eq(Preview3D.trail_lifetime("off", false), 0.0, "off mode has no trail")
+	ok(Preview3D.TRAIL_MAX_POINTS >= int(240.0 * Preview3D.TRAIL_LIFE_LONG) + 2,
+		"even a 240 Hz loop fits inside the safety cap")
+	return true
+
+
 func test_replay_gcpf_container() -> bool:
 	var chart := Chart.new()
 	chart.timing.points = [TimingPoint.new(0.0, 150.0, 4)]

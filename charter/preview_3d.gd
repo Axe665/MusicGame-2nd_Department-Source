@@ -333,6 +333,13 @@ var _last_mesh_usec: int = 0
 var _last_process_time: float = -9999.0
 var _last_mouse_screen: Vector2 = Vector2(-9999, -9999)
 var _cursor_trail: Array[Dictionary] = []
+## 拖尾按「秒」老化，不按帧数/点数截断：高回报率鼠标和高帧率下长度一致。
+const TRAIL_LIFE_LONG := 0.26
+const TRAIL_LIFE_SHORT := 0.14
+const TRAIL_LIFE_FAST := 0.10
+## 只防极高帧率下数组无限增长；240Hz × 0.26s ≈ 62 个点，1024 足够。
+const TRAIL_MAX_POINTS := 1024
+var _trail_life := TRAIL_LIFE_LONG
 ## 性能采样：draw_overlay 的平均耗时 + FPS，每 2 秒打印一次（仅试玩）。
 var _perf_draw_usec: int = 0
 var _perf_frames: int = 0
@@ -1054,7 +1061,7 @@ func _process(_delta: float) -> void:
 		# 画 Path 时不做环上吸附：这段完全用不到，省下的就是帧预算。
 		if not _drawing_path:
 			_update_cursor()
-	_update_cursor_trail(_delta)
+	var trail_changed := _update_cursor_trail(_delta)
 	# 场景层只在时间/几何/特效变化时重绘；鼠标移动只触发光标层。
 	# 分层后：时间/镜头变化重画所有场景层；只有特效在动时只重画特效层。
 	var scene_dirty := _playhead_redraw_pending or time_changed or view_changed or flat_dirty
@@ -1078,7 +1085,7 @@ func _process(_delta: float) -> void:
 		if absf(sb_ms - _sb_queued_ms) >= maxf(0.0001, _sb_sample_interval):
 			_sb_queued_ms = sb_ms
 			_queue_storyboard_redraw()
-	if mouse_moved or time_changed or view_changed or not _cursor_trail.is_empty():
+	if mouse_moved or time_changed or view_changed or trail_changed or not _cursor_trail.is_empty():
 		_cursor_layer.queue_redraw()
 	var render_playfield: bool = use_3d_ring and show_playfield
 	if _viewport_container != null:
@@ -2616,31 +2623,40 @@ func _flying_position(chart: Chart, angle: float, target_beat: float, current_be
 	return center.lerp(boundary, _approach(chart, target_beat, current_beat, group_id))
 
 
-func _update_cursor_trail(delta: float) -> void:
+## 拖尾存活时间：按时间而不是点数决定长度，输入设备/帧率不会改变动画。
+static func trail_lifetime(mode: String, fast: bool) -> float:
+	if mode == "off":
+		return 0.0
+	if mode == "short":
+		return TRAIL_LIFE_SHORT
+	return TRAIL_LIFE_FAST if fast else TRAIL_LIFE_LONG
+
+
+## 返回这一帧拖尾是否变化。删掉最后一个点的那帧也要重画，否则静止时残影会留在屏幕上。
+func _update_cursor_trail(delta: float) -> bool:
+	var moved := _last_mouse_screen.distance_to(mouse_screen)
+	_trail_life = trail_lifetime(cursor_trail_mode, moved > 60.0)
+	if cursor_trail_mode == "off":
+		var had := not _cursor_trail.is_empty()
+		_cursor_trail.clear()
+		return had
+	var changed := false
 	for i in range(_cursor_trail.size() - 1, -1, -1):
 		var age := float(_cursor_trail[i].get("age", 0.0)) + delta
 		_cursor_trail[i]["age"] = age
-		if age > 0.26:
+		if age > _trail_life:
 			_cursor_trail.remove_at(i)
+			changed = true
 	if not mouse_inside:
+		changed = changed or not _cursor_trail.is_empty()
 		_cursor_trail.clear()
-		return
-	var moved := _last_mouse_screen.distance_to(mouse_screen)
+		return changed
 	if moved <= 1.0:
-		return
+		return changed
 	_cursor_trail.append({"pos": mouse_screen, "age": 0.0})
-	# 拖尾长度按画质项；快速划动时再缩短，减少绘制量。
-	var cap := 28
-	match cursor_trail_mode:
-		"off":
-			_cursor_trail.clear()
-			return
-		"short":
-			cap = 12
-	if moved > 60.0:
-		cap = mini(cap, 8)
-	while _cursor_trail.size() > cap:
+	while _cursor_trail.size() > TRAIL_MAX_POINTS:
 		_cursor_trail.pop_front()
+	return true
 
 
 func _update_cursor() -> void:
@@ -5761,11 +5777,12 @@ func _draw_cursor(canvas: Control, chart: Chart, t: float) -> void:
 func _draw_player_cursor(canvas: Control) -> void:
 	var accent := UITheme.CYAN if cursor_valid or playtest_mode else UITheme.MUTED
 	var cs := clampf(cursor_scale, 0.5, 2.0)
+	var trail_life := maxf(0.001, _trail_life)
 	# osu 风格拖尾：连续线段填补采样空隙，越靠近光标越大、越亮，停手后自然消失。
 	for i in range(1, _cursor_trail.size()):
 		var previous: Dictionary = _cursor_trail[i - 1]
 		var current: Dictionary = _cursor_trail[i]
-		var life := clampf(1.0 - float(current.get("age", 0.0)) / 0.26, 0.0, 1.0)
+		var life := clampf(1.0 - float(current.get("age", 0.0)) / trail_life, 0.0, 1.0)
 		if life <= 0.01:
 			continue
 		var ratio := float(i) / float(maxi(1, _cursor_trail.size() - 1))
@@ -5773,7 +5790,7 @@ func _draw_player_cursor(canvas: Control) -> void:
 	for i in _cursor_trail.size():
 		var item: Dictionary = _cursor_trail[i]
 		var age := float(item.get("age", 0.0))
-		var life := clampf(1.0 - age / 0.26, 0.0, 1.0)
+		var life := clampf(1.0 - age / trail_life, 0.0, 1.0)
 		if life <= 0.01:
 			continue
 		var ratio := float(i + 1) / float(maxi(1, _cursor_trail.size()))

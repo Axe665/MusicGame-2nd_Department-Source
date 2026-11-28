@@ -24,6 +24,8 @@ const CHECK_INTERVAL_MS := 24 * 60 * 60 * 1000
 
 var last_error := ""
 var _busy := false
+## 下载期间禁止再次发起：更新窗口关掉再打开、连点按钮都不能起第二个下载。
+var _downloading := false
 
 
 ## 当前构建是否支持自更新：编辑器（跑源码）、macOS、其它平台都不支持。
@@ -157,8 +159,29 @@ func check() -> Dictionary:
 	return info
 
 
+func is_downloading() -> bool:
+	return _downloading
+
+
+## 是否值得下载：检查结果必须是「有更新的版本 + 有下载地址」。
+## 已经是最新版时，窗口里的按钮只是「重新检查」，不能顺手把同一个包再下一遍。
+static func wants_download(info: Dictionary) -> bool:
+	return bool(info.get("ok", false)) and bool(info.get("newer", false)) \
+		and not String(info.get("asset_url", "")).is_empty()
+
+
 ## 下载 + 校验 + 解压到 user://update/staged，成功后发 update_ready。
 func download_and_stage(info: Dictionary) -> bool:
+	if _downloading:
+		last_error = "已经在下载了"
+		return false
+	_downloading = true
+	var ok: bool = await _download_and_stage(info)
+	_downloading = false
+	return ok
+
+
+func _download_and_stage(info: Dictionary) -> bool:
 	var url := String(info.get("asset_url", ""))
 	if url.is_empty():
 		last_error = "没有下载地址"

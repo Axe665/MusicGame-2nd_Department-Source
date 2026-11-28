@@ -188,6 +188,7 @@ var _job_chart: Chart
 var _job_version: int = -1
 var _commands_since_autosave: int = 0
 var _autosave_timer: Timer
+var _settings_save_timer: Timer
 
 ## ── 转谱窗口 ─────────────────────────────────────────────────────────────
 ## 导入（osu / 舞萌）不再覆盖当前谱面：另开一个窗口，窗口顶部能切难度。
@@ -780,6 +781,10 @@ func _load_settings() -> void:
 			music_volume = clampf(float(data.get("music_volume", music_volume)), 0.0, 100.0)
 			sfx_volume = clampf(float(data.get("sfx_volume", sfx_volume)), 0.0, 100.0)
 			dynamic_offset = bool(data.get("dynamic_offset", dynamic_offset))
+			# 视图状态：方向 / 纵向拉伸 / HUD 开关以前只活在内存里，重启就回默认。
+			time_flows_down = bool(data.get("flow_down", time_flows_down))
+			vertical_stretch = clampf(float(data.get("vertical_stretch", vertical_stretch)), 0.0, 10.0)
+			hud_visible = bool(data.get("hud_visible", hud_visible))
 			playtest_auto = bool(data.get("playtest_auto", playtest_auto))
 			var mirror_mode := String(data.get("playtest_mirror", playtest_mirror))
 			playtest_mirror = mirror_mode if mirror_mode in ["off", "lr", "rot180"] else "off"
@@ -978,6 +983,17 @@ func effective_latency_sec() -> float:
 	return maxf(0.0, AudioServer.get_output_latency())
 
 
+## 滑条这类高频改动不要每帧写盘：攒 0.4 秒写一次，退出时补写。
+func queue_save_settings() -> void:
+	if _settings_save_timer == null:
+		_settings_save_timer = Timer.new()
+		_settings_save_timer.one_shot = true
+		_settings_save_timer.wait_time = 0.4
+		_settings_save_timer.timeout.connect(save_settings)
+		add_child(_settings_save_timer)
+	_settings_save_timer.start()
+
+
 func save_settings() -> void:
 	var data := {"settings_version": 1, "path_wait_indicator": path_wait_indicator, "note_skin": note_skin, "show_perfect_fx": show_perfect_fx, "hit_sfx_style": hit_sfx_style, "hit_sfx_custom_head": hit_sfx_custom_head, "path_sfx_custom": path_sfx_custom, "ffmpeg": ffmpeg_path, "frame_cap": frame_cap, "video_encoder": video_encoder, "audio_buffer_ms": audio_buffer_ms, "playtest_offset_ms": playtest_offset_ms, "audio_latency_ms": audio_latency_ms, "music_volume": music_volume, "sfx_volume": sfx_volume, "dynamic_offset": dynamic_offset, "playtest_auto": playtest_auto, "playtest_mirror": playtest_mirror, "playback_scroll": playback_scroll, "background_brightness": background_brightness, "mouse_tilt": mouse_tilt, "startup_tabs": startup_tabs, "osu_favorites": osu_favorites, "last_bias_ms": last_bias_ms, "cursor_scale": cursor_scale, "flow_scale": flow_scale, "aa_2d_level": aa_2d_level, "msaa_3d_level": msaa_3d_level, "ring_pad_rect": ring_pad_rect, "angle_divisions": angle_divisions, "note_detail_fine": note_detail_fine, "note_glow": note_glow, "path_style": path_style, "bpm_lock_ms": bpm_lock_ms, "cursor_trail": cursor_trail, "fx_budget": fx_budget, "ring_3d_scale": ring_3d_scale, "bar_lines": bar_lines, "quality_preset": quality_preset, "auto_quality_preset": auto_quality_preset, "auto_quality_measured": auto_quality_measured, "renderer_mode": renderer_mode,
 		"hud_scale": hud_scale, "hud_combo_mode": hud_combo_mode, "hud_progress_style": hud_progress_style,
@@ -986,6 +1002,7 @@ func save_settings() -> void:
 		"hud_show_percent": hud_show_percent, "hud_show_time": hud_show_time,
 		"hud_show_watermark": hud_show_watermark,
 		"mouse_keys": mouse_keys, "use_3d_ring": use_3d_ring,
+		"flow_down": time_flows_down, "vertical_stretch": vertical_stretch, "hud_visible": hud_visible,
 		"show_storyboard": show_storyboard, "show_storyboard_background": show_storyboard_background,
 		"preview_width": preview_width, "inspector_width": inspector_width, "preview_collapsed": preview_collapsed,
 		"auto_update": auto_update, "update_last_check_ms": update_last_check_ms}
@@ -1083,7 +1100,8 @@ func set_chart(new_chart: Chart, path: String = "", mark_dirty: bool = false) ->
 	selected_view_index = -1
 	if chart != null:
 		snap_division = GridDivisions.normalize(int(chart.editor.get("snap", snap_division)))
-		time_flows_down = bool(chart.editor.get("flow_down", time_flows_down))
+		# 滚动方向是全局视图偏好（已写进 settings.json）；不再让每张谱里的旧值
+		# 在切标签时把它翻回去，否则「改了方向但下次打开又变回来」。
 		beat_subdivisions = clampi(int(chart.editor.get("beat_subdivisions", 4)), 1, TimingMap.MAX_BEAT_SUBDIVISIONS)
 		rail_snap = bool(chart.editor.get("rail_snap", true))
 	chart_changed.emit()
@@ -1461,6 +1479,8 @@ func _accept_chart_validation(source: Chart, version: int, issues: Array[Diction
 
 
 func _exit_tree() -> void:
+	if _settings_save_timer != null and not _settings_save_timer.is_stopped():
+		save_settings()
 	if _chart_worker != null:
 		_chart_worker.wait_to_finish()
 		_chart_worker = null
@@ -1883,8 +1903,16 @@ func set_time_flows_down(down: bool) -> void:
 	if time_flows_down == down:
 		return
 	time_flows_down = down
+	save_settings()
 	flow_changed.emit(down)
 	status_changed.emit()
+
+
+func set_hud_visible(on: bool) -> void:
+	if hud_visible == on:
+		return
+	hud_visible = on
+	save_settings()
 
 
 func set_vertical_stretch(value: float) -> void:
@@ -1892,6 +1920,7 @@ func set_vertical_stretch(value: float) -> void:
 	if is_equal_approx(vertical_stretch, clamped):
 		return
 	vertical_stretch = clamped
+	queue_save_settings()
 	stretch_changed.emit(vertical_stretch)
 
 
