@@ -252,8 +252,6 @@ func _ready() -> void:
 	for candidate in [
 		"user://charts/夜に駆ける（示例）",
 		"res://charts/夜に駆ける（示例）",
-		"user://charts/夜に駆ける（示例）/main.tmc",
-		"res://charts/夜に駆ける（示例）/main.tmc",
 	]:
 		var chart := ChartIO.load_three_file(candidate) if DirAccess.dir_exists_absolute(candidate) else null
 		if chart == null and FileAccess.file_exists(candidate):
@@ -314,7 +312,7 @@ func _boot_import_window(source: String) -> void:
 		ensure_tab()
 		return
 	notice.emit("转谱窗口：读不出 %s 的难度列表" % source.get_file(), "error")
-	set_chart(DemoChart.make_demo(), "user://charts/夜に駆ける（示例）/main.tmc", false)
+	set_chart(DemoChart.make_demo(), "", false)
 	ensure_tab()
 
 
@@ -324,7 +322,7 @@ func _boot_set_window(path: String) -> void:
 		ensure_tab()
 		return
 	notice.emit("转谱窗口：打不开 %s" % path.get_file(), "error")
-	set_chart(DemoChart.make_demo(), "user://charts/夜に駆ける（示例）/main.tmc", false)
+	set_chart(DemoChart.make_demo(), "", false)
 	ensure_tab()
 
 
@@ -444,41 +442,14 @@ func open_set_file(path: String) -> bool:
 
 ## 把难度组写回套组文件；path 为空时写回当前 set_path。
 func save_set_file(path: String = "") -> bool:
-	if difficulties.is_empty():
-		return false
-	var target := path if not path.is_empty() else set_path
-	if target.is_empty():
-		return false
-	var title := ""
-	var first: Chart = difficulties[0].get("chart", null)
-	if first != null:
-		title = String(first.metadata.get("title", ""))
-	var is_project := ChartIO.is_project_path(target) or target.get_file().to_lower() in ["main.json", "main.tmc"] or target.get_extension().is_empty()
-	var project_target := target
-	if not is_project:
-		var stem := target.get_file().get_basename().trim_suffix(".set")
-		var folder := _safe_file_name(title if not title.is_empty() else stem)
-		project_target = target.get_base_dir().path_join(folder if not folder.is_empty() else stem)
-	var err := ChartIO.save_project(difficulties, project_target, title, import_source)
-	if err != OK:
-		notice.emit("保存谱面工程失败：%s" % ChartIO.last_error, "error")
-		return false
-	if not is_project and FileAccess.file_exists(target):
-		DirAccess.remove_absolute(target)
-	set_path = ChartIO.project_main_path(project_target)
-	chart_path = set_path
-	dirty = false
-	save_state_changed.emit()
-	status_changed.emit()
-	var faint := 0
-	for entry in difficulties:
-		faint += _low_contrast_count(entry.get("chart", null))
-	if faint > 0:
-		notice.emit("已保存 %d 个难度到 %s；其中 %d 个音符的配色对比度偏低（不影响保存）" % [difficulties.size(), target.get_file(), faint], "warning")
-	else:
-		notice.emit("已保存 %d 个难度到 %s" % [difficulties.size(), target.get_file()], "info")
-	return true
-
+	if path.is_empty():
+		return save_chart()
+	var dir := path
+	if dir.to_lower().ends_with(".json"):
+		dir = dir.get_basename()
+	if not DirAccess.dir_exists_absolute(dir):
+		DirAccess.make_dir_recursive_absolute(dir)
+	return _write_project(dir)
 
 ## 当前窗口能切的所有难度名（下拉框用）。
 ## 难度名后面带星数（未知星数就不带）。名字本身保持干净，写文件时仍然用原名。
@@ -632,21 +603,8 @@ func clear_difficulties() -> void:
 
 ## 把难度组里每一份都存成独立谱面工程，返回写成功的个数。
 func save_all_difficulties(dir: String) -> int:
-	if difficulties.is_empty():
-		return 0
-	var target_dir := dir if not dir.is_empty() else "user://charts"
-	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(target_dir))
-	var written := 0
-	for i in difficulties.size():
-		var entry: Dictionary = difficulties[i]
-		var c: Chart = entry.get("chart", null)
-		if c == null:
-			continue
-		var name := _safe_file_name("%s [%s]" % [String(c.metadata.get("title", "chart")), String(entry.get("name", i))])
-		var path := target_dir.path_join(name).path_join("main.tmc")
-		if ChartIO.save_project([entry], path, String(c.metadata.get("title", ""))) == OK:
-			written += 1
-	return written
+	# 一个工程文件夹装下所有难度；返回值保留给旧调用方。
+	return 1 if save_set_file(dir) else 0
 
 
 static func _safe_file_name(text: String) -> String:
@@ -1505,32 +1463,37 @@ func redo_chart() -> void:
 func save_chart() -> bool:
 	if chart == null:
 		return false
-	# 难度套组：保存写回 set.json（所有难度一起），不是单张谱面。
-	if not set_path.is_empty():
-		return save_set_file()
-	if chart_path.is_empty():
+	var target := chart_path if not chart_path.is_empty() else set_path
+	if target.is_empty():
 		notice.emit("请先另存为（Ctrl+Shift+S）", "warning")
+		return false
+	# 旧的单文件 / .set.json 只读；规范入口是工程文件夹里的 set.json。
+	if FileAccess.file_exists(target) and not ChartIO.is_project_path(target):
+		notice.emit("这个文件是旧格式，请用「另存为」转成 .tmc 工程文件夹。", "warning")
+		return false
+	return _write_project(ChartIO.project_dir_for(target))
+
+
+## 所有保存都走这里：把当前难度组写进工程文件夹（set.json + audio/ + cover/）。
+func _write_project(dir: String) -> bool:
+	if chart == null:
 		return false
 	var errors := Validator.errors(validation_issues())
 	if not errors.is_empty():
 		notice.emit("有 %d 个校验错误，仍保存当前内容；建议修复：%s" % [errors.size(), errors[0].get("message", "")], "warning")
 	var faint := low_contrast_note_count()
 	chart.offset_ms = chart.timing.offset_ms
-	var three_file := DirAccess.dir_exists_absolute(chart_path)
-	var single_file := chart_path.to_lower().ends_with(".json")
-	var err: Error = ChartIO.save_three_file(chart, chart_path) if three_file else (
-		ChartIO.save_chart_file(chart, chart_path) if single_file else ChartIO.save_chart(chart, chart_path))
+	var entries: Array = difficulties
+	if entries.is_empty():
+		entries = [{"name": String(chart.metadata.get("version", chart.difficulty)), "stars": -1.0, "chart": chart}]
+	var first: Chart = (entries[0] as Dictionary).get("chart", chart)
+	var title := String(first.metadata.get("title", "")) if first != null else ""
+	var err := ChartIO.save_project(entries, dir, title, import_source, difficulty_index)
 	if err != OK:
 		notice.emit("保存失败：%s" % ChartIO.last_error, "error")
 		return false
-	if single_file:
-		chart.project_dir = ""
-		chart.project_main_path = ""
-	elif three_file:
-		chart.project_dir = chart_path
-		chart.project_main_path = ""
-	elif not chart.project_main_path.is_empty():
-		chart_path = chart.project_main_path
+	set_path = ChartIO.project_main_path(dir)
+	chart_path = set_path
 	dirty = false
 	_commands_since_autosave = 0
 	save_state_changed.emit()
@@ -1543,54 +1506,32 @@ func save_chart() -> bool:
 
 
 func save_chart_as(path: String) -> bool:
-	# Three-file folder (chart + audio + jacket). A direct .json path is still
-	# accepted for legacy single-file charts.
-	if not set_path.is_empty():
-		set_path = ""
-	if DirAccess.dir_exists_absolute(path):
-		chart_path = path
-		return save_chart()
-	if path.get_extension().is_empty():
-		DirAccess.make_dir_recursive_absolute(path)
-		chart_path = path
-		return save_chart()
-	if not path.to_lower().ends_with(".json"):
-		path += ".json"
-	chart_path = path
-	return save_chart()
+	# 统一成工程文件夹；用户选中的目录直接写进去。
+	var dir := path
+	if path.to_lower().ends_with(".json"):
+		dir = path.get_basename()
+	if not DirAccess.dir_exists_absolute(dir):
+		DirAccess.make_dir_recursive_absolute(dir)
+	set_path = ""
+	return _write_project(dir)
 
 
 func load_chart(path: String) -> bool:
 	# .set.json 是难度套组：走套组流程，顶部会出现难度下拉。
 	if _is_set_file(path):
 		return open_set_file(path)
+	# .tmc / .lbp 包优先于“同名文件夹”：单个 zip 是只读来源。
+	if not DirAccess.dir_exists_absolute(path) and LBPIO.is_package(path):
+		return _open_package(path)
+	if ChartIO.is_project_path(path):
+		return open_project(path)
 	if DirAccess.dir_exists_absolute(path) and ChartIO.is_three_file_path(path):
 		var three_chart := ChartIO.load_three_file(path)
 		if three_chart == null:
 			notice.emit("打开失败：%s" % ChartIO.last_error, "error")
 			return false
 		set_chart(three_chart, path)
-		notice.emit("已打开谱面文件夹 %s" % path.get_file(), "info")
-		return true
-	if ChartIO.is_project_path(path):
-		return open_project(path)
-	# .lbp 包：单个 zip（谱面 JSON + 音频/曲绘/视频/故事板）；导出自难度组时带回整组。
-	if path.to_lower().ends_with(".lbp") and LBPIO.is_package(path):
-		var pack := LBPIO.read_package(path)
-		if pack.is_empty():
-			notice.emit("打开失败：%s" % LBPIO.last_error, "error")
-			return false
-		var entries: Array = pack.get("entries", [])
-		difficulties.clear()
-		for entry in entries:
-			difficulties.append(entry)
-		# 谱面包是只读来源：保存走「另存为」/「保存全部难度」，不能把 zip 写成 JSON。
-		chart_path = ""
-		set_path = ""
-		if not switch_difficulty(int(pack.get("index", 0))):
-			notice.emit("打开失败：谱面包里没有可用难度", "error")
-			return false
-		notice.emit("已打开谱面包 %s（%d 个难度）" % [path.get_file(), entries.size()], "info")
+		notice.emit("已打开谱面文件夹 %s（保存时转成 .tmc 工程）" % path.get_file(), "info")
 		return true
 	var loaded := ChartIO.load_chart(path)
 	if loaded == null:
@@ -1598,6 +1539,26 @@ func load_chart(path: String) -> bool:
 		return false
 	set_chart(loaded, path)
 	notice.emit("已打开 %s" % path.get_file(), "info")
+	return true
+
+
+## .tmc / .lbp 包：单个 zip（谱面 JSON + 音频/曲绘/视频/故事板）；导出自难度组时带回整组。
+func _open_package(path: String) -> bool:
+	var pack := LBPIO.read_package(path)
+	if pack.is_empty():
+		notice.emit("打开失败：%s" % LBPIO.last_error, "error")
+		return false
+	var entries: Array = pack.get("entries", [])
+	difficulties.clear()
+	for entry in entries:
+		difficulties.append(entry)
+	# 谱面包是只读来源：保存走「另存为」。
+	chart_path = ""
+	set_path = ""
+	if not switch_difficulty(int(pack.get("index", 0))):
+		notice.emit("打开失败：谱面包里没有可用难度", "error")
+		return false
+	notice.emit("已打开谱面包 %s（%d 个难度）" % [path.get_file(), entries.size()], "info")
 	return true
 
 
@@ -1781,12 +1742,12 @@ func import_maimai(path: String, difficulty_index: int = 0) -> bool:
 	return true
 
 
-func export_lbp(path: String) -> bool:
+func export_package(path: String) -> bool:
 	if chart == null:
 		return false
 	var err := LBPIO.export_package(chart, path, difficulties, difficulty_index)
 	if err != OK:
-		notice.emit("导出 .lbp 失败：%s" % LBPIO.last_error, "error")
+		notice.emit("导出 .tmc 失败：%s" % LBPIO.last_error, "error")
 		return false
 	# 从难度组导出的包会把整组带走，重开时难度下拉还在。
 	var count := maxi(1, difficulties.size())

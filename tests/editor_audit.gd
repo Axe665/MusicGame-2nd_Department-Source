@@ -185,15 +185,15 @@ func _audit_undo_io() -> void:
 	_check("撤销上限 200", undo.undo_items.size() == 200 and int(undo.undo_items[0].get("i", -1)) == 5)
 	var chart := Chart.new()
 	_make_note(chart, "tap", 0.0)
-	var path := "/tmp/tamaki_audit_chart.json"
+	var path := "/tmp/tamaki_audit_project"
 	ChartIO.save_chart(chart, path)
 	ChartIO.save_chart(chart, path)
 	var loaded := ChartIO.load_chart(path)
-	_check("JSON 保存/打开", loaded != null and loaded.notes.size() == 1)
-	_check("保存备份 .bak.1", FileAccess.file_exists(path + ".bak.1"))
-	var lbp := "/tmp/tamaki_audit_chart.lbp"
-	var lbp_err := LBPIO.export_to_file(chart, lbp)
-	_check("LBP v2 导出", lbp_err == OK and FileAccess.get_file_as_string(lbp).contains("[Notes]"))
+	_check("工程保存/打开", loaded != null and loaded.notes.size() == 1)
+	_check("保存备份 .bak.1", FileAccess.file_exists(path.path_join("set.json.bak.1")))
+	var pack := "/tmp/tamaki_audit_chart.tmc"
+	var pack_err := LBPIO.export_package(chart, pack)
+	_check(".tmc 导出", pack_err == OK and LBPIO.is_package(pack))
 
 
 func _audit_note_inspector(app: Node) -> void:

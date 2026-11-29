@@ -6,8 +6,14 @@ const FORMAT := "tamaki3-chart"
 ## 不再双写旧 events。v1/v2 读入时自动迁移，保持旧演出。
 ## v4：Anchor 的 width 改成胶囊实际弧宽（8–120°，未设置为 30°）；v3 及更早的 0/60 收敛成未设置。
 const VERSION := 4
+## 旧 .tmc 工程只在打开时读一次，用来转成新工程文件夹；不再写入。
 const PROJECT_FORMAT := "tamaki3-project"
 const PROJECT_VERSION := 1
+## 工程文件夹：set.json（所有难度）+ audio/ + cover/ + video/，素材用相对路径。
+const PROJECT_FILE := "set.json"
+const PROJECT_AUDIO_DIR := "audio"
+const PROJECT_COVER_DIR := "cover"
+const PROJECT_VIDEO_DIR := "video"
 
 static var last_error: String = ""
 
@@ -719,7 +725,8 @@ static func is_set_dict(data: Dictionary) -> bool:
 
 
 ## 读一个套组文件：entries = [{"name": String, "chart": Chart}]。
-static func load_set(path: String) -> Dictionary:
+## [param base_dir] 用来把音轨/曲绘的相对路径还原成绝对路径；留空取文件所在目录。
+static func load_set(path: String, base_dir: String = "") -> Dictionary:
 	last_error = ""
 	if not FileAccess.file_exists(path):
 		last_error = "文件不存在：%s" % path
@@ -751,7 +758,10 @@ static func load_set(path: String) -> Dictionary:
 		if chart == null:
 			continue
 		var name := String(entry.get("name", "难度"))
-		chart.metadata["version"] = name
+		# 难度名用 entry.name 显示；谱面自己的 version 不要被覆盖（工程里两者可以不同）。
+		if String(chart.metadata.get("version", "")).is_empty():
+			chart.metadata["version"] = name
+		_resolve_project_assets(chart, base_dir if not base_dir.is_empty() else path.get_base_dir())
 		entries.append({"name": name, "stars": float(entry.get("stars", -1.0)), "chart": chart})
 	if entries.is_empty():
 		last_error = "套组里没有可用的难度"
@@ -797,7 +807,7 @@ static func project_dir_for(path: String) -> String:
 	var p := path.trim_suffix("/")
 	if DirAccess.dir_exists_absolute(p):
 		return p
-	if p.get_file().to_lower() in ["main.json", "main.tmc"]:
+	if p.get_file().to_lower() in ["main.json", "main.tmc", PROJECT_FILE]:
 		return p.get_base_dir()
 	if p.get_extension().is_empty():
 		return p
@@ -805,7 +815,7 @@ static func project_dir_for(path: String) -> String:
 
 
 static func project_main_path(path: String) -> String:
-	return project_dir_for(path).path_join("main.tmc")
+	return project_dir_for(path).path_join(PROJECT_FILE)
 
 
 static func is_project_path(path: String) -> bool:
@@ -814,7 +824,8 @@ static func is_project_path(path: String) -> bool:
 	var dir := project_dir_for(path)
 	if not DirAccess.dir_exists_absolute(dir):
 		return false
-	return FileAccess.file_exists(dir.path_join("main.tmc")) or FileAccess.file_exists(dir.path_join("main.json"))
+	return FileAccess.file_exists(dir.path_join(PROJECT_FILE)) \
+		or FileAccess.file_exists(dir.path_join("main.tmc")) or FileAccess.file_exists(dir.path_join("main.json"))
 
 
 ## 回放记录的是“谱面路径”：可能是单文件、三文件文件夹或 TMC 工程主文件。
@@ -832,37 +843,105 @@ static func _project_file(dir: String, stem: String) -> String:
 	return json if FileAccess.file_exists(json) else ""
 
 
-static func _project_needs_template(dir: String) -> bool:
-	for stem in ["main", "chart0", "color", "shaped", "bpmlist", "storyboard"]:
-		if FileAccess.file_exists(dir.path_join(stem + ".json")):
-			return true
-	for chart_file in _project_chart_files(dir):
-		if not String(chart_file).ends_with(".tmc"):
-			return true
-		var text := FileAccess.get_file_as_string(dir.path_join(String(chart_file)))
-		for raw in text.replace("\r\n", "\n").split("\n"):
-			var line := String(raw).strip_edges()
-			if line.begins_with("group") and line.contains("{") and not line.ends_with("{"):
-				return true
-	var shaped_path := _project_file(dir, "shaped")
-	if not shaped_path.is_empty() and shaped_path.ends_with(".tmc"):
-		for raw in FileAccess.get_file_as_string(shaped_path).replace("\r\n", "\n").split("\n"):
-			var line := String(raw).strip_edges()
-			if line.begins_with("shape{") and line.length() > "shape{".length():
-				return true
-	var bpm_path := _project_file(dir, "bpmlist")
-	if not bpm_path.is_empty() and bpm_path.ends_with(".tmc"):
-		var lines := FileAccess.get_file_as_string(bpm_path).replace("\r\n", "\n").split("\n")
-		for i in lines.size() - 1:
-			var line := String(lines[i]).strip_edges()
-			if line.begins_with("group") and line.ends_with("{"):
-				var next_line := String(lines[i + 1])
-				if next_line.strip_edges() != "}" and not next_line.begins_with("\t"):
-					return true
-	return false
 
 
+## 打开工程文件夹：set.json 是主文件；旧 main.tmc / main.json 先转换再打开。
 static func load_project(path: String) -> Dictionary:
+	last_error = ""
+	var dir := project_dir_for(path)
+	var main_path := dir.path_join(PROJECT_FILE)
+	if FileAccess.file_exists(main_path):
+		var loaded := load_set(main_path, dir)
+		if not bool(loaded.get("ok", false)):
+			return loaded
+		loaded["dir"] = dir
+		loaded["main_path"] = main_path
+		for item in loaded.get("entries", []):
+			var chart: Chart = (item as Dictionary).get("chart", null)
+			if chart != null:
+				chart.project_dir = dir
+				chart.project_main_path = main_path
+		return loaded
+	if FileAccess.file_exists(dir.path_join("main.tmc")) or FileAccess.file_exists(dir.path_join("main.json")):
+		var legacy := _load_legacy_project(dir)
+		if not bool(legacy.get("ok", false)):
+			return legacy
+		return _convert_legacy_project(dir, legacy)
+	last_error = "不是 Tamaki 谱面工程：%s" % dir
+	return {"ok": false, "error": last_error}
+
+
+## 相对路径按工程目录还原；绝对路径和 res:// / user:// 原样保留。
+static func _resolve_project_assets(chart: Chart, dir: String) -> void:
+	chart.project_dir = dir
+	chart.audio_path = _resolve_project_path(dir, chart.audio_path)
+	chart.video_path = _resolve_project_path(dir, chart.video_path)
+	var background := String(chart.metadata.get("background", ""))
+	if not background.is_empty():
+		chart.metadata["background"] = _resolve_project_path(dir, background)
+
+
+static func _resolve_project_path(dir: String, value: String) -> String:
+	if value.is_empty() or value.begins_with("res://") or value.begins_with("user://") or value.is_absolute_path():
+		return value
+	var candidate := dir.path_join(value)
+	return candidate if FileAccess.file_exists(candidate) else value
+
+
+## 旧 .tmc / main.json 工程：写成 set.json 工程，读回验证后再删旧文件。
+static func _convert_legacy_project(dir: String, legacy: Dictionary) -> Dictionary:
+	var entries: Array = legacy.get("entries", [])
+	var err := save_project(entries, dir, String(legacy.get("title", "")), String(legacy.get("source", "")), 0)
+	if err != OK:
+		last_error = "旧工程转换失败（未删除旧文件）：%s" % last_error
+		return legacy
+	var check := load_set(dir.path_join(PROJECT_FILE), dir)
+	if not _same_project_content(entries, check.get("entries", [])):
+		DirAccess.remove_absolute(dir.path_join(PROJECT_FILE))
+		last_error = "旧工程转换校验失败，已保留原文件"
+		return legacy
+	_delete_legacy_files(dir)
+	check["dir"] = dir
+	check["main_path"] = dir.path_join(PROJECT_FILE)
+	for item in check.get("entries", []):
+		var chart: Chart = (item as Dictionary).get("chart", null)
+		if chart != null:
+			chart.project_dir = dir
+			chart.project_main_path = String(check["main_path"])
+	return check
+
+
+## 转换校验只比难度数和音符数：完整字段由 set.json 自身保证。
+static func _same_project_content(before: Array, after: Array) -> bool:
+	if before.size() != after.size():
+		return false
+	for i in before.size():
+		var left: Chart = (before[i] as Dictionary).get("chart", null)
+		var right: Chart = (after[i] as Dictionary).get("chart", null)
+		if left == null or right == null:
+			return false
+		if left.notes.size() != right.notes.size():
+			return false
+	return true
+
+
+## 只删旧工程自己的文件；chart.json 属于三文件文件夹，保留。
+static func _delete_legacy_files(dir: String) -> void:
+	for stem in ["main", "shaped", "color", "bpmlist", "storyboard"]:
+		for ext in [".tmc", ".json"]:
+			var old := dir.path_join(stem + ext)
+			if FileAccess.file_exists(old):
+				DirAccess.remove_absolute(old)
+	for name in DirAccess.get_files_at(dir):
+		var text := String(name)
+		if not text.ends_with(".tmc") and not text.ends_with(".json"):
+			continue
+		var stem := text.get_basename()
+		if stem.begins_with("chart") and stem.trim_prefix("chart").is_valid_int():
+			DirAccess.remove_absolute(dir.path_join(text))
+
+
+static func _load_legacy_project(path: String) -> Dictionary:
 	last_error = ""
 	var dir := project_dir_for(path)
 	var main_path := _project_file(dir, "main")
@@ -1018,14 +1097,6 @@ static func load_project(path: String) -> Dictionary:
 	if entries.is_empty():
 		last_error = "谱面工程没有可用难度"
 		return {"ok": false, "error": last_error}
-	# Apply the TMC formatting template to projects read from old JSON or from
-	# pre-template compact TMC files.
-	if _project_needs_template(dir):
-		var normalized := save_project(entries, dir, String(main.get("title", "")), String(main.get("source", "")))
-		if normalized != OK:
-			last_error = "谱面工程格式规范化失败：%s" % last_error
-			return {"ok": false, "error": last_error}
-		main_path = dir.path_join("main.tmc")
 	return {
 		"ok": true,
 		"title": String(main.get("title", "")),
@@ -1036,188 +1107,98 @@ static func load_project(path: String) -> Dictionary:
 	}
 
 
-static func save_project(entries: Array, path: String, title: String = "", source: String = "") -> Error:
+static func save_project(entries: Array, path: String, title: String = "", source: String = "", index: int = 0) -> Error:
+	last_error = ""
 	if entries.is_empty():
 		last_error = "没有可保存的难度"
 		return ERR_INVALID_DATA
 	var dir := project_dir_for(path)
-	var main_path := dir.path_join("main.tmc")
-	var legacy_path := path if path.to_lower().ends_with(".json") and path.get_file().to_lower() != "main.json" else ""
 	DirAccess.make_dir_recursive_absolute(dir)
-	var first: Chart = entries[0].get("chart", null)
-	if first == null:
-		last_error = "第一个难度为空"
-		return ERR_INVALID_DATA
-	var base := chart_to_dict(first)
-	var meta: Dictionary = first.metadata
-	var names: Array[String] = []
-	var stars: Array = []
-	for entry in entries:
-		names.append(String(entry.get("name", "难度")))
-		stars.append(snappedf(float(entry.get("stars", -1.0)), 0.01))
-	var audio_name := _copy_project_audio(first, dir)
-	var jacket_name := _copy_project_jacket(first, dir)
-	var view := {
-		"editor": base.get("editor", {}),
-		"view_states": base.get("view_states", []),
-		"default_shape": base.get("default_shape", "S0"),
-	}
-	var main := {
-		"format": PROJECT_FORMAT,
-		"version": PROJECT_VERSION,
-		"title": String(meta.get("title", title)),
-		"artist": String(meta.get("artist", "")),
-		"charter": String(meta.get("creator", "")),
-		"creator": String(meta.get("creator", "")),
-		"difficulty": names[0],
-		"difficulty_list": names,
-		"difficulty_stars": stars,
-		"bpm": _first_bpm(first),
-		"beats_per_bar": _first_beats_per_bar(first),
-		"offset_ms": snappedf(first.offset_ms, 0.001),
-		"pre_read_ms": snappedf(Chart.NOTE_FALL_MS, 0.001),
-		"music": audio_name,
-		"audio_source": String(first.metadata.get("audio_source", first.audio_path)),
-		"jacket": jacket_name,
-		"video": first.video_path,
-		"video_offset_ms": snappedf(first.video_offset_ms, 0.001),
-		"video_fps": snappedf(first.video_fps, 0.001),
-		"video_opacity": snappedf(first.video_opacity, 0.001),
-		"tags": String(first.metadata.get("tags", "")),
-		"license": String(first.metadata.get("license", "")),
-		"background": String(first.metadata.get("background", "")),
-		"storyboard": String(first.metadata.get("storyboard", "")),
-		"chart_version": String(first.metadata.get("version", names[0])),
-		"widescreen": int(first.metadata.get("widescreen", 0)),
-		"face_camera": 1 if bool(first.metadata.get("face_camera", true)) else 0,
-		"groups": first.groups.duplicate(true),
-		"view": view,
-		"source": source,
-	}
-	var err := atomic_write(main_path, _main_tmc(main), false)
-	if err != OK:
-		return err
-	err = atomic_write(dir.path_join("shaped.tmc"), _shaped_tmc(BoundaryShape.shapes_to_tmc(first.sorted_shapes())), false)
-	if err != OK:
-		return err
-	var bpm_groups := _project_group_bpm_groups(first)
-	var any_bpm_changes := false
-	for row in bpm_groups:
-		if not (row.get("changes", []) as Array).is_empty():
-			any_bpm_changes = true
-			break
-	var keep_bpm_file: bool = any_bpm_changes or first.groups.size() > 1
-	var bpm_path := dir.path_join("bpmlist.tmc")
-	if not keep_bpm_file:
-		for old in [bpm_path, dir.path_join("bpmlist.json")]:
-			if FileAccess.file_exists(old):
-				DirAccess.remove_absolute(old)
-	else:
-		err = atomic_write(bpm_path, _bpm_tmc(bpm_groups), false)
-		if err != OK:
-			return err
-	var events: Array = base.get("events", [])
-	var keys: Array = base.get("boundary_keys", base.get("shape_keys", []))
-	var story_path := dir.path_join("storyboard.tmc")
-	if events.is_empty() and keys.is_empty():
-		for old in [story_path, dir.path_join("storyboard.json")]:
-			if FileAccess.file_exists(old):
-				DirAccess.remove_absolute(old)
-	else:
-		err = atomic_write(story_path, _storyboard_tmc(events, keys), false)
-		if err != OK:
-			return err
-	var color_charts: Array = []
-	for i in entries.size():
-		var chart: Chart = entries[i].get("chart", null)
+	var main_path := dir.path_join(PROJECT_FILE)
+	var rows: Array = []
+	var used := {}
+	for item in entries:
+		if not (item is Dictionary):
+			continue
+		var entry: Dictionary = item
+		var chart: Chart = entry.get("chart", null)
 		if chart == null:
 			continue
-		chart.ensure_note_local_ids()
-		var part := chart_to_dict(chart)
-		var part_data := {
-			"format": FORMAT,
-			"version": VERSION,
-			"difficulty": String(chart.difficulty if not chart.difficulty.is_empty() else entries[i].get("name", "难度")),
-			"chart_version": String(chart.metadata.get("version", "")),
-			"groups": _group_codes(chart, part),
-			"current_group": chart.current_group,
-			"regions": part.get("regions", []),
-			"commands": part.get("commands", []),
-			"note_flags": _group_keyed_table(part.get("note_flags", {}), chart),
-			"note_extras": _group_keyed_table(part.get("note_extras", {}), chart),
-		}
-		err = atomic_write(dir.path_join("chart%d.tmc" % i), _chart_tmc(part_data), false)
-		if err != OK:
-			return err
-		color_charts.append({
-			"name": String(entries[i].get("name", "难度")),
-			"notes": _project_color_codes(chart),
+		chart.reassign_note_ids()
+		var data := chart_to_dict(chart)
+		_write_project_assets(chart, data, dir, used)
+		rows.append({
+			"name": String(entry.get("name", chart.metadata.get("version", "难度"))),
+			"stars": float(entry.get("stars", -1.0)),
+			"chart": data,
 		})
-	var color_data := {
-		"format": "tamaki3-colors",
-		"version": 1,
-		"default": "begin",
-		"palette": base.get("palette", []),
-		"notes": color_charts[0].get("notes", []) if color_charts.size() == 1 else [],
+	if rows.is_empty():
+		last_error = "没有可保存的难度"
+		return ERR_INVALID_DATA
+	var payload := {
+		"format": SET_FORMAT,
+		"version": 2,
+		"title": title,
+		"source": source,
+		"index": clampi(index, 0, rows.size() - 1),
+		"difficulties": rows,
 	}
-	if color_charts.size() > 1:
-		color_data["charts"] = color_charts
-	err = atomic_write(dir.path_join("color.tmc"), _color_tmc(color_data), false)
+	var err := atomic_write(main_path, JSON.stringify(payload, "\t", true) + "\n")
 	if err != OK:
 		return err
-	# Remove stale chartN.json when difficulties were removed.
-	for name in _project_chart_files(dir):
-		var index_text := String(name).get_basename().trim_prefix("chart")
-		if index_text.is_valid_int() and int(index_text) >= entries.size():
-			DirAccess.remove_absolute(dir.path_join(String(name)))
-	for chart_entry in entries:
-		var chart: Chart = chart_entry.get("chart", null)
+	for item in entries:
+		if not (item is Dictionary):
+			continue
+		var chart: Chart = (item as Dictionary).get("chart", null)
 		if chart != null:
 			chart.project_dir = dir
 			chart.project_main_path = main_path
-	for name in DirAccess.get_files_at(dir):
-		if String(name).contains(".bak."):
-			DirAccess.remove_absolute(dir.path_join(String(name)))
-	# Old JSON project files are replaced by the .tmc text format.
-	for old_stem in ["main", "shaped", "color", "bpmlist", "storyboard"]:
-		var old_json := dir.path_join(old_stem + ".json")
-		if FileAccess.file_exists(old_json):
-			DirAccess.remove_absolute(old_json)
-	for old_name in DirAccess.get_files_at(dir):
-		if String(old_name).begins_with("chart") and String(old_name).ends_with(".json"):
-			DirAccess.remove_absolute(dir.path_join(String(old_name)))
-	if not legacy_path.is_empty() and FileAccess.file_exists(legacy_path):
-		DirAccess.remove_absolute(legacy_path)
 	return OK
 
 
-static func _group_codes(chart: Chart, part: Dictionary) -> Array[String]:
-	chart.ensure_note_local_ids()
-	var by_id := {}
-	for note in chart.notes:
-		by_id[note.id] = note
-	var result: Array[String] = []
-	for group in chart.groups:
-		var gid := int(group.get("id", 0))
-		var codes: Array[String] = []
-		for note in chart.sorted_notes():
-			if note.group_id != gid:
-				continue
-			if note.type == "path" and note.path_prev_id >= 0 and by_id.has(note.path_prev_id):
-				continue
-			var code := _note_code(note, by_id)
-			if not code.is_empty():
-				codes.append(code)
-		var block: Array[String] = ["group%d(%s,%d,%s){" % [
-			gid, str(snappedf(float(group.get("bpm", chart.timing.bpm_at(0.0))), 0.001)),
-			clampi(int(group.get("alpha", 255)), 0, 255),
-			"True" if bool(group.get("enabled", true)) else "False",
-		]]
-		for code in codes:
-			block.append("\t" + code)
-		block.append("}")
-		result.append("\n".join(block))
-	return result
+## 把音频/曲绘/视频复制进工程目录，并把 chart_to_dict 里的路径改成相对路径。
+static func _write_project_assets(chart: Chart, data: Dictionary, dir: String, used: Dictionary) -> void:
+	var general: Dictionary = data.get("general", {})
+	var audio_source := chart.audio_path
+	if audio_source.is_empty() or not FileAccess.file_exists(audio_source):
+		audio_source = String(general.get("audio", ""))
+	var audio_rel := _project_asset(audio_source, dir, PROJECT_AUDIO_DIR, used)
+	if not audio_rel.is_empty():
+		general["audio"] = audio_rel
+		chart.audio_path = dir.path_join(audio_rel)
+	var metadata: Dictionary = data.get("metadata", {})
+	var cover_rel := _project_asset(String(metadata.get("background", "")), dir, PROJECT_COVER_DIR, used)
+	if not cover_rel.is_empty():
+		metadata["background"] = cover_rel
+		chart.metadata["background"] = dir.path_join(cover_rel)
+	var video_rel := _project_asset(String(general.get("video", "")), dir, PROJECT_VIDEO_DIR, used)
+	if not video_rel.is_empty():
+		general["video"] = video_rel
+		chart.video_path = dir.path_join(video_rel)
+	data["general"] = general
+	data["metadata"] = metadata
+
+
+## 同一个素材只复制一次；不同素材重名时加序号。
+static func _project_asset(source: String, dir: String, sub: String, used: Dictionary) -> String:
+	if source.is_empty() or not FileAccess.file_exists(source):
+		return ""
+	var source_key := ProjectSettings.globalize_path(source)
+	for key in used.keys():
+		if String(used[key]) == source_key:
+			return String(key)
+	var base := source.get_file()
+	var rel := sub.path_join(base)
+	var index := 2
+	while used.has(rel):
+		rel = sub.path_join("%02d_%s" % [index, base])
+		index += 1
+	DirAccess.make_dir_recursive_absolute(dir.path_join(sub))
+	if not _copy_file(source, dir.path_join(rel)):
+		return ""
+	used[rel] = source_key
+	return rel
+
 
 
 static func _leading_code_id(code: String) -> int:
@@ -1325,95 +1306,16 @@ static func _group_parts(part: Dictionary) -> Array[Dictionary]:
 	return result
 
 
-static func _main_tmc(main: Dictionary) -> String:
-	var view: Dictionary = main.get("view", {})
-	var lines: Array[String] = ["!tmc-project 1"]
-	lines.append("title=" + String(main.get("title", "")))
-	lines.append("artist=" + String(main.get("artist", "")))
-	lines.append("charter=" + String(main.get("charter", main.get("creator", ""))))
-	lines.append("creator=" + String(main.get("creator", main.get("charter", ""))))
-	lines.append("difficulty=" + String(main.get("difficulty", "")))
-	lines.append("difficulty_list=" + JSON.stringify(main.get("difficulty_list", [])))
-	lines.append("difficulty_stars=" + JSON.stringify(main.get("difficulty_stars", [])))
-	lines.append("bpm=" + str(main.get("bpm", 120.0)))
-	lines.append("beats_per_bar=" + str(main.get("beats_per_bar", 4)))
-	lines.append("offset_ms=" + str(main.get("offset_ms", 0.0)))
-	lines.append("pre_read_ms=" + str(main.get("pre_read_ms", 1000.0)))
-	lines.append("music=" + String(main.get("music", "")))
-	lines.append("audio_source=" + String(main.get("audio_source", "")))
-	lines.append("jacket=" + String(main.get("jacket", "")))
-	lines.append("video=" + String(main.get("video", "")))
-	lines.append("video_offset_ms=" + str(main.get("video_offset_ms", 0.0)))
-	lines.append("video_fps=" + str(main.get("video_fps", 60.0)))
-	lines.append("video_opacity=" + str(main.get("video_opacity", 0.35)))
-	lines.append("tags=" + String(main.get("tags", "")))
-	lines.append("license=" + String(main.get("license", "")))
-	lines.append("background=" + String(main.get("background", "")))
-	lines.append("storyboard=" + String(main.get("storyboard", "")))
-	lines.append("chart_version=" + String(main.get("chart_version", main.get("difficulty", ""))))
-	lines.append("widescreen=" + str(main.get("widescreen", 0)))
-	lines.append("face_camera=" + str(main.get("face_camera", 1)))
-	lines.append("groups=" + JSON.stringify(main.get("groups", [])))
-	lines.append("source=" + String(main.get("source", "")))
-	lines.append("default_shape=" + String(view.get("default_shape", "S0")))
-	lines.append("editor=" + JSON.stringify(view.get("editor", {})))
-	lines.append("view_states=" + JSON.stringify(view.get("view_states", [])))
-	return "\n".join(lines) + "\n"
 
 
-static func _chart_tmc(part: Dictionary) -> String:
-	var lines: Array[String] = ["!tmc-chart 1"]
-	lines.append("difficulty=" + String(part.get("difficulty", "")))
-	lines.append("chart_version=" + String(part.get("chart_version", "")))
-	lines.append("current_group=" + str(part.get("current_group", 0)))
-	for block in part.get("groups", []):
-		lines.append(String(block))
-	for region in part.get("regions", []):
-		lines.append("region=" + String(region))
-	for command in part.get("commands", []):
-		lines.append("command=" + JSON.stringify(command))
-	var flags: Dictionary = part.get("note_flags", {})
-	for key in flags.keys():
-		lines.append("note_flag=%s\t%s" % [String(key), JSON.stringify(flags[key])])
-	var extras: Dictionary = part.get("note_extras", {})
-	for key in extras.keys():
-		lines.append("note_extra=%s\t%s" % [String(key), JSON.stringify(extras[key])])
-	return "\n".join(lines) + "\n"
 
 
-static func _color_tmc(color: Dictionary) -> String:
-	var lines: Array[String] = ["!tmc-color 1"]
-	lines.append("default=" + String(color.get("default", "begin")))
-	lines.append("palette=" + JSON.stringify(color.get("palette", [])))
-	for code in color.get("notes", []):
-		lines.append("note=" + String(code))
-	for chart in color.get("charts", []):
-		lines.append("chart=" + JSON.stringify(chart))
-	return "\n".join(lines) + "\n"
 
 
-static func _bpm_tmc(groups: Array) -> String:
-	var lines: Array[String] = ["!tmc-bpm 1"]
-	for row in groups:
-		var gid := int(row.get("id", 0))
-		lines.append("group%d{" % gid)
-		for change in row.get("changes", []):
-			lines.append("\t" + String(change))
-		lines.append("}")
-	return "\n".join(lines) + "\n"
 
 
-static func _shaped_tmc(shapes: String) -> String:
-	return "!tmc-shapes 1\n" + shapes + "\n"
 
 
-static func _storyboard_tmc(events: Array, keys: Array) -> String:
-	var lines: Array[String] = ["!tmc-story 1"]
-	for event in events:
-		lines.append("event=" + JSON.stringify(event))
-	for key in keys:
-		lines.append("shape_key=" + JSON.stringify(key))
-	return "\n".join(lines) + "\n"
 
 
 static func _read_project_struct(path: String, kind: String) -> Dictionary:
@@ -1666,17 +1568,6 @@ static func _project_timing_points(main: Dictionary, bpm_data: Dictionary) -> Ar
 	return points
 
 
-static func _project_bpm_changes(chart: Chart) -> Array[String]:
-	var result: Array[String] = []
-	if chart.timing.points.size() <= 1:
-		return result
-	for i in range(1, chart.timing.points.size()):
-		var point := chart.timing.points[i]
-		result.append("[%s](%s,%d)" % [
-			str(snappedf(point.beat, 0.001)), str(snappedf(point.bpm, 0.001)),
-			point.beats_per_bar,
-		])
-	return result
 
 
 static func _project_group_bpm_points(bpm_data: Dictionary, main: Dictionary, groups_meta: Array) -> Dictionary:
@@ -1720,20 +1611,6 @@ static func _parse_bpm_change(text: String) -> Dictionary:
 	}
 
 
-static func _project_group_bpm_groups(chart: Chart) -> Array[Dictionary]:
-	var result: Array[Dictionary] = []
-	for group in chart.groups:
-		var gid := int(group.get("id", 0))
-		var changes: Array[String] = []
-		var points: Array[TimingPoint] = chart.group_bpm_points_for(gid)
-		for i in range(1, points.size()):
-			var point: TimingPoint = points[i]
-			changes.append("[%s](%s,%d)" % [
-				str(snappedf(point.beat, 0.001)), str(snappedf(point.bpm, 0.001)),
-				point.beats_per_bar,
-			])
-		result.append({"id": gid, "changes": changes})
-	return result
 
 
 static func _project_colors_for(color: Dictionary, index: int) -> Dictionary:
@@ -1770,69 +1647,12 @@ static func _local_note_id(note_id: int) -> int:
 	return int(note_id) % 100000
 
 
-static func _project_color_codes(chart: Chart) -> Array[String]:
-	var result: Array[String] = []
-	for note in chart.sorted_notes():
-		if note.color != 0:
-			result.append("[g%d:%d]%s(%d)" % [note.group_id, note.local_id, note.type, note.color])
-		if note.has_custom_color:
-			result.append("[g%d:%d]%s(%d,%s)" % [
-				note.group_id, note.local_id, note.type, note.color,
-				"#" + note.custom_color.to_html(false),
-			])
-	return result
 
 
-static func _copy_project_audio(chart: Chart, dir: String) -> String:
-	if chart.audio_path.is_empty():
-		_write_silent_music(dir)
-		return "music.wav"
-	var ext := chart.audio_path.get_extension().to_lower()
-	if ext.is_empty():
-		ext = "wav"
-	var target := dir.path_join("music." + ext)
-	if chart.audio_path == target:
-		return target.get_file()
-	if _copy_file(chart.audio_path, target):
-		return target.get_file()
-	return ""
 
 
-static func _copy_project_jacket(chart: Chart, dir: String) -> String:
-	var source := String(chart.metadata.get("background", ""))
-	if source.is_empty():
-		return ""
-	var ext := source.get_extension().to_lower()
-	if ext not in ["jpg", "jpeg", "png"]:
-		return ""
-	var target := dir.path_join("jacket." + ext)
-	if source != target and not _copy_file(source, target):
-		return ""
-	return target.get_file()
 
 
-static func _write_silent_music(dir: String) -> void:
-	# A project must contain music.<ext> even for a chart that has not imported
-	# audio yet; write a tiny valid mono PCM WAV so the project remains openable.
-	var sample_rate := 44100
-	var bytes := PackedByteArray()
-	bytes.append_array("RIFF".to_ascii_buffer())
-	var data_size := 2
-	var riff_size := 36 + data_size
-	bytes.append_array(PackedByteArray([riff_size & 0xff, (riff_size >> 8) & 0xff, (riff_size >> 16) & 0xff, (riff_size >> 24) & 0xff]))
-	bytes.append_array("WAVEfmt ".to_ascii_buffer())
-	bytes.append_array(PackedByteArray([16, 0, 0, 0, 1, 0, 1, 0]))
-	bytes.append_array(PackedByteArray([sample_rate & 0xff, (sample_rate >> 8) & 0xff, (sample_rate >> 16) & 0xff, (sample_rate >> 24) & 0xff]))
-	var byte_rate := sample_rate * 2
-	bytes.append_array(PackedByteArray([byte_rate & 0xff, (byte_rate >> 8) & 0xff, (byte_rate >> 16) & 0xff, (byte_rate >> 24) & 0xff]))
-	bytes.append_array(PackedByteArray([2, 0, 16, 0]))
-	bytes.append_array("data".to_ascii_buffer())
-	bytes.append_array(PackedByteArray([data_size & 0xff, (data_size >> 8) & 0xff, (data_size >> 16) & 0xff, (data_size >> 24) & 0xff]))
-	bytes.append_array(PackedByteArray([0, 0]))
-	var file := FileAccess.open(dir.path_join("music.wav"), FileAccess.WRITE)
-	if file != null:
-		file.store_buffer(bytes)
-		file.close()
 
 
 static func _copy_file(source: String, target: String) -> bool:
@@ -2035,53 +1855,5 @@ static func load_three_file(path: String) -> Chart:
 	return chart
 
 
-static func save_three_file(chart: Chart, path: String) -> Error:
-	last_error = ""
-	var dir := path
-	if not DirAccess.dir_exists_absolute(dir) and not path.get_extension().is_empty():
-		dir = path.get_base_dir()
-	DirAccess.make_dir_recursive_absolute(dir)
-	chart.reassign_note_ids()
-	var err := atomic_write(dir.path_join("chart.json"), to_json(chart), false)
-	if err != OK:
-		last_error = "无法写入谱面文件"
-		return err
-	var audio_name := "audio.wav"
-	var source_audio := chart.audio_path
-	var ext := source_audio.get_extension().to_lower()
-	if ext == "ogg":
-		audio_name = "audio.ogg"
-	elif ext != "wav":
-		ext = ""
-	var audio_path := dir.path_join(audio_name)
-	if ext.is_empty():
-		_write_silent_music(dir)
-		var silent := dir.path_join("music.wav")
-		if FileAccess.file_exists(silent):
-			if FileAccess.file_exists(audio_path):
-				DirAccess.remove_absolute(audio_path)
-			DirAccess.rename_absolute(silent, audio_path)
-	else:
-		_copy_file(source_audio, audio_path)
-	var jacket_name := "cover.png"
-	var source_jacket := String(chart.metadata.get("background", ""))
-	var jext := source_jacket.get_extension().to_lower()
-	if jext in ["jpg", "jpeg", "png"] and _copy_file(source_jacket, dir.path_join("cover." + jext)):
-		jacket_name = "cover." + jext
-	else:
-		_write_placeholder_jacket(dir.path_join(jacket_name))
-	chart.audio_path = audio_path
-	chart.metadata["background"] = dir.path_join(jacket_name)
-	chart.project_dir = dir
-	chart.project_main_path = ""
-	return OK
 
 
-static func _write_placeholder_jacket(path: String) -> void:
-	var image := Image.create(512, 512, false, Image.FORMAT_RGBA8)
-	image.fill(Color("#18202c"))
-	for y in 512:
-		for x in 512:
-			var glow := 1.0 - Vector2(x - 256, y - 256).length() / 360.0
-			image.set_pixel(x, y, Color(0.08, 0.12, 0.18).lerp(Color(0.30, 0.42, 0.58), clampf(glow, 0.0, 1.0)))
-	image.save_png(path)

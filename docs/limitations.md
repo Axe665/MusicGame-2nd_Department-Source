@@ -2,7 +2,7 @@
 
 ## 不在当前范围内
 
-- `.mcz`、osu!mania 和 osu!catch 导入；`.lbp` 反向导入
+- `.mcz`、osu!mania 和 osu!catch 导入；纯文本 `.lbp` 反向导入
 - 接入 Malody 4.3.7 运行时
 - 英文 UI、皮肤/世代编辑器、在线谱面平台
 - 针对 10,000 音符的专项性能调优、MCP 对外接口

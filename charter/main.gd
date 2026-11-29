@@ -158,7 +158,6 @@ var _difficulty_delete_index: int = -1
 var _add_difficulty_dialog: ConfirmationDialog = null
 var _add_difficulty_picker: DifficultyPicker = null
 var _add_difficulty_clone := true
-var _save_all_dialog: FileDialog = null
 var _pending_osz: String = ""
 var _pending_kind: String = "osu"
 var _import_dir_dialog: FileDialog
@@ -651,12 +650,12 @@ func _build_ui() -> void:
 	brand_row.add_child(_menu("文件", [
 		["新建", 0], ["打开", 1], ["保存", 2], ["另存为", 3], ["-", 0],
 		["导入", [["歌曲 / 识别 BPM…", 9], ["导入视频…", 19], ["谱面 (.osz/.zip/.txt)", 6], ["舞萌文件夹", 8], ["在线舞萌谱面…", 15], ["故事板 (.osb)…", 28], ["在线 osu! 谱面…", 18], ["回放 (.replay)…", 57]]],
-		["导出", [["导出 .lbp", 7]]],
+		["导出", [["导出 .tmc", 7]]],
 		["难度", [
 			["新建空白难度", 58], ["复制当前难度", 16], ["-", 0],
 			["重命名…", 59], ["星数…", 60], ["-", 0],
 			["上移", 62], ["下移", 63], ["-", 0],
-			["删除当前难度", 61], ["保存全部难度", 17],
+			["删除当前难度", 61],
 		]],
 		["-", 0], ["恢复自动保存", 4], ["-", 0], ["检查更新…", 65], ["退出", 5],
 	]))
@@ -1816,7 +1815,7 @@ func _build_dialogs() -> void:
 	_save_dialog = FileDialog.new()
 	_save_dialog.file_mode = FileDialog.FILE_MODE_OPEN_DIR
 	_save_dialog.access = FileDialog.ACCESS_FILESYSTEM
-	_save_dialog.title = "另存为谱面文件夹（谱面 + 音频 + 曲绘）"
+	_save_dialog.title = "另存为 .tmc 工程文件夹（set.json + audio + cover）"
 	_save_dialog.dir_selected.connect(func(path: String) -> void:
 		_app.save_chart_as(path)
 		_sync_from_app()
@@ -1868,13 +1867,13 @@ func _build_dialogs() -> void:
 	_lbp_dialog = FileDialog.new()
 	_lbp_dialog.file_mode = FileDialog.FILE_MODE_SAVE_FILE
 	_lbp_dialog.access = FileDialog.ACCESS_FILESYSTEM
-	_lbp_dialog.filters = PackedStringArray(["*.lbp ; Tamaki 谱面包（zip）"])
-	_lbp_dialog.title = "导出 .lbp 谱面包"
-	_lbp_dialog.current_file = "chart.lbp"
+	_lbp_dialog.filters = PackedStringArray(["*.tmc ; Tamaki 谱面包（zip）"])
+	_lbp_dialog.title = "导出 .tmc 谱面包"
+	_lbp_dialog.current_file = "chart.tmc"
 	_lbp_dialog.file_selected.connect(func(path: String) -> void:
-		if not path.to_lower().ends_with(".lbp"):
-			path += ".lbp"
-		_app.export_lbp(path)
+		if not path.to_lower().ends_with(".tmc"):
+			path += ".tmc"
+		_app.export_package(path)
 	)
 	add_child(_lbp_dialog)
 	_report_dialog = AcceptDialog.new()
@@ -3094,7 +3093,7 @@ func _refresh_import_difficulty() -> void:
 	_import_diff.select(clampi(_app.difficulty_index, 0, maxi(0, names.size() - 1)))
 
 
-## 同一首歌多难度：复制当前谱面成一个新难度（之后用「保存全部难度」落盘）。
+## 同一首歌多难度：复制当前谱面成一个新难度（随后按 Ctrl+S 一起保存）。
 func _add_difficulty_copy() -> void:
 	_open_add_difficulty(true)
 
@@ -3141,7 +3140,7 @@ func _build_add_difficulty_dialog() -> void:
 			_show_toast("添加难度失败", "error")
 			return
 		_sync_from_app()
-		_show_toast("已新增难度 %s（改完记得「保存全部难度」）" % _app.difficulty_name(index), "info")
+		_show_toast("已新增难度 %s（Ctrl+S 会保存整组）" % _app.difficulty_name(index), "info")
 	)
 	add_child(_add_difficulty_dialog)
 
@@ -3206,18 +3205,6 @@ func _build_difficulty_dialogs() -> void:
 	)
 	add_child(_difficulty_confirm)
 
-	_save_all_dialog = FileDialog.new()
-	_save_all_dialog.file_mode = FileDialog.FILE_MODE_OPEN_DIR
-	_save_all_dialog.access = FileDialog.ACCESS_FILESYSTEM
-	_save_all_dialog.title = "保存全部难度到工程文件夹"
-	_save_all_dialog.dir_selected.connect(func(path: String) -> void:
-		if _app != null and _app.save_set_file(path):
-			_sync_from_app()
-		elif _app != null:
-			_show_toast("保存难度工程失败", "error")
-	)
-	add_child(_save_all_dialog)
-
 
 func _open_difficulty_edit(edit_name: bool) -> void:
 	if _app == null or _app.difficulties.is_empty():
@@ -3257,19 +3244,6 @@ func _move_difficulty(delta: int) -> void:
 	_sync_from_app()
 	_show_toast("难度顺序已调整（%d / %d）" % [_app.difficulty_index + 1, _app.difficulties.size()], "info")
 
-
-func _save_all_difficulties() -> void:
-	if _app == null or _app.difficulties.is_empty():
-		_show_toast("当前没有多难度组，先导入或新增一个难度", "warning")
-		return
-	if _app.set_path.is_empty():
-		_build_difficulty_dialogs()
-		_save_all_dialog.popup_centered_ratio(0.7)
-		return
-	if _app.save_set_file():
-		_sync_from_app()
-	else:
-		_show_toast("保存难度套组失败", "error")
 
 
 func _import_osz(path: String, difficulty_index: int) -> void:
@@ -3346,8 +3320,6 @@ func _on_menu(id: int) -> void:
 			_save_dialog.popup_centered_ratio(0.75)
 		16:
 			_add_difficulty_copy()
-		17:
-			_save_all_difficulties()
 		58:
 			_add_difficulty_blank()
 		59:
@@ -3434,15 +3406,13 @@ func _on_menu(id: int) -> void:
 func _save() -> void:
 	if _app == null or _app.chart == null:
 		return
-	# 多难度但还没存过整组：必须走「保存全部难度」，否则其余难度会丢。
-	if _app.difficulties.size() > 1 and _app.set_path.is_empty():
-		_save_all_difficulties()
-		return
-	if _app.chart_path.is_empty():
+	# 旧格式（单 .json / .set.json / 谱面包）先另存为工程文件夹。
+	var target: String = _app.chart_path if not _app.chart_path.is_empty() else _app.set_path
+	if target.is_empty() or not ChartIO.is_project_path(target):
 		_save_dialog.popup_centered_ratio(0.75)
-	else:
-		_app.save_chart()
-		_sync_from_app()
+		return
+	_app.save_chart()
+	_sync_from_app()
 
 
 ## 拖拽文件的分类（扩展名 → 处理方式）。
