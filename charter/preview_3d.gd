@@ -303,6 +303,8 @@ class PathStroke:
 	var erased: Array[bool] = []
 	var runs: Array[PackedVector2Array] = []
 	var run_starts: Array[int] = []
+	## 切口被精确补到 run 头时的真实弧长；-1 表示没有头部切口。
+	var head_distance := -1.0
 
 
 class PathChevron:
@@ -4183,6 +4185,9 @@ func _trim_run_head_to_cut(stroke: PathStroke, note: Note, count: int) -> void:
 			var patched := PackedVector2Array([head])
 			patched.append_array(run)
 			stroke.runs[i] = patched
+			# 箭头按这个弧长排布；用采样点 idx+1 的距离会让整片箭头每跨一个
+			# 采样就往后回跳一截，所以取切口在两点之间的精确插值。
+			stroke.head_distance = lerpf(float(stroke.distances[idx]), float(stroke.distances[idx + 1]), k)
 			return
 
 
@@ -4236,6 +4241,7 @@ func _path_stroke_runs(chart: Chart, note: Note, beat: float, projection_key: St
 			stroke.erased[i] = path_erased(note, rel)
 		stroke.cut_version = cut_version
 	if reproject or recut:
+		stroke.head_distance = -1.0
 		stroke.runs = split_path_runs(stroke.points, stroke.erased, stroke.run_starts)
 		_trim_run_head_to_cut(stroke, note, count)
 		stroke.count = count
@@ -4249,8 +4255,11 @@ func _path_run_grid(note: Note) -> Array:
 	if stroke == null or stroke.distances.is_empty():
 		return [offsets, 0.0]
 	var last: int = stroke.distances.size() - 1
-	for start in stroke.run_starts:
-		offsets.append(float(stroke.distances[clampi(int(start), 0, last)]))
+	for i in stroke.run_starts.size():
+		if i == 0 and stroke.head_distance >= 0.0:
+			offsets.append(stroke.head_distance)
+			continue
+		offsets.append(float(stroke.distances[clampi(int(stroke.run_starts[i]), 0, last)]))
 	return [offsets, float(stroke.distances[last])]
 
 
