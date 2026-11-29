@@ -155,6 +155,9 @@ var _difficulty_name_edit: LineEdit = null
 var _difficulty_stars_spin: SpinBox = null
 var _difficulty_confirm: ConfirmationDialog = null
 var _difficulty_delete_index: int = -1
+var _add_difficulty_dialog: ConfirmationDialog = null
+var _add_difficulty_picker: DifficultyPicker = null
+var _add_difficulty_clone := true
 var _save_all_dialog: FileDialog = null
 var _pending_osz: String = ""
 var _pending_kind: String = "osu"
@@ -3093,26 +3096,54 @@ func _refresh_import_difficulty() -> void:
 
 ## 同一首歌多难度：复制当前谱面成一个新难度（之后用「保存全部难度」落盘）。
 func _add_difficulty_copy() -> void:
-	if _app == null or _app.chart == null:
-		return
-	var index: int = _app.add_difficulty_copy("")
-	if index < 0:
-		_show_toast("复制难度失败", "error")
-		return
-	_sync_from_app()
-	_show_toast("已新增难度 %s（改完记得「保存全部难度」）" % _app.difficulty_name(index), "info")
+	_open_add_difficulty(true)
 
 
 ## 新建空白难度：同曲同音频同 BPM 同边界动画，但不带音符。
 func _add_difficulty_blank() -> void:
+	_open_add_difficulty(false)
+
+
+func _open_add_difficulty(copy_current: bool) -> void:
 	if _app == null or _app.chart == null:
 		return
-	var index: int = _app.add_difficulty_blank("")
-	if index < 0:
-		_show_toast("新建难度失败", "error")
+	_build_add_difficulty_dialog()
+	_add_difficulty_clone = copy_current
+	_add_difficulty_dialog.title = "添加难度（复制当前）" if copy_current else "添加难度（空白）"
+	_add_difficulty_picker.edit.text = ""
+	_add_difficulty_picker.edit.placeholder_text = "留空自动命名"
+	_add_difficulty_dialog.popup_centered_ratio(0.4)
+
+
+func _build_add_difficulty_dialog() -> void:
+	if _add_difficulty_dialog != null:
 		return
-	_sync_from_app()
-	_show_toast("已新建空白难度 %s（改完记得「保存全部难度」）" % _app.difficulty_name(index), "info")
+	_add_difficulty_dialog = ConfirmationDialog.new()
+	_add_difficulty_dialog.ok_button_text = "创建"
+	_add_difficulty_dialog.cancel_button_text = "取消"
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 6)
+	var hint := Label.new()
+	hint.text = "复制当前谱面的全部内容；空白难度只保留曲目信息、音频/视频、BPM 和边界动画。"
+	hint.add_theme_font_size_override("font_size", 11)
+	hint.add_theme_color_override("font_color", UITheme.MUTED)
+	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	box.add_child(hint)
+	_add_difficulty_picker = DifficultyPicker.new()
+	box.add_child(_add_difficulty_picker)
+	_add_difficulty_dialog.add_child(box)
+	_add_difficulty_dialog.confirmed.connect(func() -> void:
+		if _app == null or _app.chart == null:
+			return
+		var name := _add_difficulty_picker.edit.text.strip_edges()
+		var index: int = _app.add_difficulty_copy(name) if _add_difficulty_clone else _app.add_difficulty_blank(name)
+		if index < 0:
+			_show_toast("添加难度失败", "error")
+			return
+		_sync_from_app()
+		_show_toast("已新增难度 %s（改完记得「保存全部难度」）" % _app.difficulty_name(index), "info")
+	)
+	add_child(_add_difficulty_dialog)
 
 
 func _build_difficulty_dialogs() -> void:
