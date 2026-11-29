@@ -155,6 +155,7 @@ var _difficulty_name_edit: LineEdit = null
 var _difficulty_stars_spin: SpinBox = null
 var _difficulty_confirm: ConfirmationDialog = null
 var _difficulty_delete_index: int = -1
+var _path_window: PathWindow = null
 var _add_difficulty_dialog: ConfirmationDialog = null
 var _add_difficulty_picker: DifficultyPicker = null
 var _add_difficulty_clone := true
@@ -282,6 +283,7 @@ func _ready() -> void:
 		_app.save_state_changed.connect(_update_status)
 		_app.notice.connect(_show_toast)
 		_app.appearance_changed.connect(_sync_appearance)
+		_app.path_window_requested.connect(_open_path_window)
 		_app.preview_sfx.connect(func() -> void:
 			if _sfx != null:
 				_sfx.play("don")
@@ -670,7 +672,7 @@ func _build_ui() -> void:
 	brand_row.add_child(_view_menu)
 	brand_row.add_child(_menu("插入", [
 		["Tap", 30], ["Hold", 31], ["Path", 32], ["Seek", 33], ["Anchor", 34], ["Bell", 35], ["Limit", 36],
-		["-", 0], ["故事板编辑器…", 29],
+		["-", 0], ["故事板编辑器…", 29], ["Path 绘制窗口…", 42],
 	]))
 	# 试玩只保留一个黄色按钮；F5 / Shift+F5 快捷键照旧生效。
 	var playtest_button := Button.new()
@@ -3320,6 +3322,8 @@ func _on_menu(id: int) -> void:
 			_save_dialog.popup_centered_ratio(0.75)
 		16:
 			_add_difficulty_copy()
+		42:
+			_open_path_window()
 		58:
 			_add_difficulty_blank()
 		59:
@@ -3401,6 +3405,22 @@ func _on_menu(id: int) -> void:
 		51:
 			_open_playtest_setup(true)
 	_update_status()
+
+
+## 打开环面 Path 绘制窗口；note 为空时从播放头新建。
+func _open_path_window(note: Note = null) -> void:
+	if _app == null or _app.chart == null:
+		return
+	if _path_window == null:
+		_path_window = PathWindow.new()
+		_path_window.name = "PathWindow"
+		_path_window.app = _app
+		add_child(_path_window)
+		_path_window.applied.connect(func() -> void:
+			_sync_from_app()
+			_show_toast("Path 已更新", "info")
+		)
+	_path_window.open_for(_app.chart, note, _app.playhead_beat, _app.snap_beat)
 
 
 func _save() -> void:
