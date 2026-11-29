@@ -2206,7 +2206,7 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 				var head_error := press_error(press, head_ms)
 				var tier := _tier_for(head_error)
 				state["head_hit"] = true
-				tracker.confirm_head()
+				tracker.confirm_head(press.get("mouse", mouse) as Vector2)
 				_write_path_input_log({"kind": "head", "note": note.id, "time_ms": ms,
 					"error_ms": head_error, "mouse": _path_log_point(press.get("mouse", Vector2.INF))})
 				_register_hit(tier)
@@ -2283,7 +2283,9 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 		_pulse_at(note.tail_angle, beat, status_color, status, note.tail_width, "path")
 		state["done"] = true
 	# The guide ball follows music time; confirmed input alone erases arrows.
-	_preview.set_path_erased_to(note, tracker.fraction)
+	# 判定组只决定是否有效；画面上按连续投影 + 100ms 缓动推进。
+	tracker.advance_visual(ms)
+	_preview.set_path_erased_to(note, tracker.visual_fraction)
 
 
 func _update_path_progress(note: Note, state: Dictionary, tracker: PathProgress, ms: float, beat: float, mouse: Vector2, tail_radius: float) -> void:
@@ -2426,6 +2428,7 @@ func _record_path_input_frame(note: Note, state: Dictionary, tracker: PathProgre
 	var record := {"kind": "frame", "note": note.id, "time_ms": snappedf(ms, 0.01),
 		"beat": beat, "start_ms": start_ms, "offset_ms": _active_offset(),
 		"head_hit": state["head_hit"], "coverage": tracker.coverage, "progress": tracker.progress,
+		"erase": snappedf(tracker.fraction, 0.0001), "visual": snappedf(tracker.visual_fraction, 0.0001),
 		"next": tracker.next_index, "next_gate": tracker.next_gate, "gate_count": tracker.group_count,
 		"tolerance": tracker.tolerance, "remaining": tracker.remaining_groups(), "body_ready": tracker.body_ready(),
 		"count": projected.size(), "cursor": _path_log_point(mouse), "target": _path_log_point(target),

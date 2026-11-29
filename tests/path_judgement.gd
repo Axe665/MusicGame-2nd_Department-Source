@@ -20,6 +20,7 @@ func check(condition: bool, label: String) -> void:
 func _run() -> void:
 	_test_tracker()
 	_test_tail_visual()
+	_test_erase_visual()
 	_test_tail_entry()
 	_test_scan_model()
 	_test_forgiving_corridor()
@@ -59,6 +60,37 @@ func _test_tail_visual() -> void:
 	check(straight.fraction < 0.95, "clearing the last group keeps the tail visible")
 	straight.mark_complete()
 	check(straight.fraction > 0.99, "the tail is erased only after completion")
+
+
+## 头部命中只清判定组，不应擦轨迹；擦除位置跟随鼠标的连续投影并做 100ms 缓动。
+func _test_erase_visual() -> void:
+	var straight := _tracker([Vector2.ZERO, Vector2.RIGHT])
+	straight.confirm_head()
+	check(is_zero_approx(straight.fraction), "confirming the head leaves the trail intact")
+	_feed(straight, Vector2.ZERO, 1000.0)
+	check(is_zero_approx(straight.fraction), "a cursor sitting on the head erases nothing")
+	_feed(straight, Vector2(0.2, 0), 1010.0)
+	check(straight.fraction > 0.15 and straight.fraction < 0.25,
+		"continuous projection erases only up to the cursor")
+	straight.advance_visual(1010.0)
+	check(is_zero_approx(straight.visual_fraction), "the first visual tick only anchors the clock")
+	straight.advance_visual(1050.0)
+	check(straight.visual_fraction > 0.0 and straight.visual_fraction < straight.fraction,
+		"the visual erase eases toward the target")
+	straight.advance_visual(1120.0)
+	check(straight.visual_fraction > straight.fraction * 0.9,
+		"the visual erase catches the target in about 100ms")
+	var erased := straight.fraction
+	_feed(straight, Vector2(0.1, 0), 1200.0)
+	check(straight.fraction >= erased, "moving backwards keeps the erased trail")
+	check(Tracker.visual_step(0.0, 1.0, 0.0) == 0.0, "no time means no easing")
+	check(Tracker.visual_step(0.0, 1.0, 100.0) > 0.9, "100ms ease-out covers most of the gap")
+	var anchored := _tracker([Vector2.ZERO, Vector2.RIGHT])
+	anchored.confirm_head(Vector2(0.2, 0))
+	_feed(anchored, Vector2(0.2, 0), 1000.0)
+	check(is_zero_approx(anchored.fraction), "a cursor parked on the head-hit point erases nothing")
+	_feed(anchored, Vector2(0.3, 0), 1010.0)
+	check(anchored.fraction > 0.2, "moving away from the head-hit point starts erasing")
 
 
 ## 尾判参考是“星星进入尾区”：直线路径上应从末端往前一个尾区半径处进入。
@@ -427,8 +459,15 @@ func _test_playtest() -> void:
 	run._key_presses.append(Playtest.auto_press_payload(1000.0, off_center_head, short_note.angle, KEY_A))
 	_at(run, 1000.0, off_center_head)
 	check(bool(run._states[1]["head_hit"]), "head accepts its normal hit-area tolerance")
+	check(run._preview.path_cuts.is_empty(), "hitting the head does not erase the trail")
 	tracker = run._states[1]["path_tracker"]
 	check(tracker.next_index > 1, "accepted off-centre head does not leave the body blocked at checkpoint zero")
+	var ahead := run._preview.path_point(short_note, short_note.duration() * 0.35, 2.4)
+	_at(run, 1200.0, ahead)
+	check(run._preview.path_erased(short_note, short_note.duration() * 0.1),
+		"moving along the body starts erasing near the head")
+	check(not run._preview.path_erased(short_note, short_note.duration() * 0.6),
+		"continuous erase does not jump to the far end")
 	run.path_input_logging = true
 	_reset(run, short_chart)
 	var log_path := run._path_input_log_path
