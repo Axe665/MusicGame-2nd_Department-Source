@@ -261,6 +261,7 @@ func _initialize() -> void:
 		"test_storyboard_sample_ownership",
 		"test_osu_pill_rows",
 		"test_path_chevron_spacing",
+		"test_resume_buffer_label",
 		"test_audio_clock",
 		"test_audio_clock_rate",
 		"test_calibration_offset",
@@ -8306,6 +8307,15 @@ func _remove_alpha_chain_dir(path: String) -> void:
 
 
 ## Path 方向箭头：固定弧长间距；锯齿状轨迹再按屏幕距离去重。
+func test_resume_buffer_label() -> bool:
+	eq(Playtest.RESUME_BUFFER_SEC, 3.0, "the resume buffer is three seconds")
+	eq(Playtest.resume_buffer_label(3.0), "3", "the countdown starts at 3")
+	eq(Playtest.resume_buffer_label(2.2), "3", "partial seconds round up")
+	eq(Playtest.resume_buffer_label(0.4), "1", "the last second stays visible")
+	eq(Playtest.resume_buffer_label(0.0), "", "the countdown clears when the buffer ends")
+	return true
+
+
 func test_path_chevron_spacing() -> bool:
 	var line := PackedVector2Array([Vector2(0, 0), Vector2(300, 0)])
 	var fractions := Preview3D.chevron_fractions(line, 60.0, 40.0)
