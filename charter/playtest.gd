@@ -474,6 +474,11 @@ static func run_mouse_mode(is_replay: bool) -> int:
 	return Input.MOUSE_MODE_VISIBLE if is_replay else Input.MOUSE_MODE_HIDDEN
 
 
+## 失焦时是否自动暂停：回放和离线导出都不该停，只有手打试玩需要。
+static func pauses_on_focus_loss(running: bool, paused: bool, finished: bool, offline: bool, replay: bool) -> bool:
+	return running and not paused and not finished and not offline and not replay
+
+
 func _start_play() -> void:
 	LoadTrace.end("开始播放")
 	_ready_phase = "done"
@@ -3764,6 +3769,6 @@ func _notification(what: int) -> void:
 		Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 	elif what == NOTIFICATION_APPLICATION_FOCUS_OUT:
 		# 切出窗口时自动暂停，避免切走的几秒把谱面打空。
-		# 离线导出由帧循环驱动，暂停会让剩下的帧全冻在同一画面直到曲子结束。
-		if _running and not _paused and not _finished and not offline_mode:
+		# 回放按记录走，不因为失焦停下；离线导出由帧循环驱动，也不能停。
+		if pauses_on_focus_loss(_running, _paused, _finished, offline_mode, replay_mode):
 			_set_paused(true)
