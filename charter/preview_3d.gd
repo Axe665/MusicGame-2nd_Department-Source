@@ -1021,12 +1021,12 @@ func _process(_delta: float) -> void:
 	_update_background(chart)
 	_update_video(chart, t)
 	_update_storyboard_textures(chart, t)
-	var beat_phase := fposmod(t, 1.0)
-	var glow_pulse := 0.10 + 0.09 * exp(-beat_phase * 7.0)
+	# 判定环光晕固定亮度，不再跟着拍子呼吸。
+	var glow_alpha := 0.12
 	if _jline_active:
-		_glow_material.albedo_color = Color(_jline_color.r, _jline_color.g, _jline_color.b, glow_pulse * _jline_alpha)
+		_glow_material.albedo_color = Color(_jline_color.r, _jline_color.g, _jline_color.b, glow_alpha * _jline_alpha)
 	else:
-		_glow_material.albedo_color = Color(0.37, 0.92, 0.86, glow_pulse)
+		_glow_material.albedo_color = Color(0.37, 0.92, 0.86, glow_alpha)
 	if playtest_mode:
 		mouse_screen = auto_cursor if auto_cursor.is_finite() else get_local_mouse_position()
 		mouse_inside = true
@@ -1405,8 +1405,9 @@ func _build_arc_mesh(segments: Array, radius: float, width: float, material: Mat
 			var t1 := a0 + (a1 - a0) * float(i + 1) / float(steps)
 			var p0 := Vector2(cos(t0), sin(t0)) * radius
 			var p1 := Vector2(cos(t1), sin(t1)) * radius
-			var n0 := Vector2(-sin(t0), cos(t0)) * half
-			var n1 := Vector2(-sin(t1), cos(t1)) * half
+			# 法线必须是径向；用切线会让整条弧带退化成 0 宽的散点。
+			var n0 := Vector2(cos(t0), sin(t0)) * half
+			var n1 := Vector2(cos(t1), sin(t1)) * half
 			mesh.surface_add_vertex(Vector3(p0.x + n0.x, p0.y + n0.y, 0.0))
 			mesh.surface_add_vertex(Vector3(p0.x - n0.x, p0.y - n0.y, 0.0))
 			mesh.surface_add_vertex(Vector3(p1.x - n1.x, p1.y - n1.y, 0.0))
@@ -5904,7 +5905,7 @@ func add_note_pop(kind: String, note: Note, beat: float) -> void:
 		pop["base"] = base_scale * float(_skin()["scale"]) * PATH_SIZE_SCALE * PATH_HEAD_SCALE
 		pop["arc_base"] = ns * PATH_SIZE_SCALE * PATH_HEAD_SCALE
 	else:
-		# Bell 复用 Tap 的整条放大淡出；Hold 只让头部弧带向外放大，身体留在场上。
+		# Bell / Hold / Tap 共用同一套整条放大淡出，只是颜色和带宽不同。
 		var is_bell := kind == "bell"
 		var points: PackedVector2Array = PackedVector2Array(bell_live_band(note, beat)) if is_bell \
 			else note_live_band(note, beat)
@@ -5920,17 +5921,11 @@ func add_note_pop(kind: String, note: Note, beat: float) -> void:
 		if is_bell:
 			band = BELL_BAND_HALF * 2.0 * float(skin["scale"])
 			cap = BELL_BAND_HALF * float(skin["scale"])
-		elif kind == "hold":
-			band = 16.0 * ns * float(skin["scale"])
-			cap = 8.0 * ns * float(skin["scale"])
 		pop["points"] = points
 		pop["center"] = center
 		pop["color"] = UITheme.KEY_YELLOW if is_bell else (UITheme.GOLD if kind == "hold" else UITheme.PINK)
 		pop["width"] = band
 		pop["cap"] = cap
-		pop["radial"] = kind == "hold"
-		if is_bell:
-			pop["shards"] = _take_shard_slot()
 	_note_pops.append(pop)
 	while _note_pops.size() > 24:
 		_note_pops.pop_front()
@@ -6099,43 +6094,7 @@ func _draw_note_pops(canvas: Control) -> void:
 			if flash > 0.0:
 				canvas.draw_circle(point, 16.0 * s, Color(1, 1, 1, 0.35 * flash))
 			continue
-		if bool(pop.get("radial", false)):
-			# Hold 头部：只把头部弧带沿半径向外放大，身体继续留在场上。
-			var points: PackedVector2Array = pop["points"]
-			var middle: Vector2 = pop["center"]
-			var ring_center: Vector2 = project_design(Vector2.ZERO)
-			var half := float(pop["width"]) * 0.5 * pop_scale
-			for layer in [
-				[1.85, Color(color.r, color.g, color.b, 0.12 * alpha)],
-				[1.02, Color(0, 0, 0, 0.50 * alpha)],
-				[0.70, Color(1, 1, 1, 0.92 * alpha)],
-				[0.34, Color(color.r, color.g, color.b, 0.96 * alpha)],
-			]:
-				var band_outer := PackedVector2Array()
-				var band_inner := PackedVector2Array()
-				var radius: float = half * float(layer[0])
-				for p in points:
-					var radial: Vector2 = (p - ring_center).normalized()
-					var base: Vector2 = ring_center + (p - ring_center) * pop_scale
-					band_outer.append(base + radial * radius)
-					band_inner.append(base - radial * radius)
-				_draw_gradient_band(canvas, band_outer, band_inner, layer[1], layer[1])
-				for cap in [band_outer[0].lerp(band_inner[0], 0.5), band_outer[-1].lerp(band_inner[-1], 0.5)]:
-					canvas.draw_circle(cap, radius, layer[1])
-			if bool(pop.get("shards", false)):
-				var shard := BELL_BAND_HALF * 0.32 * pop_scale * (1.0 - 0.5 * t)
-				for i in 3:
-					var at: Vector2 = points[mini(i * (points.size() - 1) / 2, points.size() - 1)]
-					var radial: Vector2 = (at - ring_center).normalized()
-					var shard_center := ring_center + (at - ring_center) * pop_scale + radial * (BELL_BAND_HALF * 1.7 * t)
-					canvas.draw_colored_polygon(PackedVector2Array([
-						shard_center + Vector2(0.0, -shard), shard_center + Vector2(shard, 0.0),
-						shard_center + Vector2(0.0, shard), shard_center + Vector2(-shard, 0.0),
-					]), Color(color.r, color.g, color.b, 0.78 * alpha))
-			if flash > 0.0:
-				canvas.draw_circle(middle, BELL_BAND_HALF * 1.6 * pop_scale, Color(1, 1, 1, 0.30 * flash))
-			continue
-		# Tap / Hold 头：把整条音符（带体 + 两端圆头 + 中心点）一起放大淡出。
+		# Tap / Bell / Hold：把整条音符（带体 + 两端圆头 + 中心点）一起放大淡出。
 		var points: PackedVector2Array = pop["points"]
 		var center: Vector2 = pop["center"]
 		var scaled := PackedVector2Array()
@@ -6158,18 +6117,6 @@ func _draw_note_pops(canvas: Control) -> void:
 		canvas.draw_circle(middle, cap * 0.5, color)
 		if flash > 0.0:
 			canvas.draw_polyline(scaled, Color(1, 1, 1, 0.50 * flash), maxf(2.0, width * 0.30), true)
-		# Bell 的金色碎屑保留：和 Tap 同一套放大淡出，只是多三片金屑。
-		if bool(pop.get("shards", false)):
-			var shard := cap * 1.5 * pop_scale * (1.0 - 0.5 * t)
-			var ring_center := project_design(Vector2.ZERO)
-			for i in 3:
-				var at := scaled[mini(i * (scaled.size() - 1) / 2, scaled.size() - 1)]
-				var out := (at - ring_center).normalized()
-				var center_at := at + out * cap * 2.2 * t
-				canvas.draw_colored_polygon(PackedVector2Array([
-					center_at + Vector2(0.0, -shard), center_at + Vector2(shard, 0.0),
-					center_at + Vector2(0.0, shard), center_at + Vector2(-shard, 0.0),
-				]), Color(color.r, color.g, color.b, 0.78 * alpha))
 
 
 ## 判定字档位：PERFECT/FULL 最高，MISS/LOST 最低。未知标签保持显示。

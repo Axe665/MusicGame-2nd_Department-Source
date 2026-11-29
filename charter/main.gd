@@ -3113,7 +3113,7 @@ func _open_add_difficulty(copy_current: bool) -> void:
 	_add_difficulty_dialog.title = "添加难度（复制当前）" if copy_current else "添加难度（空白）"
 	_add_difficulty_picker.edit.text = ""
 	_add_difficulty_picker.edit.placeholder_text = "留空自动命名"
-	_add_difficulty_dialog.popup_centered_ratio(0.4)
+	_add_difficulty_dialog.popup_centered()
 
 
 func _build_add_difficulty_dialog() -> void:
