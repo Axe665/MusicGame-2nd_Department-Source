@@ -8,6 +8,8 @@ signal replay_requested(data: Replay)
 signal playtest_settings_requested
 
 const PERFECT_MS := 50.0
+## 暂停恢复：先在冻结画面上倒计时这么久再继续，给玩家重新就位的时间。
+const RESUME_BUFFER_SEC := 3.0
 const GREAT_MS := 100.0
 const GOOD_MS := 150.0
 ## BAD 档：超出 GOOD 但在这一档内算 BAD（不断连、不计命中）。
@@ -275,6 +277,7 @@ var _pause_tiers: Label
 var _path_judgement_toggle: CheckButton
 var _mouse_keys_toggle: CheckButton
 var _paused: bool = false
+var _resume_buffer_left: float = 0.0
 ## 「鼠标左右键算 Tap」关掉时，第一次点击提示一次，避免看起来像试玩没响应。
 var _mouse_keys_hint_shown: bool = false
 
@@ -324,6 +327,7 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String) -> void:
 	_finished = false
 	_running = false
 	_paused = false
+	_cancel_resume_buffer()
 	# 重开时旧的音轨不能继续响过加载/倒计时这一段。
 	if _audio != null:
 		_audio.stop()
@@ -514,6 +518,13 @@ func _start_countdown() -> void:
 func _process_ready(delta: float) -> void:
 	if _ready_layer == null:
 		return
+	if _ready_phase == "resume":
+		_resume_buffer_left = maxf(0.0, _resume_buffer_left - delta)
+		if _resume_buffer_left <= 0.0:
+			_finish_resume()
+		else:
+			_ready_layer.queue_redraw()
+		return
 	# READY 层后面分帧把每种音符/红区/命中特效画一遍，避免第一次出现时编译管线卡帧。
 	if not _shader_warmup_done and _preview != null:
 		if not _preview.shader_warmup_active():
@@ -600,6 +611,17 @@ func _ready_tint(color: Color, alpha: float) -> Color:
 func _draw_ready_layer() -> void:
 	var bounds: Vector2 = _ready_layer.size
 	if bounds.x < 2.0 or bounds.y < 2.0:
+		return
+	if _ready_phase == "resume":
+		var center_resume := bounds * 0.5
+		_ready_layer.draw_rect(Rect2(Vector2.ZERO, bounds), Color(0.02, 0.03, 0.05, 0.55))
+		_ready_layer.draw_string(UITheme.mono_font(), Vector2(0.0, center_resume.y - 58.0), "准备",
+			HORIZONTAL_ALIGNMENT_CENTER, bounds.x, 13,
+			Color(UITheme.MUTED.r, UITheme.MUTED.g, UITheme.MUTED.b, 0.9))
+		var label := resume_buffer_label(_resume_buffer_left)
+		if not label.is_empty():
+			_ready_layer.draw_string(UITheme.bold_font(), Vector2(0.0, center_resume.y + 40.0), label,
+				HORIZONTAL_ALIGNMENT_CENTER, bounds.x, 110, Color(1, 1, 1, 0.96))
 		return
 	var center := bounds * 0.5
 	var radius := minf(bounds.x, bounds.y) * 0.17
@@ -858,21 +880,57 @@ func _set_paused(value: bool) -> void:
 		_replay_play_button.text = "继续" if _paused else "暂停"
 	if _pause_overlay != null:
 		_pause_overlay.visible = value
-	if _audio_available and _audio != null:
-		_audio.stream_paused = value
-	_preview.set_video_paused(value)
-	# 暂停时 3D 子视口以前还停在 UPDATE_ALWAYS：整场景每帧照渲，GPU 白烧。
-	_preview.freeze_ring_3d(value)
 	if value:
+		_cancel_resume_buffer()
+		if _audio_available and _audio != null:
+			_audio.stream_paused = true
+		_preview.set_video_paused(true)
+		# 暂停时 3D 子视口以前还停在 UPDATE_ALWAYS：整场景每帧照渲，GPU 白烧。
+		_preview.freeze_ring_3d(true)
 		if _mouse_keys_toggle != null:
 			_mouse_keys_toggle.set_pressed_no_signal(bool(_app.mouse_keys) if _app != null else true)
 		if _path_judgement_toggle != null:
 			_path_judgement_toggle.set_pressed_no_signal(bool(_preview.show_path_judgement) if _preview != null else false)
 		_refresh_pause_status()
 		Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
+	elif replay_mode or offline_mode or not _running:
+		# 回放、离线导出和还没开打（加载/开局倒计时）不插缓冲。
+		_finish_resume()
 	else:
-		_clock.resume(Time.get_ticks_usec())
-		Input.set_mouse_mode(run_mouse_mode(replay_mode))
+		# 恢复：画面和音频先冻住，倒计时结束再真正继续。
+		_begin_resume_buffer()
+
+
+func _begin_resume_buffer() -> void:
+	_resume_buffer_left = RESUME_BUFFER_SEC
+	_ready_phase = "resume"
+	if _ready_layer != null:
+		_ready_layer.visible = true
+		_ready_layer.queue_redraw()
+
+
+func _cancel_resume_buffer() -> void:
+	_resume_buffer_left = 0.0
+	if _ready_phase == "resume":
+		_ready_phase = "idle"
+		if _ready_layer != null:
+			_ready_layer.visible = false
+
+
+## 倒计时结束：恢复音频、BGA、3D 和鼠标，时钟从这里继续。
+func _finish_resume() -> void:
+	_cancel_resume_buffer()
+	if _audio_available and _audio != null:
+		_audio.stream_paused = false
+	_preview.set_video_paused(false)
+	_preview.freeze_ring_3d(false)
+	_clock.resume(Time.get_ticks_usec())
+	Input.set_mouse_mode(run_mouse_mode(replay_mode))
+
+
+## 恢复缓冲的倒计时文字（3 / 2 / 1），结束后为空。
+static func resume_buffer_label(left: float) -> String:
+	return str(maxi(1, ceili(left))) if left > 0.0 else ""
 
 
 func _build_ui() -> void:
