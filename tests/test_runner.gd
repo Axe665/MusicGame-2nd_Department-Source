@@ -235,6 +235,7 @@ func _initialize() -> void:
 		"test_bell_snap_to_press_notes",
 		"test_note_pop_scale",
 		"test_hit_pop_shapes",
+		"test_difficulty_presets",
 		"test_background_cache",
 		"test_maimai_hold_clamp",
 		"test_import_window_set",
@@ -6135,6 +6136,14 @@ func test_hit_pop_shapes() -> bool:
 	ok(bell_pop.has("shards"), "bell pop keeps its shards")
 	ok((bell_pop["points"] as PackedVector2Array).size() >= 2, "bell pop keeps its arc band")
 	preview.free()
+	return true
+
+
+func test_difficulty_presets() -> bool:
+	eq(DifficultyPicker.PRESETS, ["SAFE", "CRITICAL", "ILLICIT", "RESONANT"], "difficulty presets are the four uppercase names")
+	var picker := DifficultyPicker.new()
+	ok(picker.edit != null, "the picker still allows a custom name")
+	picker.free()
 	return true
 
 

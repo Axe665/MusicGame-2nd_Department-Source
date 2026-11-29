@@ -40,7 +40,19 @@ func _ready() -> void:
 	_title = _line(page, "标题", "未命名谱面")
 	_artist = _line(page, "曲师", "")
 	_creator = _line(page, "谱师", "")
-	_difficulty = _line(page, "难度", "Normal")
+	var difficulty_row := HBoxContainer.new()
+	var difficulty_label := Label.new()
+	difficulty_label.text = "难度"
+	difficulty_label.custom_minimum_size = Vector2(110, 0)
+	difficulty_label.add_theme_font_size_override("font_size", 12)
+	difficulty_label.add_theme_color_override("font_color", UITheme.MUTED)
+	difficulty_row.add_child(difficulty_label)
+	var difficulty_picker := DifficultyPicker.new()
+	difficulty_picker.edit.text = "Normal"
+	difficulty_picker.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	difficulty_row.add_child(difficulty_picker)
+	page.add_child(difficulty_row)
+	_difficulty = difficulty_picker.edit
 	_bpm = _spin(page, "BPM", 120.0, 20.0, 600.0, 0.001)
 	_offset = _spin(page, "offset ms", 0.0, -10000.0, 10000.0, 0.001)
 	_bpm_multiplier = OptionButton.new()
