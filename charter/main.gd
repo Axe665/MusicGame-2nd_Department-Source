@@ -4398,6 +4398,8 @@ func _start_playtest(from_start: bool) -> void:
 	_playtest._preview.set_background_brightness(float(_app.background_brightness) / 100.0)
 	_playtest.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_playtest.setup(source, requested_beat, _app.chart_path)
+	if not from_start and requested_beat > 0.001 and _playtest.start_beat < 0.001:
+		_show_toast("播放头之后没有音符，已从头开始", "warning")
 	_playtest.exit_requested.connect(_end_playtest)
 	_playtest.settings_requested.connect(_open_settings)
 	_playtest.playtest_settings_requested.connect(func() -> void: _open_playtest_setup(false))

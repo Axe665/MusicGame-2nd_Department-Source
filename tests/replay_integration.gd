@@ -47,6 +47,10 @@ func _ready() -> void:
 	_check(run._replay_ms < forward_ms - 100.0, "scrubbing backwards moves the replay clock backwards")
 	_check(absf(run._replay_ms - backwards_target) < 120.0,
 		"scrubbing backwards lands near the requested position")
+	# 前进时已经判成 hit 的音符，在 Preview3D 里会被直接跳过绘制。
+	# 后退重算必须连这些画面状态一起清掉，否则音符看起来永远消失。
+	_check(String(run._preview.note_state(0)) not in ["hit", "miss"],
+		"scrubbing backwards restores notes the forward pass had retired")
 
 	run._seek_replay(1.0)
 	await get_tree().process_frame
@@ -63,6 +67,7 @@ func _ready() -> void:
 	long_hold.id = 0
 	mid_chart.notes.append(long_hold)
 	var later_tap := Note.new("tap", 40.0, 90.0, 60.0)
+	later_tap.end_beat = 0.0
 	later_tap.id = 1
 	mid_chart.notes.append(later_tap)
 	mid_chart.refresh_ids()
@@ -73,6 +78,16 @@ func _ready() -> void:
 	await mid.setup(mid_chart, 30.0, "")
 	_check(bool(mid._states[long_hold.id]["done"]), "a note whose head already passed is skipped")
 	_check(not bool(mid._states[later_tap.id]["done"]), "a note after the start point is still judged")
+	# 播放头停在最后一颗之后（或末尾空拍区）时，继续游玩必须还能玩：
+	# 起点之后没有音符就退回开头，否则整局都没有可判定的音符。
+	_check(is_equal_approx(Playtest.playable_start_beat(mid_chart, 30.0), 30.0),
+		"continue keeps a playhead that still has notes after it")
+	_check(is_equal_approx(Playtest.playable_start_beat(mid_chart, 40.0), 40.0),
+		"continue keeps a playhead exactly on a note")
+	_check(is_equal_approx(Playtest.playable_start_beat(mid_chart, 41.0), 0.0),
+		"continue past the last note restarts from the beginning")
+	_check(is_equal_approx(Playtest.playable_start_beat(mid_chart, 1000.0), 0.0),
+		"continue far past the chart restarts from the beginning")
 
 	if _failed > 0:
 		push_error("replay_integration: %d failed" % _failed)

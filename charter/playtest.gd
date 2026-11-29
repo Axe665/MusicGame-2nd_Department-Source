@@ -313,8 +313,12 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String) -> void:
 	# 回放自带录制时的镜像：不能沿用「当前设置」，否则镜像局回放/导出的音符和输入全对不上。
 	mirror_mode = replay_mirror(replay_source, mirror_mode, p_chart)
 	chart = p_chart.mirrored_copy(mirror_mode) if p_chart != null else null
-	# 播放头可能停在末尾/越界：起点拍夹进谱面范围，否则会算出一个没有音符可玩的局。
+	# 播放头可能停在末尾/越界：起点拍夹进谱面范围；之后没有音符就从头开始，
+	# 否则「从这里继续」会开出一局注定没有输入的试玩（AUTO 也没东西可打）。
+	# 回放和离线导出必须尊重给定起点，不能改成从头。
 	start_beat = clampf(p_start_beat, 0.0, chart.duration_beats()) if chart != null else 0.0
+	if replay_source == null and not offline_mode:
+		start_beat = playable_start_beat(chart, start_beat)
 	chart_path = p_chart_path
 	playback_rate = replay_playback_rate(replay_source, next_playback_rate)
 	_finished = false
@@ -335,6 +339,8 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String) -> void:
 	_timeline_start_beat = timeline_start_beat(chart, start_beat, pre_ms)
 	_timeline_start_ms = chart.timing.beat_to_chart_ms(_timeline_start_beat)
 	_init_states()
+	print("[playtest] start beat=%.2f timeline=%.2f auto=%s notes=%d from=%d" % [
+		start_beat, _timeline_start_beat, str(auto_play), _ordered_notes.size(), _judge_from])
 	_last_chart_ms = -INF
 	_preview.chart_override = chart
 	_preview.reset_path_cuts()
@@ -426,6 +432,21 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String) -> void:
 	_open_path_input_log()
 
 
+## 继续游玩的实际起点：请求位置之后（含位置本身）没有音符时退回 0。
+## 播放头常停在谱面末尾的空拍区，直接从这里开局会没有任何可判定的音符。
+static func playable_start_beat(chart: Chart, requested_beat: float) -> float:
+	if chart == null:
+		return 0.0
+	# 请求点已经在谱面结束之后（编辑器允许播放头停在末尾空拍区）：从头开始。
+	if requested_beat > chart.duration_beats() + 0.001:
+		return 0.0
+	var start := clampf(requested_beat, 0.0, chart.duration_beats())
+	for note in chart.notes:
+		if chart.note_enabled(note) and note.beat >= start - 0.001:
+			return start
+	return 0.0
+
+
 ## 开始拍之前退一个预读 + 0.5s（按 BPM 换算成拍）。
 ## 允许退到负拍：osu 谱的第一颗常在音频 2–5 秒处，退到负拍才看得到飞入过程。
 static func timeline_start_beat(chart: Chart, start_beat: float, pre_read_ms: float, extra_ms: float = 500.0) -> float:
@@ -458,6 +479,11 @@ func _start_play() -> void:
 	_ready_phase = "done"
 	_ready_layer.visible = false
 	_running = true
+	# 鼠标键关掉时只靠键盘，很多人会以为“试玩完全没响应”。开局就说清楚一次。
+	if not replay_mode and not auto_play and _app != null and not bool(_app.mouse_keys) \
+			and not _mouse_keys_hint_shown:
+		_mouse_keys_hint_shown = true
+		_show_toast("鼠标左右键未参与判定：暂停菜单里可打开「鼠标左右键算 Tap」")
 	if offline_mode:
 		_sim_silent = true
 		return
@@ -650,6 +676,7 @@ func _build_pause_overlay() -> void:
 	_mouse_keys_toggle.text = "鼠标左右键算 Tap"
 	_mouse_keys_toggle.tooltip_text = "关掉后左右键不参与判定；鼠标移动、滚轮 Seek 照常"
 	_mouse_keys_toggle.focus_mode = Control.FOCUS_NONE
+	_mouse_keys_toggle.button_pressed = bool(_app.mouse_keys) if _app != null else true
 	_mouse_keys_toggle.toggled.connect(func(value: bool) -> void:
 		_app.mouse_keys = value
 		_app.save_settings()
@@ -832,6 +859,10 @@ func _set_paused(value: bool) -> void:
 	# 暂停时 3D 子视口以前还停在 UPDATE_ALWAYS：整场景每帧照渲，GPU 白烧。
 	_preview.freeze_ring_3d(value)
 	if value:
+		if _mouse_keys_toggle != null:
+			_mouse_keys_toggle.set_pressed_no_signal(bool(_app.mouse_keys) if _app != null else true)
+		if _path_judgement_toggle != null:
+			_path_judgement_toggle.set_pressed_no_signal(bool(_preview.show_path_judgement) if _preview != null else false)
 		_refresh_pause_status()
 		Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 	else:
@@ -1030,7 +1061,11 @@ func _init_states() -> void:
 	# 不可能按到，AUTO 也不该去补按一颗早就过期的音符。
 	for note in _ordered_notes:
 		var state: Dictionary = _states[note.id]
-		if float(state["end_ms"]) < _timeline_start_ms - 1.0 \
+		# Tap 的 end_beat 在老谱面里常是 0（文件里只写 beat）：拿 end_ms 直接比
+		# 会把它们全部当成“早就结束”，从播放头继续时所有 Tap 一进局就没人判。
+		# 和 _judge_all 一样，结束时间不能早于判定时间。
+		var live_end := maxf(float(state["end_ms"]), float(state["target_ms"]))
+		if live_end < _timeline_start_ms - 1.0 \
 				or float(state["target_ms"]) + HIT_WINDOW_MS < _timeline_start_ms - 1.0:
 			state["done"] = true
 	_judge_from = 0
@@ -1439,6 +1474,9 @@ func _seek_replay(fraction: float) -> void:
 	_replay_cursor = Vector2.INF
 	_offset_override = _replay_start_offset
 	_init_states()
+	# 后退必须把画面上的判定痕迹也清掉：前进时已经标成 hit/miss 的音符会被
+	# Preview3D 直接跳过绘制，只重置判定状态的话它们就永远消失了。
+	_preview.reset_path_cuts()
 	_replay_ms = _replay_start_ms
 	var guard := 0
 	while _replay_ms < target and guard < 400000:
@@ -1867,8 +1905,9 @@ func _toggle_auto() -> void:
 			_keys_held.erase(int(info["key"]))
 		_auto_hold_keys.clear()
 	else:
-		# 中途打开时不要补打已经过去的音符。
-		var now_ms := _chart_ms()
+		# 中途打开时不要补打已经过去的音符。READY/倒计时里 _clock 还没跑，
+		# 用时间轴起点算，别把整张谱都当成“已经过去”。
+		var now_ms := _chart_ms() if _running else _timeline_start_ms
 		_auto_index = 0
 		while _auto_index < _ordered_notes.size():
 			var note := _ordered_notes[_auto_index]
@@ -3206,10 +3245,14 @@ func _register_press(key: int, point: Vector2 = Vector2.INF) -> void:
 
 func _input(event: InputEvent) -> void:
 	if _ready_layer != null and _ready_layer.visible:
-		# 倒计时期间只认 Esc：取消回编辑器，不写成绩；其他键不提前开打。
-		if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
-			_exit()
-			get_viewport().set_input_as_handled()
+		# 倒计时期间只认 Esc 和 F8：取消回编辑器，或提前把 AUTO 打开/关掉。
+		if event is InputEventKey and event.pressed and not event.echo:
+			if event.keycode == KEY_ESCAPE:
+				_exit()
+				get_viewport().set_input_as_handled()
+			elif event.keycode == KEY_F8:
+				_toggle_auto()
+				get_viewport().set_input_as_handled()
 		return
 	if event is InputEventMouseMotion:
 		if _running and not _paused and not _finished and not auto_play and not replay_mode:
