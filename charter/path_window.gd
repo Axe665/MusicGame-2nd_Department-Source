@@ -26,6 +26,7 @@ var _start_spin: SpinBox
 var _wait_spin: SpinBox
 var _speed_spin: SpinBox
 var _end_label: Label
+var _end_spin: SpinBox
 var _status: Label
 var _stroke_check: CheckBox
 var _picker: OptionButton
@@ -171,6 +172,10 @@ func _ready() -> void:
 		_refresh_time()
 	)
 	row.add_child(_stroke_check)
+	_end_spin = _spin(row, "本段结束", 0.0, -16.0, 8192.0, 0.0625, func(value: float) -> void:
+		_set_end_beat(value)
+	)
+	_end_spin.tooltip_text = "改这一段结束拍 = 反推速度；后面的段跟着平移。"
 	_end_label = Label.new()
 	UITheme.style_mono(_end_label, 11, UITheme.MUTED)
 	row.add_child(_end_label)
@@ -368,6 +373,17 @@ func _set_speed(value: float) -> void:
 	_refresh_time()
 
 
+## 改本段结束拍 = 反推速度（等待拍保持不变）。
+func _set_end_beat(value: float) -> void:
+	var timings := _timings()
+	if selected < 0 or selected >= timings.size():
+		return
+	var t: Dictionary = timings[selected]
+	var slide := maxf(PathEdit.MIN_SLIDE, value - float(t["start"]) - float(t["wait"]))
+	segments[selected]["speed"] = clampf(float(t["length"]) / slide, PathEdit.MIN_SPEED, PathEdit.MAX_SPEED)
+	_refresh_time()
+
+
 func _add_shape(kind: String, a: Vector2, b: Vector2) -> void:
 	var points: Array[Vector2] = []
 	match kind:
@@ -488,13 +504,16 @@ func _refresh_time() -> void:
 	_end_label.text = "结束 %s 〡 %d 段" % [("第 %.3f 拍" % total), segments.size()]
 	if selected >= 0 and selected < timings.size():
 		var t: Dictionary = timings[selected]
+		_end_spin.set_value_no_signal(float(t["end"]))
 		_status.text = "第 %d 段 ｜ 长度 %.2f R ｜ 起 %s ｜ 止 %s ｜ 速度 %.2f R/拍" % [
 			selected + 1, float(t["length"]),
 			_format_beat(float(t["start"])), _format_beat(float(t["end"])), float(t["speed"]),
 		]
 	elif segments.is_empty():
+		_end_spin.set_value_no_signal(total)
 		_status.text = "画第一段：手绘拖动，或选直线/弧线/贝塞尔/波浪点两下。"
 	else:
+		_end_spin.set_value_no_signal(total)
 		_status.text = "点一条轨迹可以选中它并调整速度。"
 	_board.queue_redraw()
 
