@@ -3127,6 +3127,8 @@ func _build_add_difficulty_dialog() -> void:
 	hint.add_theme_font_size_override("font_size", 11)
 	hint.add_theme_color_override("font_color", UITheme.MUTED)
 	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	# 对话框弹出前宽度是 0，自动换行会把最小高度算成整屏；先给它目标宽度。
+	hint.custom_minimum_size = Vector2(360, 0)
 	box.add_child(hint)
 	_add_difficulty_picker = DifficultyPicker.new()
 	box.add_child(_add_difficulty_picker)
