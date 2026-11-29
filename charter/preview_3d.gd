@@ -230,8 +230,6 @@ var _bezel_mesh: MeshInstance3D
 var _shadow_mesh: MeshInstance3D
 var _disc_mesh: MeshInstance3D
 var _beams_mesh: MeshInstance3D
-var _frame_mesh: MeshInstance3D
-var _amber_mesh: MeshInstance3D
 var _rim_mesh: MeshInstance3D
 var _overlay: Control
 var _cursor_layer: Control
@@ -268,8 +266,6 @@ var _bezel_material: StandardMaterial3D
 var _shadow_material: StandardMaterial3D
 var _disc_material: StandardMaterial3D
 var _beams_material: StandardMaterial3D
-var _frame_material: StandardMaterial3D
-var _amber_material: StandardMaterial3D
 var _rim_material: StandardMaterial3D
 
 var _last_mesh_beat: float = -9999.0
@@ -877,19 +873,7 @@ func _build_3d() -> void:
 	_beams_material.albedo_color = Color(0.50, 0.70, 0.78, 0.032)
 	_beams_material.render_priority = -2
 
-	_frame_material = StandardMaterial3D.new()
-	_frame_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	_frame_material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	_frame_material.cull_mode = BaseMaterial3D.CULL_DISABLED
-	_frame_material.albedo_color = Color(0.96, 0.95, 0.90, 0.92)
-	_frame_material.render_priority = 4
 
-	_amber_material = StandardMaterial3D.new()
-	_amber_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	_amber_material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	_amber_material.cull_mode = BaseMaterial3D.CULL_DISABLED
-	_amber_material.albedo_color = Color(0.94, 0.55, 0.21, 0.84)
-	_amber_material.render_priority = 3
 
 	_rim_material = StandardMaterial3D.new()
 	_rim_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
@@ -929,12 +913,6 @@ func _build_3d() -> void:
 	_bezel_mesh = MeshInstance3D.new()
 	_ring_root.add_child(_bezel_mesh)
 	_build_bezel_gpu()
-	_frame_mesh = MeshInstance3D.new()
-	_ring_root.add_child(_frame_mesh)
-	_build_frame()
-	_amber_mesh = MeshInstance3D.new()
-	_ring_root.add_child(_amber_mesh)
-	_build_amber()
 	_shadow_mesh = MeshInstance3D.new()
 	_shadow_mesh.position = Vector3(0, -26, -2)
 	_ring_root.add_child(_shadow_mesh)
@@ -1379,43 +1357,6 @@ func _build_stage() -> void:
 			mesh.surface_add_vertex(Vector3((direction * 590.0 + normal).x, (direction * 590.0 + normal).y, -30.0))
 	mesh.surface_end()
 	_stage_mesh.mesh = mesh
-
-
-func _build_frame() -> void:
-	# 白色分段外弧：角度取自终末地菜单的 5 段开口弧。
-	var segments := [[-40.5, -10.0], [-4.0, 44.0], [138.0, 168.0], [174.0, 204.0], [210.0, 234.0]]
-	_frame_mesh.mesh = _build_arc_mesh(segments, 505.0, 9.8, _frame_material)
-
-
-func _build_amber() -> void:
-	var segments := [[20.0, 44.0], [137.0, 160.0]]
-	_amber_mesh.mesh = _build_arc_mesh(segments, 466.0, 1.6, _amber_material)
-
-
-func _build_arc_mesh(segments: Array, radius: float, width: float, material: Material) -> ImmediateMesh:
-	var mesh := ImmediateMesh.new()
-	mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES, material)
-	var half := width * 0.5
-	for segment in segments:
-		var a0 := deg_to_rad(float(segment[0]))
-		var a1 := deg_to_rad(float(segment[1]))
-		var steps := maxi(8, int(absf(a1 - a0) * radius / 18.0))
-		for i in steps:
-			var t0 := a0 + (a1 - a0) * float(i) / float(steps)
-			var t1 := a0 + (a1 - a0) * float(i + 1) / float(steps)
-			var p0 := Vector2(cos(t0), sin(t0)) * radius
-			var p1 := Vector2(cos(t1), sin(t1)) * radius
-			# 法线必须是径向；用切线会让整条弧带退化成 0 宽的散点。
-			var n0 := Vector2(cos(t0), sin(t0)) * half
-			var n1 := Vector2(cos(t1), sin(t1)) * half
-			mesh.surface_add_vertex(Vector3(p0.x + n0.x, p0.y + n0.y, 0.0))
-			mesh.surface_add_vertex(Vector3(p0.x - n0.x, p0.y - n0.y, 0.0))
-			mesh.surface_add_vertex(Vector3(p1.x - n1.x, p1.y - n1.y, 0.0))
-			mesh.surface_add_vertex(Vector3(p0.x + n0.x, p0.y + n0.y, 0.0))
-			mesh.surface_add_vertex(Vector3(p1.x - n1.x, p1.y - n1.y, 0.0))
-			mesh.surface_add_vertex(Vector3(p1.x + n1.x, p1.y + n1.y, 0.0))
-	mesh.surface_end()
-	return mesh
 
 
 func _build_bezel_gpu() -> void:
@@ -5909,11 +5850,19 @@ func add_note_pop(kind: String, note: Note, beat: float) -> void:
 		var base_scale := clampf(ns * PATH_SIZE_SCALE * PATH_HEAD_SCALE, 0.2, 2.0)
 		pop["base"] = base_scale * float(_skin()["scale"]) * PATH_SIZE_SCALE * PATH_HEAD_SCALE
 		pop["arc_base"] = ns * PATH_SIZE_SCALE * PATH_HEAD_SCALE
+	elif kind == "bell":
+		# 金键复用锚键的菱形爆点：只放大中心，不把整条弧带拉成两团。
+		var screen := bell_screen(note, beat)
+		if screen.is_empty() or not _valid_point(screen["center"]):
+			return
+		pop["kind"] = "anchor"
+		pop["point"] = screen["center"]
+		pop["color"] = note.resolved_color(chart, UITheme.KEY_YELLOW)
+		pop["base"] = 24.0 * maxf(1.0, _note_scale())
+		pop["shards"] = _take_shard_slot()
 	else:
-		# Bell / Hold / Tap 共用同一套整条放大淡出，只是颜色和带宽不同。
-		var is_bell := kind == "bell"
-		var points: PackedVector2Array = PackedVector2Array(bell_live_band(note, beat)) if is_bell \
-			else note_live_band(note, beat)
+		# Tap / Hold 共用同一套整条放大淡出，只是颜色不同。
+		var points := note_live_band(note, beat)
 		if points.size() < 2:
 			return
 		var center := Vector2.ZERO
@@ -5923,12 +5872,9 @@ func add_note_pop(kind: String, note: Note, beat: float) -> void:
 		var skin := _skin()
 		var band := 18.0 * ns * float(skin["scale"]) * float(skin["band"])
 		var cap := 6.0 * ns * float(skin["scale"])
-		if is_bell:
-			band = BELL_BAND_HALF * 2.0 * float(skin["scale"])
-			cap = BELL_BAND_HALF * float(skin["scale"])
 		pop["points"] = points
 		pop["center"] = center
-		pop["color"] = UITheme.KEY_YELLOW if is_bell else (UITheme.GOLD if kind == "hold" else UITheme.PINK)
+		pop["color"] = UITheme.GOLD if kind == "hold" else UITheme.PINK
 		pop["width"] = band
 		pop["cap"] = cap
 	_note_pops.append(pop)
@@ -6983,66 +6929,20 @@ func _draw_diamond(canvas: Control, point: Vector2, radius: float, color: Color)
 ## 金键：环上一段白描边金键（圆头 + 金色核心）。所有 Bell 都在判定环上。
 ## 长度走 Note.bell_width()，和 Tap 到环时的 31° 同级；不再是一条长 45° 的金板。
 func _draw_bell(canvas: Control, chart: Chart, note: Note, t: float) -> void:
-	var q := _note_radius_scale(note, _note_progress(chart, note, t))
+	# 和 Tap / Anchor 同一条胶囊：白壳 + 彩色核心 + 小圆头，中心换成菱形。
+	var progress := _note_progress(chart, note, t)
+	var q := _note_radius_scale(note, progress)
 	var alpha := chart.group_alpha(note.group_id) / 255.0
-	var half := BELL_BAND_HALF * _note_scale() * float(_skin()["scale"])
-	var group_mul := chart.group_alpha(note.group_id) / 255.0
-	var breathe := 0.5 + 0.5 * sin(_anim_ms() / 1000.0 * 2.4)
 	var tint: Color = note.resolved_color(chart, UITheme.KEY_YELLOW)
-	# 和 Tap / Hold 同一套语言：白色外壳 + 彩色核心，两端圆头。
-	_bell_capsule(canvas, note, t, q, -half - 5.0, half + 5.0,
-		Color(tint.r, tint.g, tint.b, (0.07 + 0.05 * breathe) * alpha))
-	_bell_capsule(canvas, note, t, q, -half - 2.0, half + 2.0, Color(0, 0, 0, 0.55 * alpha))
-	_bell_capsule(canvas, note, t, q, -half, half, Color(1, 1, 1, 0.94 * alpha))
-	_bell_capsule(canvas, note, t, q, -half * 0.62, half * 0.62, Color(tint.r, tint.g, tint.b, alpha))
+	var center := _draw_length_band(canvas, chart, note.center_u * 360.0, note.bell_width(), q, t, tint, alpha)
+	if _valid_point(center):
+		_draw_anchor_diamond(canvas, center, 9.0 * _note_scale(), tint, alpha)
 	# 扫键串的铃判定放宽到 75px，就把这个范围画出来：看到多大 = 能打多大。
 	if bool(path_judgement_states.get(note.id, {}).get("sweep_chain", false)):
 		var halo := _bell_ring_point(chart, note.center_u * 360.0, t, q)
 		if halo.is_finite():
 			canvas.draw_arc(halo, BELL_CHAIN_TOLERANCE * _note_scale(), 0.0, TAU, 64,
 				Color(tint.r, tint.g, tint.b, 0.2 * alpha), 1.6, true)
-
-
-## 弧带 + 两端圆头：画成一根沿环的胶囊。
-func _bell_capsule(canvas: Control, note: Note, beat: float, q: float, lo: float, hi: float, color: Color) -> void:
-	var chart := get_chart()
-	if chart == null:
-		return
-	var poly := _bell_shape(note, beat, q, lo, hi)
-	if poly.size() >= 3:
-		canvas.draw_colored_polygon(poly, color)
-	var ring := maxf(_ring_radius_px(beat), 1.0)
-	var mid := maxf(0.0, (1.0 + (lo + hi) * 0.5 / ring) * q)
-	var width := note.bell_width()
-	var cap := absf(hi - lo) * 0.5
-	for a in [note.center_u * 360.0 - width * 0.5, note.center_u * 360.0 + width * 0.5]:
-		var p := _bell_ring_point(chart, a, beat, mid)
-		if p.is_finite():
-			canvas.draw_circle(p, cap, color)
-
-
-## 金键的形状：两条同心弧。lo/hi 是相对判定环的像素偏移，圆头由 _bell_capsule 补。
-func _bell_shape(note: Note, beat: float, q: float, lo: float, hi: float) -> PackedVector2Array:
-	var chart := get_chart()
-	var out := PackedVector2Array()
-	if chart == null:
-		return out
-	var ring := maxf(_ring_radius_px(beat), 1.0)
-	var width := note.bell_width()
-	var steps := clampi(int(width / 4.0), 10, 96)
-	var a0 := note.center_u * 360.0 - width * 0.5
-	var a1 := note.center_u * 360.0 + width * 0.5
-	var hi_scale := maxf(0.0, (1.0 + hi / ring) * q)
-	var lo_scale := maxf(0.0, (1.0 + lo / ring) * q)
-	for i in steps + 1:
-		var p := _bell_ring_point(chart, a0 + width * float(i) / float(steps), beat, hi_scale)
-		if p.is_finite():
-			out.append(p)
-	for i in steps + 1:
-		var p := _bell_ring_point(chart, a1 - width * float(i) / float(steps), beat, lo_scale)
-		if p.is_finite():
-			out.append(p)
-	return out
 
 
 func _bell_ring_point(chart: Chart, angle_deg: float, beat: float, scale: float) -> Vector2:

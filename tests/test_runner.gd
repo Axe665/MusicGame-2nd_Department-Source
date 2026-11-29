@@ -232,7 +232,7 @@ func _initialize() -> void:
 		"test_bell_snap_to_press_notes",
 		"test_note_pop_scale",
 		"test_hit_pop_shapes",
-		"test_ring_arc_mesh",
+		"test_add_difficulty_dialog_fits",
 		"test_difficulty_presets",
 		"test_replay_focus_keeps_playing",
 		"test_background_cache",
@@ -6061,22 +6061,23 @@ func test_hit_pop_shapes() -> bool:
 	eq(hold_pop["cap"], tap_pop["cap"], "hold pop uses the tap caps")
 	eq(hold_pop["color"], UITheme.GOLD, "hold pop keeps its gold")
 	ok(not hold_pop.has("shards"), "hold pop has no extra particles")
-	ok(not bell_pop.has("shards"), "bell pop uses the plain tap pop")
+	eq(bell_pop["kind"], "anchor", "bell pop reuses the anchor diamond")
 	eq(bell_pop["color"], UITheme.KEY_YELLOW, "bell pop keeps its gold")
-	ok((bell_pop["points"] as PackedVector2Array).size() >= 2, "bell pop keeps its arc band")
+	ok(bell_pop.has("shards"), "bell pop keeps the anchor shards")
+	ok(not bell_pop.has("points"), "bell pop no longer stretches the long arc band")
 	preview.free()
 	return true
 
 
-func test_ring_arc_mesh() -> bool:
-	var preview := Preview3D.new()
-	var mesh: ImmediateMesh = preview._build_arc_mesh([[0.0, 10.0]], 505.0, 9.8, StandardMaterial3D.new())
-	var verts: PackedVector3Array = mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
-	ok(verts.size() >= 6, "the frame arc mesh has triangles")
-	if verts.size() >= 3:
-		var area := (verts[1] - verts[0]).cross(verts[2] - verts[0]).length() * 0.5
-		ok(area > 5.0, "frame arc triangles keep the band width")
-	preview.free()
+func test_add_difficulty_dialog_fits() -> bool:
+	var main: Control = MainScript.new()
+	main._app = root.get_node("App")
+	main._build_add_difficulty_dialog()
+	var dialog: ConfirmationDialog = main._add_difficulty_dialog
+	var needed := dialog.get_contents_minimum_size()
+	ok(needed.y >= 80.0 and needed.y < 200.0, "add-difficulty dialog keeps a compact height")
+	ok(needed.x >= 360.0 and needed.x < 520.0, "add-difficulty dialog keeps a usable width")
+	main.free()
 	return true
 
 
