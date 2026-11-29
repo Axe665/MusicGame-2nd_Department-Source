@@ -1610,6 +1610,15 @@ func test_bar_lines() -> bool:
 	eq(Preview3D.bar_line_beats(timing, 1.0, 0.0), [], "zero pre-read produces no bar lines")
 	timing.points.append(TimingPoint.new(8.0, 180.0, 3))
 	eq(Preview3D.bar_line_beats(timing, 4.0, 8.0), [4.0, 9.0, 12.0], "meter change matches timeline bar grid")
+	timing.points = [TimingPoint.new(0.0, 120.0, 1), TimingPoint.new(4.0, 240.0, 1)]
+	var before := Preview3D.bar_pre_beats(timing, 3.99, 1000.0)
+	var after := Preview3D.bar_pre_beats(timing, 4.01, 1000.0)
+	near(before, 3.99, 0.01, "bar window is measured in milliseconds before the BPM change")
+	near(after, 4.0, 0.01, "bar window is measured in milliseconds after the BPM change")
+	ok(absf(before - after) < 0.06, "bar window stays continuous across a BPM change")
+	ok(Preview3D.bar_line_beats(timing, 4.01, after).has(5.0), "a falling bar line survives the BPM change")
+	near(timing.approach(5.0, 3.99, 1000.0), 0.745, 0.01, "bar progress is continuous before the BPM change")
+	near(timing.approach(5.0, 4.01, 1000.0), 0.7525, 0.01, "bar progress is continuous after the BPM change")
 	return true
 
 

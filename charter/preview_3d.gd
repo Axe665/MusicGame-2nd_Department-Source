@@ -3032,10 +3032,16 @@ static func bar_line_beats(timing: TimingMap, beat: float, pre: float) -> Array[
 	return result
 
 
-func _draw_bar_lines(canvas: Control, chart: Chart, beat: float, pre: float) -> void:
+## 小节线的预读窗口也按毫秒换算；跨 BPM 时窗口长度不会瞬间缩水。
+static func bar_pre_beats(timing: TimingMap, beat: float, pre_ms: float) -> float:
+	return maxf(0.0, timing.chart_ms_to_beat(timing.beat_to_chart_ms(beat) + maxf(0.0, pre_ms)) - beat)
+
+
+func _draw_bar_lines(canvas: Control, chart: Chart, beat: float, _pre: float) -> void:
 	if not bar_lines_visible:
 		return
-	var bars := bar_line_beats(chart.timing, beat, pre)
+	var pre_ms := _pre_read_ms(chart, beat)
+	var bars := bar_line_beats(chart.timing, beat, bar_pre_beats(chart.timing, beat, pre_ms))
 	if bars.is_empty():
 		return
 	# Reuse the boundary evaluator for every ring; scale before camera projection
@@ -3048,7 +3054,8 @@ func _draw_bar_lines(canvas: Control, chart: Chart, beat: float, pre: float) -> 
 	# segment but interpolate its far endpoint, leaving a spur at the seam.
 	boundary.append(boundary[0])
 	for target in bars:
-		var progress := clampf(1.0 - (target - beat) / pre, 0.0, 1.0)
+		# 和音符一样按毫秒下落：跨 BPM 点时进度连续，不会抖一下再被踢出窗口。
+		var progress := chart.timing.approach(target, beat, pre_ms)
 		var alpha := 0.92 * smoothstep(0.0, 0.15, progress)
 		if alpha <= 0.001:
 			continue
@@ -3073,8 +3080,8 @@ func _update_bar_multimesh(chart: Chart, beat: float) -> void:
 	if not bar_lines_visible:
 		_bars_multi.visible_instance_count = 0
 		return
-	var pre := _pre_read_beats(chart, beat)
-	var bars := bar_line_beats(chart.timing, beat, pre)
+	var pre_ms := _pre_read_ms(chart, beat)
+	var bars := bar_line_beats(chart.timing, beat, bar_pre_beats(chart.timing, beat, pre_ms))
 	if bars.is_empty():
 		_bars_multi.visible_instance_count = 0
 		return
@@ -3091,7 +3098,7 @@ func _update_bar_multimesh(chart: Chart, beat: float) -> void:
 		_bars_multi.instance_count = _bars_capacity
 	var count := 0
 	for target in bars:
-		var progress := clampf(1.0 - (target - beat) / pre, 0.0, 1.0)
+		var progress := chart.timing.approach(target, beat, pre_ms)
 		var alpha := 0.92 * smoothstep(0.0, 0.15, progress)
 		if alpha <= 0.001:
 			continue
