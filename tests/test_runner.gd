@@ -233,7 +233,6 @@ func _initialize() -> void:
 		"test_note_pop_scale",
 		"test_hit_pop_shapes",
 		"test_difficulty_presets",
-		"test_path_speed_edit",
 		"test_replay_focus_keeps_playing",
 		"test_background_cache",
 		"test_maimai_hold_clamp",
@@ -6058,71 +6057,6 @@ func test_difficulty_presets() -> bool:
 	var picker := DifficultyPicker.new()
 	ok(picker.edit != null, "the picker still allows a custom name")
 	picker.free()
-	return true
-
-
-func test_path_speed_edit() -> bool:
-	var chart := Chart.new()
-	var root := Note.new("path", 4.0, 0.0, 60.0)
-	root.id = 1
-	root.end_beat = 6.0
-	root.trace_pts = [{"x": 0.0, "y": 0.0, "db": 0.0}, {"x": 1.0, "y": 0.0, "db": 2.0}]
-	var child := Note.new("path", 6.0, 0.0, 60.0)
-	child.id = 2
-	child.path_part = 1
-	child.path_prev_id = 1
-	child.end_beat = 7.0
-	child.trace_pts = [{"x": 1.0, "y": 0.0, "db": 0.0}, {"x": 1.0, "y": 1.0, "db": 1.0}]
-	root.path_next_id = 2
-	chart.notes = [root, child]
-	near(PathEdit.note_length(root), 1.0, 0.001, "path length is measured in ring radii")
-	near(PathEdit.speed_of(root), 0.5, 0.001, "speed is length over slide time")
-	near(PathEdit.end_beat_for(root, 1.0), 5.0, 0.001, "speed 1 R/beat takes one beat")
-	PathEdit.apply_speed(chart, root, 1.0)
-	near(root.end_beat, 5.0, 0.001, "speed change rewrites the end beat")
-	near(child.beat, 5.0, 0.001, "the next part follows the new end")
-	near(child.end_beat, 6.0, 0.001, "the next part keeps its own length")
-	near(PathEdit.speed_of(child), 1.0, 0.001, "the next part keeps its speed")
-	PathEdit.apply_end_beat(chart, root, 6.0)
-	near(root.end_beat, 6.0, 0.001, "editing the end beat is allowed")
-	near(child.beat, 6.0, 0.001, "editing the end beat shifts the chain back")
-	near(float(root.trace_pts[1]["db"]), 2.0, 0.01, "trace db is rescaled with the duration")
-
-	var window := PathWindow.new()
-	window.start_beat = 4.0
-	window.wait_beat = 1.0
-	window.segments = [
-		{"points": [Vector2(0, 0), Vector2(1, 0)], "speed": 1.0},
-		{"points": [Vector2(1, 0), Vector2(1, 1)], "speed": 0.5},
-	]
-	var one_star: Array = window._timings()
-	near(float(one_star[0]["end"]), 6.0, 0.001, "one star: first segment ends after wait + slide")
-	near(float(one_star[1]["end"]), 8.0, 0.001, "one star: later segments have no wait")
-	window.one_stroke = true
-	var strokes: Array = window._timings()
-	near(float(strokes[1]["end"]), 9.0, 0.001, "one-stroke: every segment gets its own wait")
-	var app: App = load("res://charter/app.gd").new()
-	app.chart = chart
-	window.app = app
-	window.chart = chart
-	window.target = null
-	window.start_beat = 8.0
-	window.one_stroke = false
-	window.segments = [{"points": [Vector2(0, 0), Vector2(1, 0)], "speed": 1.0}]
-	window._apply()
-	var made: Note = null
-	for note in chart.notes:
-		if note.type == "path" and is_equal_approx(note.beat, 8.0):
-			made = note
-			break
-	ok(made != null, "the window writes a path back into the chart")
-	if made != null:
-		near(made.end_beat, 10.0, 0.001, "the written path follows speed + wait")
-		near(made.wait_beat, 1.0, 0.001, "the written path keeps the wait beat")
-		eq(made.trace_pts.size(), 3, "the trace keeps a parked head plus the drawn points")
-		ok(made.path_custom_shape, "window paths are custom shapes")
-	app.free()
-	window.free()
 	return true
 
 

@@ -546,8 +546,8 @@ func _build_note_page_for(page: VBoxContainer, note: Note) -> void:
 		var n := _active_note
 		if n != null:
 			if n.type == "path":
-				# 改时长不破坏形状：按比例缩放轨迹采样点的时间，后面的 part 跟着平移。
-				PathEdit.apply_end_beat(_app.chart, n, maxf(n.beat + 0.25, value), _app.snap_beat)
+				# 改时长不破坏形状：按比例缩放轨迹采样点的时间。
+				n.rescale_path_end(maxf(n.beat + 0.25, value))
 			else:
 				n.end_beat = maxf(n.beat + 0.25, value)
 	)
@@ -674,9 +674,14 @@ func _build_note_page_for(page: VBoxContainer, note: Note) -> void:
 			_active_note.samples_per_beat = value
 	)
 	_note_widgets["path_samples"] = samples
+	var speed := _spin(path_body, "滑动速度", note.path_speed, 0.5, 3.0, 0.05, func(value: float) -> void:
+		if _active_note != null:
+			_active_note.path_speed = value
+	)
+	_note_widgets["path_speed"] = speed
 	var path_counts := _label(path_body, "", 11, UITheme.MUTED)
 	_note_widgets["path_counts"] = path_counts
-	_buttons(path_body, [{"text": "重画 Path", "callback": func() -> void: _app.request_path_window(_active_note)}])
+	_buttons(path_body, [{"text": "重画 Path", "callback": func() -> void: _app.set_tool("path")}])
 	_label(path_body, "中间判定点（设计）", 12, UITheme.INK)
 	var path_list := ItemList.new()
 	path_list.custom_minimum_size = Vector2(0, 96)
@@ -807,19 +812,6 @@ func _build_note_page_for(page: VBoxContainer, note: Note) -> void:
 	wait_edit.tooltip_text = "星星头落到环上后等待多少拍才开始沿轨迹滑动；等待包含在总时长内，只改滑动速度，不改形状。"
 	_note_widgets["path_wait2"] = wait_edit
 	_note_rows["path_wait2"] = wait_edit.get_parent()
-	var slide_speed := _spin(path_time_box, "滑行速度", PathEdit.speed_of(note), PathEdit.MIN_SPEED, PathEdit.MAX_SPEED, 0.01, func(value: float) -> void:
-		var n := _active_note
-		if n == null:
-			return
-		_apply(func() -> void:
-			PathEdit.apply_speed(_app.chart, n, value, _app.snap_beat)
-			_sync_path_chain(n)
-		)
-		_update_path_time_readout(n)
-	)
-	slide_speed.suffix = "R/拍"
-	slide_speed.tooltip_text = "环半径/拍；1.5 拍走完 1 个环半径是默认。改速度会改结束拍，后面的 part 跟着平移。"
-	_note_widgets["path_slide_speed"] = slide_speed
 	var time_readout := _label(path_time_box, "", 10, UITheme.MUTED)
 	_note_widgets["path_time_readout"] = time_readout
 	var chain_hint := _label(path_time_box, "链式 Path 使用 part0 的等待。", 10, UITheme.MUTED)
@@ -905,7 +897,7 @@ func _build_note_page_for(page: VBoxContainer, note: Note) -> void:
 		)
 		_refresh_note_page()
 	}])
-	_buttons(path_edit, [{"text": "手绘重画", "callback": func() -> void: _app.request_path_window(_active_note)}])
+	_buttons(path_edit, [{"text": "手绘重画", "callback": func() -> void: _app.set_tool("path")}])
 	var part_label := _label(path_edit, "", 11, UITheme.MUTED)
 	_note_widgets["path_part_label"] = part_label
 	_label(path_edit, "右键单击 Path 尾部可在该处新建 part；各 part 可分别编辑，预览中整条链共用 part0 的星星。", 10, UITheme.MUTED)
@@ -1177,7 +1169,7 @@ func _refresh_note_page() -> void:
 		_note_widgets["path_tail_w"].value = note.tail_width
 		_note_widgets["path_tol"].value = note.tolerance
 		_note_widgets["path_samples"].value = note.samples_per_beat
-		_note_widgets["path_slide_speed"].value = PathEdit.speed_of(note)
+		_note_widgets["path_speed"].value = note.path_speed
 		_note_widgets["path_counts"].text = "中间判定点：%d 个；平面点：%d 个" % [note.path_sample_beats().size(), note.trace_pts.size()]
 		_fill_visual_list(_note_widgets["path_list"], note)
 		_note_widgets["path_erase"].value = _path_erase_width(note) * 100.0
@@ -1221,10 +1213,9 @@ func _update_path_time_readout(note: Note) -> void:
 	if not is_instance_valid(label) or _app == null or _app.chart == null:
 		return
 	var slide := maxf(0.0, note.duration() - note.wait_beat)
-	label.text = "起划 %s ｜ 滑动 %s 拍 ｜ 速度 %s R/拍" % [
+	label.text = "起划 %s ｜ 滑动 %s 拍" % [
 		_app.chart.timing.format_beat(note.beat + note.wait_beat),
 		str(snappedf(slide, 0.001)),
-		str(snappedf(PathEdit.speed_of(note), 0.01)),
 	]
 
 
