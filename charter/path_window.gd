@@ -28,6 +28,7 @@ var _speed_spin: SpinBox
 var _end_label: Label
 var _status: Label
 var _stroke_check: CheckBox
+var _picker: OptionButton
 var _pending: Array[Vector2] = []
 var _drawing := false
 
@@ -177,16 +178,16 @@ func _ready() -> void:
 	var tools := HBoxContainer.new()
 	tools.add_theme_constant_override("separation", 6)
 	page.add_child(tools)
-	var picker := OptionButton.new()
+	_picker = OptionButton.new()
 	for name in TOOLS:
-		picker.add_item(name)
-	picker.item_selected.connect(func(index: int) -> void:
+		_picker.add_item(name)
+	_picker.item_selected.connect(func(index: int) -> void:
 		tool = TOOL_IDS[clampi(index, 0, TOOL_IDS.size() - 1)]
 		_pending.clear()
 		_board.draft.clear()
 		_board.queue_redraw()
 	)
-	tools.add_child(picker)
+	tools.add_child(_picker)
 	for action in [
 		["镜像", "mirror"], ["反向", "reverse"], ["贴环", "ring"],
 		["闭合", "close"], ["等距", "even"], ["撤销", "undo"], ["清空", "clear"],
@@ -252,12 +253,14 @@ func open_for(source_chart: Chart, note: Note, playhead: float, snap_beat: Calla
 	_drawing = false
 	tool = "brush"
 	one_stroke = false
-	start_beat = note.beat if note != null else snappedf(playhead, 0.0625)
+	start_beat = note.beat if note != null else (
+		float(_snap_beat.call(playhead)) if _snap_beat.is_valid() else snappedf(playhead, 0.0625))
 	wait_beat = note.wait_beat if note != null else 1.0
 	_start_spin.set_value_no_signal(start_beat)
 	_wait_spin.set_value_no_signal(wait_beat)
 	_speed_spin.set_value_no_signal(PathEdit.DEFAULT_SPEED)
 	_stroke_check.set_pressed_no_signal(false)
+	_picker.select(0)
 	visible = true
 	_board.draft.clear()
 	_board.queue_redraw()
