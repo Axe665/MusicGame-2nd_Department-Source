@@ -5901,18 +5901,11 @@ func add_note_pop(kind: String, note: Note, beat: float) -> void:
 		var base_scale := clampf(ns * PATH_SIZE_SCALE * PATH_HEAD_SCALE, 0.2, 2.0)
 		pop["base"] = base_scale * float(_skin()["scale"]) * PATH_SIZE_SCALE * PATH_HEAD_SCALE
 		pop["arc_base"] = ns * PATH_SIZE_SCALE * PATH_HEAD_SCALE
-	elif kind == "bell":
-		# 金键是弧带：命中时沿弧带整体放大，和 Anchor 同一套命中语言。
-		var band: PackedVector2Array = PackedVector2Array(bell_live_band(note, beat))
-		if band.size() < 2:
-			return
-		pop["points"] = band
-		pop["center"] = band[band.size() / 2]
-		pop["color"] = UITheme.KEY_YELLOW
-		pop["width"] = BELL_BAND_HALF * 2.0 * float(_skin()["scale"])
-		pop["shards"] = _take_shard_slot()
 	else:
-		var points := note_live_band(note, beat)
+		# Bell 复用 Tap 的整条放大淡出；Hold 只让头部弧带向外放大，身体留在场上。
+		var is_bell := kind == "bell"
+		var points: PackedVector2Array = PackedVector2Array(bell_live_band(note, beat)) if is_bell \
+			else note_live_band(note, beat)
 		if points.size() < 2:
 			return
 		var center := Vector2.ZERO
@@ -5920,11 +5913,22 @@ func add_note_pop(kind: String, note: Note, beat: float) -> void:
 			center += p
 		center /= float(points.size())
 		var skin := _skin()
+		var band := 18.0 * ns * float(skin["scale"]) * float(skin["band"])
+		var cap := 6.0 * ns * float(skin["scale"])
+		if is_bell:
+			band = BELL_BAND_HALF * 2.0 * float(skin["scale"])
+			cap = BELL_BAND_HALF * float(skin["scale"])
+		elif kind == "hold":
+			band = 16.0 * ns * float(skin["scale"])
+			cap = 8.0 * ns * float(skin["scale"])
 		pop["points"] = points
 		pop["center"] = center
-		pop["color"] = UITheme.GOLD if kind == "hold" else UITheme.PINK
-		pop["width"] = 18.0 * ns * float(skin["scale"]) * float(skin["band"])
-		pop["cap"] = 6.0 * ns * float(skin["scale"])
+		pop["color"] = UITheme.KEY_YELLOW if is_bell else (UITheme.GOLD if kind == "hold" else UITheme.PINK)
+		pop["width"] = band
+		pop["cap"] = cap
+		pop["radial"] = kind == "hold"
+		if is_bell:
+			pop["shards"] = _take_shard_slot()
 	_note_pops.append(pop)
 	while _note_pops.size() > 24:
 		_note_pops.pop_front()
@@ -6093,8 +6097,8 @@ func _draw_note_pops(canvas: Control) -> void:
 			if flash > 0.0:
 				canvas.draw_circle(point, 16.0 * s, Color(1, 1, 1, 0.35 * flash))
 			continue
-		if String(pop.get("kind", "")) == "bell":
-			# 和锚键同一套命中语言：弧带整体放大，外晕 + 黑底 + 白边 + 金芯。
+		if bool(pop.get("radial", false)):
+			# Hold 头部：只把头部弧带沿半径向外放大，身体继续留在场上。
 			var points: PackedVector2Array = pop["points"]
 			var middle: Vector2 = pop["center"]
 			var ring_center: Vector2 = project_design(Vector2.ZERO)
@@ -6152,6 +6156,18 @@ func _draw_note_pops(canvas: Control) -> void:
 		canvas.draw_circle(middle, cap * 0.5, color)
 		if flash > 0.0:
 			canvas.draw_polyline(scaled, Color(1, 1, 1, 0.50 * flash), maxf(2.0, width * 0.30), true)
+		# Bell 的金色碎屑保留：和 Tap 同一套放大淡出，只是多三片金屑。
+		if bool(pop.get("shards", false)):
+			var shard := cap * 1.5 * pop_scale * (1.0 - 0.5 * t)
+			var ring_center := project_design(Vector2.ZERO)
+			for i in 3:
+				var at := scaled[mini(i * (scaled.size() - 1) / 2, scaled.size() - 1)]
+				var out := (at - ring_center).normalized()
+				var center_at := at + out * cap * 2.2 * t
+				canvas.draw_colored_polygon(PackedVector2Array([
+					center_at + Vector2(0.0, -shard), center_at + Vector2(shard, 0.0),
+					center_at + Vector2(0.0, shard), center_at + Vector2(-shard, 0.0),
+				]), Color(color.r, color.g, color.b, 0.78 * alpha))
 
 
 ## 判定字档位：PERFECT/FULL 最高，MISS/LOST 最低。未知标签保持显示。

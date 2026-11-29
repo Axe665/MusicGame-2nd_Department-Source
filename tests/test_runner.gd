@@ -234,6 +234,7 @@ func _initialize() -> void:
 		"test_small_angle_stack",
 		"test_bell_snap_to_press_notes",
 		"test_note_pop_scale",
+		"test_hit_pop_shapes",
 		"test_background_cache",
 		"test_maimai_hold_clamp",
 		"test_import_window_set",
@@ -6108,6 +6109,32 @@ func test_note_pop_scale() -> bool:
 	near(Preview3D.note_pop_scale(0.0), 1.0, 0.001, "note pop starts at its own size")
 	near(Preview3D.note_pop_scale(Preview3D.NOTE_POP_SEC), Preview3D.NOTE_POP_SCALE, 0.001, "note pop reaches its full scale")
 	near(Preview3D.note_pop_scale(1.0), Preview3D.NOTE_POP_SCALE, 0.001, "note pop clamps after its lifetime")
+	return true
+
+
+func test_hit_pop_shapes() -> bool:
+	var chart := DemoChart.make_empty({"title": "pop shapes"})
+	chart.notes.clear()
+	var hold := Note.new("hold", 2.0, 0.0, 60.0)
+	hold.end_beat = 6.0
+	var bell := Note.new("bell", 2.0, 180.0, Note.BELL_MAX_WIDTH)
+	bell.center_u = 0.5
+	bell.bell_radius = 1.0
+	chart.notes = [hold, bell]
+	var preview := Preview3D.new()
+	preview.chart_override = chart
+	preview.fx_budget = "full"
+	preview.add_note_pop("hold", hold, 2.0)
+	preview.add_note_pop("bell", bell, 2.0)
+	eq(preview._note_pops.size(), 2, "both hit pops are queued")
+	var hold_pop: Dictionary = preview._note_pops[0]
+	var bell_pop: Dictionary = preview._note_pops[1]
+	ok(bool(hold_pop.get("radial", false)), "hold pop scales only the head band outward")
+	ok(not bool(bell_pop.get("radial", false)), "bell pop reuses the tap scale-out")
+	eq(bell_pop["color"], UITheme.KEY_YELLOW, "bell pop keeps its gold")
+	ok(bell_pop.has("shards"), "bell pop keeps its shards")
+	ok((bell_pop["points"] as PackedVector2Array).size() >= 2, "bell pop keeps its arc band")
+	preview.free()
 	return true
 
 
