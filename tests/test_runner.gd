@@ -6045,26 +6045,33 @@ func test_hit_pop_shapes() -> bool:
 	var bell := Note.new("bell", 2.0, 180.0, Note.BELL_MAX_WIDTH)
 	bell.center_u = 0.5
 	bell.bell_radius = 1.0
-	chart.notes = [tap, hold, bell]
+	var anchor := Note.new("anchor", 2.0, 300.0, 30.0)
+	chart.notes = [tap, hold, bell, anchor]
 	var preview := Preview3D.new()
 	preview.chart_override = chart
 	preview.fx_budget = "full"
 	preview.add_note_pop("tap", tap, 2.0)
 	preview.add_note_pop("hold", hold, 2.0)
 	preview.add_note_pop("bell", bell, 2.0)
-	eq(preview._note_pops.size(), 3, "all hit pops are queued")
+	preview.add_note_pop("anchor", anchor, 2.0)
+	eq(preview._note_pops.size(), 4, "all hit pops are queued")
 	var tap_pop: Dictionary = preview._note_pops[0]
 	var hold_pop: Dictionary = preview._note_pops[1]
 	var bell_pop: Dictionary = preview._note_pops[2]
-	ok(not bool(hold_pop.get("radial", false)), "hold pop reuses the tap scale-out")
-	eq(hold_pop["width"], tap_pop["width"], "hold pop uses the tap band width")
-	eq(hold_pop["cap"], tap_pop["cap"], "hold pop uses the tap caps")
+	var anchor_pop: Dictionary = preview._note_pops[3]
+	for pop in [hold_pop, bell_pop, anchor_pop]:
+		eq(pop["width"], tap_pop["width"], "every hit pop uses the tap band width")
+		eq(pop["cap"], tap_pop["cap"], "every hit pop uses the tap caps")
+		ok(not pop.has("shards"), "every hit pop has no extra particles")
+		ok(not pop.has("base"), "every hit pop scales the whole band")
+		ok((pop["points"] as PackedVector2Array).size() >= 2, "every hit pop carries a band")
+		ok(pop["center"] is Vector2, "every hit pop carries its band center")
 	eq(hold_pop["color"], UITheme.GOLD, "hold pop keeps its gold")
-	ok(not hold_pop.has("shards"), "hold pop has no extra particles")
-	eq(bell_pop["kind"], "anchor", "bell pop reuses the anchor diamond")
 	eq(bell_pop["color"], UITheme.KEY_YELLOW, "bell pop keeps its gold")
-	ok(bell_pop.has("shards"), "bell pop keeps the anchor shards")
-	ok(not bell_pop.has("points"), "bell pop no longer stretches the long arc band")
+	eq(anchor_pop["color"], UITheme.VIOLET, "anchor pop keeps its violet")
+	eq(bell_pop["kind"], "bell", "bell pop is drawn as a bell band")
+	eq(anchor_pop["kind"], "anchor", "anchor pop keeps its diamond marker")
+	ok(bell_pop.has("marker") and anchor_pop.has("marker"), "diamond pops carry their marker radius")
 	preview.free()
 	return true
 
@@ -6602,7 +6609,7 @@ func test_seek_grow_matches_tap() -> bool:
 	return true
 
 
-## 环上回应：只有 PERFECT 亮；「PERFECT 特效」和「命中特效」各自把关；碎屑共用同屏预算。
+## 环上回应：只有 PERFECT 亮；「PERFECT 特效」和「命中特效」各自把关。
 func test_hit_ring_light() -> bool:
 	var preview: Preview3D = Preview3D.new()
 	var note := Note.new("tap", 1.0, 0.0, 60.0)
@@ -6610,7 +6617,6 @@ func test_hit_ring_light() -> bool:
 	eq(preview._ring_lights.size(), 0, "non-perfect hits stay quiet")
 	preview.add_ring_light(note, true)
 	eq(preview._ring_lights.size(), 1, "a perfect hit spawns one ring light")
-	ok(bool(preview._ring_lights[0].get("shards", false)), "a full budget keeps the shards")
 	preview.show_perfect_fx = false
 	preview.add_ring_light(note, true)
 	eq(preview._ring_lights.size(), 1, "the PERFECT switch suppresses it")
@@ -6621,7 +6627,6 @@ func test_hit_ring_light() -> bool:
 	preview.fx_budget = "light"
 	preview.add_ring_light(note, true)
 	eq(preview._ring_lights.size(), 2, "simplified keeps the light fan")
-	ok(not bool(preview._ring_lights[1].get("shards", false)), "simplified drops the shards")
 	preview.note_glow = false
 	preview.add_ring_light(note, true)
 	eq(preview._ring_lights.size(), 3, "the glow material switch no longer gates it")
@@ -6630,7 +6635,7 @@ func test_hit_ring_light() -> bool:
 	preview._ring_lights.clear()
 	for i in 8:
 		preview.add_ring_light(note, true)
-	eq(preview._ring_lights.size(), Preview3D.SHARD_GROUP_BUDGET, "ring lights are capped in dense sections")
+	eq(preview._ring_lights.size(), Preview3D.RING_LIGHT_BUDGET, "ring lights are capped in dense sections")
 	preview.free()
 	return true
 

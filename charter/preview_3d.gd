@@ -57,13 +57,12 @@ const HOLD_SLIP_DIM := 0.35
 ## 从音符落在环上的实际大小起步，不再额外放大基座。
 const NOTE_POP_SEC := 0.28
 const NOTE_POP_SCALE := 1.5
-## 命中光环（WACCA 式）：判定环外侧的一段柔光扇 + 向外飞的三角碎屑。
+## 命中光环（WACCA 式）：判定环外侧的一段柔光扇。
 const RING_LIGHT_SEC := 0.25
-## 同屏碎屑预算：本体碎屑和环上碎屑共用这么多组，满了只留光扇/本体。
-const SHARD_GROUP_BUDGET := 6
+## 同屏光扇预算：满了只留最新的几组。
+const RING_LIGHT_BUDGET := 6
 const RING_LIGHT_SPAN := 25.0
 const RING_LIGHT_INNER := 0.98
-const RING_LIGHT_OUTER := 1.18
 
 var chart_override: Chart = null
 ## 洋葱皮：相邻关键帧的轮廓，由环工作区填。
@@ -5254,7 +5253,7 @@ func _draw_anchor(canvas: Control, chart: Chart, note: Note, beat: float) -> voi
 func _draw_anchor_diamond(canvas: Control, point: Vector2, radius: float, tint: Color, alpha: float) -> void:
 	_diamond_fill(canvas, point, radius, Color(0.0, 0.0, 0.0, 0.62 * alpha))
 	_diamond_fill(canvas, point, radius * 0.78, Color(1.0, 1.0, 1.0, 0.96 * alpha))
-	_diamond_fill(canvas, point, radius * 0.40, tint)
+	_diamond_fill(canvas, point, radius * 0.40, Color(tint.r, tint.g, tint.b, alpha))
 
 
 func _diamond_fill(canvas: Control, point: Vector2, radius: float, color: Color) -> void:
@@ -5825,22 +5824,14 @@ static func tier_fx_scale(label: String) -> float:
 	return 1.0
 
 
-## 命中后留在原地的音符本体：整体放大到数倍并淡出（osu!std 击打光）。
+## 命中后留在原地的音符本体：整体放大并淡出（osu!std 击打光）。
 func add_note_pop(kind: String, note: Note, beat: float) -> void:
 	var chart := get_chart()
 	if chart == null or fx_budget == "off":
 		return
 	var ns := _note_scale()
 	var pop := {"kind": kind, "age": 0.0}
-	if kind == "anchor":
-		var point := note_head_screen(note, beat)
-		if not _valid_point(point):
-			return
-		pop["point"] = point
-		pop["color"] = UITheme.VIOLET
-		pop["base"] = 24.0 * maxf(1.0, _note_scale())
-		pop["shards"] = _take_shard_slot()
-	elif kind == "path":
+	if kind == "path":
 		# 只放大环上的星头标记；下落星星和尾环继续走原来的淡出。
 		var point := _path_screen_point(chart, note, 0.0, beat)
 		if not _valid_point(point):
@@ -5850,19 +5841,25 @@ func add_note_pop(kind: String, note: Note, beat: float) -> void:
 		var base_scale := clampf(ns * PATH_SIZE_SCALE * PATH_HEAD_SCALE, 0.2, 2.0)
 		pop["base"] = base_scale * float(_skin()["scale"]) * PATH_SIZE_SCALE * PATH_HEAD_SCALE
 		pop["arc_base"] = ns * PATH_SIZE_SCALE * PATH_HEAD_SCALE
-	elif kind == "bell":
-		# 金键复用锚键的菱形爆点：只放大中心，不把整条弧带拉成两团。
-		var screen := bell_screen(note, beat)
-		if screen.is_empty() or not _valid_point(screen["center"]):
-			return
-		pop["kind"] = "anchor"
-		pop["point"] = screen["center"]
-		pop["color"] = note.resolved_color(chart, UITheme.KEY_YELLOW)
-		pop["base"] = 24.0 * maxf(1.0, _note_scale())
-		pop["shards"] = _take_shard_slot()
 	else:
-		# Tap / Hold 共用同一套整条放大淡出，只是颜色不同。
-		var points := note_live_band(note, beat)
+		# Tap / Hold / Bell / Anchor 共用同一条胶囊放大淡出，中心标识按类型保留。
+		var points: PackedVector2Array
+		var color: Color
+		var marker := 9.0 * ns
+		match kind:
+			"bell":
+				points = PackedVector2Array(bell_live_band(note, beat))
+				color = note.resolved_color(chart, UITheme.KEY_YELLOW)
+			"anchor":
+				points = note_live_band(note, beat)
+				color = note.resolved_color(chart, UITheme.VIOLET)
+				marker = 9.0 * maxf(1.0, ns)
+			"hold":
+				points = note_live_band(note, beat)
+				color = UITheme.GOLD
+			_:
+				points = note_live_band(note, beat)
+				color = UITheme.PINK
 		if points.size() < 2:
 			return
 		var center := Vector2.ZERO
@@ -5870,13 +5867,12 @@ func add_note_pop(kind: String, note: Note, beat: float) -> void:
 			center += p
 		center /= float(points.size())
 		var skin := _skin()
-		var band := 18.0 * ns * float(skin["scale"]) * float(skin["band"])
-		var cap := 6.0 * ns * float(skin["scale"])
 		pop["points"] = points
 		pop["center"] = center
-		pop["color"] = UITheme.GOLD if kind == "hold" else UITheme.PINK
-		pop["width"] = band
-		pop["cap"] = cap
+		pop["color"] = color
+		pop["marker"] = marker
+		pop["width"] = 18.0 * ns * float(skin["scale"]) * float(skin["band"])
+		pop["cap"] = 6.0 * ns * float(skin["scale"])
 	_note_pops.append(pop)
 	while _note_pops.size() > 24:
 		_note_pops.pop_front()
@@ -5884,27 +5880,7 @@ func add_note_pop(kind: String, note: Note, beat: float) -> void:
 		_redraw_all()
 
 
-## 稳定伪随机：同一 index/salt 每帧结果一样，导出才可复现（不能用全局随机源）。
-static func _stable_hash(index: int, salt: float) -> float:
-	var value: float = sin(float(index) * 12.9898 + (salt + 1.0) * 78.233) * 43758.5453
-	return value - floor(value)
-
-
-## 碎屑预算：本体碎屑（Bell / Anchor）和环上碎屑共用 SHARD_GROUP_BUDGET 组。
-func _take_shard_slot() -> bool:
-	if fx_budget != "full":
-		return false
-	var used := 0
-	for pop in _note_pops:
-		if bool(pop.get("shards", false)):
-			used += 1
-	for light in _ring_lights:
-		if bool(light.get("shards", false)):
-			used += 1
-	return used < SHARD_GROUP_BUDGET
-
-
-## 环上回应（WACCA 式）：PERFECT 命中才在判定环外侧亮一段柔光扇 + 向外飞的三角碎屑。
+## 环上回应（WACCA 式）：PERFECT 命中才在判定环外侧亮一段柔光扇。
 ## 只由「PERFECT 特效」和「命中特效」控制，和音符光晕无关。
 func add_ring_light(note: Note, perfect: bool) -> void:
 	if note == null or not perfect or not show_perfect_fx or fx_budget == "off":
@@ -5919,9 +5895,8 @@ func add_ring_light(note: Note, perfect: bool) -> void:
 		"anchor":
 			fallback = UITheme.VIOLET
 	var color: Color = note.resolved_color(chart, fallback) if chart != null else fallback
-	_ring_lights.append({"angle": fposmod(note.angle, 360.0), "color": color, "age": 0.0,
-		"shards": _take_shard_slot()})
-	while _ring_lights.size() > SHARD_GROUP_BUDGET:
+	_ring_lights.append({"angle": fposmod(note.angle, 360.0), "color": color, "age": 0.0})
+	while _ring_lights.size() > RING_LIGHT_BUDGET:
 		_ring_lights.pop_front()
 	if _overlay != null:
 		_redraw_all()
@@ -5931,7 +5906,6 @@ func _draw_ring_lights(canvas: Control, beat: float) -> void:
 	if _ring_lights.is_empty():
 		return
 	var size: float = _note_scale()
-	var center: Vector2 = project_design(Vector2.ZERO)
 	for light in _ring_lights:
 		var age: float = float(light.get("age", 0.0))
 		var p: float = clampf(age / RING_LIGHT_SEC, 0.0, 1.0)
@@ -5961,24 +5935,6 @@ func _draw_ring_lights(canvas: Control, beat: float) -> void:
 				colors.append(Color(color.lightened(float(band[3])), float(band[2]) * alpha * envelope))
 			if line.size() >= 2:
 				canvas.draw_polyline_colors(line, colors, float(band[1]) * size, true)
-		# 向外飞的三角碎屑：没有预算就只留光扇。
-		if not bool(light.get("shards", false)):
-			continue
-		var outer_scale: float = RING_LIGHT_OUTER
-		for k in 4:
-			var h: float = _stable_hash(k, 11.0)
-			var at: Vector2 = _arc_point_scaled(base + lerpf(-RING_LIGHT_SPAN, RING_LIGHT_SPAN,
-				(float(k) + 0.5) / 4.0), beat, outer_scale)
-			if not _valid_point(at):
-				continue
-			var radial: Vector2 = (at - center).normalized()
-			if radial.is_zero_approx():
-				continue
-			var side: Vector2 = radial.orthogonal() * (5.5 + 3.5 * h) * size * (1.0 - 0.45 * p)
-			var tip: Vector2 = at + radial * lerpf(3.0, 15.0, p) * size
-			var root: Vector2 = at + radial * 2.0 * size
-			canvas.draw_colored_polygon(PackedVector2Array([tip, root + side, root - side]),
-				Color(color.lightened(0.25), 0.8 * alpha))
 
 
 static func note_pop_scale(age: float) -> float:
@@ -5996,43 +5952,6 @@ func _draw_note_pops(canvas: Control) -> void:
 		var pop_scale := note_pop_scale(age)
 		var color: Color = pop["color"]
 		var flash := clampf(1.0 - age / 0.08, 0.0, 1.0)
-		if String(pop.get("kind", "")) == "anchor":
-			# 菱形放大淡出 + 四片小菱形向外濺开 + 白色十字光，观感对齐 Tap。
-			var point: Vector2 = pop["point"]
-			var s := float(pop["base"]) * pop_scale
-			var diamond := PackedVector2Array([
-				point + Vector2(0.0, -s),
-				point + Vector2(s, 0.0),
-				point + Vector2(0.0, s),
-				point + Vector2(-s, 0.0),
-				point + Vector2(0.0, -s),
-			])
-			canvas.draw_circle(point, s * 2.1, Color(color.r, color.g, color.b, 0.12 * alpha))
-			canvas.draw_circle(point, s * 1.4, Color(color.r, color.g, color.b, 0.16 * alpha))
-			if bool(pop.get("shards", false)):
-				var spread := s * (1.25 + 1.55 * t)
-				for i in 3:
-					var a := TAU * float(i) / 3.0 + PI * 0.25
-					var shard_center := point + Vector2(cos(a), sin(a)) * spread
-					var shard_r := s * 0.30 * (1.0 - 0.45 * t)
-					canvas.draw_colored_polygon(PackedVector2Array([
-						shard_center + Vector2(0.0, -shard_r),
-						shard_center + Vector2(shard_r, 0.0),
-						shard_center + Vector2(0.0, shard_r),
-						shard_center + Vector2(-shard_r, 0.0),
-					]), Color(color.r, color.g, color.b, 0.75 * alpha))
-			canvas.draw_polyline(diamond, Color(0, 0, 0, 0.60 * alpha), 5.0)
-			canvas.draw_polyline(diamond, Color(1, 1, 1, 0.92 * alpha), 3.0)
-			canvas.draw_colored_polygon(PackedVector2Array([diamond[0], diamond[1], diamond[2], diamond[3]]),
-				Color(color.r, color.g, color.b, 0.32 * alpha))
-			if flash > 0.0:
-				var arm := s * (1.5 + 0.9 * (1.0 - flash))
-				canvas.draw_line(point - Vector2(arm, 0.0), point + Vector2(arm, 0.0),
-					Color(1, 1, 1, 0.75 * flash), 2.5, true)
-				canvas.draw_line(point - Vector2(0.0, arm), point + Vector2(0.0, arm),
-					Color(1, 1, 1, 0.75 * flash), 2.5, true)
-				canvas.draw_circle(point, s * 0.9, Color(1, 1, 1, 0.30 * flash))
-			continue
 		if String(pop.get("kind", "")) == "path":
 			# 星头落点标记整体放大：软光 + 黑底 + 白环 + 颜色外弧。
 			var point: Vector2 = pop["point"]
@@ -6045,7 +5964,7 @@ func _draw_note_pops(canvas: Control) -> void:
 			if flash > 0.0:
 				canvas.draw_circle(point, 16.0 * s, Color(1, 1, 1, 0.35 * flash))
 			continue
-		# Tap / Bell / Hold：把整条音符（带体 + 两端圆头 + 中心点）一起放大淡出。
+		# Tap / Hold / Bell / Anchor：把整条音符（带体 + 两端圆头 + 中心标识）一起放大淡出。
 		var points: PackedVector2Array = pop["points"]
 		var center: Vector2 = pop["center"]
 		var scaled := PackedVector2Array()
@@ -6063,9 +5982,12 @@ func _draw_note_pops(canvas: Control) -> void:
 			canvas.draw_circle(endpoint, cap * 1.58, Color(1, 1, 1, 0.94 * alpha))
 			canvas.draw_circle(endpoint, cap, Color(color.r, color.g, color.b, 0.95 * alpha))
 		var middle := scaled[scaled.size() / 2]
-		canvas.draw_circle(middle, cap * 1.33, Color(0, 0, 0, 0.55 * alpha))
-		canvas.draw_circle(middle, cap, Color(1, 1, 1, 0.96 * alpha))
-		canvas.draw_circle(middle, cap * 0.5, color)
+		if String(pop.get("kind", "")) in ["anchor", "bell"]:
+			_draw_anchor_diamond(canvas, middle, float(pop["marker"]) * pop_scale, color, alpha)
+		else:
+			canvas.draw_circle(middle, cap * 1.33, Color(0, 0, 0, 0.55 * alpha))
+			canvas.draw_circle(middle, cap, Color(1, 1, 1, 0.96 * alpha))
+			canvas.draw_circle(middle, cap * 0.5, Color(color.r, color.g, color.b, alpha))
 		if flash > 0.0:
 			canvas.draw_polyline(scaled, Color(1, 1, 1, 0.50 * flash), maxf(2.0, width * 0.30), true)
 
