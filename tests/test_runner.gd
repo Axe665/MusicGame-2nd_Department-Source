@@ -8322,6 +8322,15 @@ func test_path_chevron_spacing() -> bool:
 	var long_gap := (float(long_fractions[1]) - float(long_fractions[0])) * 4000.0
 	var last_gap := (float(long_fractions[long_fractions.size() - 1]) - float(long_fractions[long_fractions.size() - 2])) * 4000.0
 	ok(absf(long_gap - last_gap) < 0.5, "capped long path keeps uniform spacing")
+
+	# 擦除：箭头按整条轨迹的绝对弧长排布，剩余段只保留原网格上的箭头。
+	var tail := PackedVector2Array()
+	for i in 7:
+		tail.append(Vector2(270.0 + float(i) * 55.0, 0.0))
+	var fixed := Preview3D.chevron_fractions(tail, 100.0, 60.0, 270.0, 600.0)
+	eq(fixed.size(), 3, "erasing keeps only the surviving grid arrows")
+	near(fixed[0], 350.0 / 600.0, 0.001, "the first surviving arrow keeps its absolute position")
+	near(fixed[2], 550.0 / 600.0, 0.001, "the last surviving arrow keeps its absolute position")
 	return true
 
 

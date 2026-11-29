@@ -4243,6 +4243,18 @@ func _path_stroke_runs(chart: Chart, note: Note, beat: float, projection_key: St
 	return stroke.runs
 
 
+## 每个可见 run 在整条轨迹上的绝对弧长起点 + 整条轨迹弧长（箭头按固定弧长排布用）。
+func _path_run_grid(note: Note) -> Array:
+	var stroke: PathStroke = _path_strokes.get(note)
+	var offsets: Array[float] = []
+	if stroke == null or stroke.distances.is_empty():
+		return [offsets, 0.0]
+	var last: int = stroke.distances.size() - 1
+	for start in stroke.run_starts:
+		offsets.append(float(stroke.distances[clampi(int(start), 0, last)]))
+	return [offsets, float(stroke.distances[last])]
+
+
 func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, projection_key: String, visible_count: int, accent: Color, trail_accent: Color, dim: float, active: bool, selected: bool) -> void:
 	var total := note.duration()
 	if total <= 0.001:
@@ -4273,10 +4285,14 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 	if trail_fade > 0.001 and end_fade > 0.0:
 		var count: int = clampi(int(total * 12.0), 28, 64) if visible_count >= 4 else clampi(int(total * 18.0), 40, 96)
 		var runs: Array[PackedVector2Array] = _path_stroke_runs(chart, note, t, projection_key, count)
+		var grid := _path_run_grid(note)
+		var run_offsets: Array[float] = grid[0]
+		var stroke_total: float = float(grid[1])
 		for i in runs.size():
 			var piece: PackedVector2Array = runs[i]
 			if piece.size() < 2:
 				continue
+			var run_offset: float = run_offsets[i] if i < run_offsets.size() else 0.0
 			# 所有星都用同一条粗带；还没轮到的那条只压明度（PATH_RELAY_DIM），
 			# 不再缩成细线，否则多条星先后出现时后一条完全读不出路径。
 			var path_band := float(_skin()["band"])
@@ -4293,7 +4309,7 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 				# A 粗 chevron 履带：实心带 + 内部箭头纹，方向一眼可读。
 				canvas.draw_polyline(piece, Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim), band_width * 1.7, false)
 				if not dense_paths:
-					_draw_tread_marks(canvas, piece, band_width * 1.7, Color(0.04, 0.05, 0.08, 0.45 * trail_dim))
+					_draw_tread_marks(canvas, piece, band_width * 1.7, Color(0.04, 0.05, 0.08, 0.45 * trail_dim), run_offset, stroke_total)
 			# 方向箭头：丝带靠它读方向；履带本身已经带纹，只在远处留少量箭头。
 			# 同屏 24 条以上时省略箭头/履带纹，保留轨迹本体（省掉大量小图元）。
 			if dense_paths:
@@ -4302,7 +4318,7 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 			var chevron_spacing := maxf(36.0, chevron_size * 2.3)
 			if path_style == "tread":
 				chevron_spacing *= 2.2
-			for sample in _chevron_samples(piece, chevron_spacing, chevron_size * 1.9):
+			for sample in _chevron_samples(piece, chevron_spacing, chevron_size * 1.9, run_offset, stroke_total):
 				# 试玩时轨迹已经被擦到光标处，剩下的每一段都在前方，不该再按“piece 内比例”压暗。
 				var chevron_color := future if playtest_mode else (passed if sample.fraction < progress else future)
 				_draw_chevron(canvas, sample.point, sample.direction, chevron_color, chevron_size)
@@ -6783,14 +6799,16 @@ func _draw_arrowhead(canvas: Control, point: Vector2, direction: Vector2, color:
 ## 方向箭头按「固定弧长间隔」排布：所有 Path 共用同一个间距；
 ## 折得很厉害的轨迹（锯齿 / 来回折返）弧长很长但占的面积很小，
 ## 再按屏幕距离去一次重，避免同一片区域堆一堆箭头。
-static func chevron_fractions(points: PackedVector2Array, spacing: float, min_gap: float) -> Array[float]:
+static func chevron_fractions(points: PackedVector2Array, spacing: float, min_gap: float, offset: float = 0.0, full_total: float = 0.0) -> Array[float]:
 	var fractions: Array[float] = []
-	for sample in _chevron_samples(points, spacing, min_gap):
+	for sample in _chevron_samples(points, spacing, min_gap, offset, full_total):
 		fractions.append(sample.fraction)
 	return fractions
 
 
-static func _chevron_samples(points: PackedVector2Array, spacing: float, min_gap: float) -> Array[PathChevron]:
+## offset / full_total 是这一段在整条轨迹上的绝对弧长起点和全长：
+## 擦除时箭头和履带纹按整条轨迹的固定弧长排布，只随擦除消失，不再按剩余段重新均分。
+static func _chevron_samples(points: PackedVector2Array, spacing: float, min_gap: float, offset: float = 0.0, full_total: float = 0.0) -> Array[PathChevron]:
 	var samples: Array[PathChevron] = []
 	if points.size() < 2 or spacing <= 0.1:
 		return samples
@@ -6800,18 +6818,23 @@ static func _chevron_samples(points: PackedVector2Array, spacing: float, min_gap
 		var span := points[i].distance_to(points[i + 1])
 		lengths.append(span)
 		total += span
-	if total < spacing * 0.9:
+	if total < 0.5:
 		return samples
-	# 性能上限：箭头上限是 48 只；超出时整体把间距拉开，
-	# 而不是只铺满前面一段（否则长轨迹会在中途突然没有箭头）。
-	var wanted := maxi(1, int(total / spacing))
-	var count := mini(wanted, 48)
-	var step := total / float(count)
+	var full := full_total if full_total > 0.0 else offset + total
+	# 性能上限：整条轨迹最多 48 只，超出时统一拉大间距；擦除不会改变这个网格。
+	var step := maxf(spacing, full / 48.0)
 	var placed := PackedVector2Array()
 	var edge: int = 0
 	var cursor: float = 0.0
-	for k in count:
-		var target := (float(k) + 0.5) * step
+	var k := int(ceil((offset - step * 0.5) / step))
+	while true:
+		var absolute := (float(k) + 0.5) * step
+		var target := absolute - offset
+		k += 1
+		if target > total:
+			break
+		if target < 0.0:
+			continue
 		# Targets advance in arc-length order, so each edge is visited once.
 		while edge < lengths.size() - 1 and cursor + lengths[edge] < target:
 			cursor += lengths[edge]
@@ -6827,7 +6850,7 @@ static func _chevron_samples(points: PackedVector2Array, spacing: float, min_gap
 			continue
 		placed.append(spot)
 		var sample := PathChevron.new()
-		sample.fraction = clampf(target / total, 0.0, 1.0)
+		sample.fraction = clampf(absolute / full, 0.0, 1.0)
 		# Ignore tiny edges when choosing a direction, including duplicate points.
 		var tangent_edge: int = edge
 		var tangent_start: float = cursor
@@ -6846,12 +6869,12 @@ static func _chevron_samples(points: PackedVector2Array, spacing: float, min_gap
 
 
 ## 履带纹：沿轨迹按固定弧长盖一串暗色 V 纹，读方向、也把实心带区分成“一节一节”。
-func _draw_tread_marks(canvas: Control, piece: PackedVector2Array, width: float, color: Color) -> void:
+func _draw_tread_marks(canvas: Control, piece: PackedVector2Array, width: float, color: Color, offset: float = 0.0, full_total: float = 0.0) -> void:
 	if piece.size() < 2 or width < 3.0:
 		return
 	var spacing := maxf(10.0, width * 0.75)
 	var size := width * 0.42
-	for sample in _chevron_samples(piece, spacing, spacing * 0.8):
+	for sample in _chevron_samples(piece, spacing, spacing * 0.8, offset, full_total):
 		_draw_chevron(canvas, sample.point, sample.direction, color, size)
 
 
