@@ -39,7 +39,7 @@ godot --headless --path . res://tests/replay_integration.tscn      # 回放集�
 - 音符修饰：`hs` / `sv` / `head_speed` / `spawn` / `bounce` 的夹取与往返，弹跳公式两端归位，A–E 触摸区到 33 路传感器的映射和镜像互换，旧谱面缺省字段
 - 演出指令：32 条目录（判定线 1、文本 2、滤镜 29），默认参数与夹取，三段包络和 `KALEIDOSCOPE` 的有界开关语义，近义指令折叠（雪花噪点、碎裂 → 故障；高斯模糊、拖影 → 径向模糊），同名指令取最强，JSON 往返与未知指令丢弃
 - 圆的 C(u)、最近点反解、五角星 Path 的表现层
-- Path 跳区擦除范围、擦除段不生成中段检查点、JSON 和 `.lbp` 都保留这些数据
+- Path 跳区擦除范围、擦除段不生成中段检查点，JSON 和工程 `set.json` 都保留这些数据
 
 **边界**
 
@@ -64,7 +64,7 @@ godot --headless --path . res://tests/replay_integration.tscn      # 回放集�
 - `.osz` 多难度列表和指定难度导入
 - Simai 导入：难度列表、offset、按钮角度、Hold/Slide 时长、同刻去重、重叠星星缩短/降 Tap、Touch 外圈排布
 - 舞萌鼠标层：尾判吸附、轨迹压短、超过 45° 的快速折返压到 45°、A-B-A-B 交互段锁定（45° 仍超速时整段叠成一处）、45° 以内邻键来回（不少于 3 颗）收成叠键、压角后补一遍、Bell 与近旁 Tap/Hold 同角度、轨外音符删除、Hold 缩短
-- `.lbp` 导出的头部、段落、五角星 Path 和换行
+- `.tmc` / `.lbp` 谱面包的 manifest、难度列表和素材打包
 
 **媒体与音频**
 

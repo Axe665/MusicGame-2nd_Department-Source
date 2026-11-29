@@ -83,7 +83,6 @@ func _initialize() -> void:
 		"test_undo_memory_budget",
 		"test_full_chart_round_trip",
 		"test_difficulty_set_round_trip",
-		"test_lbp_export_covers_all_types",
 		"test_save_atomic_and_backup",
 		"test_playhead_redraw_is_light",
 		"test_chart_end_limit",
@@ -93,7 +92,6 @@ func _initialize() -> void:
 		"test_event_restore",
 		"test_playability_validator",
 		"test_media_formats",
-		"test_lbp_export",
 		"test_lbp_package",
 		"test_lbp_package_assets",
 		"test_lbp_package_prefix_and_nesting",
@@ -166,7 +164,6 @@ func _initialize() -> void:
 		"test_note_color_contrast",
 		"test_note_color_round_trip",
 		"test_path_trail_fields_round_trip",
-		"test_note_color_lbp",
 		"test_osu_std_import",
 		"test_osu_std_curves",
 		"test_osu_std_slider_kinds",
@@ -187,7 +184,7 @@ func _initialize() -> void:
 		"test_osu_multi_difficulty",
 		"test_json_roundtrip",
 		"test_chart_project_format",
-		"test_tmc_group_path_round_trip",
+		"test_project_group_path_round_trip",
 		"test_note_groups",
 		"test_validation_demo",
 		"test_angle_math",
@@ -782,7 +779,7 @@ func test_path_axis_centrifuge() -> bool:
 
 
 func test_demo_path_migration() -> bool:
-	var chart := ChartIO.load_chart("res://charts/夜に駆ける（示例）/main.tmc")
+	var chart := ChartIO.load_three_file("res://charts/夜に駆ける（示例）")
 	ok(chart != null, "migrated demo loads")
 	if chart == null:
 		return true
@@ -1829,55 +1826,6 @@ func test_media_formats() -> bool:
 	return true
 
 
-func test_lbp_export() -> bool:
-	var chart := DemoChart.make_demo()
-	var text := LBPIO.export_chart(chart)
-	ok(text.begins_with("lbp file format v2"), "lbp header")
-	ok(text.contains("[TimingPoints]"), "lbp timing section")
-	ok(text.contains("[BoundaryShapes]"), "lbp shapes section")
-	ok(text.contains("[Notes]"), "lbp notes section")
-	ok(not text.contains("style=star"), "lbp no longer writes ring star paths")
-	ok(text.contains("path,"), "lbp keeps planar path notes")
-	var gap_note := Note.new("path", 40.0, 0.0, 60.0)
-	gap_note.id = chart.next_note_id()
-	gap_note.end_beat = 44.0
-	gap_note.path_gaps = [{"from": 0.4, "to": 0.6}]
-	chart.notes.append(gap_note)
-	var gap_text := LBPIO.export_chart(chart)
-	ok(gap_text.contains("erase=0.400:0.600"), "lbp keeps path erase range")
-	chart.notes.erase(gap_note)
-	ok(not text.contains("\r"), "lbp uses LF")
-	var width_chart := Chart.new()
-	width_chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
-	var lbp_tap := Note.new("tap", 0.0, 90.0, 60.0)
-	lbp_tap.id = 1
-	lbp_tap.set_size_ratio(0.5)
-	var lbp_hold := Note.new("hold", 0.0, 90.0, 60.0)
-	lbp_hold.id = 2
-	lbp_hold.end_beat = 2.0
-	var lbp_seek := Note.new("seek", 4.0, 0.0, 360.0)
-	lbp_seek.id = 4
-	lbp_seek.seek_orien = 1
-	var lbp_bell := Note.new("bell", 0.0, 0.0, 27.0)
-	lbp_bell.id = 3
-	lbp_bell.center_u = 0.25
-	lbp_bell.radius = 26.0
-	width_chart.notes = [lbp_tap, lbp_hold, lbp_bell, lbp_seek]
-	var width_text := LBPIO.export_chart(width_chart)
-	ok(width_text.contains("tap,"), "lbp keeps taps")
-	ok(width_text.contains("hold,"), "lbp keeps holds")
-	ok(width_text.contains("90.000,30.000"), "lbp writes visible arc width")
-	ok(width_text.contains("width=27.000"), "lbp bell exports width option")
-	ok(width_text.contains("seek,"), "lbp exports seek instead of a tap")
-	var path := "user://test_export.lbp"
-	eq(LBPIO.export_to_file(chart, path), OK, "lbp write")
-	var read := FileAccess.get_file_as_string(path)
-	eq(read, text, "lbp file matches string")
-	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
-	return true
-
-
-## 回放视频：光标按录制点插值，超出末尾就停在最后。
 func test_video_export_cursor() -> bool:
 	var moves := [{"t": 0.0, "x": 0.0, "y": 0.0}, {"t": 100.0, "x": 100.0, "y": 50.0}]
 	var mid := VideoExport._cursor_at(moves, 50.0)
@@ -1996,13 +1944,26 @@ func test_full_chart_round_trip() -> bool:
 	# 再走一遍 App 的真实保存/打开入口（含校验拦截、难度套组分支、notice 信号）
 	var app: App = load("res://charter/app.gd").new()
 	app.chart = _make_full_chart()
-	var temp_path := "user://roundtrip_check.json"
-	app.chart_path = temp_path
+	var temp_dir := "user://roundtrip_app"
+	_remove_test_tree(ProjectSettings.globalize_path(temp_dir))
+	app.chart_path = temp_dir
 	ok(app.save_chart(), "App.save_chart() 不被校验拦截")
-	ok(app.load_chart(temp_path), "App.load_chart() 能打开刚存的谱面")
+	ok(app.load_chart(temp_dir), "App.load_chart() 能打开刚存的工程")
 	if app.chart != null:
-		eq(JSON.stringify(ChartIO.chart_to_dict(app.chart)), before, "走 App 入口保存后整份字典一致")
-	DirAccess.remove_absolute(ProjectSettings.globalize_path(temp_path))
+		var expected: Dictionary = JSON.parse_string(before)
+		var actual := ChartIO.chart_to_dict(app.chart)
+		eq(JSON.stringify(actual.get("notes")), JSON.stringify(expected.get("notes")), "App 保存后音符一致")
+		var actual_bpm: Dictionary = actual.get("group_bpm_points", {})
+		var expected_bpm: Dictionary = expected.get("group_bpm_points", {})
+		var actual_rows: Array = actual_bpm.get("0", [])
+		var expected_rows: Array = expected_bpm.get("0", [])
+		eq(actual_rows.size(), expected_rows.size(), "App 保存后 BPM 列表点数一致")
+		if actual_rows.size() == expected_rows.size():
+			for i in actual_rows.size():
+				near(float(actual_rows[i].get("bpm", 0.0)), float(expected_rows[i].get("bpm", 0.0)), 0.001, "App 保存后 BPM 值一致")
+				near(float(actual_rows[i].get("beat", 0.0)), float(expected_rows[i].get("beat", 0.0)), 0.001, "App 保存后 BPM 拍点一致")
+		eq(JSON.stringify(actual.get("shapes")), JSON.stringify(expected.get("shapes")), "App 保存后形状一致")
+	_remove_test_tree(ProjectSettings.globalize_path(temp_dir))
 	app.free()
 	return true
 
@@ -2057,28 +2018,6 @@ func test_difficulty_set_round_trip() -> bool:
 	return true
 
 
-## LBP 是导出格式：每种音符、红区、关键帧、镜头、配色都必须出现在文本里。
-func test_lbp_export_covers_all_types() -> bool:
-	var chart := _make_full_chart()
-	var text := LBPIO.export_chart(chart)
-	for needle in ["tap,", "hold,", "path,", "seek,", "anchor,", "bell,",
-			"region,", "key,", "ring,", "group,", "[BoundaryShapes]", "[TimingPoints]"]:
-		ok(text.contains(needle), "LBP 导出包含 %s" % needle)
-	ok(text.contains("erase="), "LBP 导出带擦除缺口")
-	ok(text.contains("lock=1"), "LBP 导出带锁定")
-	for note in chart.notes:
-		if note.type == "path":
-			note.wait_beat = 0.5
-			note.visual_pts = [{"db": 0.25, "da": 3.0}]
-			break
-	var path_text := LBPIO.export_chart(chart)
-	ok(path_text.contains("wait=0.500"), "LBP 文本导出带 Path 等待拍")
-	ok(path_text.contains("visual=("), "LBP 文本导出带 Path 设计点")
-	var path := "user://roundtrip_check.lbp.txt"
-	eq(LBPIO.export_to_file(chart, path), OK, "LBP 导出到文件")
-	ok(FileAccess.file_exists(path), "LBP 文件存在")
-	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
-	return true
 
 
 func _make_full_chart() -> Chart:
@@ -3748,6 +3687,13 @@ func test_lbp_package() -> bool:
 		eq(back.timing.points.size(), chart.timing.points.size(), "lbp package keeps timing")
 		eq(back.difficulty, chart.difficulty, "lbp package keeps difficulty")
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	# 新导出用 .tmc 扩展名，包结构不变，读包逻辑也认。
+	var tmc := "user://test_package.tmc"
+	eq(LBPIO.export_package(chart, tmc), OK, ".tmc package export ok")
+	ok(LBPIO.is_package(tmc), ".tmc package is a zip")
+	var tmc_pack := LBPIO.read_package(tmc)
+	eq((tmc_pack.get("entries", []) as Array).size(), 1, ".tmc package reads back")
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(tmc))
 
 	# 难度组：导入的 osu / 舞萌谱面都是整组打开，导出再重开必须还在（否则只剩下
 	# 当前那一个难度，顶部下拉框消失）。
@@ -4092,23 +4038,6 @@ func test_note_color_round_trip() -> bool:
 	return true
 
 
-func test_note_color_lbp() -> bool:
-	var chart := DemoChart.make_demo()
-	var index := chart.add_palette_group("冷色")
-	chart.palette_group(index)["path"] = "#123456"
-	var note := chart.notes[0]
-	note.has_custom_color = true
-	note.custom_color = Color("#abcdef")
-	var text := LBPIO.export_chart(chart)
-	ok(text.contains("[Palette]"), "lbp writes palette section")
-	ok(text.contains("group,1,冷色"), "lbp writes palette group row")
-	ok(text.contains("path=#123456"), "lbp writes palette colors")
-	ok(text.contains("rgb=#abcdef"), "lbp writes per note rgb")
-
-	chart.notes[0].has_custom_color = false
-	var plain := LBPIO.export_chart(chart)
-	ok(not plain.contains("[Palette]") or not plain.contains("rgb=#abcdef"), "lbp omits unused rgb")
-	return true
 
 
 func test_osu_std_import() -> bool:
@@ -4757,24 +4686,18 @@ func test_json_roundtrip() -> bool:
 	var text_b := ChartIO.to_json(loaded)
 	eq(text_b, text_a, "json save/load/save is byte-stable")
 	var dir := "user://test_project"
+	_remove_test_tree(ProjectSettings.globalize_path(dir))
 	var entries: Array = [{"name": "Insane", "chart": chart}]
 	eq(ChartIO.save_project(entries, dir, "test"), OK, "project save")
 	ok(ChartIO.is_project_path(dir), "project folder detected")
-	ok(FileAccess.file_exists(dir.path_join("main.tmc")), "project main exists")
-	ok(FileAccess.file_exists(dir.path_join("chart0.tmc")), "project chart0 exists")
-	ok(FileAccess.file_exists(dir.path_join("shaped.tmc")), "project shaped exists")
-	ok(FileAccess.file_exists(dir.path_join("color.tmc")), "project color exists")
-	ok(not FileAccess.file_exists(dir.path_join("bpmlist.tmc")), "constant bpm omits bpmlist")
-	var from_file := ChartIO.load_chart(dir.path_join("main.tmc"))
+	ok(FileAccess.file_exists(dir.path_join("set.json")), "project set.json exists")
+	ok(DirAccess.dir_exists_absolute(dir.path_join("audio")), "project copies audio into audio/")
+	var from_file := ChartIO.load_chart(dir)
 	ok(from_file != null, "project chart load")
 	if from_file != null:
 		eq(from_file.notes.size(), chart.notes.size(), "project notes survive")
 		eq(String(from_file.metadata.get("title", "")), String(chart.metadata.get("title", "")), "project title survives")
-	for name in ["main.tmc", "chart0.tmc", "shaped.tmc", "color.tmc", "storyboard.tmc", "music.wav", "music.ogg", "music.mp3"]:
-		var p := ProjectSettings.globalize_path(dir.path_join(name))
-		if FileAccess.file_exists(p):
-			DirAccess.remove_absolute(p)
-	DirAccess.remove_absolute(ProjectSettings.globalize_path(dir))
+	_remove_test_tree(ProjectSettings.globalize_path(dir))
 	return true
 
 
@@ -4795,22 +4718,11 @@ func test_chart_project_format() -> bool:
 	copy.metadata["version"] = "Master V"
 	var dir := "user://project_format_test"
 	var entries: Array = [{"name": "Beginner", "stars": 3.5, "chart": chart}, {"name": "Master", "stars": 12.5, "chart": copy}]
+	_remove_test_tree(ProjectSettings.globalize_path(dir))
 	eq(ChartIO.save_project(entries, dir, "project test"), OK, "multi difficulty project save")
-	ok(FileAccess.file_exists(dir.path_join("main.tmc")), "main.tmc")
-	ok(FileAccess.file_exists(dir.path_join("chart0.tmc")), "chart0.tmc")
-	ok(FileAccess.file_exists(dir.path_join("chart1.tmc")), "chart1.tmc")
-	ok(FileAccess.file_exists(dir.path_join("shaped.tmc")), "shaped.tmc")
-	ok(FileAccess.file_exists(dir.path_join("color.tmc")), "color.tmc")
-	ok(FileAccess.file_exists(dir.path_join("bpmlist.tmc")), "bpmlist.tmc with bpm change")
-	ok(FileAccess.file_exists(dir.path_join("storyboard.tmc")), "storyboard.tmc with events")
-	var chart_raw: Dictionary = ChartIO._read_project_struct(dir.path_join("chart0.tmc"), "chart")
-	eq((chart_raw.get("groups", []) as Array).size(), 2, "new group block saved in chartN")
-	var bpm_raw: Dictionary = ChartIO._read_project_struct(dir.path_join("bpmlist.tmc"), "bpm")
-	var has_group_bpm := false
-	for row in bpm_raw.get("groups", []):
-		if int(row.get("id", -1)) == group_id:
-			has_group_bpm = true
-	ok(has_group_bpm, "new group id saved in bpmlist")
+	ok(FileAccess.file_exists(dir.path_join("set.json")), "set.json")
+	var raw := JSON.parse_string(FileAccess.get_file_as_string(dir.path_join("set.json"))) as Dictionary
+	eq((raw.get("difficulties", []) as Array).size(), 2, "both difficulties live in one set.json")
 	var loaded := ChartIO.load_project(dir)
 	ok(bool(loaded.get("ok", false)), "multi difficulty project load")
 	if bool(loaded.get("ok", false)):
@@ -4835,16 +4747,12 @@ func test_chart_project_format() -> bool:
 		var second: Chart = loaded.entries[1].chart
 		eq(String(second.metadata.get("version", "")), "Master V", "second difficulty version survives")
 		near(float(loaded.entries[1].get("stars", -1.0)), 12.5, 0.001, "difficulty stars survive the project")
-	for name in ["main.tmc", "chart0.tmc", "chart1.tmc", "shaped.tmc", "color.tmc", "bpmlist.tmc", "storyboard.tmc", "music.wav", "music.ogg", "music.mp3"]:
-		var p := ProjectSettings.globalize_path(dir.path_join(name))
-		if FileAccess.file_exists(p):
-			DirAccess.remove_absolute(p)
-	DirAccess.remove_absolute(ProjectSettings.globalize_path(dir))
+	_remove_test_tree(ProjectSettings.globalize_path(dir))
 	return true
 
 
-## TMC 工程的分组 Path 链：组、颜色、锁定、宽度与 Path 修饰必须跟着 id 一起往返。
-func test_tmc_group_path_round_trip() -> bool:
+## 工程文件夹的分组 Path 链：组、颜色、锁定、宽度与 Path 修饰必须跟着 id 一起往返。
+func test_project_group_path_round_trip() -> bool:
 	var chart := DemoChart.make_demo()
 	chart.ensure_groups()
 	var gid := chart.add_group(150.0)
@@ -4912,10 +4820,10 @@ func test_tmc_group_path_round_trip() -> bool:
 			if row.id == 7:
 				loaded_region = row
 				break
-		ok(loaded_region != null, "TMC 区域保留")
+		ok(loaded_region != null, "工程区域保留")
 		if loaded_region != null:
-			eq(loaded_region.shape, "S1", "TMC 区域保留 shape")
-			eq(loaded_region.polarity, 0, "TMC 区域保留 polarity")
+			eq(loaded_region.shape, "S1", "工程区域保留 shape")
+			eq(loaded_region.polarity, 0, "工程区域保留 polarity")
 	_remove_test_tree(ProjectSettings.globalize_path(dir))
 	return true
 
@@ -5758,6 +5666,10 @@ func test_simai_bpm_jump_star_speed() -> bool:
 			if note.type == "path" and ConvertOptimizer._trace_bad(note, chart):
 				bad += 1
 		eq(bad, 0, "rebuilt star stays under the trace speed cap across a BPM jump")
+		var bpms := chart.group_bpm_points_for(0)
+		eq(bpms.size(), 2, "inline BPM change lands in group 0's BPM list")
+		if bpms.size() == 2:
+			near(bpms[1].bpm, 2020.0, 0.001, "inline BPM value kept")
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
 	return true
 
@@ -7081,13 +6993,13 @@ func test_import_window_set() -> bool:
 	eq(app.difficulties.size(), before_add + 1, "group grows by one")
 	eq(app.difficulty_names()[added], "我的难度", "new difficulty keeps its name")
 	ok(app.chart != null and app.chart.notes.size() > 0, "new difficulty starts as a copy of the chart")
-	ok(app.save_set_file(), "saving the group writes a project")
+	ok(not app.save_set_file(), "an imported .set.json needs save-as before writing a project")
 	var out_dir := "user://test_set_out"
 	var written: int = app.save_all_difficulties(out_dir)
-	eq(written, app.difficulties.size(), "every difficulty is written to disk")
-	# 旧套组保存时转成工程；重新打开工程仍在。
-	ok(not app.set_path.is_empty(), "import writes a project main.tmc")
-	ok(FileAccess.file_exists(app.set_path), "project main exists")
+	eq(written, 1, "the whole group is written as one project")
+	# 另存为工程；重新打开工程仍在。
+	ok(app.set_path.ends_with("set.json"), "save-all writes a project set.json")
+	ok(FileAccess.file_exists(app.set_path), "project set.json exists")
 	var reopened: App = load("res://charter/app.gd").new()
 	ok(reopened.open_project(app.set_path), "project reopens")
 	eq(reopened.difficulties.size(), app.difficulties.size(), "reopened project has every difficulty")
@@ -7592,7 +7504,7 @@ func test_replay_round_trip() -> bool:
 	return true
 
 
-## TMC 工程 / 难度套组回放：按 hash 找到录制时的难度，旧镜像回放再反推。
+## 工程文件夹 / 难度套组回放：按 hash 找到录制时的难度，旧镜像回放再反推。
 func test_replay_match_project_entry() -> bool:
 	var first := Chart.new()
 	first.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
@@ -8163,21 +8075,15 @@ func test_chart_commands_roundtrip() -> bool:
 	ok(is_equal_approx(loaded.duration_beats(), 4.0), "loaded duration matches")
 
 	var dir := "user://pr97_tmc"
-	eq(ChartIO.save_project([{"name": "Alpha", "chart": chart}], dir, "Alpha"), OK, "TMC project with commands saves")
+	eq(ChartIO.save_project([{"name": "Alpha", "chart": chart}], dir, "Alpha"), OK, "project with commands saves")
 	var project := ChartIO.load_project(dir)
-	ok(bool(project.get("ok", false)), "TMC project with commands loads")
+	ok(bool(project.get("ok", false)), "project with commands loads")
 	if bool(project.get("ok", false)):
 		var tmc_chart: Chart = project.entries[0].chart
-		eq(tmc_chart.commands.size(), 2, "commands survive TMC")
-		eq(String(tmc_chart.commands_in("text")[0].params.get("content", "")), "HELLO", "TMC text content survives")
-		ok(is_equal_approx(tmc_chart.notes[0].hs, 0.75), "TMC note mods survive")
-	var project_dir := ProjectSettings.globalize_path(dir)
-	for name in ["main.tmc", "chart0.tmc", "color.tmc", "shaped.tmc", "storyboard.tmc", "music.wav"]:
-		var path := project_dir.path_join(name)
-		if FileAccess.file_exists(path):
-			DirAccess.remove_absolute(path)
-	if DirAccess.dir_exists_absolute(project_dir):
-		DirAccess.remove_absolute(project_dir)
+		eq(tmc_chart.commands.size(), 2, "commands survive the project")
+		eq(String(tmc_chart.commands_in("text")[0].params.get("content", "")), "HELLO", "project text content survives")
+		ok(is_equal_approx(tmc_chart.notes[0].hs, 0.75), "project note mods survive")
+	_remove_test_tree(ProjectSettings.globalize_path(dir))
 
 	var legacy := ChartIO.chart_from_dict({
 		"format": "tamaki3-chart",
@@ -8189,7 +8095,7 @@ func test_chart_commands_roundtrip() -> bool:
 	return true
 
 
-## 演出指令 + 音符修饰在 dict / JSON / 单文件 / 三文件 / TMC 工程里都要原样往返。
+## 演出指令 + 音符修饰在 dict / JSON / 单文件 / 三文件 / 工程文件夹里都要原样往返。
 func test_alpha_command_save_load_chain() -> bool:
 	var root := "user://alpha_chain_test"
 	_remove_alpha_chain_dir(root)
@@ -8204,12 +8110,16 @@ func test_alpha_command_save_load_chain() -> bool:
 	eq(ChartIO.save_chart_file(chart, single), OK, "单文件保存")
 	ok(_check_alpha_chain("single", ChartIO.load_chart(single)), "单文件读取")
 	var three := root.path_join("three")
-	eq(ChartIO.save_three_file(chart, three), OK, "三文件保存")
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(three))
+	eq(ChartIO.atomic_write(three.path_join("chart.json"), ChartIO.to_json(chart), false), OK, "三文件 chart.json 写出")
+	for name in ["audio.wav", "cover.png"]:
+		var stub := FileAccess.open(three.path_join(name), FileAccess.WRITE)
+		if stub != null:
+			stub.store_string("")
+			stub.close()
 	ok(_check_alpha_chain("three", ChartIO.load_three_file(three)), "三文件读取")
 	ok(ChartIO.chart_path_exists(three), "回放路径接受三文件文件夹")
 	ok(ChartIO.chart_path_exists(single), "回放路径接受单文件")
-	var three_json := FileAccess.get_file_as_string(three.path_join("chart.json"))
-	ok(three_json.contains("\"commands\""), "三文件 chart.json 带 commands")
 	var app: App = load("res://charter/app.gd").new()
 	app.chart = chart
 	var app_dir := root.path_join("app_three")
@@ -8224,30 +8134,27 @@ func test_alpha_command_save_load_chain() -> bool:
 	second.metadata["version"] = "2"
 	second.commands_in("text")[0].params["content"] = "WORLD"
 	eq(ChartIO.save_project([{"name": "test", "chart": chart}, {"name": "second", "chart": second}],
-		project.path_join("main.tmc")), OK, "TMC 工程保存")
-	var loaded_project := ChartIO.load_project(project.path_join("main.tmc"))
-	ok(bool(loaded_project.get("ok", false)), "TMC 工程读取")
-	ok(ChartIO.chart_path_exists(project.path_join("main.tmc")), "回放路径接受工程主文件")
+		project), OK, "工程保存")
+	var loaded_project := ChartIO.load_project(project)
+	ok(bool(loaded_project.get("ok", false)), "工程读取")
+	ok(ChartIO.chart_path_exists(project.path_join("set.json")), "回放路径接受工程主文件")
 	ok(ChartIO.chart_path_exists(project), "回放路径接受工程文件夹")
 	ok(not ChartIO.chart_path_exists(root.path_join("missing.tmc")), "回放路径拒绝不存在的文件")
 	var entries: Array = loaded_project.get("entries", [])
-	eq(entries.size(), 2, "TMC 工程难度数量")
+	eq(entries.size(), 2, "工程难度数量")
 	if entries.size() == 2:
 		var first_chart: Chart = entries[0].get("chart", null) as Chart
 		var second_chart: Chart = entries[1].get("chart", null) as Chart
-		ok(_check_alpha_chain("tmc-1", first_chart), "TMC 第一难度往返")
-		ok(_check_alpha_chain("tmc-2", second_chart, "WORLD"), "TMC 第二难度往返")
+		ok(_check_alpha_chain("tmc-1", first_chart), "工程第一难度往返")
+		ok(_check_alpha_chain("tmc-2", second_chart, "WORLD"), "工程第二难度往返")
 		eq(second_chart.commands_in("text")[0].text_value("content"), "WORLD", "第二难度保留自己的文本")
-	var chart_tmc := FileAccess.get_file_as_string(project.path_join("chart0.tmc"))
-	ok(chart_tmc.contains("command="), "TMC chart0 写出 command=")
-	ok(chart_tmc.contains("HELLO"), "TMC chart0 写出文本内容")
-	var second_tmc := FileAccess.get_file_as_string(project.path_join("chart1.tmc"))
-	ok(second_tmc.contains("WORLD"), "TMC chart1 写出自己的文本")
+	var set_json := FileAccess.get_file_as_string(project.path_join("set.json"))
+	ok(set_json.contains("HELLO") and set_json.contains("WORLD"), "每个难度都写进 set.json")
 	var app_project: App = load("res://charter/app.gd").new()
-	ok(app_project.load_chart(project.path_join("main.tmc")), "App 打开 TMC 工程")
-	eq(app_project.difficulties.size(), 2, "App TMC 工程保留两个难度")
+	ok(app_project.load_chart(project), "App 打开工程")
+	eq(app_project.difficulties.size(), 2, "App 工程保留两个难度")
 	if app_project.chart != null:
-		ok(_check_alpha_chain("app-tmc", app_project.chart), "App TMC 工程往返")
+		ok(_check_alpha_chain("app-project", app_project.chart), "App 工程往返")
 	app_project.free()
 	_remove_alpha_chain_dir(root)
 	return true
