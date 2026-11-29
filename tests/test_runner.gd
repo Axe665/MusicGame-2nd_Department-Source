@@ -236,6 +236,7 @@ func _initialize() -> void:
 		"test_note_pop_scale",
 		"test_hit_pop_shapes",
 		"test_difficulty_presets",
+		"test_replay_focus_keeps_playing",
 		"test_background_cache",
 		"test_maimai_hold_clamp",
 		"test_import_window_set",
@@ -6144,6 +6145,13 @@ func test_difficulty_presets() -> bool:
 	var picker := DifficultyPicker.new()
 	ok(picker.edit != null, "the picker still allows a custom name")
 	picker.free()
+	return true
+
+
+func test_replay_focus_keeps_playing() -> bool:
+	ok(not Playtest.pauses_on_focus_loss(true, false, false, false, true), "replay keeps playing when the window loses focus")
+	ok(Playtest.pauses_on_focus_loss(true, false, false, false, false), "normal playtest still pauses when the window loses focus")
+	ok(not Playtest.pauses_on_focus_loss(true, false, false, true, false), "offline export never pauses on focus loss")
 	return true
 
 
