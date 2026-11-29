@@ -232,6 +232,7 @@ func _initialize() -> void:
 		"test_bell_snap_to_press_notes",
 		"test_note_pop_scale",
 		"test_hit_pop_shapes",
+		"test_ring_arc_mesh",
 		"test_difficulty_presets",
 		"test_replay_focus_keeps_playing",
 		"test_background_cache",
@@ -6029,25 +6030,43 @@ func test_note_pop_scale() -> bool:
 func test_hit_pop_shapes() -> bool:
 	var chart := DemoChart.make_empty({"title": "pop shapes"})
 	chart.notes.clear()
+	var tap := Note.new("tap", 2.0, 60.0, 60.0)
 	var hold := Note.new("hold", 2.0, 0.0, 60.0)
 	hold.end_beat = 6.0
 	var bell := Note.new("bell", 2.0, 180.0, Note.BELL_MAX_WIDTH)
 	bell.center_u = 0.5
 	bell.bell_radius = 1.0
-	chart.notes = [hold, bell]
+	chart.notes = [tap, hold, bell]
 	var preview := Preview3D.new()
 	preview.chart_override = chart
 	preview.fx_budget = "full"
+	preview.add_note_pop("tap", tap, 2.0)
 	preview.add_note_pop("hold", hold, 2.0)
 	preview.add_note_pop("bell", bell, 2.0)
-	eq(preview._note_pops.size(), 2, "both hit pops are queued")
-	var hold_pop: Dictionary = preview._note_pops[0]
-	var bell_pop: Dictionary = preview._note_pops[1]
-	ok(bool(hold_pop.get("radial", false)), "hold pop scales only the head band outward")
-	ok(not bool(bell_pop.get("radial", false)), "bell pop reuses the tap scale-out")
+	eq(preview._note_pops.size(), 3, "all hit pops are queued")
+	var tap_pop: Dictionary = preview._note_pops[0]
+	var hold_pop: Dictionary = preview._note_pops[1]
+	var bell_pop: Dictionary = preview._note_pops[2]
+	ok(not bool(hold_pop.get("radial", false)), "hold pop reuses the tap scale-out")
+	eq(hold_pop["width"], tap_pop["width"], "hold pop uses the tap band width")
+	eq(hold_pop["cap"], tap_pop["cap"], "hold pop uses the tap caps")
+	eq(hold_pop["color"], UITheme.GOLD, "hold pop keeps its gold")
+	ok(not hold_pop.has("shards"), "hold pop has no extra particles")
+	ok(not bell_pop.has("shards"), "bell pop uses the plain tap pop")
 	eq(bell_pop["color"], UITheme.KEY_YELLOW, "bell pop keeps its gold")
-	ok(bell_pop.has("shards"), "bell pop keeps its shards")
 	ok((bell_pop["points"] as PackedVector2Array).size() >= 2, "bell pop keeps its arc band")
+	preview.free()
+	return true
+
+
+func test_ring_arc_mesh() -> bool:
+	var preview := Preview3D.new()
+	var mesh: ImmediateMesh = preview._build_arc_mesh([[0.0, 10.0]], 505.0, 9.8, StandardMaterial3D.new())
+	var verts: PackedVector3Array = mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	ok(verts.size() >= 6, "the frame arc mesh has triangles")
+	if verts.size() >= 3:
+		var area := (verts[1] - verts[0]).cross(verts[2] - verts[0]).length() * 0.5
+		ok(area > 5.0, "frame arc triangles keep the band width")
 	preview.free()
 	return true
 
