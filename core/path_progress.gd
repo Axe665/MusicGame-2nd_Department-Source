@@ -30,9 +30,23 @@ var tolerance := 0
 var next_gate := 0
 var next_index := 0
 var required_index := 0
+## 擦除目标（0..1，单调不回退）：由鼠标在轨迹上的连续投影更新。
 var fraction := 0.0
+## 画面上实际用的擦除位置：以 100ms 左右的 ease-out 追向 fraction，
+## 让削除边缘连续移动，而不是按判定组/输入采样一帧跳一大段。
+var visual_fraction := 0.0
+var _visual_ms := -INF
+## 头部命中时的鼠标位置：光标还停在这附近时不擦，等真正移动再开始。
+var erase_anchor := Vector2.INF
+## 判定组清掉时记录的大跳跃回退目标，等光标真正离开头部后再应用。
+var _erase_candidate := 0.0
 var coverage := 0.0
 var progress := 0.0
+## 擦除投影只向前看这么多（按轨迹参数）。短于整条轨迹的回环不会在头部
+## 命中时把尾段误当成“最近的投影”；更大的跳跃交给判定组清掉时的回退。
+const ERASE_LOOKAHEAD := 0.35
+## 视觉擦除的时间常数：约 100ms 贴住目标（1 - e^(-100/33) ≈ 95%）。
+const ERASE_TIME_CONSTANT_MS := 33.0
 var previous := Vector2.INF
 var previous_ms := -INF
 var _furthest := 0.0
@@ -85,6 +99,10 @@ func configure(source: PackedVector2Array, source_parameters := PackedFloat32Arr
 	next_index = 0
 	required_index = 0
 	fraction = 0.0
+	visual_fraction = 0.0
+	_visual_ms = -INF
+	erase_anchor = Vector2.INF
+	_erase_candidate = 0.0
 	coverage = 0.0
 	progress = 0.0
 	_furthest = 0.0
@@ -165,12 +183,13 @@ func configure(source: PackedVector2Array, source_parameters := PackedFloat32Arr
 
 ## The slide head counts as the first judgement group (maimai's A-zone exemption).
 ## It is marked cleared but not covered: the player still has to trace the body.
-func confirm_head() -> void:
+func confirm_head(anchor: Vector2 = Vector2.INF) -> void:
 	if group_count > 0 and cleared[0] == 0:
 		cleared[0] = 1
 		next_gate = 1
 		next_index = mini(points.size(), int(gates[1])) if gates.size() > 1 else points.size()
-		fraction = float(parameters[next_index - 1]) if next_index > 0 else 0.0
+		# 头部命中只清判定组，不动擦除位置：轨迹要等鼠标真正划过才开始消失。
+		erase_anchor = anchor
 
 
 func reset_motion() -> void:
@@ -188,6 +207,9 @@ func body_ready() -> bool:
 ## remaining tail segment.
 func mark_complete() -> void:
 	fraction = 1.0
+	visual_fraction = 1.0
+	erase_anchor = Vector2.INF
+	_erase_candidate = 0.0
 	progress = 1.0
 	coverage = 1.0
 
@@ -238,6 +260,77 @@ func feed(point: Vector2, ms: float, projected: PackedVector2Array, radius: floa
 	for step in steps + 1:
 		var t := float(step) / float(steps)
 		_scan_groups(from.lerp(point, t), projected, radius, step_vector)
+	# 连续投影只认“鼠标在判定走廊里”的位置：不在轨迹附近就停在原地。
+	_update_erase_target(point, projected, radius)
+
+
+## 把光标在轨迹上的最近点写成擦除目标。只看当前目标前方 ERASE_LOOKAHEAD 的
+## 一小段：闭环的尾段即使和头部在屏幕上重合，也不会在头部命中时被误擦。
+func _update_erase_target(point: Vector2, projected: PackedVector2Array, radius: float) -> void:
+	if projected.size() != points.size() or points.size() < 2 or parameters.size() != points.size():
+		return
+	# 头部命中时鼠标可能落在星头的容差边缘（离轨迹起点一段）。光标还停在
+	# 那里时不算“划过”，否则一按就擦掉一小段。
+	if erase_anchor.is_finite():
+		if point.distance_to(erase_anchor) <= maxf(0.001, radius * 0.10):
+			return
+		erase_anchor = Vector2.INF
+	if _erase_candidate > fraction:
+		fraction = clampf(_erase_candidate, 0.0, 1.0)
+	_erase_candidate = 0.0
+	var limit := minf(1.0, fraction + ERASE_LOOKAHEAD)
+	var start := 0
+	for i in range(parameters.size() - 1):
+		if float(parameters[i + 1]) > fraction + 0.000001:
+			start = i
+			break
+	var best := fraction
+	var best_distance := radius
+	for i in range(start, projected.size() - 1):
+		if float(parameters[i]) > limit + 0.000001:
+			break
+		var a := projected[i]
+		var b := projected[i + 1]
+		if not a.is_finite() or not b.is_finite():
+			continue
+		var closest := Geometry2D.get_closest_point_to_segment(point, a, b)
+		var distance := point.distance_to(closest)
+		if distance > best_distance:
+			continue
+		var ab := b - a
+		var t := 0.0 if ab.length_squared() <= 0.000001 \
+			else clampf((closest - a).dot(ab) / ab.length_squared(), 0.0, 1.0)
+		var parameter := lerpf(float(parameters[i]), float(parameters[i + 1]), t)
+		if parameter > best + 0.000001:
+			best = parameter
+			best_distance = distance
+	if best > fraction:
+		fraction = clampf(best, 0.0, 1.0)
+
+
+## 100ms 左右的 ease-out：视觉擦除位置追向 fraction，单帧不会跳一整段。
+static func visual_step(current: float, target: float, delta_ms: float) -> float:
+	if target <= current:
+		return current
+	var alpha := 1.0 - exp(-maxf(0.0, delta_ms) / ERASE_TIME_CONSTANT_MS)
+	return lerpf(current, target, alpha)
+
+
+## 每帧调用一次（判定循环里按谱面时间），推进画面上的擦除位置。
+func advance_visual(ms: float) -> void:
+	if not is_finite(_visual_ms):
+		_visual_ms = ms
+		return
+	if ms < _visual_ms:
+		_visual_ms = ms
+	var delta := maxf(0.0, ms - _visual_ms)
+	_visual_ms = ms
+	if visual_fraction >= fraction - 0.000001:
+		visual_fraction = fraction
+		return
+	visual_fraction = visual_step(visual_fraction, fraction, delta)
+	if fraction - visual_fraction <= 0.0005:
+		visual_fraction = fraction
 
 
 func _scan_groups(point: Vector2, projected: PackedVector2Array, radius: float, movement: Vector2) -> void:
@@ -331,7 +424,9 @@ func _clear_through(index: int, closest: Dictionary, _movement: Vector2) -> void
 		# tail is only erased by mark_complete() after the tail is judged.
 	else:
 		progress = clampf(_furthest / length, 0.0, 1.0)
-		fraction = clampf(float(closest["parameter"]), 0.0, 1.0)
+		# 判定组只负责“是否有效”；擦除目标是连续投影。这里记录大跳跃的
+		# 回退目标，等光标真正离开头部后再应用，且只能向前。
+		_erase_candidate = maxf(_erase_candidate, clampf(float(closest["parameter"]), 0.0, 1.0))
 		coverage = minf(1.0, _covered_length / length)
 
 
