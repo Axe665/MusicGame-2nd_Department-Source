@@ -1264,6 +1264,10 @@ func test_path_stroke_cache() -> bool:
 	# osu!lazer 式精确裁切：切口落在 0.5（擦除位置），而不是下一个采样点 0.625。
 	eq(cut[0][0], Vector2(0.5, 0.0), "the cut edge lands on the exact erase position")
 	eq(cut[0][1], Vector2(0.625, 0.0), "the next sample still follows the original projection")
+	var grid: Array = preview._path_run_grid(note)
+	var offsets: Array[float] = grid[0]
+	near(offsets[0], 0.5, 0.0001, "the run offset is the exact cut arc length, not the next sample")
+	near(float(grid[1]), 1.0, 0.0001, "the grid knows the full stroke length")
 	eq(preview.projections, 9, "changing only the cut reuses the projection")
 	var moved: Array[PackedVector2Array] = preview._path_stroke_runs(chart, note, 0.2, "moved", 8)
 	eq(moved, cut, "changing the projection keeps the cut")
@@ -1271,6 +1275,10 @@ func test_path_stroke_cache() -> bool:
 	preview.reset_path_cuts()
 	var reset: Array[PackedVector2Array] = preview._path_stroke_runs(chart, note, 0.2, "moved", 4)
 	eq(reset[0].size(), 5, "retry clears the cut and reapplies the current sampling density")
+	preview.set_path_erased_to(note, 0.53125)
+	preview._path_stroke_runs(chart, note, 0.2, "moved", 8)
+	offsets = preview._path_run_grid(note)[0]
+	near(offsets[0], 0.53125, 0.0001, "a mid-sample cut keeps its exact offset")
 	preview.free()
 	return true
 
