@@ -24,8 +24,6 @@ signal flow_changed(down: bool)
 signal stretch_changed(value: float)
 signal audio_import_requested
 signal audio_detect_requested(path: String)
-## 打开 Path 绘制窗口；note 为空时从播放头新建。
-signal path_window_requested(note: Note)
 
 var chart: Chart = null
 var chart_path: String = ""
@@ -1899,10 +1897,6 @@ func request_audio_detect() -> void:
 ## the first timing point (the inspector labels it "基准 BPM"), and the offset is
 ## mirrored into both Chart.offset_ms and TimingMap.offset_ms because the save
 ## path treats the timing map as authoritative.
-func request_path_window(note: Note = null) -> void:
-	path_window_requested.emit(note)
-
-
 func set_tool(new_tool: String) -> void:
 	tool = new_tool
 	boundary_mode = new_tool == "boundary"

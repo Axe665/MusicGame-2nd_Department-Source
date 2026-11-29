@@ -2409,6 +2409,7 @@ func _create_note(type: String) -> void:
 				note.end_beat = beat + 1.0
 				note.hold = true
 			"path":
+				note.end_beat = beat + 1.0
 				note.tail_angle = fposmod(angle + 60.0, 360.0)
 				note.tail_width = 45.0
 				note.tolerance = 0.24
@@ -2417,9 +2418,6 @@ func _create_note(type: String) -> void:
 					{"x": cos(deg_to_rad(angle)), "y": sin(deg_to_rad(angle)), "db": 0.0},
 					{"x": cos(deg_to_rad(note.tail_angle)) * 0.70, "y": sin(deg_to_rad(note.tail_angle)) * 0.70, "db": 1.0},
 				]
-				# maimai 式默认：头部命中后停 1 拍再滑，速度 1.5 拍/环半径。
-				note.wait_beat = 1.0
-				note.end_beat = beat + 1.0 + PathEdit.trace_length(note.trace_pts) / PathEdit.DEFAULT_SPEED
 			"bell":
 				note.width = Note.BELL_MAX_WIDTH
 				note.center_u = cursor_u
