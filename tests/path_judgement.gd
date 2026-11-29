@@ -77,14 +77,26 @@ func _test_erase_visual() -> void:
 	straight.advance_visual(1050.0)
 	check(straight.visual_fraction > 0.0 and straight.visual_fraction < straight.fraction,
 		"the visual erase eases toward the target")
-	straight.advance_visual(1120.0)
+	straight.advance_visual(1060.0)
 	check(straight.visual_fraction > straight.fraction * 0.9,
-		"the visual erase catches the target in about 100ms")
+		"the visual erase catches most of the target in about 50ms")
+	straight.advance_visual(1150.0)
+	check(straight.visual_fraction > straight.fraction * 0.98,
+		"the visual erase catches the target")
 	var erased := straight.fraction
 	_feed(straight, Vector2(0.1, 0), 1200.0)
 	check(straight.fraction >= erased, "moving backwards keeps the erased trail")
 	check(Tracker.visual_step(0.0, 1.0, 0.0) == 0.0, "no time means no easing")
 	check(Tracker.visual_step(0.0, 1.0, 100.0) > 0.9, "100ms ease-out covers most of the gap")
+	# 切角/快速滑动让目标一帧跳很远时，擦除边按 2.5 倍轨迹/秒封顶。
+	var jump := _tracker([Vector2.ZERO, Vector2.RIGHT])
+	jump.fraction = 1.0
+	jump.visual_fraction = 0.0
+	jump.advance_visual(0.0)
+	jump.advance_visual(16.0)
+	check(jump.visual_fraction <= 0.17, "one frame cannot jump the whole path")
+	jump.advance_visual(200.0)
+	check(jump.visual_fraction > 0.99, "the capped erase still catches the target")
 	var anchored := _tracker([Vector2.ZERO, Vector2.RIGHT])
 	anchored.confirm_head(Vector2(0.2, 0))
 	_feed(anchored, Vector2(0.2, 0), 1000.0)
