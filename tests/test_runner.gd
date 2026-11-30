@@ -41,6 +41,8 @@ func _initialize() -> void:
 		"test_path_erase_merge",
 		"test_path_run_split",
 		"test_style_presets",
+		"test_note_skins_external",
+		"test_hud_visible_persists",
 		"test_position_judgement",
 		"test_press_assignment",
 		"test_press_space_priority",
@@ -1361,12 +1363,81 @@ func test_path_run_split() -> bool:
 	return true
 
 
+## 外部皮肤：文件夹 + skin.json + 同名 PNG，缺图回退，坏值夹紧。
+func test_note_skins_external() -> bool:
+	var base := "user://test_skins"
+	var skin_dir := base.path_join("mine")
+	var empty_dir := base.path_join("no_manifest")
+	_remove_dir(base)
+	DirAccess.make_dir_recursive_absolute(skin_dir)
+	DirAccess.make_dir_recursive_absolute(empty_dir)
+	var cfg := FileAccess.open(skin_dir.path_join("skin.json"), FileAccess.WRITE)
+	cfg.store_string('{"label": "测试皮肤", "scale": 9.0, "band": 0.1}')
+	cfg.close()
+	var dot := Image.create(8, 8, false, Image.FORMAT_RGBA8)
+	dot.fill(Color.WHITE)
+	dot.save_png(skin_dir.path_join("dot_core.png"))
+	var band := Image.create(1, 64, false, Image.FORMAT_RGBA8)
+	for y in 64:
+		band.set_pixel(0, y, Color.WHITE if y < 24 or y >= 40 else Color(0, 0, 0, 0))
+	band.save_png(skin_dir.path_join("band_edge.png"))
+
+	var list := NoteSkins.scan_dir(base)
+	ok(list.has("mine"), "a folder with skin.json becomes a skin")
+	ok(not list.has("no_manifest"), "a folder without skin.json is skipped")
+	if list.has("mine"):
+		eq(String(list["mine"]["label"]), "测试皮肤", "the manifest label is used")
+		near(float(list["mine"]["scale"]), 2.5, 0.001, "an out-of-range scale is clamped")
+		near(float(list["mine"]["band"]), 0.5, 0.001, "an out-of-range band is clamped")
+		NoteSkin.use(String(list["mine"]["dir"]))
+		eq(NoteSkin.dot_core().get_width(), 8, "the PNG replaces the baked texture")
+		near(NoteSkin.core_ratio("band_edge"), 16.0 / 64.0, 0.01,
+			"the transparent core is measured from the PNG alpha")
+		NoteSkin.use("")
+		eq(NoteSkin.dot_core().get_width(), 64, "clearing the skin goes back to baked textures")
+	_remove_dir(base)
+	return true
+
+
+func _remove_dir(path: String) -> void:
+	for dir_name in DirAccess.get_directories_at(path):
+		_remove_dir(path.path_join(dir_name))
+	for file_name in DirAccess.get_files_at(path):
+		DirAccess.remove_absolute(path.path_join(file_name))
+	DirAccess.remove_absolute(path)
+
+
+## HUD 开关必须落到 settings.json：以前设置页只改内存里的字段，重启就回默认。
+func test_hud_visible_persists() -> bool:
+	var path := "user://settings.json"
+	var backup := FileAccess.get_file_as_string(path) if FileAccess.file_exists(path) else ""
+	var script := load("res://charter/app.gd")
+	var app: Node = script.new()
+	app._load_settings()
+	app.set_hud_visible(true)
+	app.set_hud_visible(false)
+	var reread: Node = script.new()
+	reread._load_settings()
+	ok(not reread.hud_visible, "turning the HUD off is written to settings.json")
+	if backup.is_empty():
+		DirAccess.remove_absolute(path)
+	else:
+		var file := FileAccess.open(path, FileAccess.WRITE)
+		file.store_string(backup)
+		file.close()
+	app.free()
+	reread.free()
+	return true
+
+
 func test_style_presets() -> bool:
+	# 皮肤来自外部 skins/；目录缺了也要有兜底项，旧 id 静默回退。
 	var skins := Preview3D.skin_presets()
-	for key in ["candy", "neon", "glass", "sticker"]:
-		ok(skins.has(key), "skin preset %s exists" % key)
-		if skins.has(key):
-			ok(float(skins[key].get("scale", 0.0)) > 1.0, "skin %s enlarges notes" % key)
+	ok(not skins.is_empty(), "at least one skin is always listed")
+	var sticker := NoteSkins.get_skin("sticker")
+	ok(float(sticker.get("scale", 0.0)) > 1.0, "the sticker skin enlarges notes")
+	eq(String(NoteSkins.get_skin("candy")["id"]), String(sticker["id"]),
+		"removed skins fall back silently")
 	eq(Preview3D.tier_fx_scale("PERFECT"), 1.0, "a PERFECT keeps the full hit effect")
 	ok(Preview3D.tier_fx_scale("BAD") < Preview3D.tier_fx_scale("GOOD"), "a BAD hit draws a smaller effect")
 	eq(Preview3D.tier_fx_scale("MISS"), 1.0, "a MISS keeps the full hit effect")
@@ -8492,6 +8563,8 @@ func test_results_view_data() -> bool:
 
 
 func test_note_skin_textures() -> bool:
+	# 这条测的是程序化烘焙本身；先切掉外部皮肤，避免读到 skins/ 里的 PNG。
+	NoteSkin.use("")
 	var skin := {"id": "candy", "outline": 1.0, "gloss": 0.6}
 	var band := NoteSkin.band_edge(skin, 20.0)
 	eq(band.get_height(), NoteSkin.BAND_H, "band edge keeps its cross-section height")

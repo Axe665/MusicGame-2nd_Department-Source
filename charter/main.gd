@@ -1921,6 +1921,7 @@ func _sync_appearance() -> void:
 	if _app == null:
 		return
 	_preview.note_skin = _app.note_skin
+	_preview.show_hud = _app.hud_visible
 	_apply_visual_options()
 	_refresh_view_menu()
 	_preview.show_perfect_fx = _app.show_perfect_fx

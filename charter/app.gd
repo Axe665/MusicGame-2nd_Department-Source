@@ -48,7 +48,7 @@ const PATH_WAIT_MODES: Array[String] = ["off", "progress", "shrink"]
 const PATH_WAIT_LABELS: Array[String] = ["关闭", "环形进度", "淡蓝收缩圆环"]
 var path_wait_indicator: String = "progress"
 ## Trace 门框主色（默认银白）。
-var note_skin: String = "candy"
+var note_skin: String = "sticker"
 ## 画质选项（视图 → 画质）。全部只影响渲染，不碰判定。
 var quality_preset: String = "high"
 ## 「自动」档当前落到哪一档；实测超预算时逐级下降并保存。
@@ -682,6 +682,9 @@ func _load_settings() -> void:
 		if parsed is Dictionary:
 			var data: Dictionary = parsed
 			note_skin = String(data.get("note_skin", note_skin))
+			# 旧设置的 candy / neon / glass 已删；皮肤目录里找不到就静默回退。
+			if not NoteSkins.all().has(note_skin):
+				note_skin = "sticker"
 			# 旧版只有 aa_2d 布尔值，读进来换算成三档。
 			aa_2d_level = clampi(int(data.get("aa_2d_level", 2 if bool(data.get("aa_2d", true)) else 0)), 0, 3)
 			msaa_3d_level = clampi(int(data.get("msaa_3d_level", 1)), 0, 7)
@@ -785,6 +788,8 @@ func _load_settings() -> void:
 	MediaIO.set_ffmpeg_exe(ffmpeg_path)
 	apply_frame_cap()
 	apply_visual_quality()
+	# 没有 settings.json 的首次启动也要挂上外部皮肤（编辑器时间轴也吃这套贴图）。
+	NoteSkin.use(String(NoteSkins.get_skin(note_skin).get("dir", "")))
 
 
 ## HUD 选项打包给 Preview3D（试玩 HUD 全部从这里读）。
@@ -1919,6 +1924,7 @@ func set_hud_visible(on: bool) -> void:
 		return
 	hud_visible = on
 	save_settings()
+	appearance_changed.emit()
 
 
 func set_vertical_stretch(value: float) -> void:
