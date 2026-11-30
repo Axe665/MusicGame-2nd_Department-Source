@@ -342,7 +342,7 @@ func _sync_values() -> void:
 			_set_label("empty_keys", str(chart.shape_keys.size()))
 			_set_label("empty_views", str(chart.view_states.size()))
 	elif _panel_key.begins_with("multi:"):
-		_set_label("multi_counts", "%d 个形状帧 · %d 个镜头帧" % [_sel_shapes.size(), _sel_views.size()])
+		_set_label("multi_counts", "%d 个形状帧 %d 个镜头帧" % [_sel_shapes.size(), _sel_views.size()])
 		_set_label("multi_start", "%.2f 拍" % _selection_start(_sel_shapes, _sel_views))
 
 
@@ -556,7 +556,7 @@ func _build_empty(chart: Chart) -> void:
 
 
 func _build_multi(chart: Chart, shapes: Array, views: Array) -> void:
-	_add_info("已选", "%d 个形状帧 · %d 个镜头帧" % [shapes.size(), views.size()], "multi_counts")
+	_add_info("已选", "%d 个形状帧 %d 个镜头帧" % [shapes.size(), views.size()], "multi_counts")
 	_add_hint("多选按拍整体拖动；跨轨也会一起移动。")
 	_add_sep()
 	_add_button("复制 (Ctrl+C)", func() -> void: timeline.copy_selection())
@@ -572,7 +572,7 @@ func _build_multi(chart: Chart, shapes: Array, views: Array) -> void:
 
 ## 演出指令参数页：起始拍、持续拍数、缓动、启用和各指令自己的参数。
 func _build_command(chart: Chart, command: AlphaCommand) -> void:
-	_add_title("演出指令 · " + command.label())
+	_add_title("演出指令 " + command.label())
 	_add_info("类别", command.category_label())
 	_add_info("编号", command.id, "cmd_id")
 	if not command.hint().is_empty():

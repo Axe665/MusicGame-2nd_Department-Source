@@ -645,7 +645,7 @@ func _draw_ruler(canvas: CanvasItem, start: float, span: float, bpb: float) -> v
 		if bar % step == 0:
 			var label := str(bar + 1)
 			if chart != null:
-				label = "%d · %s" % [bar + 1, RingWorkspace._fmt_short(
+				label = "%d %s" % [bar + 1, RingWorkspace._fmt_short(
 					chart.timing.beat_to_chart_ms(float(bar) * bpb) + chart.offset_ms)]
 			canvas.draw_string(font, Vector2(x + 3, RULER_H - 13.0), label,
 				HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(1, 1, 1, 0.75))
@@ -976,7 +976,7 @@ func _draw_command_lane(canvas: CanvasItem, lane: int, items: Array, _chart: Cha
 		if rect.size.x >= 46.0:
 			var label := command.label()
 			if rect.size.x >= 120.0:
-				label += " · %.2f 拍" % command.duration
+				label += " %.2f 拍" % command.duration
 			if not command.enabled:
 				label += "（停用）"
 			canvas.draw_string(UITheme.FONT_REGULAR,
@@ -1024,9 +1024,9 @@ func _draw_intro_segment(canvas: CanvasItem, lane: int, first: Variant, chart: C
 		canvas.draw_rect(rect, UITheme.CORAL, false, 2.0)
 	var label := "基础圆 → %s" % String((first as Dictionary).get("shape_id", ""))
 	if morph <= 0.0001:
-		label += " · 硬切"
+		label += " 硬切"
 	else:
-		label += " · 过渡 %.2f 拍" % morph
+		label += " 过渡 %.2f 拍" % morph
 	canvas.draw_string(UITheme.FONT_REGULAR, Vector2(x0 + 8, center + 4), label,
 		HORIZONTAL_ALIGNMENT_LEFT, maxf(0.0, x1 - x0 - 12.0), 10, Color(1, 1, 1, 0.62))
 
@@ -1050,20 +1050,20 @@ func _draw_segment_content(canvas: CanvasItem, lane: int, item, rect: Rect2, cha
 		if is_last:
 			label = "保持到结尾"
 		else:
-			label = "%s · %.2f 秒" % [RingWorkspace.span_label(span_beats, maxf(1.0, chart.timing.beats_per_bar_at(start))), secs]
+			label = "%s %.2f 秒" % [RingWorkspace.span_label(span_beats, maxf(1.0, chart.timing.beats_per_bar_at(start))), secs]
 			if has_target and target is Dictionary and width >= 180.0:
 				label += " → %s" % String((target as Dictionary).get("shape_id", ""))
 			if width >= 210.0:
-				label += " · " + ("硬切" if morph <= 0.0001 else ("过渡 %.2f 拍" % morph))
+				label += " " + ("硬切" if morph <= 0.0001 else ("过渡 %.2f 拍" % morph))
 	elif lane == LANE_CAMERA and item is ViewState:
 		var shown: ViewState = (target as ViewState) if has_target and target is ViewState else (item as ViewState)
-		var head := "推拉 %.2f · 滚转 %.0f°" % [shown.dolly, shown.rotation]
+		var head := "推拉 %.2f 滚转 %.0f°" % [shown.dolly, shown.rotation]
 		if is_last:
-			label = "保持到结尾 · " + head
+			label = "保持到结尾 " + head
 		else:
 			label = "%.2f 拍 → %s" % [span_beats, head]
 			if width >= 200.0:
-				label += " · " + ("硬切" if morph <= 0.0001 else ("过渡 %.2f 拍" % morph))
+				label += " " + ("硬切" if morph <= 0.0001 else ("过渡 %.2f 拍" % morph))
 	elif lane == LANE_EVENTS and item is BoundaryEvent:
 		label = "事件 %s" % (item as BoundaryEvent).id
 	elif lane == LANE_BPM:
@@ -1172,7 +1172,7 @@ func _draw_gutter(canvas: CanvasItem, chart: Chart) -> void:
 	canvas.draw_string(UITheme.FONT_REGULAR, Vector2(50, note_top + 16), "音符",
 		HORIZONTAL_ALIGNMENT_LEFT, -1, 12, note_tint)
 	canvas.draw_string(UITheme.mono_font(), Vector2(104, note_top + 16),
-		"%d 个 · 对音" % chart.notes.size(), HORIZONTAL_ALIGNMENT_LEFT, -1, 9,
+		"%d 个 对音" % chart.notes.size(), HORIZONTAL_ALIGNMENT_LEFT, -1, 9,
 		Color(1, 1, 1, 0.34 if note_dim else 0.55))
 	var names := [LANE_SHAPE, LANE_CAMERA]
 	for lane in names:
@@ -1253,12 +1253,12 @@ func _draw_footer(canvas: CanvasItem, chart: Chart) -> void:
 	canvas.draw_line(Vector2(0, top), Vector2(size.x, top), Color(1, 1, 1, 0.08), 1.0)
 	var beat: float = workspace.playhead()
 	var ms: float = chart.timing.beat_to_chart_ms(beat) + chart.offset_ms
-	var text := "%.2f 拍 · %s · 选中 %d" % [beat, RingWorkspace._fmt_short(ms), _selected.size()]
+	var text := "%.2f 拍 %s 选中 %d" % [beat, RingWorkspace._fmt_short(ms), _selected.size()]
 	if not _segment.is_empty():
-		text += " · 已选段"
+		text += " 已选段"
 	canvas.draw_string(UITheme.mono_font(), Vector2(8, top + 17), text,
 		HORIZONTAL_ALIGNMENT_LEFT, -1, 11, Color(1, 1, 1, 0.62))
-	var hints := "双击指令轨空白新增 · 拖指令块改拍 · Del 删除 · ←/→ 微移 · Ctrl+C/X/V 复制粘贴关键帧与指令"
+	var hints := "双击指令轨空白新增 拖指令块改拍 Del 删除 ←/→ 微移 Ctrl+C/X/V 复制粘贴关键帧与指令"
 	canvas.draw_string(UITheme.FONT_REGULAR, Vector2(GUTTER - 8, top + 17), hints,
 		HORIZONTAL_ALIGNMENT_RIGHT, size.x - GUTTER, 10, Color(1, 1, 1, 0.34))
 
@@ -1313,17 +1313,17 @@ func _hover_hint(lane: int, item, start: float, end: float) -> String:
 	if lane == LANE_NOTES and item is Note:
 		var note := item as Note
 		var ms := chart.timing.beat_to_chart_ms(note.beat) + chart.offset_ms
-		var text := "%s · %.3f 拍 · %s" % [note.type, note.beat, RingWorkspace._fmt_short(ms)]
+		var text := "%s %.3f 拍 %s" % [note.type, note.beat, RingWorkspace._fmt_short(ms)]
 		if note.type in ["hold", "path"] and note.end_beat > note.beat:
-			text += " · 长 %.2f 拍" % (note.end_beat - note.beat)
+			text += " 长 %.2f 拍" % (note.end_beat - note.beat)
 		return text
 	if lane == LANE_SHAPE and item is Dictionary:
 		var morph := BoundaryRuntime.morph_beats(item, maxf(0.0001, end - start))
-		return "形状 %s · %.2f 拍 · %.2f 秒 · 形变 %.2f 拍" % [
+		return "形状 %s %.2f 拍 %.2f 秒 形变 %.2f 拍" % [
 			String(item.get("shape_id", "")), end - start, secs, morph]
 	if lane == LANE_CAMERA and item is ViewState:
 		var state := item as ViewState
-		return "镜头 · %.2f 拍 · %.2f 秒 · 推拉 %.2f · 滚转 %.0f° · 缓动 %s" % [
+		return "镜头 %.2f 拍 %.2f 秒 推拉 %.2f 滚转 %.0f° 缓动 %s" % [
 			end - start, secs, state.dolly, state.rotation, state.easing]
 	if lane == LANE_EVENTS and item is BoundaryEvent:
 		return "事件 %s（只读）" % (item as BoundaryEvent).id
@@ -1331,7 +1331,7 @@ func _hover_hint(lane: int, item, start: float, end: float) -> String:
 		return "BPM %.1f（只读）" % float((item as Object).get("bpm"))
 	if _is_command_lane(lane) and item is AlphaCommand:
 		var command := item as AlphaCommand
-		return "%s · %s · %.2f 拍（%.2f → %.2f）%s" % [
+		return "%s %s %.2f 拍（%.2f → %.2f）%s" % [
 			command.label(), command.category_label(), command.duration,
 			command.beat, command.end_beat(), "" if command.enabled else "（停用）"]
 	return ""

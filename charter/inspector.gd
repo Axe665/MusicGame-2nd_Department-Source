@@ -1447,7 +1447,7 @@ func _build_group_page(page: VBoxContainer) -> void:
 		var heading := Button.new()
 		heading.alignment = HORIZONTAL_ALIGNMENT_LEFT
 		heading.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		heading.text = "%s组 %d  ·  %d 音符%s" % ["▶ " if gid == chart.current_group else "", gid,
+		heading.text = "%s组 %d  %d 音符%s" % ["▶ " if gid == chart.current_group else "", gid,
 			chart.group_note_count(gid), "" if bool(group.get("enabled", true)) else "  [False]"]
 		heading.pressed.connect(func() -> void:
 			chart.current_group = gid
