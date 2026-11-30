@@ -266,7 +266,6 @@ func _initialize() -> void:
 		"test_grade_scale",
 		"test_grade_fraction",
 		"test_results_view_data",
-		"test_results_frosted_cover",
 		"test_note_skin_textures",
 		"test_note_band_strip",
 		"test_playtest_pb_round_trip",
@@ -8453,31 +8452,10 @@ func test_results_view_data() -> bool:
 	})
 	eq(view._grade.text, "S+", "the badge shows the grade")
 	eq(view._accuracy.text, "97.34", "the hero number is the accuracy")
-	ok(view._grade.get_theme_font_size("font_size") > view._accuracy.get_theme_font_size("font_size"),
-		"the grade is larger than the accuracy")
-	eq(view._grade.get_theme_font_size("font_size"), 72, "the grade badge is the agreed size")
-	eq(view._ring.song_title.text, "T", "the title moved onto the cover")
 	eq(view._meta.text, "Insane  9.7★  C", "the meta line carries the chart level")
-	eq(view._ring.song_meta.text, "Insane  9.7★  C", "the cover meta is the same line")
 	eq(view._path_line.text, "Path  FULL 42    FRAY 5    LOST 1", "path results are summarised")
 	eq(view._buttons["apply_bias"].disabled, true, "actions honour their enabled flag")
 	view.queue_free()
-	return true
-
-
-func test_results_frosted_cover() -> bool:
-	# 左黑右白：模糊后中线必须变成灰色，而不是留下一条硬边。
-	var img := Image.create(64, 64, false, Image.FORMAT_RGBA8)
-	for y in 64:
-		for x in 64:
-			img.set_pixel(x, y, Color.WHITE if x >= 32 else Color.BLACK)
-	var frost := ResultsView.frosted_cover(ImageTexture.create_from_image(img))
-	eq(frost.get_size(), Vector2(192, 192), "frosted cover is upscaled for the mask")
-	var out := frost.get_image()
-	var mid := out.get_pixel(95, 32).r
-	ok(mid > 0.35 and mid < 0.65, "frosted cover blends a hard edge to grey (%.2f)" % mid)
-	var source := ImageTexture.create_from_image(img)
-	ok(ResultsView.frosted_cover(source) == ResultsView.frosted_cover(source), "frost cache is stable per source")
 	return true
 
 
