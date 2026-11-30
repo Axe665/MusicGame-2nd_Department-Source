@@ -14,6 +14,10 @@ signal badge_landed
 const DESIGN := Vector2(1600.0, 900.0)
 ## lazer 的节奏：200ms 出现 + 450ms 延迟 + 3000ms 准确率滚动。
 const INTRO_SEC := 3.65
+const ROLL_DELAY := 0.45
+const ROLL_SEC := 3.0
+## 指针/数字走到最终值的 99.5% 算「到位」：这一刻弹等级、响铃声，tick 同时停。
+const SETTLE_RATIO := 0.995
 const RING_RECT := Rect2(24.0, 30.0, 720.0, 720.0)
 const RIGHT_RECT := Rect2(800.0, 34.0, 744.0, 724.0)
 const PANEL_RECT := Rect2(24.0, 408.0, 1552.0, 352.0)
@@ -584,7 +588,7 @@ func _process(delta: float) -> void:
 	if _intro_time >= INTRO_SEC:
 		finish_intro()
 		return
-	if not _badge_landed and _intro_time >= 1.5:
+	if not _badge_landed and _intro_time >= settle_time():
 		_badge_landed = true
 		badge_landed.emit()
 
@@ -596,15 +600,19 @@ func _apply_intro(t: float) -> void:
 	_design.modulate.a = content
 	_design.position = _base_pos + Vector2(0.0, 16.0 * (1.0 - content))
 	_ring.reveal = _quint_out(clampf((t - 0.15) / 0.8, 0.0, 1.0))
-	var roll := clampf((t - 0.45) / 3.0, 0.0, 1.0)
+	var roll := clampf((t - ROLL_DELAY) / ROLL_SEC, 0.0, 1.0)
 	var eased := 1.0 - pow(1.0 - roll, 10.0)
+	var settled := eased >= SETTLE_RATIO
+	if settled:
+		# 指针到位：读数定住，剩下的 0.5% 直接补齐，避免等级都弹了数字还在爬。
+		eased = 1.0
 	_ring.donut_reveal = eased
 	var shown := _target_accuracy * eased
 	_accuracy.text = "%.2f" % shown if _target_accuracy > 0.0 else "—"
 	_ring.shown_accuracy = shown
 	_ring.queue_redraw()
-	# tick 跟显示的数字走：数字变一位才响，和游标/读数的速度一致。
-	if _intro_active:
+	# tick 跟显示的数字走：数字变一位才响，和游标/读数的速度一致；到位就停。
+	if _intro_active and not settled:
 		var step := int(floor(shown * 100.0 + 0.0001))
 		if step != _last_tick_step:
 			_last_tick_step = step
@@ -613,7 +621,7 @@ func _apply_intro(t: float) -> void:
 				_last_tick_ms = now
 				roll_tick.emit(1.0 + 0.3 * eased)
 
-	var badge := _quint_out(clampf((t - 1.5) / 0.22, 0.0, 1.0))
+	var badge := _quint_out(clampf((t - settle_time()) / 0.22, 0.0, 1.0))
 	_badge.modulate.a = badge
 	_badge_row.modulate.a = badge
 	if _badge.size.x > 0.0:
@@ -636,6 +644,11 @@ func _apply_intro(t: float) -> void:
 
 static func _quint_out(x: float) -> float:
 	return 1.0 - pow(1.0 - x, 5.0)
+
+
+## 指针/数字走到最终值 99.5% 的入场时刻；等级徽章和铃声都对齐到这里。
+static func settle_time() -> float:
+	return ROLL_DELAY + (1.0 - pow(1.0 - SETTLE_RATIO, 0.1)) * ROLL_SEC
 
 
 func _input(event: InputEvent) -> void:

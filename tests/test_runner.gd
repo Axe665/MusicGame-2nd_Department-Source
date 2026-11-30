@@ -266,6 +266,7 @@ func _initialize() -> void:
 		"test_grade_scale",
 		"test_grade_fraction",
 		"test_results_view_data",
+		"test_results_intro_settles_on_badge",
 		"test_note_skin_textures",
 		"test_note_band_strip",
 		"test_playtest_pb_round_trip",
@@ -8433,6 +8434,37 @@ func test_grade_fraction() -> bool:
 	near(ResultsView.grade_fraction(95.0), 5.0 / 6.0, 0.0001, "95 starts S+")
 	near(ResultsView.grade_fraction(97.5), 5.5 / 6.0, 0.0001, "97.5 sits mid S+")
 	near(ResultsView.grade_fraction(100.0), 1.0, 0.0001, "100 closes the ring")
+	return true
+
+
+func test_results_intro_settles_on_badge() -> bool:
+	# 指针/数字走到 99.5% 才补完读数、停 tick、落徽章；早了读数还在爬，晚了等级先出。
+	near(ResultsView.settle_time(), 1.68, 0.03, "the badge lands around 1.7s")
+	var view := ResultsView.new()
+	root.add_child(view)
+	var ticks := [0]
+	view.roll_tick.connect(func(_pitch: float) -> void: ticks[0] += 1)
+	view.show_data({
+		"accuracy": 96.42, "grade": "S", "judged": 420, "title": "T", "artist": "A",
+		"difficulty": "Insane", "level": 9.5, "creator": "C", "max_combo": 380, "ur": 41.2,
+		"bias": 1.2, "limit_breaks": 0, "path_full": 12, "path_fray": 3, "path_lost": 1,
+		"tiers": {"PERFECT": 360, "GREAT": 40, "GOOD": 15, "BAD": 3, "MISS": 2},
+		"reduce_motion": false,
+	})
+	view.set_process(false)
+	var settle := ResultsView.settle_time()
+	view._apply_intro(0.5)
+	ok(ticks[0] > 0, "ticks follow the pointer")
+	view._apply_intro(settle - 0.03)
+	ok(view._accuracy.text != "96.42", "the number is still short right before the pointer arrives")
+	near(view._badge.modulate.a, 0.0, 0.001, "the badge is still hidden before the pointer arrives")
+	var before: int = ticks[0]
+	view._apply_intro(settle + 0.01)
+	eq(view._accuracy.text, "96.42", "the number snaps to target when the pointer arrives")
+	eq(ticks[0], before, "ticks stop once the pointer arrives")
+	view._apply_intro(settle + 0.3)
+	ok(view._badge.modulate.a > 0.99, "the badge lands right after the pointer arrives")
+	view.queue_free()
 	return true
 
 
