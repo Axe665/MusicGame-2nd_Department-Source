@@ -641,7 +641,7 @@ class GradeRing:
 	func _draw() -> void:
 		var center := size * 0.5
 		var radius := minf(size.x, size.y) * 0.5
-		var band_radius := radius - 24.0
+		var band_radius := radius - 30.0
 		var band_width := 18.0
 		var font := UITheme.mono_font()
 		var band_count := ResultsView.BAND_LABEL.size()
@@ -675,10 +675,12 @@ class GradeRing:
 			var angle := -PI * 0.5 + TAU * ResultsView.grade_fraction(pointer_value)
 			var dir := Vector2.from_angle(angle)
 			var side := Vector2(-dir.y, dir.x)
+			# 浮标整块落在刻度外侧，指尖朝环心；高 14px、宽 14px。
+			var outer := band_radius + band_width * 0.5
 			var points := PackedVector2Array([
-				center + dir * (band_radius - 16.0),
-				center + dir * (band_radius + 22.0) + side * 13.0,
-				center + dir * (band_radius + 22.0) - side * 13.0,
+				center + dir * (outer + 2.0),
+				center + dir * (outer + 16.0) + side * 7.0,
+				center + dir * (outer + 16.0) - side * 7.0,
 			])
 			draw_colored_polygon(points, UITheme.ACCENT)
 

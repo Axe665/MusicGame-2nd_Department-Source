@@ -1082,8 +1082,8 @@ func _build_ui() -> void:
 	var status_row := HBoxContainer.new()
 	status_row.add_theme_constant_override("separation", 14)
 	status.add_child(status_row)
-	_status_u = _status_label("u 0.0°")
-	_status_beat = _status_label("bar 0:0:4")
+	_status_u = _status_label("角度 0.0°")
+	_status_beat = _status_label("小节 0:0:4")
 	_status_snap = _status_label("吸附 1/4")
 	_status_snap.visible = false
 	_status_sel = _status_label("选中 0")
@@ -2392,8 +2392,8 @@ func _update_status() -> void:
 	_preview.use_3d_ring = _app.use_3d_ring
 	_preview.mouse_tilt = _app.mouse_tilt
 	if _status_u != null:
-		_status_u.text = "u %.1f°" % (_cursor_u * 360.0)
-		_status_beat.text = "bar " + _app.chart.timing.format_beat(_app.playhead_beat)
+		_status_u.text = "角度 %.1f°" % (_cursor_u * 360.0)
+		_status_beat.text = "小节 " + _app.chart.timing.format_beat(_app.playhead_beat)
 		_status_snap.text = "吸附 " + GridDivisions.label(_app.snap_division) + ("" if _app.time_flows_down else "（反向）")
 		_status_sel.text = "选中 %d" % _app.selected_notes.size()
 		_status_shape.text = "边界 " + _app.chart.default_shape_id
