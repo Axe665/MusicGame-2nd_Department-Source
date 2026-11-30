@@ -132,9 +132,9 @@ func _build_right_column() -> void:
 	_badge = PanelContainer.new()
 	_badge.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	_badge_style = StyleBoxFlat.new()
-	_badge_style.set_corner_radius_all(12)
-	_badge_style.content_margin_left = 30.0
-	_badge_style.content_margin_right = 34.0
+	_badge_style.set_corner_radius_all(10)
+	_badge_style.content_margin_left = 24.0
+	_badge_style.content_margin_right = 28.0
 	_badge_style.content_margin_top = 0.0
 	_badge_style.content_margin_bottom = 0.0
 	_badge.add_theme_stylebox_override("panel", _badge_style)
@@ -142,7 +142,7 @@ func _build_right_column() -> void:
 	_grade = Label.new()
 	_grade.text = "—"
 	_grade.add_theme_font_override("font", UITheme.bold_font())
-	_grade.add_theme_font_size_override("font_size", 112)
+	_grade.add_theme_font_size_override("font_size", 72)
 	_grade.add_theme_color_override("font_color", UITheme.CARD_INK)
 	_badge.add_child(_grade)
 
@@ -661,8 +661,6 @@ class GradeRing:
 	var song_meta: Label
 	var _cover_rect: TextureRect = null
 	var _cover_clip: CoverClip = null
-	var _cover_viewport: SubViewport = null
-	var _cover_blur: TextureRect = null
 	var _cover_scrim: TextureRect = null
 
 	func _init() -> void:
@@ -678,24 +676,6 @@ class GradeRing:
 		_cover_clip.add_child(_cover_rect)
 		_cover_rect.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
 
-		# 底部磨砂遮罩：封面先缩到 192px 跑一次高斯，再用渐变 alpha 盖在
-		# 封面下半部；SubViewport 只渲染一次，首帧之后不再产生开销。
-		var blur := ShaderMaterial.new()
-		blur.shader = load("res://charter/backdrop_blur.gdshader")
-		_cover_viewport = SubViewport.new()
-		_cover_viewport.disable_3d = true
-		_cover_viewport.transparent_bg = false
-		_cover_viewport.size = Vector2i(192, 192)
-		_cover_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
-		add_child(_cover_viewport)
-		_cover_blur = TextureRect.new()
-		_cover_blur.size = Vector2(192, 192)
-		_cover_blur.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-		_cover_blur.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
-		_cover_blur.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
-		_cover_blur.material = blur
-		_cover_viewport.add_child(_cover_blur)
-
 		var scrim_mat := ShaderMaterial.new()
 		scrim_mat.shader = load("res://charter/cover_scrim.gdshader")
 		_cover_scrim = TextureRect.new()
@@ -703,7 +683,6 @@ class GradeRing:
 		_cover_scrim.stretch_mode = TextureRect.STRETCH_SCALE
 		_cover_scrim.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
 		_cover_scrim.material = scrim_mat
-		_cover_scrim.texture = _cover_viewport.get_texture()
 		_cover_scrim.mouse_filter = MOUSE_FILTER_IGNORE
 		_cover_scrim.visible = false
 		_cover_clip.add_child(_cover_scrim)
@@ -766,17 +745,9 @@ class GradeRing:
 		queue_redraw()
 
 	func _refresh_cover_blur() -> void:
-		if cover == null or _cover_blur == null or not is_inside_tree():
-			return
-		var n := 192
-		_cover_blur.size = Vector2(n, n)
-		_cover_blur.texture = cover
-		var mat := _cover_blur.material as ShaderMaterial
-		mat.set_shader_parameter("weights", ResultsView._gaussian_weights(4.0))
-		mat.set_shader_parameter("texel", Vector2(1.0 / float(n), 1.0 / float(n)))
-		# UPDATE_ONCE 已经是当前值时再赋一次不会触发渲染，先停再开。
-		_cover_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
-		_cover_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+		# 封面在 CPU 上缩到 64px、跑两次盒式模糊，再拉回 192px；
+		# 不依赖 SubViewport 的首帧时机，结果稳定，且只有换封面时才重算。
+		_cover_scrim.texture = ResultsView.frosted_cover(cover)
 
 	func _draw() -> void:
 		var center := size * 0.5
@@ -909,6 +880,57 @@ class TierBar:
 
 
 ## 半径 8 的一维高斯权重（17 个），sigma 以纹理像素为单位。
+## 结算环封面的磨砂版本：中心方形裁剪 → 64px → 盒式模糊 → 192px。
+## 缓存按源封面实例，重复打开结算页不重算。
+static var _frost_cache: Dictionary = {}
+
+
+static func frosted_cover(cover: Texture2D) -> Texture2D:
+	if cover == null:
+		return null
+	var key := cover.get_instance_id()
+	if _frost_cache.has(key):
+		return _frost_cache[key]
+	var img := cover.get_image()
+	if img == null:
+		_frost_cache[key] = cover
+		return cover
+	var side := mini(img.get_width(), img.get_height())
+	if side <= 0:
+		return cover
+	img = img.get_region(Rect2i((img.get_width() - side) / 2, (img.get_height() - side) / 2, side, side))
+	img.resize(64, 64, Image.INTERPOLATE_BILINEAR)
+	img = _blur_box(img, 2)
+	img.resize(192, 192, Image.INTERPOLATE_BILINEAR)
+	var tex := ImageTexture.create_from_image(img)
+	_frost_cache[key] = tex
+	return tex
+
+
+static func _blur_box(img: Image, radius: int) -> Image:
+	var w := img.get_width()
+	var h := img.get_height()
+	var tmp := Image.create(w, h, false, img.get_format())
+	for y in h:
+		for x in w:
+			var sum := Color(0, 0, 0, 0)
+			var n := 0.0
+			for k in range(-radius, radius + 1):
+				sum += img.get_pixel(clampi(x + k, 0, w - 1), y)
+				n += 1.0
+			tmp.set_pixel(x, y, Color(sum.r / n, sum.g / n, sum.b / n, sum.a / n))
+	var out := Image.create(w, h, false, img.get_format())
+	for y in h:
+		for x in w:
+			var sum := Color(0, 0, 0, 0)
+			var n := 0.0
+			for k in range(-radius, radius + 1):
+				sum += tmp.get_pixel(x, clampi(y + k, 0, h - 1))
+				n += 1.0
+			out.set_pixel(x, y, Color(sum.r / n, sum.g / n, sum.b / n, sum.a / n))
+	return out
+
+
 static func _gaussian_weights(sigma: float) -> PackedFloat32Array:
 	var weights := PackedFloat32Array()
 	var total := 0.0
