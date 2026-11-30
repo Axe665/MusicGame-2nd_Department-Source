@@ -265,6 +265,7 @@ func _initialize() -> void:
 		"test_grade_scale",
 		"test_grade_fraction",
 		"test_results_view_data",
+		"test_playtest_pb_round_trip",
 		"test_audio_clock",
 		"test_audio_clock_rate",
 		"test_calibration_offset",
@@ -7631,6 +7632,29 @@ func test_replay_file_name() -> bool:
 
 ## 试玩界面构建冒烟测试：控件属性名写错时 _build_ui 会中途报错，
 ## 这种错误单测和空跑都抓不到，只有真开一局试玩才会暴露。
+func test_playtest_pb_round_trip() -> bool:
+	var previous := PlaytestPB.path_override
+	PlaytestPB.path_override = "user://test_playtest_pb.json"
+	var temp := ProjectSettings.globalize_path("user://test_playtest_pb.json")
+	DirAccess.remove_absolute(temp)
+	DirAccess.remove_absolute(temp + ".tmp")
+	var chart_key := PlaytestPB.key("user://charts/a.json", "Insane")
+	eq(PlaytestPB.key("", "Insane"), "", "no chart path means no record")
+	eq(chart_key, "user://charts/a.json|Insane", "the key keeps path and difficulty")
+	eq(PlaytestPB.entry(chart_key, 10), {}, "no record before the first run")
+	ok(PlaytestPB.put(chart_key, {"accuracy": 97.1, "note_count": 10, "replay": "user://replays/x.replay"}),
+		"a record is written")
+	near(float(PlaytestPB.entry(chart_key, 10).get("accuracy", 0.0)), 97.1, 0.0001, "the record reads back")
+	eq(PlaytestPB.entry(chart_key, 11), {}, "a changed note count invalidates the record")
+	PlaytestPB.put(PlaytestPB.key("user://charts/b.json", "Normal"), {"accuracy": 80.0, "note_count": 5})
+	eq(PlaytestPB.load_all().size(), 2, "records accumulate instead of overwriting each other")
+	ok(PlaytestPB.replay_path(chart_key).begins_with("user://replays/"), "the best replay lives in its own folder")
+	eq(PlaytestPB.replay_path(chart_key), PlaytestPB.replay_path(chart_key), "the replay path is stable")
+	PlaytestPB.path_override = previous
+	DirAccess.remove_absolute(temp)
+	return true
+
+
 func test_playtest_ui_builds() -> bool:
 	var run := Playtest.new()
 	run._build_ui()

@@ -1558,9 +1558,8 @@ func _export_replay_to(path: String) -> void:
 		return
 	if not path.to_lower().ends_with(".replay"):
 		path += ".replay"
-	var err := data.save_to(path)
-	if err != OK:
-		_notify_result("导出回放失败（错误码 %d）" % err)
+	if not _save_replay_to(path):
+		_notify_result("导出回放失败：%s" % path)
 		return
 	var size := 0
 	if FileAccess.file_exists(path):
@@ -3435,8 +3434,10 @@ func _finish() -> void:
 	if chart != null:
 		span = chart.timing.beat_to_chart_ms(chart.duration_beats()) + _active_offset()
 		cover = _cover_texture(String(chart.metadata.get("background", "")))
+	var best := _record_best(accuracy)
 	_results.show_data({
 		"accuracy": accuracy,
+		"best": best,
 		"grade": _rating(accuracy),
 		"fc": full_combo,
 		"ap": all_perfect,
@@ -3518,6 +3519,53 @@ static func chart_offset_for_bias(current_offset_ms: float, bias_ms: float) -> f
 	return clampf(current_offset_ms - bias_ms, -10000.0, 10000.0)
 
 
+## 只有正常打完的真人局才写 PB；新纪录顺手把这一局存成该谱面的最佳回放。
+func _record_best(accuracy: float) -> Dictionary:
+	if chart == null or auto_play or replay_mode or _judged_total <= 0:
+		return {}
+	var chart_key := PlaytestPB.key(chart_path, String(chart.difficulty))
+	if chart_key.is_empty():
+		return {}
+	var stored := PlaytestPB.entry(chart_key, _judged_total)
+	var stored_accuracy := float(stored.get("accuracy", -1.0))
+	if stored.is_empty() or accuracy > stored_accuracy:
+		var replay_path := PlaytestPB.replay_path(chart_key)
+		if _save_replay_to(replay_path):
+			var fresh := {
+				"accuracy": accuracy,
+				"grade": _rating(accuracy),
+				"max_combo": _max_combo,
+				"note_count": _judged_total,
+				"played_at": int(Time.get_unix_time_from_system()),
+				"replay": replay_path,
+			}
+			if PlaytestPB.put(chart_key, fresh):
+				return {
+					"accuracy": accuracy,
+					"delta": accuracy - stored_accuracy if not stored.is_empty() else 0.0,
+					"new_record": true,
+					"can_play": true,
+				}
+	var replay_file := String(stored.get("replay", ""))
+	return {
+		"accuracy": stored_accuracy,
+		"delta": accuracy - stored_accuracy,
+		"new_record": false,
+		"can_play": not replay_file.is_empty() and FileAccess.file_exists(replay_file),
+	}
+
+
+## 静默写回放文件（自动保存最佳回放用）。
+func _save_replay_to(path: String) -> bool:
+	var data := _current_replay()
+	if data == null:
+		return false
+	if not path.to_lower().ends_with(".replay"):
+		path += ".replay"
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(path.get_base_dir()))
+	return data.save_to(path) == OK
+
+
 func _on_results_action(id: String) -> void:
 	match id:
 		"apply_bias": _apply_bias_to_chart()
@@ -3529,6 +3577,23 @@ func _on_results_action(id: String) -> void:
 		"toggle_analysis": _results.toggle_panel("analysis")
 		"toggle_log": _results.toggle_panel("log")
 		"screenshot": _save_screenshot()
+		"play_best": _play_best_replay()
+
+
+func _play_best_replay() -> void:
+	if chart == null:
+		return
+	var chart_key := PlaytestPB.key(chart_path, String(chart.difficulty))
+	var stored := PlaytestPB.entry(chart_key, _judged_total)
+	var path := String(stored.get("replay", ""))
+	if path.is_empty() or not FileAccess.file_exists(path):
+		_notify_result("最佳回放已失效（谱面改过或文件被删）")
+		return
+	var data := Replay.load_from(path)
+	if data == null:
+		_notify_result("最佳回放读取失败：%s" % path)
+		return
+	replay_requested.emit(data)
 
 
 func _reduce_motion() -> bool:
