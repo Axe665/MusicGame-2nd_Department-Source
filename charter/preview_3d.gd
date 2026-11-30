@@ -4893,8 +4893,6 @@ func _stroke_band(canvas: Control, points: PackedVector2Array, color: Color, wid
 		NoteSkin.band_core(), Color(color.r, color.g, color.b, 0.94 * alpha))
 	NoteBand.draw(canvas, points, edge_width, NoteSkin.band_edge(skin, w),
 		Color(1, 1, 1, alpha))
-	if String(skin["id"]) == "neon":
-		canvas.draw_polyline(points, Color(0.04, 0.06, 0.08, 0.85 * alpha), maxf(2.0, w * 0.20), false)
 
 
 ## 环上的圆：星头的落点标记（不再包含星星本体）。

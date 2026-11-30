@@ -105,7 +105,7 @@ static func band_edge(skin: Dictionary, width: float) -> Texture2D:
 	var over := _override("band_edge")
 	if over != null:
 		return over
-	var id := String(skin.get("id", "candy"))
+	var id := String(skin.get("id", ""))
 	var key := "band:%s:%d:%d:%d" % [id, roundi(width * 2.0),
 		roundi(float(skin["outline"]) * 8.0), roundi(float(skin["gloss"]) * 8.0)]
 	if _cache.has(key):

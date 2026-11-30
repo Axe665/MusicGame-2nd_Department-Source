@@ -8565,7 +8565,7 @@ func test_results_view_data() -> bool:
 func test_note_skin_textures() -> bool:
 	# 这条测的是程序化烘焙本身；先切掉外部皮肤，避免读到 skins/ 里的 PNG。
 	NoteSkin.use("")
-	var skin := {"id": "candy", "outline": 1.0, "gloss": 0.6}
+	var skin := {"id": "test", "outline": 1.0, "gloss": 0.6}
 	var band := NoteSkin.band_edge(skin, 20.0)
 	eq(band.get_height(), NoteSkin.BAND_H, "band edge keeps its cross-section height")
 	var band_img := band.get_image()
