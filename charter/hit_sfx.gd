@@ -5,8 +5,6 @@ extends Node
 
 const VOLUME_DB := -3.0
 const KIND_DB := {"don": -3.0, "hold_end": -4.0, "path": -3.5, "anchor": -2.0, "bell": -4.0, "tail": -3.5, "slide": 0.0}
-const STYLE_PITCH := {"default": 1.0, "crisp": 1.18, "deep": 0.84}
-const STYLE_DB := {"default": 0.0, "crisp": -1.0, "deep": 1.5}
 const PATHS := {
 	"don": "res://audio/sfx/tap_don.ogg",
 	"hold_end": "res://audio/sfx/hold_end.ogg",
@@ -20,7 +18,7 @@ const PATHS := {
 ## 自定义「音符开头」音效（用户口中的 hit）覆盖的 kind：tap（don）、hold 头、path 头。
 ## 尾音、锚点、滑键提示音、铃音不在其中。
 const HEAD_KINDS := ["don", "path"]
-## 音符开头音效的「截停」：新命中直接停掉上一声（Majdata 的 restart 行为）。
+## 开头音效与 Path 启动音的「截停」：新的同类提示音直接停掉上一声（Majdata 的 restart 行为）。
 ## 同一帧内的合键（间隔 ≤ 这个毫秒数）不互相截断，否则双押等同时按下的音符只响一个。
 const HIT_CUT_GRACE_MS := 8
 
@@ -29,7 +27,8 @@ var _tick_stream: AudioStreamWAV = null
 var _tick_player: AudioStreamPlayer = null
 var _players: Array[AudioStreamPlayer] = []
 var _index: int = 0
-var style: String = "default"
+## 静音打击音：true 时 play()/play_tick() 直接不发声（编辑器和试玩一致）。
+var muted: bool = false
 ## 自定义开头音效（user:// 路径）。空 = 用内置 don/path；加载失败也退回内置。
 var custom_head_path: String = ""
 var _custom_head: AudioStream = null
@@ -41,9 +40,11 @@ var custom_slide_path: String = ""
 var _custom_slide: AudioStream = null
 var _custom_slide_key: String = ""
 var _custom_slide_mtime: int = 0
-## 「截停」用：上一次音符开头音效占用的播放器与开始时刻。
+## 「截停」用：上一次音符开头音效 / Path 启动音占用的播放器与开始时刻。
 var _last_head_player: AudioStreamPlayer = null
 var _last_head_ms: int = -1000
+var _last_slide_player: AudioStreamPlayer = null
+var _last_slide_ms: int = -1000
 
 
 func _ready() -> void:
@@ -64,8 +65,8 @@ func _ready() -> void:
 		_players.append(player)
 
 
-func set_style(value: String) -> void:
-	style = value
+func set_muted(value: bool) -> void:
+	muted = value
 
 
 ## 指定自定义开头音效；传空字符串恢复内置音。文件丢失或格式不支持时静默退回内置，
@@ -125,7 +126,7 @@ func has_custom_slide() -> bool:
 ## 某个 kind 实际使用的采样来源（导出混音用它解码）。
 ## 结算页准确率滚动的 tick：运行时合成 12ms 的短音，不占素材。
 func play_tick(pitch: float = 1.0, db_offset: float = -14.0) -> void:
-	if style == "mute":
+	if muted:
 		return
 	if _tick_stream == null:
 		_tick_stream = _make_tick()
@@ -135,7 +136,7 @@ func play_tick(pitch: float = 1.0, db_offset: float = -14.0) -> void:
 		add_child(_tick_player)
 	_tick_player.stream = _tick_stream
 	_tick_player.pitch_scale = clampf(pitch, 0.5, 2.0)
-	_tick_player.volume_db = db_offset + float(STYLE_DB.get(style, 0.0))
+	_tick_player.volume_db = db_offset
 	_tick_player.play()
 
 
@@ -166,7 +167,7 @@ func stream_path_for(kind: String) -> String:
 
 
 func play(kind: String, pitch: float = 1.0, db_offset: float = 0.0) -> void:
-	if style == "mute":
+	if muted:
 		return
 	var custom := kind in HEAD_KINDS and _custom_head != null
 	var custom_slide := kind == "slide" and _custom_slide != null
@@ -175,20 +176,28 @@ func play(kind: String, pitch: float = 1.0, db_offset: float = 0.0) -> void:
 		return
 	var player := _players[_index % _players.size()]
 	_index += 1
-	# 音符开头音效「截停」：上一声还在响就直接停掉，连打时不会叠成一片。
+	# 「截停」：开头音效和 Path 启动音各自成组，上一声还在响就直接停掉，连打不会叠成一片。
 	# 同帧合键（间隔 ≤ HIT_CUT_GRACE_MS）保留叠加，双押不会只响一个。
 	if kind in HEAD_KINDS:
-		var now := Time.get_ticks_msec()
-		var cut := _last_head_player != null and _last_head_player != player
-		if cut and now - _last_head_ms > HIT_CUT_GRACE_MS:
-			_last_head_player.stop()
+		_last_head_ms = _cut_previous(player, _last_head_player, _last_head_ms)
 		_last_head_player = player
-		_last_head_ms = now
+	elif kind == "slide":
+		_last_slide_ms = _cut_previous(player, _last_slide_player, _last_slide_ms)
+		_last_slide_player = player
 	player.stream = stream
 	# 自定义开头音效统一用一个音量基准，避免 don/path 两档不同音量把同一采样拆成两种响度；
 	# Path 启动音只有 slide 一种 kind，仍用它的 0dB 基准，换采样不改变提示音的响度。
 	var base_db: float = VOLUME_DB if custom else float(KIND_DB.get(kind, VOLUME_DB))
-	player.volume_db = base_db + float(STYLE_DB.get(style, 0.0)) + db_offset
-	player.pitch_scale = pitch * float(STYLE_PITCH.get(style, 1.0))
+	player.volume_db = base_db + db_offset
+	player.pitch_scale = pitch
 	player.play()
+
+
+## 停掉上一声同类提示音（开头音效 / Path 启动音各自成组），返回这一声的开始时刻。
+## 同帧合键落在宽限内，保留叠加而不是互相截断。
+func _cut_previous(player: AudioStreamPlayer, previous: AudioStreamPlayer, previous_ms: int) -> int:
+	var now := Time.get_ticks_msec()
+	if previous != null and previous != player and now - previous_ms > HIT_CUT_GRACE_MS:
+		previous.stop()
+	return now
 

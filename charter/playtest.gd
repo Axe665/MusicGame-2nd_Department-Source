@@ -288,16 +288,16 @@ func _ready() -> void:
 	_sfx = HitSfx.new()
 	_sfx.name = "PlaytestHitSfx"
 	add_child(_sfx)
-	_sync_sfx_style()
+	_sync_sfx_settings()
 	if _app != null:
-		_app.appearance_changed.connect(_sync_sfx_style)
+		_app.appearance_changed.connect(_sync_sfx_settings)
 	_build_ui()
 	_build_ready_layer()
 	_build_pause_overlay()
 
 
-func _sync_sfx_style() -> void:
-	_sfx.set_style(String(_app.hit_sfx_style) if _app != null else "default")
+func _sync_sfx_settings() -> void:
+	_sfx.set_muted(_app != null and bool(_app.mute_hit_sfx))
 	_sfx.set_custom_head(String(_app.hit_sfx_custom_head) if _app != null else "")
 	_sfx.set_custom_slide(String(_app.path_sfx_custom) if _app != null else "")
 
@@ -1319,8 +1319,8 @@ func _start_recording() -> void:
 		"cursor_scale": _preview.cursor_scale,
 		"note_skin": _preview.note_skin,
 		"perfect_fx": _preview.show_perfect_fx,
-		# 上游新加的「打击音色」：回放时沿用录制时的，声音才对得上。
-		"hit_sfx": String(_app.hit_sfx_style) if _app != null else "default",
+		# 回放沿用录制时的打击音设置，声音才对得上（老回放只有 hit_sfx 字符串）。
+		"mute_hit_sfx": bool(_app.mute_hit_sfx) if _app != null else false,
 		# 自定义「音符开头」音效同理：回放/导出要能听到录制时的那一份。
 		"hit_sfx_custom": _sfx.custom_head_path if _sfx != null else "",
 		# 「Path 启动音」也一起记，回放时不会突然换回内置提示音。
@@ -1371,8 +1371,10 @@ func _enter_replay(data: Replay) -> void:
 		_preview.note_skin = String(data.settings["note_skin"])
 	if data.settings.has("perfect_fx"):
 		_preview.show_perfect_fx = bool(data.settings["perfect_fx"])
-	if data.settings.has("hit_sfx") and _sfx != null:
-		_sfx.set_style(String(data.settings["hit_sfx"]))
+	if data.settings.has("mute_hit_sfx") and _sfx != null:
+		_sfx.set_muted(bool(data.settings["mute_hit_sfx"]))
+	elif data.settings.has("hit_sfx") and _sfx != null:
+		_sfx.set_muted(String(data.settings["hit_sfx"]) == "mute")
 	if data.settings.has("hit_sfx_custom") and _sfx != null:
 		_sfx.set_custom_head(String(data.settings["hit_sfx_custom"]))
 	if data.settings.has("path_sfx_custom") and _sfx != null:
@@ -2134,11 +2136,9 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 		_record_error(ms - end_ms, "HOLD #%d COMPLETE %s" % [note.id, tier], tier, ms)
 
 
-## 星星开始沿轨迹移动的时刻：note.beat + wait（wait 夹在 duration 内），再加判定偏移。
+## 星星开始沿轨迹移动的时刻：note.slide_start_beat()（wait 夹在 duration 内），再加判定偏移。
 static func slide_start_ms(chart: Chart, note: Note, offset_ms: float) -> float:
-	var total := maxf(0.0, note.duration())
-	var wait := clampf(note.wait_beat, 0.0, maxf(0.0, total - 0.001))
-	return chart.timing.beat_to_chart_ms(note.beat + wait) + offset_ms
+	return chart.timing.beat_to_chart_ms(note.slide_start_beat()) + offset_ms
 
 
 ## 关闭轨迹的 Path：只判头，按 Tap 处理，星尾/中段完全不参与。

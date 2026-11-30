@@ -1370,16 +1370,15 @@ func _build_view_page(page: VBoxContainer) -> void:
 		_app.appearance_changed.emit()
 		_app.notice.emit("音符皮肤：%s" % skin_labels[index], "info")
 	)
-	var sfx_keys: Array[String] = ["default", "crisp", "deep", "mute"]
-	var sfx_labels: Array[String] = ["原声", "清脆", "厚重", "静音"]
-	_setting_option(page, "打击音效", sfx_labels, maxi(0, sfx_keys.find(_app.hit_sfx_style)), func(index: int) -> void:
-		_app.hit_sfx_style = sfx_keys[index]
+	var mute := _check(page, "静音打击音效", bool(_app.mute_hit_sfx), func(pressed: bool) -> void:
+		_app.mute_hit_sfx = pressed
 		_app.save_settings()
 		_app.appearance_changed.emit()
 		_app.preview_sfx.emit()
-		_app.notice.emit("打击音效：%s" % sfx_labels[index], "info")
+		_app.notice.emit("打击音效：%s" % ("静音" if pressed else "默认"), "info")
 	)
-	_label(page, "试玩中 F6 换皮肤；音效只改打击音色，不改判定。「开头音效」和「Path 启动音」在 编辑 → 设置 → 音频。", 11, UITheme.MUTED)
+	mute.tooltip_text = "编辑器和试玩同时生效；默认音色不再提供清脆 / 低沉。"
+	_label(page, "试玩中 F6 换皮肤；打击音只保留默认采样，可静音。「开头音效」和「Path 启动音」在 编辑 → 设置 → 音频。", 11, UITheme.MUTED)
 	_section(page, "显示")
 	_setting_option(page, "Path 启动指示", App.PATH_WAIT_LABELS, maxi(0, App.PATH_WAIT_MODES.find(_app.path_wait_indicator)), func(index: int) -> void:
 		_app.path_wait_indicator = App.PATH_WAIT_MODES[index]

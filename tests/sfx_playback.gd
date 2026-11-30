@@ -18,7 +18,7 @@ func _check(condition: bool, label: String) -> void:
 
 func _run() -> void:
 	var app := root.get_node("App")
-	app.hit_sfx_style = "default"
+	app.mute_hit_sfx = false
 	# 本机保存过自定义开头音效时也要跑内置音，否则下面「Path 头与 Tap 同源」的断言会被带偏。
 	app.hit_sfx_custom_head = ""
 	app.path_sfx_custom = ""
@@ -76,23 +76,23 @@ func _run() -> void:
 		before = editor._sfx._index
 		editor._fire_editor_sfx(1.0)
 		_check(editor._sfx._index == before, "same beat never duplicates sounds")
-		# 滑条尾现在落在第 4 拍（头拍 + 1 拍等待 + 滑动），跳转点放在它之前。
-		editor._rebase_playback(3.0)
+		# 起划提示音落在第 3 拍、滑条尾落在第 4 拍；跳到两者之间，不该补播任何一声。
+		editor._rebase_playback(3.5)
 		before = editor._sfx._index
-		editor._fire_editor_sfx(3.0)
+		editor._fire_editor_sfx(3.5)
 		_check(editor._sfx._index == before, "explicit seek skips earlier sounds")
-	app.hit_sfx_style = "mute"
+	app.mute_hit_sfx = true
 	for player in editor._sfx._players:
 		player.stop()
 	var playtest := Playtest.new()
 	root.add_child(playtest)
 	playtest.set_process(false)
-	app.hit_sfx_style = "mute"
+	app.mute_hit_sfx = true
 	app.appearance_changed.emit()
-	_check(playtest._sfx.style == "mute", "playtest applies live mute setting")
-	app.hit_sfx_style = "default"
+	_check(playtest._sfx.muted, "playtest applies live mute setting")
+	app.mute_hit_sfx = false
 	app.appearance_changed.emit()
-	_check(playtest._sfx.style == "default", "playtest applies live unmute setting")
+	_check(not playtest._sfx.muted, "playtest applies live unmute setting")
 	for chart in [custom, imported]:
 		if chart == null:
 			continue
@@ -138,7 +138,24 @@ func _run() -> void:
 		_check(playtest._sfx._index == before + 2 and bool(playtest._states[note.id]["slide_cued"]), "waiting still ends with a separate slide cue")
 		app.set_chart(chart, "", false)
 		editor._build_sfx_events()
+		_check(editor._sfx_events.size() == 3, "editor preview builds head, slide and tail events for Path")
 		_check(editor._sfx_events[0]["kind"] == "don", "editor Path head matches the tap sound too")
+		_check(editor._sfx_events[1]["kind"] == "slide" and is_equal_approx(float(editor._sfx_events[1]["beat"]), 3.0), "editor preview cues the Path start sound at beat + wait")
+		_check(editor._sfx_events[2]["kind"] == "tail", "editor preview still cues the Path tail")
+	# 关闭轨迹的 Path 等同 Tap：只判头，预览里也不该有起划提示音。
+	var flat_chart := DemoChart.make_empty({"bpm": 120.0})
+	flat_chart.notes.clear()
+	var flat := Note.new("path", 2.0, 0.0, 60.0)
+	flat.end_beat = 6.0
+	flat.wait_beat = 1.0
+	flat.show_trail = false
+	flat_chart.notes.append(flat)
+	app.set_chart(flat_chart, "", false)
+	editor._build_sfx_events()
+	var flat_kinds: Array = []
+	for event in editor._sfx_events:
+		flat_kinds.append(String(event["kind"]))
+	_check(not flat_kinds.has("slide"), "Path with trail disabled has no editor slide cue")
 	# 自定义「音符开头」音效：只换 tap/hold/path 头用的采样，其它 kind 和音量基准不动。
 	var fixture_wav := _write_test_wav("user://sfx_custom_head_test.wav")
 	_check(not fixture_wav.is_empty(), "custom hit wav fixture written")
@@ -157,12 +174,16 @@ func _run() -> void:
 	_check(anchor_player.stream == editor._sfx._streams["anchor"], "custom hit leaves anchor on the builtin sample")
 	_check(editor._sfx.stream_path_for("path") == stored, "custom hit is used for path heads")
 	_check(editor._sfx.stream_path_for("tail") == String(HitSfx.PATHS["tail"]), "custom hit leaves path tails on the builtin sample")
-	editor._sfx.set_style("crisp")
+	editor._sfx.set_muted(false)
 	editor._sfx.play("path")
-	var crisp_player: AudioStreamPlayer = _last_player(editor._sfx)
-	_check(is_equal_approx(crisp_player.volume_db, HitSfx.VOLUME_DB + float(HitSfx.STYLE_DB["crisp"])), "custom hit keeps the style volume offset")
-	_check(is_equal_approx(crisp_player.pitch_scale, float(HitSfx.STYLE_PITCH["crisp"])), "custom hit keeps the style pitch offset")
-	editor._sfx.set_style("default")
+	var default_player: AudioStreamPlayer = _last_player(editor._sfx)
+	_check(is_equal_approx(default_player.volume_db, HitSfx.VOLUME_DB), "custom hit uses the single default volume")
+	_check(is_equal_approx(default_player.pitch_scale, 1.0), "custom hit no longer shifts pitch")
+	var before_mute: int = int(editor._sfx._index)
+	editor._sfx.set_muted(true)
+	editor._sfx.play("path")
+	_check(editor._sfx._index == before_mute, "muted hit sfx does not play")
+	editor._sfx.set_muted(false)
 	_check(await _await_peak(capture) > 0.001, "custom hit reaches SFX bus")
 	app.appearance_changed.emit()
 	app.set_hit_sfx_custom_head("")
@@ -221,6 +242,27 @@ func _run() -> void:
 	await create_timer(0.02).timeout
 	editor._sfx.play("tail")
 	_check(tail_a.playing, "path tails are not cut by the next tail")
+	# Path 启动音同样截停：连续起划只留最后一声，同一帧的多个起划保留叠加。
+	for player in editor._sfx._players:
+		player.stop()
+	editor._sfx.play("slide")
+	var slide_a: AudioStreamPlayer = _last_player(editor._sfx)
+	await create_timer(0.03).timeout
+	editor._sfx.play("slide")
+	var slide_b: AudioStreamPlayer = _last_player(editor._sfx)
+	var slides_playing := 0
+	for player in editor._sfx._players:
+		if player.playing:
+			slides_playing += 1
+	_check(slides_playing <= 1, "next Path start cue cuts the previous slide sfx (playing=%d, same_player=%s)" % [
+		slides_playing, slide_a == slide_b])
+	for player in editor._sfx._players:
+		player.stop()
+	editor._sfx.play("slide")
+	var cue_a: AudioStreamPlayer = _last_player(editor._sfx)
+	editor._sfx.play("slide")
+	var cue_b: AudioStreamPlayer = _last_player(editor._sfx)
+	_check(cue_a != cue_b and cue_a.playing, "same-frame Path starts keep both slide sfx")
 	# 设置窗口的「音频」页要同时列出两行（入口曾经只加在 Inspector 里，用户找不到）。
 	editor._open_settings()
 	_check(editor._sfx_head_label != null and editor._sfx_slide_label != null, "settings audio page lists both sfx rows")

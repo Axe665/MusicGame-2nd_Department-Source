@@ -268,7 +268,7 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 		"combo": playtest._max_combo,
 	}
 	var sfx_events: Array = playtest.sfx_capture if playtest.sfx_capture != null else []
-	var sfx_style := String(playtest._sfx.style) if playtest._sfx != null else "default"
+	var sfx_muted := bool(playtest._sfx.muted) if playtest._sfx != null else false
 	var sfx_head := String(playtest._sfx.custom_head_path) if playtest._sfx != null else ""
 	var sfx_slide := String(playtest._sfx.custom_slide_path) if playtest._sfx != null else ""
 	playtest.queue_free()
@@ -294,7 +294,7 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 	var sfx := ""
 	if not sfx_events.is_empty():
 		sfx = out_path.get_basename() + ".sfx.wav"
-		if not _render_sfx(sfx_events, sfx_style, start_ms, span, sfx, sfx_head, sfx_slide):
+		if not _render_sfx(sfx_events, sfx_muted, start_ms, span, sfx, sfx_head, sfx_slide):
 			sfx = ""
 	var audio := _audio_source(chart)
 	if not audio.is_empty() or not sfx.is_empty():
@@ -397,10 +397,10 @@ func _mux_audio(video: String, audio: String, sfx: String, out: String, start_ms
 
 ## 离线判定不发声：把捕获到的打击音事件按 HitSfx 的音量/音高混成一条 wav 音轨。
 ## 源素材统一交给 ffmpeg 转成 44.1k 单声道（.ogg 在 GDScript 里没法解码）。
-func _render_sfx(events: Array, style: String, start_ms: float, span_ms: float, out_path: String,
+func _render_sfx(events: Array, muted: bool, start_ms: float, span_ms: float, out_path: String,
 		head_path: String = "", slide_path: String = "") -> bool:
-	# 「打击音效 → 静音」在游戏里就是不播，导出也要一致。
-	if style == "mute":
+	# 「静音打击音效」在游戏里就是不播，导出也要一致。
+	if muted:
 		return false
 	var rate := 44100
 	var total := maxi(1, int(ceil(span_ms / 1000.0 * float(rate))))
@@ -413,16 +413,20 @@ func _render_sfx(events: Array, style: String, start_ms: float, span_ms: float, 
 		pcm_cache[path] = _sfx_pcm(path)
 	var mix := PackedFloat32Array()
 	mix.resize(total)
-	# 复刻游戏里的「截停」：下一声符开头命中会把上一声打断（同帧合键除外）。
+	# 复刻游戏里的「截停」：开头音效和 Path 启动音各自成组，下一声会把上一声打断
+	#（同帧合键除外）。
 	var cut_at := {}
-	var prev_head := -1
+	var prev_by_group := {}
 	for ei in events.size():
-		if String(events[ei].get("k", "")) not in HitSfx.HEAD_KINDS:
+		var kind := String(events[ei].get("k", ""))
+		var group := "head" if kind in HitSfx.HEAD_KINDS else ("slide" if kind == "slide" else "")
+		if group.is_empty():
 			continue
 		var t := float(events[ei].get("t", 0.0))
-		if prev_head >= 0 and t - float(events[prev_head].get("t", 0.0)) > float(HitSfx.HIT_CUT_GRACE_MS):
-			cut_at[prev_head] = int(round((t - start_ms) / 1000.0 * float(rate)))
-		prev_head = ei
+		var prev: int = int(prev_by_group.get(group, -1))
+		if prev >= 0 and t - float(events[prev].get("t", 0.0)) > float(HitSfx.HIT_CUT_GRACE_MS):
+			cut_at[prev] = int(round((t - start_ms) / 1000.0 * float(rate)))
+		prev_by_group[group] = ei
 	var played := false
 	for ei in events.size():
 		var event: Dictionary = events[ei]
@@ -431,12 +435,12 @@ func _render_sfx(events: Array, style: String, start_ms: float, span_ms: float, 
 		var buf: PackedFloat32Array = pcm_cache.get(path, PackedFloat32Array())
 		if buf.size() < 2:
 			continue
-		var step := maxf(0.05, float(event.get("p", 1.0)) * float(HitSfx.STYLE_PITCH.get(style, 1.0)))
+		var step := maxf(0.05, float(event.get("p", 1.0)))
 		# 自定义开头音效用一个音量基准，和 HitSfx.play() 保持一致。
 		var base_db: float = float(HitSfx.KIND_DB.get(kind, HitSfx.VOLUME_DB))
 		if _uses_custom_head(kind, head_path):
 			base_db = HitSfx.VOLUME_DB
-		var gain := db_to_linear(base_db + float(HitSfx.STYLE_DB.get(style, 0.0)))
+		var gain := db_to_linear(base_db)
 		var start := int(round((float(event.get("t", 0.0)) - start_ms) / 1000.0 * float(rate)))
 		var end := total
 		if cut_at.has(ei):
