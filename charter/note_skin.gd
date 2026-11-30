@@ -390,3 +390,92 @@ static func limit_stripe() -> Texture2D:
 	var tex := ImageTexture.create_from_image(img)
 	_cache["limit_stripe"] = tex
 	return tex
+
+
+# ── 端点圆头 / 小球 / 指示器 ────────────────────────────────────
+
+## 纯色圆盘：Hold 圆头、Path 球芯、落点环的底色。
+static func dot_core() -> Texture2D:
+	return _bake(64, "dot_core", func(u: Vector2) -> Color:
+		return Color(1, 1, 1, 1.0 - smoothstep(0.93, 0.98, u.length())))
+
+
+## 细圆环：Hold 圆头的白边、Path 尾环和落点环。
+static func ring_line() -> Texture2D:
+	return _bake(64, "ring_line", func(u: Vector2) -> Color:
+		var d := absf(u.length() - 0.88)
+		return Color(1, 1, 1, 1.0 - smoothstep(0.100, 0.140, d)))
+
+
+## 柔光圆点：Hold 尾端、Path 尾点的外发光。
+static func soft_dot() -> Texture2D:
+	return _bake(64, "soft_dot", func(u: Vector2) -> Color:
+		var r := clampf(u.length(), 0.0, 1.0)
+		return Color(1, 1, 1, pow(1.0 - r, 1.6)))
+
+
+## Hold 圆头条的横截面：黑描边 + 白边 + 透明色芯；edge 是黑边的像素宽。
+static func hold_cap_edge(width: float, edge: float) -> Texture2D:
+	var key := "hold_cap:%d:%d" % [roundi(width * 2.0), roundi(edge * 2.0)]
+	if _cache.has(key):
+		return _cache[key]
+	var half := (width + edge * 2.0) * 0.5
+	var white_half := width * 0.5
+	var core_half := width * 0.31
+	var img := Image.create(1, BAND_H, false, Image.FORMAT_RGBA8)
+	for y in BAND_H:
+		var v := (float(y) + 0.5) / float(BAND_H) * 2.0 - 1.0
+		var d := absf(v) * half
+		var color := Color(0, 0, 0, 0)
+		if d <= core_half:
+			color = Color(1, 1, 1, 0.0)
+		elif d <= white_half:
+			color = Color(1, 1, 1, 0.92)
+		else:
+			color = Color(0, 0, 0, 0.55)
+		img.set_pixel(0, y, color)
+	var tex := ImageTexture.create_from_image(img)
+	_cache[key] = tex
+	return tex
+
+
+## Hold 尾端：一条柔光横截面（中间最亮，向两侧淡出），宽度是两倍带宽。
+static func hold_tail_glow(width: float) -> Texture2D:
+	var key := "hold_tail:%d" % roundi(width * 2.0)
+	if _cache.has(key):
+		return _cache[key]
+	var img := Image.create(1, BAND_H, false, Image.FORMAT_RGBA8)
+	for y in BAND_H:
+		var v := (float(y) + 0.5) / float(BAND_H) * 2.0 - 1.0
+		var d := absf(v) * width * 2.0
+		var a := 0.30 * pow(maxf(0.0, 1.0 - minf(d / width, 1.0)), 1.2)
+		a += 0.04 * maxf(0.0, 1.0 - minf(d / (width * 2.0), 1.0))
+		img.set_pixel(0, y, Color(1, 1, 1, a))
+	var tex := ImageTexture.create_from_image(img)
+	_cache[key] = tex
+	return tex
+
+
+## Path 头球：深色外圈（0.77–1.0R），中间留给染色球芯。
+static func path_ball_base() -> Texture2D:
+	return _bake(64, "path_ball_base", func(u: Vector2) -> Color:
+		var r := u.length()
+		if r < 0.76 or r > 1.0:
+			return Color(0, 0, 0, 0)
+		return Color(0.04, 0.055, 0.093, 0.98))
+
+
+## Path 头球的白亮环（0.89R）。
+static func path_ball_ring() -> Texture2D:
+	return _bake(64, "path_ball_ring", func(u: Vector2) -> Color:
+		var d := absf(u.length() - 0.89)
+		return Color(1, 1, 1, 1.0 - smoothstep(0.055, 0.090, d)))
+
+
+## Path 头球的方向箭头：tip 朝 +x，单位框 [-1,1]。
+static func path_arrow() -> Texture2D:
+	var shape := PackedVector2Array([
+		Vector2(0.43, 0.0), Vector2(-0.33, 0.33), Vector2(-0.14, 0.0), Vector2(-0.33, -0.33),
+	])
+	return _bake(64, "path_arrow", func(u: Vector2) -> Color:
+		return Color(1, 1, 1, 1.0) if Geometry2D.is_point_in_polygon(u, shape) else Color(0, 0, 0, 0))
