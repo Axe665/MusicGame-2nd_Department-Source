@@ -292,7 +292,7 @@ func _audit_source() -> void:
 	_check("皮肤/特效设置", main_text.contains("_sync_appearance"))
 	var hold_start := preview_text.find("func _draw_holds(")
 	var hold_end := preview_text.find("func _draw_notes(", hold_start)
-	_check("Hold 体节点渲染", hold_start >= 0 and hold_end > hold_start and preview_text.substr(hold_start, hold_end - hold_start).contains("visual_pts"))
+	_check("Hold 体节点渲染", hold_start >= 0 and hold_end > hold_start and preview_text.substr(hold_start, hold_end - hold_start).contains("_draw_hold_sector"))
 	_check("复制/粘贴快捷键", main_text.contains("KEY_C") and main_text.contains("KEY_V"))
 	_check("全选快捷键", canvas_text.contains("KEY_A"))
 	_check("镜像/旋转", main_text.contains("mirror") or main_text.contains("rotate_selected"))

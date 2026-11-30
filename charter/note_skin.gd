@@ -270,31 +270,6 @@ static func hold_gradient() -> Texture2D:
 	return tex
 
 
-## 弯 Hold 的细胶囊：黑边 + 白边 + 透明色芯（色芯单独用染色条画）。
-static func bent_edge(width: float) -> Texture2D:
-	var key := "bent_edge:%d" % roundi(width * 2.0)
-	if _cache.has(key):
-		return _cache[key]
-	var half := width * 0.5
-	var white_half := width * 3.0 / 11.0
-	var core_half := width * 1.5 / 11.0
-	var img := Image.create(1, BAND_H, false, Image.FORMAT_RGBA8)
-	for y in BAND_H:
-		var v := (float(y) + 0.5) / float(BAND_H) * 2.0 - 1.0
-		var d := absf(v) * half
-		var color := Color(0, 0, 0, 0)
-		if d <= core_half:
-			color = Color(1, 1, 1, 0.0)
-		elif d <= white_half:
-			color = Color(1, 1, 1, 0.90)
-		else:
-			color = Color(0, 0, 0, 0.55)
-		img.set_pixel(0, y, color)
-	var tex := ImageTexture.create_from_image(img)
-	_cache[key] = tex
-	return tex
-
-
 ## Path 轨迹：黑描边 + 透明核心（轨迹色单独用染色条画）。
 static func path_edge(width: float) -> Texture2D:
 	var key := "path_edge:%d" % roundi(width * 2.0)

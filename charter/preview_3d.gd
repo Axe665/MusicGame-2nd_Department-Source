@@ -5033,76 +5033,6 @@ static func hold_stack_alpha(lead_beats: float, pre_beats: float) -> float:
 	return lerpf(1.0, 0.65, k)
 
 
-func _draw_bent_hold(canvas: Control, chart: Chart, note: Note, t: float, pre: float, fade: float, hide_head: bool, tint: Color, part: int = 0, highlight: bool = false) -> void:
-	var ns := _note_scale()
-	var center := project_design(Vector2.ZERO)
-	var body := PackedVector2Array()
-	if not note.visual_pts.is_empty():
-		# Hold 体节点：和 Path 共用 visual_pts，节点只改画面，不改头部判定。
-		var design_points: Array[Dictionary] = [{"db": 0.0, "da": 0.0}]
-		design_points.append_array(note.visual_pts)
-		design_points.append({"db": note.duration(), "da": 0.0})
-		design_points.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a.get("db", 0.0)) < float(b.get("db", 0.0)))
-		for point in design_points:
-			var p := _hold_node_screen(chart, note, float(point.get("db", 0.0)), float(point.get("da", 0.0)), t)
-			if _valid_point(p):
-				body.append(center.lerp(p, _approach(chart, note.beat, t, note.group_id)))
-	if body.size() < 2:
-		return
-	var boundary: Vector2 = body[-1]
-	var hs := ns * float(_skin()["scale"])
-	var cs := ns
-	var direction := (boundary - body[maxi(0, body.size() - 2)]).normalized()
-	if direction.length_squared() < 0.5:
-		direction = (boundary - center).normalized()
-	var normal := Vector2(-direction.y, direction.x)
-	if part == 0:
-		NoteBand.draw(canvas, body, 3.0 * cs, NoteSkin.band_core(),
-			Color(tint.r, tint.g, tint.b, 0.92 * fade))
-		NoteBand.draw(canvas, body, 11.0 * cs, NoteSkin.bent_edge(11.0 * cs), Color(1, 1, 1, fade))
-		# 尾端同为虚化：柔光层代替实心金点。
-		_blit_sized(canvas, NoteSkin.soft_dot(), body[0], 18.0 * cs, Color(tint.r, tint.g, tint.b, 0.12 * fade))
-		_blit_sized(canvas, NoteSkin.soft_dot(), body[0], 12.0 * cs, Color(tint.r, tint.g, tint.b, 0.20 * fade))
-		_blit_sized(canvas, NoteSkin.dot_core(), body[0], 6.0 * cs, Color(tint.r, tint.g, tint.b, 0.70 * fade))
-		_blit_sized(canvas, NoteSkin.dot_core(), body[0], 3.2 * cs, Color(1, 1, 1, 0.30 * fade))
-		return
-	# 按住中的白点也放在这一遍：同角度有后续 Hold 时不会被身体盖住。
-	if t >= note.beat and t <= note.end_beat:
-		var progress := clampf((t - note.beat) / maxf(0.001, note.duration()), 0.0, 1.0)
-		var marker_index := progress * float(body.size() - 1)
-		var lower := clampi(int(marker_index), 0, body.size() - 1)
-		var upper := mini(lower + 1, body.size() - 1)
-		var marker := body[lower].lerp(body[upper], marker_index - float(lower))
-		_blit_sized(canvas, NoteSkin.soft_dot(), marker, 24.0 * hs, Color(1, 1, 1, 0.28))
-		_blit_sized(canvas, NoteSkin.dot_core(), marker, 16.0 * hs, Color(1, 1, 1, 0.96))
-		_blit_sized(canvas, NoteSkin.dot_core(), marker, 8.0 * hs, tint)
-	# 外端：一小段横杆当"头"，宽度随整体一起放大。
-	var knob := 9.0 * cs
-	if not hide_head:
-		if highlight:
-			canvas.draw_line(boundary - normal * knob, boundary + normal * knob, Color(tint.r, tint.g, tint.b, 0.22 * fade), 15.0 * cs, false)
-			canvas.draw_line(boundary - normal * knob, boundary + normal * knob, Color(1, 1, 1, 0.30 * fade), 11.0 * cs, false)
-		var knob_band := PackedVector2Array([boundary - normal * knob, boundary + normal * knob])
-		NoteBand.draw(canvas, knob_band, 7.0 * cs, NoteSkin.hold_cap_edge(5.0 * cs, 1.0 * cs),
-			Color(1, 1, 1, fade))
-		NoteBand.draw(canvas, knob_band, 2.6 * cs, NoteSkin.band_core(),
-			Color(tint.r, tint.g, tint.b, 0.95 * fade))
-	if show_debug and t < note.beat + 0.02:
-		var head := _flying_position(chart, note.angle, note.beat, t, pre, note.group_id)
-		if _valid_point(head):
-			canvas.draw_string(UITheme.bold_font(), head + Vector2(-14, -22), "HOLD", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(tint.r, tint.g, tint.b, 0.85))
-	if not hide_head and t >= note.beat and t <= note.end_beat:
-		var glow := 0.5 + 0.5 * sin(t * PI)
-		canvas.draw_arc(boundary, 28.0 * hs, 0.0, TAU, 32, Color(tint.r, tint.g, tint.b, 0.28 * glow), 2.6, false)
-	if _app != null and not note.visual_pts.is_empty():
-		var selected: Note = _app.get_selected_note()
-		if selected != null and selected.id == note.id:
-			for point in note.visual_pts:
-				var marker := _hold_node_screen(chart, note, float(point.get("db", 0.0)), float(point.get("da", 0.0)), t)
-				if _valid_point(marker):
-					_draw_diamond(canvas, marker, 5.5, tint)
-
-
 func _draw_holds(canvas: Control, chart: Chart, t: float, pre: float) -> void:
 	var ns := _note_scale()
 	var visible: Array[Note] = []
@@ -5138,15 +5068,10 @@ func _draw_holds(canvas: Control, chart: Chart, t: float, pre: float) -> void:
 		if fade <= 0.01:
 			continue
 		var hide_head := state == "holding" or state == "slip" or t >= note.end_beat
-		var straight := true
-		for point in note.visual_pts:
-			if absf(float(point.get("da", 0.0))) > 0.5:
-				straight = false
-				break
 		var lead := note.beat - t
 		var depth := hold_stack_alpha(lead, pre)
 		draw[note.id] = {
-			"fade": fade, "hide_head": hide_head, "tint": tint, "straight": straight,
+			"fade": fade, "hide_head": hide_head, "tint": tint,
 			"body_fade": fade * depth,
 			"cap_fade": fade * lerpf(1.0, 0.85, clampf(lead / maxf(0.5, pre * 2.0), 0.0, 1.0)),
 		}
@@ -5158,19 +5083,13 @@ func _draw_holds(canvas: Control, chart: Chart, t: float, pre: float) -> void:
 		var d: Dictionary = draw.get(note.id, {})
 		if d.is_empty():
 			continue
-		if bool(d["straight"]):
-			_draw_hold_sector(canvas, chart, note, t, pre, float(d["body_fade"]), bool(d["hide_head"]), d["tint"], 0, false)
-		else:
-			_draw_bent_hold(canvas, chart, note, t, pre, float(d["body_fade"]), bool(d["hide_head"]), d["tint"], 0, false)
+		_draw_hold_sector(canvas, chart, note, t, pre, float(d["body_fade"]), bool(d["hide_head"]), d["tint"], 0, false)
 	# 头/尾/按住标记统一最后画：同角度叠在一起时，每个 Hold 的头都看得见。
 	for note in visible:
 		var d: Dictionary = draw.get(note.id, {})
 		if d.is_empty():
 			continue
-		if bool(d["straight"]):
-			_draw_hold_sector(canvas, chart, note, t, pre, float(d["cap_fade"]), bool(d["hide_head"]), d["tint"], 1, note.id == next_id)
-		else:
-			_draw_bent_hold(canvas, chart, note, t, pre, float(d["cap_fade"]), bool(d["hide_head"]), d["tint"], 1, note.id == next_id)
+		_draw_hold_sector(canvas, chart, note, t, pre, float(d["cap_fade"]), bool(d["hide_head"]), d["tint"], 1, note.id == next_id)
 
 
 func _draw_notes(canvas: Control, chart: Chart, t: float, pre: float) -> void:
