@@ -3369,10 +3369,6 @@ func _input(event: InputEvent) -> void:
 				get_viewport().set_input_as_handled()
 			return
 		if event.pressed and not event.echo:
-			if event.keycode == KEY_F6:
-				_cycle_note_skin(1)
-				get_viewport().set_input_as_handled()
-				return
 			if event.keycode == KEY_F8:
 				_toggle_auto()
 				get_viewport().set_input_as_handled()
@@ -3877,16 +3873,6 @@ func _notify_result(message: String) -> void:
 		_show_toast(message)
 
 
-func _cycle_note_skin(step: int) -> void:
-	# 每次切换都重扫 skins/：玩家刚放的皮肤不用重启就能切到。
-	NoteSkins.rescan()
-	var keys := Preview3D.skin_presets().keys()
-	var index := keys.find(_preview.note_skin)
-	_preview.note_skin = String(keys[posmod(index + step, keys.size())])
-	if _app != null:
-		_app.note_skin = _preview.note_skin
-		_app.save_settings()
-	_update_hud_state()
 
 
 func _mirror_label() -> String:

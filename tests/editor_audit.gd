@@ -266,7 +266,7 @@ func _audit_ui(app: Node) -> void:
 	for option in options:
 		for i in option.item_count:
 			all_text += option.get_item_text(i) + "|"
-	_check("设置页有皮肤选项", all_text.contains("街机贴纸"))
+	_check("设置页不再有皮肤选项", not all_text.contains("音符皮肤"))
 	var quality_labels: Array[String] = []
 	for entry in load("res://charter/main.gd").QUALITY_OPTIONS:
 		quality_labels.append(String(entry.get("label", "")))

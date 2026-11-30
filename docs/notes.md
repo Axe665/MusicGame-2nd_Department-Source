@@ -104,9 +104,9 @@ Trace 只用于手绘擦带，不再由 osu! 滑条生成。
 - **光标**：白色外环、青色内环、旋转弧、深色描边和拖尾。预览内始终隐藏系统光标，绘制自定义光标。
 - **环**：正对镜头，叠加鼠标倾斜和视差。
 
-## 贴图与皮肤
+## 贴图
 
-音符外观全部走贴图。内置的程序化贴图只当兜底，随包的「街机贴纸」是外部皮肤：`skins/sticker/`（`skin.json` + 26 张同名 PNG），打包后放在可执行文件旁边，不再编进游戏。皮肤格式、组件表、渲染约定见仓库里的 `skins/README.md`。
+音符外观全部走贴图，且只有一套内置外观（街机贴纸）；不再提供换肤选项，纹理在启动时由 `NoteSkin` 程序化烘焙。
 
 - **已经走贴图**：Tap / Hold / Bell / Anchor / Seek 的条带横截面（黑描边、白边、高光、色芯分层）和两端圆头；Hold 头/尾的圆头条和柔光尾；弯 Hold 的身体和尾光；Hold 身体的径向渐变；Path 的轨迹横截面、履带纹、方向箭头、头球、落点环和尾点；Seek 的箭头外壳；Limit 墙的渐变和警示条纹；星形、菱形、六边形、圆环、圆盘、柔光点。纹理是白色/灰度 + alpha，绘制时用音符颜色染色。编辑器时间轴的星 / 菱形 / 六边形 / 圆环也走同一套贴图。
 - **还是程序化**：Seek 的提前预警弧、Path 的等待指示环、Bell 的容差环、Anchor 的双押连线，以及柔光和判定环这类效果（音符不再画投影阴影，免得压住小节线）；编辑器时间轴的 Tap / Hold / Path 长条仍按编辑图元画（它们是时间轴 UI，不是游玩音符）。
@@ -115,5 +115,5 @@ Trace 只用于手绘擦带，不再由 osu! 滑条生成。
 - **Hold**：`NoteSkin.hold_gradient()` 是内暗外亮的径向渐变；直 Hold 用内外两条边直接铺，弯 Hold 用 `bent_edge(width)`。
 - **Limit**：`limit_body_outer / limit_body_inner` 是墙体渐变，`limit_stripe()` 是警示条纹。
 - **字形**：`NoteSkin.star_fill / star_shell / star_outline / diamond_fill / diamond_shell / diamond_outline / hex_fill / hex_shell / hex_outline`，按半径缓存。
-- **换肤入口**：`skins/<id>/skin.json` 写 `label / scale / band / outline / glow / gloss`，同目录放和 `NoteSkin` 函数同名的 PNG（白色/灰度 + alpha，绘制时染色）。缺哪张图就用哪张的程序化烘焙，整个目录丢了也能照常画；条带剖面会从 PNG 的 alpha 量出透明色芯宽度，染色条跟着它走，换宽度不漏底色。设置页下拉和试玩 F6 都会重扫目录，改完不用重启。
-- 贴图只影响外观，判定、边界和最近点仍然走 `core/`，不会因为换肤而改变。
+- **外观参数**：`Preview3D.skin_presets()` 里只剩 `sticker` 一项（scale / band / outline / glow / gloss），条带和圆头都从这里读；改外观直接改这一组数或 `NoteSkin` 里的烘焙函数。
+- 贴图只影响外观，判定、边界和最近点仍然走 `core/`。

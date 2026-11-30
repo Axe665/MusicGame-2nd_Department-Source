@@ -4302,20 +4302,17 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 			if visible_count > 1:
 				canvas.draw_polyline(piece, Color(1, 1, 1, 0.34 * trail_dim), band_width * 1.7 + 8.0, false)
 			# 轨迹本体：黑边横截面贴图 + 染色色芯，和环上音符共用同一套条带画法。
-			var edge_width := band_width * 1.7 + 4.0
-			NoteBand.draw(canvas, piece, edge_width,
-				NoteSkin.path_edge(edge_width), Color(1, 1, 1, trail_dim))
-			# 染色轨迹要落在外置剖面 PNG 的透明色芯里，换了皮肤也不漏底色。
-			var core_width := NoteSkin.profile_core("path_edge", edge_width, band_width * 1.7)
+			NoteBand.draw(canvas, piece, band_width * 1.7 + 4.0,
+				NoteSkin.path_edge(band_width * 1.7 + 4.0), Color(1, 1, 1, trail_dim))
 			if path_style == "ribbon":
 				# B 半透明丝带：宽而透的身体 + 一道亮边（Arcaea 式）。
-				NoteBand.draw(canvas, piece, core_width * 0.91, NoteSkin.band_core(),
+				NoteBand.draw(canvas, piece, band_width * 1.55, NoteSkin.band_core(),
 					Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.40 * trail_dim))
-				NoteBand.draw(canvas, piece, core_width * 0.25, NoteSkin.band_core(),
+				NoteBand.draw(canvas, piece, band_width * 0.42, NoteSkin.band_core(),
 					Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim))
 			else:
 				# A 粗 chevron 履带：实心带 + 内部箭头纹，方向一眼可读。
-				NoteBand.draw(canvas, piece, core_width, NoteSkin.band_core(),
+				NoteBand.draw(canvas, piece, band_width * 1.7, NoteSkin.band_core(),
 					Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim))
 				if not dense_paths:
 					_draw_tread_marks(canvas, piece, band_width * 1.7, Color(0.04, 0.05, 0.08, 0.45 * trail_dim), run_offset, stroke_total)
@@ -4848,13 +4845,11 @@ func _path_screen_point(chart: Chart, note: Note, relative_beat: float, t: float
 	return _path_local_screen(chart, local, t, scale)
 
 
-## 皮肤列表来自 skins/ 目录（NoteSkins）；这里保留旧名字给设置页、F6 和测试用。
+## 只有一套内置皮肤；条带/圆头的粗细都从这里读，不再提供切换。
 static func skin_presets() -> Dictionary:
-	var list := NoteSkins.all()
-	if list.is_empty():
-		# skins/ 整个丢了：下拉里仍要有一项，不然设置页会拿到空数组。
-		return {"fallback": NoteSkins.get_skin("")}
-	return list
+	return {
+		"sticker": {"label": "街机贴纸", "scale": 1.28, "band": 1.20, "outline": 1.55, "glow": 0.15, "gloss": 0.0},
+	}
 
 
 func refresh_style() -> void:
@@ -4865,10 +4860,12 @@ func refresh_style() -> void:
 func _skin() -> Dictionary:
 	if _skin_cache_key == note_skin and not _skin_cache.is_empty():
 		return _skin_cache
-	var chosen := NoteSkins.get_skin(note_skin)
-	# 换皮肤时顺带切换 NoteSkin 的覆盖图目录；同一皮肤不重复读盘。
-	NoteSkin.use(String(chosen.get("dir", "")))
+	var presets := skin_presets()
+	var chosen: Dictionary = presets.get(note_skin, {})
+	if chosen.is_empty():
+		chosen = presets["sticker"]
 	_skin_cache = chosen.duplicate()
+	_skin_cache["id"] = note_skin if presets.has(note_skin) else "sticker"
 	_skin_cache_key = note_skin
 	return _skin_cache
 
@@ -4888,13 +4885,10 @@ func _stroke_band(canvas: Control, points: PackedVector2Array, color: Color, wid
 	if glow > 0.01 and glow_mul > 0.01:
 		canvas.draw_polyline(points, Color(color.r, color.g, color.b, 0.10 * glow * glow_mul * alpha),
 			w + 18.0 * glow_mul, false)
-	var edge_width := w + 5.0 * outline
-	NoteBand.draw(canvas, points, NoteSkin.profile_core("band_edge", edge_width, maxf(3.0, w * 0.62)),
-		NoteSkin.band_core(), Color(color.r, color.g, color.b, 0.94 * alpha))
-	NoteBand.draw(canvas, points, edge_width, NoteSkin.band_edge(skin, w),
+	NoteBand.draw(canvas, points, maxf(3.0, w * 0.62), NoteSkin.band_core(),
+		Color(color.r, color.g, color.b, 0.94 * alpha))
+	NoteBand.draw(canvas, points, w + 5.0 * outline, NoteSkin.band_edge(skin, w),
 		Color(1, 1, 1, alpha))
-	if String(skin["id"]) == "neon":
-		canvas.draw_polyline(points, Color(0.04, 0.06, 0.08, 0.85 * alpha), maxf(2.0, w * 0.20), false)
 
 
 ## 环上的圆：星头的落点标记（不再包含星星本体）。
@@ -4952,8 +4946,7 @@ func _draw_hold_cap_band(canvas: Control, band_a: Vector2, band_b: Vector2, fade
 	var edge := 6.0 * ns * 0.5
 	NoteBand.draw(canvas, PackedVector2Array([band_a, band_b]), band_w + edge * 2.0,
 		NoteSkin.hold_cap_edge(band_w, edge), Color(1, 1, 1, fade))
-	NoteBand.draw(canvas, PackedVector2Array([band_a, band_b]),
-		NoteSkin.profile_core("hold_cap_edge", band_w + edge * 2.0, band_w * 0.62), NoteSkin.band_core(),
+	NoteBand.draw(canvas, PackedVector2Array([band_a, band_b]), band_w * 0.62, NoteSkin.band_core(),
 		Color(tint.r, tint.g, tint.b, 0.95 * fade))
 	# 两端圆头：染色盘 + 白环，和整条的横截面同一套颜色。
 	for point in [band_a, band_b]:
@@ -5064,8 +5057,8 @@ func _draw_bent_hold(canvas: Control, chart: Chart, note: Note, t: float, pre: f
 		direction = (boundary - center).normalized()
 	var normal := Vector2(-direction.y, direction.x)
 	if part == 0:
-		NoteBand.draw(canvas, body, NoteSkin.profile_core("bent_edge", 11.0 * cs, 3.0 * cs),
-			NoteSkin.band_core(), Color(tint.r, tint.g, tint.b, 0.92 * fade))
+		NoteBand.draw(canvas, body, 3.0 * cs, NoteSkin.band_core(),
+			Color(tint.r, tint.g, tint.b, 0.92 * fade))
 		NoteBand.draw(canvas, body, 11.0 * cs, NoteSkin.bent_edge(11.0 * cs), Color(1, 1, 1, fade))
 		# 尾端同为虚化：柔光层代替实心金点。
 		_blit_sized(canvas, NoteSkin.soft_dot(), body[0], 18.0 * cs, Color(tint.r, tint.g, tint.b, 0.12 * fade))
@@ -5092,8 +5085,8 @@ func _draw_bent_hold(canvas: Control, chart: Chart, note: Note, t: float, pre: f
 		var knob_band := PackedVector2Array([boundary - normal * knob, boundary + normal * knob])
 		NoteBand.draw(canvas, knob_band, 7.0 * cs, NoteSkin.hold_cap_edge(5.0 * cs, 1.0 * cs),
 			Color(1, 1, 1, fade))
-		NoteBand.draw(canvas, knob_band, NoteSkin.profile_core("hold_cap_edge", 7.0 * cs, 2.6 * cs),
-			NoteSkin.band_core(), Color(tint.r, tint.g, tint.b, 0.95 * fade))
+		NoteBand.draw(canvas, knob_band, 2.6 * cs, NoteSkin.band_core(),
+			Color(tint.r, tint.g, tint.b, 0.95 * fade))
 	if show_debug and t < note.beat + 0.02:
 		var head := _flying_position(chart, note.angle, note.beat, t, pre, note.group_id)
 		if _valid_point(head):
