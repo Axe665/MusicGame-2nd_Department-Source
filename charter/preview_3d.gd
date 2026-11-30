@@ -4847,10 +4847,10 @@ func _path_screen_point(chart: Chart, note: Note, relative_beat: float, t: float
 
 static func skin_presets() -> Dictionary:
 	return {
-		"candy": {"label": "糖霜胶囊", "scale": 1.20, "band": 1.14, "outline": 1.0, "glow": 1.3, "gloss": 0.6, "shadow": 0.8, "fill": 0.95},
-		"neon": {"label": "霓虹线框", "scale": 1.10, "band": 1.06, "outline": 0.45, "glow": 2.0, "gloss": 0.15, "shadow": 0.0, "fill": 0.70},
-		"glass": {"label": "玻璃棱镜", "scale": 1.16, "band": 1.10, "outline": 0.8, "glow": 0.9, "gloss": 0.9, "shadow": 0.35, "fill": 0.42},
-		"sticker": {"label": "街机贴纸", "scale": 1.28, "band": 1.20, "outline": 1.55, "glow": 0.15, "gloss": 0.0, "shadow": 1.0, "fill": 1.0},
+		"candy": {"label": "糖霜胶囊", "scale": 1.20, "band": 1.14, "outline": 1.0, "glow": 1.3, "gloss": 0.6, "fill": 0.95},
+		"neon": {"label": "霓虹线框", "scale": 1.10, "band": 1.06, "outline": 0.45, "glow": 2.0, "gloss": 0.15, "fill": 0.70},
+		"glass": {"label": "玻璃棱镜", "scale": 1.16, "band": 1.10, "outline": 0.8, "glow": 0.9, "gloss": 0.9, "fill": 0.42},
+		"sticker": {"label": "街机贴纸", "scale": 1.28, "band": 1.20, "outline": 1.55, "glow": 0.15, "gloss": 0.0, "fill": 1.0},
 	}
 
 
@@ -4883,16 +4883,10 @@ func _stroke_band(canvas: Control, points: PackedVector2Array, color: Color, wid
 	var band := float(skin["band"]) if size_scale < 0.0 else 1.0
 	var outline := float(skin["outline"])
 	var glow := float(skin["glow"])
-	var shadow := float(skin["shadow"])
 	var w := width * k * band
 	if glow > 0.01 and glow_mul > 0.01:
 		canvas.draw_polyline(points, Color(color.r, color.g, color.b, 0.10 * glow * glow_mul * alpha),
 			w + 18.0 * glow_mul, false)
-	if shadow > 0.01:
-		var offset := PackedVector2Array()
-		for p in points:
-			offset.append(p + Vector2(5, 7) * shadow)
-		canvas.draw_polyline(offset, Color(0, 0, 0, 0.38 * shadow * alpha), w + 10.0, false)
 	NoteBand.draw(canvas, points, maxf(3.0, w * 0.62), NoteSkin.band_core(),
 		Color(color.r, color.g, color.b, 0.94 * alpha))
 	NoteBand.draw(canvas, points, w + 5.0 * outline, NoteSkin.band_edge(skin, w),
