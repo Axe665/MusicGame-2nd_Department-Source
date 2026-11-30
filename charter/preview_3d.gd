@@ -4879,7 +4879,6 @@ func _stroke_band(canvas: Control, points: PackedVector2Array, color: Color, wid
 	var skin := _skin()
 	var k := float(skin["scale"]) if size_scale < 0.0 else size_scale
 	var band := float(skin["band"]) if size_scale < 0.0 else 1.0
-	var outline := float(skin["outline"])
 	var glow := float(skin["glow"])
 	var w := width * k * band
 	if glow > 0.01 and glow_mul > 0.01:
@@ -4887,7 +4886,7 @@ func _stroke_band(canvas: Control, points: PackedVector2Array, color: Color, wid
 			w + 18.0 * glow_mul, false)
 	NoteBand.draw(canvas, points, maxf(3.0, w * 0.62), NoteSkin.band_core(),
 		Color(color.r, color.g, color.b, 0.94 * alpha))
-	NoteBand.draw(canvas, points, w + 5.0 * outline, NoteSkin.band_edge(skin, w),
+	NoteBand.draw(canvas, points, NoteSkin.band_outer(skin, w), NoteSkin.band_edge(skin, w),
 		Color(1, 1, 1, alpha))
 
 
@@ -4944,7 +4943,7 @@ func _draw_hold_cap_band(canvas: Control, band_a: Vector2, band_b: Vector2, fade
 	var ns := _note_scale()
 	var band_w := 16.0 * ns
 	var edge := 6.0 * ns * 0.5
-	NoteBand.draw(canvas, PackedVector2Array([band_a, band_b]), band_w + edge * 2.0,
+	NoteBand.draw(canvas, PackedVector2Array([band_a, band_b]), NoteSkin.hold_cap_outer(band_w, edge),
 		NoteSkin.hold_cap_edge(band_w, edge), Color(1, 1, 1, fade))
 	NoteBand.draw(canvas, PackedVector2Array([band_a, band_b]), band_w * 0.62, NoteSkin.band_core(),
 		Color(tint.r, tint.g, tint.b, 0.95 * fade))
