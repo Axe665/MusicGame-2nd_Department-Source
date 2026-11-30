@@ -427,9 +427,14 @@ func show_data(data: Dictionary) -> void:
 	else:
 		_best.visible = true
 		var delta := float(best.get("delta", 0.0))
-		_best.text = "最佳 %.2f%%  %+.2f%%" % [float(best.get("accuracy", 0.0)), delta]
-		_best.disabled = not bool(best.get("can_play", false))
-		_best.tooltip_text = "播放这次最佳回放" if bool(best.get("can_play", false)) else "最佳回放已失效（谱面改过或文件被删）"
+		var can_play := bool(best.get("can_play", false))
+		var head := "新纪录" if bool(best.get("new_record", false)) else "最佳"
+		_best.text = head + (" %.2f%%  %+.2f%%" % [float(best.get("accuracy", 0.0)), delta] if not is_zero_approx(delta) else " %.2f%%" % float(best.get("accuracy", 0.0)))
+		if can_play:
+			_best.text += "  ▶"
+		_best.disabled = not can_play
+		_best.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND if can_play else Control.CURSOR_ARROW
+		_best.tooltip_text = "播放这次最佳回放" if can_play else "最佳回放已失效（谱面改过或文件被删）"
 
 	var actions: Dictionary = data.get("actions", {})
 	for id in _buttons.keys():
