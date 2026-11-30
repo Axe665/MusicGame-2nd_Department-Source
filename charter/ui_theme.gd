@@ -39,6 +39,18 @@ const WHITE := Color("#FFFFFF")
 
 ## 等宽字体没有中文字形。挂上正文字体做显式 fallback：否则 Godot 每次排版都会去
 ## 系统字体里找兜底，实测让「进度 42%」这种短文本单次排版花 ~18ms（一帧卡死）。
+## 试玩评级色：HUD 与结算页共用一套，改档位只改这里。
+static func rank_color(rank: String) -> Color:
+	match rank:
+		"S+": return ACCENT
+		"S": return GOLD
+		"A": return MINT
+		"B": return CYAN
+		"C": return AMBER
+		"D": return FAINT
+	return MUTED
+
+
 static func prepare_fonts() -> void:
 	# const preload 不能直接写属性；先取一份引用再改，改的是同一个资源。
 	var mono: Font = FONT_MONO

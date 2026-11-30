@@ -1633,6 +1633,13 @@ func _build_hud_rows(parent: Control) -> void:
 		var picks: Array = _hud_widgets.get(key, [])
 		picks.append(pick)
 		_hud_widgets[key] = picks
+	var motion := CheckBox.new()
+	motion.text = "减少动效（结算页直接出终态）"
+	motion.button_pressed = bool(_app.reduce_motion)
+	motion.toggled.connect(func(on: bool) -> void:
+		_app.reduce_motion = on
+		_app.save_settings())
+	parent.add_child(motion)
 
 
 func _menu(title: String, items: Array) -> MenuButton:
@@ -3506,6 +3513,13 @@ func _open_calibration(return_to: String = "") -> void:
 	_calibration_dialog.open()
 
 
+## 当前难度的星级；只在多难度套组里有，单独打开的谱面返回 -1。
+func _current_level() -> float:
+	if _app == null or _app.difficulty_index < 0 or _app.difficulty_index >= _app.difficulties.size():
+		return -1.0
+	return float((_app.difficulties[_app.difficulty_index] as Dictionary).get("stars", -1.0))
+
+
 func _open_playtest_setup(from_start: bool) -> void:
 	if _app == null or _app.chart == null:
 		return
@@ -4400,7 +4414,7 @@ func _start_playtest(from_start: bool) -> void:
 	_playtest._preview.show_storyboard_background = _app.show_storyboard_background
 	_playtest._preview.set_background_brightness(float(_app.background_brightness) / 100.0)
 	_playtest.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	_playtest.setup(source, requested_beat, _app.chart_path)
+	_playtest.setup(source, requested_beat, _app.chart_path, _current_level())
 	if not from_start and requested_beat > 0.001 and _playtest.start_beat < 0.001:
 		_show_toast("播放头之后没有音符，已从头开始", "warning")
 	_playtest.exit_requested.connect(_end_playtest)
@@ -4436,7 +4450,7 @@ func _start_replay(data: Replay) -> void:
 	_playtest._preview.show_storyboard_background = _app.show_storyboard_background
 	_playtest._preview.set_background_brightness(float(_app.background_brightness) / 100.0)
 	_playtest.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	_playtest.setup(_app.chart, data.start_beat, _app.chart_path)
+	_playtest.setup(_app.chart, data.start_beat, _app.chart_path, _current_level())
 	_playtest.exit_requested.connect(_end_playtest)
 	_playtest.settings_requested.connect(_open_settings)
 	_playtest.playtest_settings_requested.connect(func() -> void: _open_playtest_setup(false))

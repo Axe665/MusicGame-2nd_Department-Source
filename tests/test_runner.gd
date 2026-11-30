@@ -262,6 +262,9 @@ func _initialize() -> void:
 		"test_osu_pill_rows",
 		"test_path_chevron_spacing",
 		"test_resume_buffer_label",
+		"test_grade_scale",
+		"test_grade_fraction",
+		"test_results_view_data",
 		"test_audio_clock",
 		"test_audio_clock_rate",
 		"test_calibration_offset",
@@ -7631,14 +7634,17 @@ func test_replay_file_name() -> bool:
 func test_playtest_ui_builds() -> bool:
 	var run := Playtest.new()
 	run._build_ui()
-	eq(run._replay_button.text, "回放本局", "results screen has a replay button")
-	eq(run._export_replay_button.text, "导出回放", "results screen has a replay-file export button")
-	eq(run._export_replay_button.get_parent() == run._replay_button.get_parent(), true,
+	eq(run._results != null, true, "results screen is built")
+	var buttons: Dictionary = run._results._buttons
+	eq(buttons["replay"].text, "回放本局", "results screen has a replay button")
+	eq(buttons["export_replay"].text, "导出回放", "results screen has a replay-file export button")
+	eq(buttons["export_replay"].get_parent() == buttons["replay"].get_parent(), true,
 		"replay export button sits in the same row as the replay button")
+	eq(buttons.has("screenshot") and buttons.has("toggle_analysis") and buttons.has("toggle_log"), true,
+		"results footer carries the analysis, log and screenshot actions")
 	eq(run._replay_bar != null and not run._replay_bar.visible, true, "replay bar is built but hidden")
 	eq(run._replay_exit_button != null and run._replay_exit_button.get_parent() == run._replay_bar.get_child(0),
 		true, "replay bar ends with an exit button")
-	eq(run._results != null, true, "results panel is built")
 	run.free()
 	return true
 
@@ -8313,6 +8319,51 @@ func test_resume_buffer_label() -> bool:
 	eq(Playtest.resume_buffer_label(2.2), "3", "partial seconds round up")
 	eq(Playtest.resume_buffer_label(0.4), "1", "the last second stays visible")
 	eq(Playtest.resume_buffer_label(0.0), "", "the countdown clears when the buffer ends")
+	return true
+
+
+func test_grade_scale() -> bool:
+	eq(Playtest._rating(97.5), "S+", "97.5 is S+")
+	eq(Playtest._rating(95.0), "S+", "95 is the S+ floor")
+	eq(Playtest._rating(94.9), "S", "94.9 is S")
+	eq(Playtest._rating(90.0), "S", "90 is the S floor")
+	eq(Playtest._rating(85.0), "A", "85 is A")
+	eq(Playtest._rating(75.0), "B", "75 is B")
+	eq(Playtest._rating(65.0), "C", "65 is C")
+	eq(Playtest._rating(59.9), "D", "59.9 is D")
+	eq(Playtest._rating(-1.0), "—", "no samples shows a dash")
+	return true
+
+
+func test_grade_fraction() -> bool:
+	near(ResultsView.grade_fraction(0.0), 0.0, 0.0001, "the ring starts at D")
+	near(ResultsView.grade_fraction(60.0), 1.0 / 6.0, 0.0001, "60 starts C")
+	near(ResultsView.grade_fraction(95.0), 5.0 / 6.0, 0.0001, "95 starts S+")
+	near(ResultsView.grade_fraction(97.5), 5.5 / 6.0, 0.0001, "97.5 sits mid S+")
+	near(ResultsView.grade_fraction(100.0), 1.0, 0.0001, "100 closes the ring")
+	return true
+
+
+func test_results_view_data() -> bool:
+	var view := ResultsView.new()
+	root.add_child(view)
+	view.show_data({
+		"accuracy": 97.34, "grade": "S+", "fc": true, "ap": false,
+		"auto": false, "replay": false, "mirror": "off",
+		"title": "T", "artist": "A", "difficulty": "Insane", "level": 9.7, "creator": "C",
+		"max_combo": 1204, "judged": 1428, "ur": 62.4, "bias": 3.2,
+		"limit_breaks": 3, "path_full": 42, "path_fray": 5, "path_lost": 1,
+		"tiers": {"PERFECT": 1383, "GREAT": 33, "GOOD": 8, "BAD": 2, "MISS": 2},
+		"errors": [1.0, -2.0], "hits": [], "span_ms": 30000.0,
+		"actions": {"apply_bias": {"text": "写回", "enabled": false}},
+		"log": ["a"], "reduce_motion": true,
+	})
+	eq(view._grade.text, "S+", "the badge shows the grade")
+	eq(view._accuracy.text, "97.34", "the hero number is the accuracy")
+	eq(view._meta.text, "Insane  9.7★  C", "the meta line carries the chart level")
+	eq(view._path_line.text, "Path  FULL 42    FRAY 5    LOST 1", "path results are summarised")
+	eq(view._buttons["apply_bias"].disabled, true, "actions honour their enabled flag")
+	view.queue_free()
 	return true
 
 

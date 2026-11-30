@@ -235,28 +235,22 @@ var _combo: int = 0
 var _max_combo: int = 0
 var _sfx: HitSfx
 
-var _results: PanelContainer
-var _results_text: RichTextLabel
-var _results_button: Button
-var _timing_chart: TimingChart
-## 结算页的判定散布图（Etterna 风格）。
-var _scatter_chart: JudgeScatter
+var _results: ResultsView
+## 判定散布图的原始点（结算页折叠面板用）。
 var _scatter: Array[Dictionary] = []
 ## 当前帧的判定时刻（_record_error 没显式给时间时用它）。
 var _judge_ms_now: float = 0.0
-var _bias_label: Label
-## 结算页：把本局平均偏差写进这张谱面的 offset（一次修一张，别的谱面不受影响）。
-var _apply_bias_button: Button
-## 结算页：重放本局录制。
-var _replay_button: Button
+## 当前难度星级：复用难度组里的 stars，-1 = 未设置。
+var level: float = -1.0
+## Path 中段结果计数（FULL / FRAY / LOST）。
+var _path_full: int = 0
+var _path_fray: int = 0
+var _path_lost: int = 0
 ## 截帧按当前窗口分辨率来，
 ## 成品统一缩到 720p：缩小等于超采样，比直接低分辨率渲染更清楚。
 const EXPORT_VIDEO_SIZE := Vector2i(1280, 720)
 ## 逐帧截取的帧率；视频时间轴 = 帧号 / 帧率。
-var _export_button: Button
-var _export_replay_button: Button
 ## 静默视频导出（SubViewport 逐帧 → ffmpeg 管道，无音轨、优先硬件编码）。
-var _export_video_button: Button = null
 var _video_dialog: FileDialog = null
 var _video_options: AcceptDialog = null
 var _video_size_option: OptionButton = null
@@ -310,7 +304,8 @@ static func replay_playback_rate(data: Replay, fallback: float) -> float:
 	return clampf(float(data.settings.get("rate", 1.0)), 0.5, 2.0)
 
 
-func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String) -> void:
+func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String, p_level: float = -1.0) -> void:
+	level = p_level
 	_close_path_input_log()
 	_source_chart = p_chart
 	# 回放自带录制时的镜像：不能沿用「当前设置」，否则镜像局回放/导出的音符和输入全对不上。
@@ -949,87 +944,17 @@ func _build_ui() -> void:
 
 	_build_replay_bar()
 
-	_results = PanelContainer.new()
+	_results = ResultsView.new()
+	_results.name = "Results"
 	_results.visible = false
-	_results.custom_minimum_size = Vector2(720, 760)
 	add_child(_results)
-	_results.set_anchors_preset(Control.PRESET_CENTER)
-	_results.offset_left = -360
-	_results.offset_top = -380
-	_results.offset_right = 360
-	_results.offset_bottom = 380
-	var box := VBoxContainer.new()
-	box.add_theme_constant_override("separation", 8)
-	_results.add_child(box)
-	var title := Label.new()
-	title.text = "试玩结束"
-	UITheme.style_section(title)
-	box.add_child(title)
-	var chart_title := Label.new()
-	chart_title.text = "Timing Distribution（判定偏差分布）"
-	UITheme.style_mono(chart_title, 12, UITheme.MUTED)
-	box.add_child(chart_title)
-	_timing_chart = TimingChart.new()
-	_timing_chart.custom_minimum_size = Vector2(600, 150)
-	box.add_child(_timing_chart)
-	_scatter_chart = JudgeScatter.new()
-	_scatter_chart.custom_minimum_size = Vector2(600, 170)
-	box.add_child(_scatter_chart)
-	_bias_label = Label.new()
-	UITheme.style_mono(_bias_label, 12, UITheme.CYAN)
-	box.add_child(_bias_label)
-	var action_row := HBoxContainer.new()
-	action_row.add_theme_constant_override("separation", 8)
-	box.add_child(action_row)
-	_apply_bias_button = Button.new()
-	_apply_bias_button.text = "把本局偏差写进本谱面"
-	_apply_bias_button.tooltip_text = "把平均判定偏差加进这张谱面的 offset 并存盘；只影响这一张，别的谱面不动"
-	_apply_bias_button.pressed.connect(_apply_bias_to_chart)
-	_apply_bias_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_apply_bias_button.clip_text = true
-	_apply_bias_button.size_flags_stretch_ratio = 2.0
-	action_row.add_child(_apply_bias_button)
-	_replay_button = Button.new()
-	_replay_button.text = "回放本局"
-	_replay_button.tooltip_text = "用刚录下的输入重放这一局；判定结果与刚才一致（回放中再点 = 从头再放一遍）"
-	_replay_button.pressed.connect(_request_replay)
-	_replay_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_replay_button.size_flags_stretch_ratio = 1.0
-	action_row.add_child(_replay_button)
-	_export_replay_button = Button.new()
-	_export_replay_button.text = "导出回放"
-	_export_replay_button.tooltip_text = "把这一局存成 .replay 文件（输入流 + 判定偏移 + 设置），以后可以导入回来重放"
-	_export_replay_button.pressed.connect(_export_replay_file)
-	_export_replay_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_export_replay_button.size_flags_stretch_ratio = 1.0
-	action_row.add_child(_export_replay_button)
-	_export_video_button = Button.new()
-	_export_video_button.text = "导出视频"
-	_export_video_button.tooltip_text = "逐帧渲染 mp4：按录制起点导出，完成后按谱面 offset 封入音乐音轨；优先用 NVENC / QSV / VideoToolbox / VAAPI，找不到再退回 libx264（需要外部 ffmpeg）"
-	_export_video_button.pressed.connect(_export_video)
-	_export_video_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_export_video_button.size_flags_stretch_ratio = 1.0
-	action_row.add_child(_export_video_button)
-	_results_text = RichTextLabel.new()
-	_results_text.bbcode_enabled = false
-	_results_text.fit_content = false
-	_results_text.scroll_active = true
-	_results_text.custom_minimum_size = Vector2(600, 150)
-	_results_text.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	box.add_child(_results_text)
-	var result_buttons := HBoxContainer.new()
-	result_buttons.add_theme_constant_override("separation", 12)
-	box.add_child(result_buttons)
-	var retry_button := Button.new()
-	retry_button.text = "重试"
-	retry_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	retry_button.pressed.connect(_retry)
-	result_buttons.add_child(retry_button)
-	_results_button = Button.new()
-	_results_button.text = "返回编辑器（Esc）"
-	_results_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_results_button.pressed.connect(func() -> void: _exit())
-	result_buttons.add_child(_results_button)
+	_results.action.connect(_on_results_action)
+	_results.roll_tick.connect(func(pitch: float) -> void:
+		if _sfx != null:
+			_sfx.play_tick(pitch))
+	_results.badge_landed.connect(func() -> void:
+		if _sfx != null:
+			_sfx.play("bell", 1.18, -12.0))
 
 
 
@@ -1053,6 +978,9 @@ func _init_states() -> void:
 	_judged_total = 0
 	_tier_counts = {"PERFECT": 0, "GREAT": 0, "GOOD": 0, "BAD": 0, "MISS": 0}
 	_red_breaks = 0
+	_path_full = 0
+	_path_fray = 0
+	_path_lost = 0
 	_errors.clear()
 	_scatter.clear()
 	_error_sum = 0.0
@@ -2341,6 +2269,10 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 		var head_ok := bool(state["head_hit"])
 		var tail_ok := bool(state["tail_hit"])
 		var status := "FULL" if head_ok and tail_ok else ("FRAY" if head_ok or tail_ok else "LOST")
+		match status:
+			"FULL": _path_full += 1
+			"FRAY": _path_fray += 1
+			"LOST": _path_lost += 1
 		_add_log("PATH #%d %s" % [note.id, status])
 		var status_color := UITheme.MINT if status == "FULL" else (UITheme.AMBER if status == "FRAY" else UITheme.RED)
 		_pulse_at(note.tail_angle, beat, status_color, status, note.tail_width, "path")
@@ -3222,18 +3154,20 @@ func _add_judgement(tier: String) -> void:
 	_tier_counts[tier] = int(_tier_counts.get(tier, 0)) + 1
 
 
-func _rating(accuracy: float) -> String:
+static func _rating(accuracy: float) -> String:
 	if accuracy < 0.0:
 		return "—"
 	if accuracy >= 95.0:
-		return "AAA"
+		return "S+"
 	if accuracy >= 90.0:
-		return "AA"
+		return "S"
 	if accuracy >= 80.0:
 		return "A"
 	if accuracy >= 70.0:
 		return "B"
-	return "C"
+	if accuracy >= 60.0:
+		return "C"
+	return "D"
 
 
 func _format_ms(ms: float) -> String:
@@ -3485,69 +3419,62 @@ func _finish() -> void:
 	# 结算页背景是静态的：别让 3D 子视口继续按 UPDATE_ALWAYS 渲染。
 	_preview.freeze_ring_3d(true)
 	_preview.custom_cursor_visible = false
-	var lines: Array[String] = []
-	if auto_play:
-		lines.append("AUTO 自动演示（成绩不计入）")
-	elif _judged_total > 0 and _miss_count == 0:
-		if int(_tier_counts.get("PERFECT", 0)) == _judged_total:
-			lines.append("★ ALL PERFECT")
-		else:
-			lines.append("★ FULL COMBO")
-	if mirror_mode != "off":
-		lines.append("镜像：%s（只翻本局，原谱未改）" % _mirror_label())
-	lines.append("命中 %d / 失误 %d" % [_hit_count, _miss_count])
-	lines.append("调试准确率：%s" % ("—" if _accuracy() < 0.0 else "%.2f%%" % _accuracy()))
-	lines.append("评级：%s（预览/非正式）" % _rating(_accuracy()))
-	lines.append("最大连击：%d" % _max_combo)
-	lines.append("判定：PERFECT %d / GREAT %d / GOOD %d / BAD %d / MISS %d" % [
-		int(_tier_counts.get("PERFECT", 0)), int(_tier_counts.get("GREAT", 0)),
-		int(_tier_counts.get("GOOD", 0)), int(_tier_counts.get("BAD", 0)),
-		int(_tier_counts.get("MISS", 0)),
-	])
-	lines.append("Limit 断连：%d 次" % _red_breaks)
+	var accuracy := _accuracy()
 	var average_error := _mean_error()
+	var full_combo: bool = _judged_total > 0 and _miss_count == 0
+	var all_perfect: bool = full_combo and int(_tier_counts.get("PERFECT", 0)) == _judged_total
+	var can_replay: bool = replay_source != null if replay_mode else (_record != null and _record.event_count() > 0)
+	var delta := -average_error
+	var can_apply: bool = not auto_play and not replay_mode and _errors.size() >= 8 and absf(delta) >= 1.0 \
+		and _app != null and (not _app.set_path.is_empty() or not _app.chart_path.is_empty())
 	# AUTO 的“误差”恒为 0，不能让它把动态 offset 带偏。
 	if not auto_play:
 		_flush_offset()
-	if _timing_chart != null:
-		_timing_chart.set_errors(_errors)
-	if _scatter_chart != null:
-		var span := 0.0
-		if chart != null:
-			span = chart.timing.beat_to_chart_ms(chart.duration_beats()) + _active_offset()
-		_scatter_chart.set_hits(_scatter, span)
-	if _bias_label != null:
-		_bias_label.text = "平均判定偏差 %+.2f 毫秒    不稳定率 (UR) %.2f    样本 %d    当前 offset %+.0fms" % [
-			average_error,
-			_unstable_rate(),
-			_errors.size(),
-			_active_offset(),
-		]
-	if _replay_button != null:
-		var can_replay := false
-		if replay_mode:
-			can_replay = replay_source != null
-		else:
-			can_replay = _record != null and _record.event_count() > 0
-		_replay_button.disabled = not can_replay
-	if _export_replay_button != null:
-		# 没录到输入时也让按钮直接灰掉：以前点了只往下面的日志加一行，
-		# 看起来就是「导出回放没反应」。
-		_export_replay_button.disabled = _current_replay() == null
-	if _apply_bias_button != null:
-		var delta := -average_error
-		var can_apply: bool = not auto_play and not replay_mode and _errors.size() >= 8 and absf(delta) >= 1.0 \
-			and _app != null and (not _app.set_path.is_empty() or not _app.chart_path.is_empty())
-		_apply_bias_button.disabled = not can_apply
-		_apply_bias_button.text = ("把本局偏差写进本谱面（offset %+.0fms）" % delta) if can_apply else "把本局偏差写进本谱面"
-		_apply_bias_button.tooltip_text = ("本局样本不足或偏差 <1ms，不需要改谱面" if not can_apply
-			else "这是「本局平均偏差」的反向值：谱面 offset 会从 %+.0f 变成 %+.0f；只改这一张" % [
-				float(chart.offset_ms), clampf(float(chart.offset_ms) + delta, -10000.0, 10000.0)])
-	lines.append("")
-	lines.append("事件日志（最近 24 条）：")
-	for i in range(maxi(0, _log.size() - 24), _log.size()):
-		lines.append("  %s" % _log[i])
-	_results_text.text = "\n".join(lines)
+	var span := 0.0
+	var cover: Texture2D = null
+	if chart != null:
+		span = chart.timing.beat_to_chart_ms(chart.duration_beats()) + _active_offset()
+		cover = _cover_texture(String(chart.metadata.get("background", "")))
+	_results.show_data({
+		"accuracy": accuracy,
+		"grade": _rating(accuracy),
+		"fc": full_combo,
+		"ap": all_perfect,
+		"auto": auto_play,
+		"replay": replay_mode,
+		"mirror": mirror_mode,
+		"title": String(chart.metadata.get("title", "")) if chart != null else "",
+		"artist": String(chart.metadata.get("artist", "")) if chart != null else "",
+		"difficulty": String(chart.difficulty) if chart != null else "",
+		"level": level,
+		"creator": String(chart.metadata.get("creator", "")) if chart != null else "",
+		"max_combo": _max_combo,
+		"judged": _judged_total,
+		"ur": _unstable_rate(),
+		"bias": average_error,
+		"limit_breaks": _red_breaks,
+		"path_full": _path_full,
+		"path_fray": _path_fray,
+		"path_lost": _path_lost,
+		"tiers": _tier_counts.duplicate(),
+		"cover": cover,
+		"errors": _errors.duplicate(),
+		"hits": _scatter.duplicate(),
+		"span_ms": span,
+		"actions": {
+			"apply_bias": {
+				"text": ("把本局偏差写进本谱面（offset %+.0fms）" % delta) if can_apply else "把本局偏差写进本谱面",
+				"enabled": can_apply,
+				"tooltip": ("本局样本不足或偏差 <1ms，不需要改谱面" if not can_apply
+					else "这是「本局平均偏差」的反向值：谱面 offset 会从 %+.0f 变成 %+.0f；只改这一张" % [
+						float(chart.offset_ms), clampf(float(chart.offset_ms) + delta, -10000.0, 10000.0)]),
+			},
+			"replay": {"enabled": can_replay},
+			"export_replay": {"enabled": _current_replay() != null},
+		},
+		"log": _log.slice(maxi(0, _log.size() - 60)),
+		"reduce_motion": _reduce_motion(),
+	})
 	_results.visible = true
 	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 
@@ -3581,15 +3508,70 @@ func _apply_bias_to_chart() -> void:
 		_notify_result("写回 offset 失败（保存被拒绝）")
 		return
 	_notify_result("谱面 offset → %+.1fms（本局偏差 %+.1fms，已保存）" % [offset, bias])
-	if _apply_bias_button != null:
-		_apply_bias_button.disabled = true
-		_apply_bias_button.text = "已写入 offset %+.0fms" % offset
-		_apply_bias_button.tooltip_text = "这一张谱面的 offset 已保存；想撤销就重新打开谱面改回去"
+	if _results != null:
+		_results.set_action("apply_bias", "已写入 offset %+.0fms" % offset, false,
+			"这一张谱面的 offset 已保存；想撤销就重新打开谱面改回去")
 
 
 ## 把本局偏差换算成谱面 offset（纯函数，符号有回归测试）。
 static func chart_offset_for_bias(current_offset_ms: float, bias_ms: float) -> float:
 	return clampf(current_offset_ms - bias_ms, -10000.0, 10000.0)
+
+
+func _on_results_action(id: String) -> void:
+	match id:
+		"apply_bias": _apply_bias_to_chart()
+		"replay": _request_replay()
+		"export_replay": _export_replay_file()
+		"export_video": _export_video()
+		"retry": _retry()
+		"exit": _exit()
+		"toggle_analysis": _results.toggle_panel("analysis")
+		"toggle_log": _results.toggle_panel("log")
+		"screenshot": _save_screenshot()
+
+
+func _reduce_motion() -> bool:
+	return bool(_app.reduce_motion) if _app != null else false
+
+
+## 谱面封面：优先走资源加载（res:// 的导入图），退回按文件读。
+func _cover_texture(path: String) -> Texture2D:
+	path = path.strip_edges()
+	if path.is_empty():
+		return null
+	if not path.begins_with("res://") and not path.begins_with("user://") and not path.is_absolute_path():
+		path = "res://" + path
+	if ResourceLoader.exists(path):
+		var res: Resource = load(path)
+		if res is Texture2D:
+			return res
+	var absolute := ProjectSettings.globalize_path(path) if path.begins_with("user://") else path
+	if not FileAccess.file_exists(absolute):
+		return null
+	var image := Image.load_from_file(absolute)
+	if image == null:
+		return null
+	return ImageTexture.create_from_image(image)
+
+
+## 结算页截图：先收掉入场动画，再拍当前视口，存到 user://screenshots/。
+func _save_screenshot() -> void:
+	_results.finish_intro()
+	await RenderingServer.frame_post_draw
+	var image := get_viewport().get_texture().get_image()
+	if image == null or image.is_empty():
+		_notify_result("截图失败：拿不到当前画面")
+		return
+	var dir := "user://screenshots"
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir))
+	var title := String(chart.metadata.get("title", "results")) if chart != null else "results"
+	var stamp := Time.get_datetime_string_from_system().replace(":", "-").replace(" ", "_")
+	var path := "%s/%s_%s.png" % [dir, _sanitize_file_name(title), stamp]
+	if image.save_png(path) != OK:
+		_notify_result("截图保存失败：%s" % path)
+		return
+	_notify_result("截图已保存：%s" % ProjectSettings.globalize_path(path))
 
 
 ## ── 回放视频导出 ────────────────────────────────────────────────
@@ -3754,11 +3736,13 @@ func _on_video_finished(_path: String, message: String) -> void:
 	_notify_result(message)
 
 
-## 结算页已经在显示，往上补一行，而不是只写进看不到的 _log。
+## 结算页已经在显示时写它底部的状态行；否则用 toast。
 func _notify_result(message: String) -> void:
 	_add_log(message)
-	if _results_text != null:
-		_results_text.text += "\n" + message
+	if _results != null and _results.visible:
+		_results.set_status(message)
+	else:
+		_show_toast(message)
 
 
 func _cycle_note_skin(step: int) -> void:
