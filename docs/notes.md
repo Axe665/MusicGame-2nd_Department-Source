@@ -108,11 +108,11 @@ Trace 只用于手绘擦带，不再由 osu! 滑条生成。
 
 音符外观全部走贴图，且只有一套内置外观（街机贴纸）；不再提供换肤选项，纹理在启动时由 `NoteSkin` 程序化烘焙。
 
-- **已经走贴图**：Tap / Hold / Bell / Anchor / Seek 的条带横截面（黑描边、白边、高光、色芯分层）和两端圆头；Hold 头/尾的圆头条和柔光尾；弯 Hold 的身体和尾光；Hold 身体的径向渐变；Path 的轨迹横截面、履带纹、方向箭头、头球、落点环和尾点；Seek 的箭头外壳；Limit 墙的渐变和警示条纹；星形、菱形、六边形、圆环、圆盘、柔光点。纹理是白色/灰度 + alpha，绘制时用音符颜色染色。编辑器时间轴的星 / 菱形 / 六边形 / 圆环也走同一套贴图。
+- **已经走贴图**：Tap / Hold / Bell / Anchor / Seek 的条带横截面（黑描边、白边、高光、色芯分层）和两端圆头；Hold 头/尾的圆头条和柔光尾；Hold 身体的径向渐变；Path 的轨迹横截面、履带纹、方向箭头、头球、落点环和尾点；Seek 的箭头外壳；Limit 墙的渐变和警示条纹；星形、菱形、六边形、圆环、圆盘、柔光点。纹理是白色/灰度 + alpha，绘制时用音符颜色染色。编辑器时间轴的星 / 菱形 / 六边形 / 圆环也走同一套贴图。
 - **还是程序化**：Seek 的提前预警弧、Path 的等待指示环、Bell 的容差环、Anchor 的双押连线，以及柔光和判定环这类效果（音符不再画投影阴影，免得压住小节线）；编辑器时间轴的 Tap / Hold / Path 长条仍按编辑图元画（它们是时间轴 UI，不是游玩音符）。
 - **条带**：`NoteBand` 把折线扩成三角带，一次 `canvas_item_add_triangle_array` 提交；`NoteSkin.band_edge(skin, width)` 按实际宽度烘一张 1×64 的横截面，色芯用纯色条单独画，所以皮肤可以换描边/白边/高光，色芯仍然跟音符颜色走。不能用 `draw_multimesh`：canvas 的绘制命令是延迟执行的，共用缓冲会让一帧里所有条带都画成最后一次 flush 的形状。
 - **Path**：`NoteBand` + `NoteSkin.path_edge(width)` 画轨迹，`NoteSkin.chevron()` 画履带纹和方向箭头；轨迹擦除、颜色压暗和投影逻辑不变。
-- **Hold**：`NoteSkin.hold_gradient()` 是内暗外亮的径向渐变；直 Hold 用内外两条边直接铺，弯 Hold 用 `bent_edge(width)`。
+- **Hold**：`NoteSkin.hold_gradient()` 是内暗外亮的径向渐变，直 Hold 用内外两条边直接铺。弯 Hold 已废弃：旧谱里的 `visual_pts` 数据保留，但游玩画面按直 Hold 画（编辑时间轴早就不画弯折）。
 - **Limit**：`limit_body_outer / limit_body_inner` 是墙体渐变，`limit_stripe()` 是警示条纹。
 - **字形**：`NoteSkin.star_fill / star_shell / star_outline / diamond_fill / diamond_shell / diamond_outline / hex_fill / hex_shell / hex_outline`，按半径缓存。
 - **外观参数**：`Preview3D.skin_presets()` 里只剩 `sticker` 一项（scale / band / outline / glow / gloss），条带和圆头都从这里读；改外观直接改这一组数或 `NoteSkin` 里的烘焙函数。
