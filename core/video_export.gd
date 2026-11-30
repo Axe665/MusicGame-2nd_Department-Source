@@ -413,16 +413,20 @@ func _render_sfx(events: Array, muted: bool, start_ms: float, span_ms: float, ou
 		pcm_cache[path] = _sfx_pcm(path)
 	var mix := PackedFloat32Array()
 	mix.resize(total)
-	# 复刻游戏里的「截停」：下一声符开头命中会把上一声打断（同帧合键除外）。
+	# 复刻游戏里的「截停」：开头音效和 Path 启动音各自成组，下一声会把上一声打断
+	#（同帧合键除外）。
 	var cut_at := {}
-	var prev_head := -1
+	var prev_by_group := {}
 	for ei in events.size():
-		if String(events[ei].get("k", "")) not in HitSfx.HEAD_KINDS:
+		var kind := String(events[ei].get("k", ""))
+		var group := "head" if kind in HitSfx.HEAD_KINDS else ("slide" if kind == "slide" else "")
+		if group.is_empty():
 			continue
 		var t := float(events[ei].get("t", 0.0))
-		if prev_head >= 0 and t - float(events[prev_head].get("t", 0.0)) > float(HitSfx.HIT_CUT_GRACE_MS):
-			cut_at[prev_head] = int(round((t - start_ms) / 1000.0 * float(rate)))
-		prev_head = ei
+		var prev: int = int(prev_by_group.get(group, -1))
+		if prev >= 0 and t - float(events[prev].get("t", 0.0)) > float(HitSfx.HIT_CUT_GRACE_MS):
+			cut_at[prev] = int(round((t - start_ms) / 1000.0 * float(rate)))
+		prev_by_group[group] = ei
 	var played := false
 	for ei in events.size():
 		var event: Dictionary = events[ei]

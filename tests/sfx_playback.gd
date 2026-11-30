@@ -242,6 +242,27 @@ func _run() -> void:
 	await create_timer(0.02).timeout
 	editor._sfx.play("tail")
 	_check(tail_a.playing, "path tails are not cut by the next tail")
+	# Path 启动音同样截停：连续起划只留最后一声，同一帧的多个起划保留叠加。
+	for player in editor._sfx._players:
+		player.stop()
+	editor._sfx.play("slide")
+	var slide_a: AudioStreamPlayer = _last_player(editor._sfx)
+	await create_timer(0.03).timeout
+	editor._sfx.play("slide")
+	var slide_b: AudioStreamPlayer = _last_player(editor._sfx)
+	var slides_playing := 0
+	for player in editor._sfx._players:
+		if player.playing:
+			slides_playing += 1
+	_check(slides_playing <= 1, "next Path start cue cuts the previous slide sfx (playing=%d, same_player=%s)" % [
+		slides_playing, slide_a == slide_b])
+	for player in editor._sfx._players:
+		player.stop()
+	editor._sfx.play("slide")
+	var cue_a: AudioStreamPlayer = _last_player(editor._sfx)
+	editor._sfx.play("slide")
+	var cue_b: AudioStreamPlayer = _last_player(editor._sfx)
+	_check(cue_a != cue_b and cue_a.playing, "same-frame Path starts keep both slide sfx")
 	# 设置窗口的「音频」页要同时列出两行（入口曾经只加在 Inspector 里，用户找不到）。
 	editor._open_settings()
 	_check(editor._sfx_head_label != null and editor._sfx_slide_label != null, "settings audio page lists both sfx rows")
