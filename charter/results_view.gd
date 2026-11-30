@@ -70,6 +70,21 @@ func _init() -> void:
 	_backdrop_image.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_backdrop.add_child(_backdrop_image)
 	_backdrop_image.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	# 模糊在缩略图上做：SubViewport 只渲染一次，屏幕上只拉伸结果。
+	_backdrop_viewport = SubViewport.new()
+	_backdrop_viewport.disable_3d = true
+	_backdrop_viewport.transparent_bg = false
+	_backdrop_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+	_backdrop.add_child(_backdrop_viewport)
+	_backdrop_source = TextureRect.new()
+	_backdrop_source.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_backdrop_source.stretch_mode = TextureRect.STRETCH_SCALE
+	_backdrop_source.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
+	var blur := ShaderMaterial.new()
+	blur.shader = preload("res://charter/backdrop_blur.gdshader")
+	_backdrop_source.material = blur
+	_backdrop_viewport.add_child(_backdrop_source)
+	_backdrop_image.texture = _backdrop_viewport.get_texture()
 	var tint := ColorRect.new()
 	tint.color = Color(0.02, 0.025, 0.035, 0.66)
 	tint.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -371,6 +386,50 @@ func _stat(parent: HBoxContainer, caption: String) -> Label:
 	return value
 
 
+## 把谱面封面贴到模糊 pass 上。封面已经在 playtest 里缩到约 512px。
+func _apply_backdrop(texture: Texture2D) -> void:
+	_backdrop_texture = texture
+	_backdrop_image.visible = texture != null
+	if texture == null:
+		return
+	var tex_size := texture.get_size()
+	if tex_size.x < 1.0 or tex_size.y < 1.0:
+		_backdrop_image.visible = false
+		return
+	_backdrop_viewport.size = Vector2i(int(tex_size.x), int(tex_size.y))
+	_backdrop_source.size = tex_size
+	_backdrop_source.texture = texture
+	_refresh_backdrop_blur()
+
+
+## lazer 的结算背景是 BlurSigma=10 的高斯模糊；这里把「屏幕上的 10px」换算到
+## 缩略图空间，生成一维高斯权重，跑一次半径 8 的二维卷积（SubViewport 只渲染一次）。
+func _refresh_backdrop_blur() -> void:
+	if _backdrop_texture == null or _backdrop_source == null or _backdrop_source.material == null:
+		return
+	if not is_inside_tree():
+		return
+	var tex_size := _backdrop_texture.get_size()
+	if tex_size.x < 1.0 or tex_size.y < 1.0:
+		return
+	var view := get_viewport_rect().size
+	var screen_scale := maxf(view.x / tex_size.x, view.y / tex_size.y)
+	var sigma := clampf(10.0 / maxf(screen_scale, 0.001), 0.3, 5.0)
+	var weights := PackedFloat32Array()
+	var total := 0.0
+	for i in 17:
+		var offset := float(i - 8)
+		var w := exp(-offset * offset / (2.0 * sigma * sigma))
+		weights.append(w)
+		total += w
+	for i in weights.size():
+		weights[i] /= total
+	var mat := _backdrop_source.material as ShaderMaterial
+	mat.set_shader_parameter("weights", weights)
+	mat.set_shader_parameter("texel", Vector2(1.0 / tex_size.x, 1.0 / tex_size.y))
+	_backdrop_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+
+
 func _layout() -> void:
 	if _design == null:
 		return
@@ -378,6 +437,8 @@ func _layout() -> void:
 	_design.scale = Vector2(k, k)
 	_base_pos = (size - DESIGN * k) * 0.5
 	_design.position = _base_pos
+	# 窗口大小变了，屏幕上同样的模糊量需要换算到缩略图空间。
+	_refresh_backdrop_blur()
 
 
 ## ── 数据 ────────────────────────────────────────────────────────
@@ -389,7 +450,7 @@ func show_data(data: Dictionary) -> void:
 	_buttons["toggle_analysis"].text = "展开分析"
 	_toggle_open = ""
 
-	_backdrop_image.texture = data.get("backdrop", null)
+	_apply_backdrop(data.get("backdrop", null))
 	_ring.set_result(
 		float(data.get("accuracy", -1.0)),
 		data.get("tiers", {}),
@@ -771,6 +832,9 @@ static func _band_color(index: int) -> Color:
 var _design: Control
 var _backdrop: Control
 var _backdrop_image: TextureRect
+var _backdrop_viewport: SubViewport
+var _backdrop_source: TextureRect
+var _backdrop_texture: Texture2D
 var _ring: GradeRing
 var _accuracy: Label
 var _grade: Label

@@ -3622,7 +3622,7 @@ func _backdrop_texture(cover: Texture2D, cache_key: String) -> Texture2D:
 	while image.get_width() > floor_width:
 		var half := maxi(1, image.get_width() / 2)
 		image.resize(half, maxi(1, int(round(float(image.get_height()) * float(half) / float(image.get_width())))), Image.INTERPOLATE_BILINEAR)
-	var target_width := mini(source.get_width(), 1280)
+	var target_width := mini(source.get_width(), 512)
 	while image.get_width() < target_width:
 		var next := mini(target_width, image.get_width() * 2)
 		image.resize(next, maxi(1, int(round(float(image.get_height()) * float(next) / float(image.get_width())))), Image.INTERPOLATE_BILINEAR)
