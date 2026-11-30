@@ -1,0 +1,254 @@
+class_name NoteSkin
+extends RefCounted
+
+## 音符贴图提供者：先把现在的程序化外观烘成纹理，绘制全部走贴图。
+## 以后做皮肤时，同一份纹理名换成 PNG 即可（白色/灰度 + alpha，绘制时用颜色染色）。
+
+const BAND_H := 64
+const TEX := 64
+
+static var _cache := {}
+static var _white: ImageTexture
+
+
+static func white() -> Texture2D:
+	if _white == null:
+		var image := Image.create(1, 1, false, Image.FORMAT_RGBA8)
+		image.fill(Color.WHITE)
+		_white = ImageTexture.create_from_image(image)
+	return _white
+
+
+## 条带横截面：黑描边 + 白边 + 透明核心（核心单独用色块画）+ 高光。
+## 按实际宽度烘焙，保证核心宽度与白边位置对得上。
+static func band_edge(skin: Dictionary, width: float) -> Texture2D:
+	var id := String(skin.get("id", "candy"))
+	var key := "band:%s:%d:%d:%d" % [id, roundi(width * 2.0),
+		roundi(float(skin["outline"]) * 8.0), roundi(float(skin["gloss"]) * 8.0)]
+	if _cache.has(key):
+		return _cache[key]
+	var outline := float(skin["outline"])
+	var gloss := float(skin["gloss"])
+	var outer := width + 5.0 * outline
+	var half := outer * 0.5
+	var white_half := width * 0.5
+	var core_half := maxf(3.0, width * 0.62) * 0.5
+	var gloss_half := maxf(1.5, width * 0.16) * 0.5
+	var img := Image.create(1, BAND_H, false, Image.FORMAT_RGBA8)
+	for y in BAND_H:
+		var v := (float(y) + 0.5) / float(BAND_H) * 2.0 - 1.0
+		var d := absf(v) * half
+		var color := Color(0, 0, 0, 0)
+		if d <= gloss_half:
+			color = Color(1, 1, 0.94, 0.34 * gloss)
+		elif d <= core_half:
+			color = Color(1, 1, 1, 0.0)
+		elif d <= white_half:
+			color = Color(1, 1, 1, 0.92)
+		elif d <= half:
+			color = Color(0, 0, 0, 0.62 * outline)
+		img.set_pixel(0, y, color)
+	var tex := ImageTexture.create_from_image(img)
+	_cache[key] = tex
+	return tex
+
+
+## 柔光/阴影/核心都用同一张 1×1 白图染色，这里只保留入口，方便以后换纹理。
+static func band_core() -> Texture2D:
+	return white()
+
+
+# ── 静态字形 ─────────────────────────────────────────────────────
+# 全部按半径烘成白色/灰度 + alpha，绘制时用颜色染色；以后皮肤换同名 PNG 即可。
+
+static func _unit_star() -> PackedVector2Array:
+	var points := PackedVector2Array()
+	for i in 10:
+		var angle := -PI * 0.5 + TAU * float(i) / 10.0
+		var radius := 1.0 if i % 2 == 0 else 0.45
+		points.append(Vector2(cos(angle), sin(angle)) * radius)
+	return points
+
+
+static func _unit_diamond() -> PackedVector2Array:
+	return PackedVector2Array([Vector2(0, -1), Vector2(1, 0), Vector2(0, 1), Vector2(-1, 0)])
+
+
+static func _unit_hex() -> PackedVector2Array:
+	var points := PackedVector2Array()
+	for i in 6:
+		var angle := -PI * 0.5 + TAU * float(i) / 6.0
+		points.append(Vector2(cos(angle), sin(angle)))
+	return points
+
+
+static func _scaled(poly: PackedVector2Array, factor: float) -> PackedVector2Array:
+	var points := PackedVector2Array()
+	points.resize(poly.size())
+	for i in poly.size():
+		points[i] = poly[i] * factor
+	return points
+
+
+static func _polyline_distance(point: Vector2, poly: PackedVector2Array, closed: bool) -> float:
+	var best := INF
+	var count := poly.size()
+	var last := count if closed else count - 1
+	for i in last:
+		var a := poly[i]
+		var b := poly[(i + 1) % count]
+		var closest := Geometry2D.get_closest_point_to_segment(point, a, b)
+		best = minf(best, point.distance_to(closest))
+	return best
+
+
+static func _bake(size: int, key: String, sampler: Callable) -> Texture2D:
+	if _cache.has(key):
+		return _cache[key]
+	var img := Image.create(size, size, false, Image.FORMAT_RGBA8)
+	var center := float(size) * 0.5
+	var scale := center - 1.0
+	const SUB := 2
+	for y in size:
+		for x in size:
+			var r := 0.0
+			var g := 0.0
+			var b := 0.0
+			var a := 0.0
+			for sy in SUB:
+				for sx in SUB:
+					var p := Vector2(float(x) + (float(sx) + 0.5) / float(SUB),
+						float(y) + (float(sy) + 0.5) / float(SUB))
+					var color: Color = sampler.call((p - Vector2(center, center)) / scale)
+					var ca := color.a
+					r += color.r * ca
+					g += color.g * ca
+					b += color.b * ca
+					a += ca
+			var n := float(SUB * SUB)
+			if a <= 0.0001:
+				img.set_pixel(x, y, Color(0, 0, 0, 0))
+			else:
+				img.set_pixel(x, y, Color(r / a, g / a, b / a, a / n))
+	var tex := ImageTexture.create_from_image(img)
+	_cache[key] = tex
+	return tex
+
+
+static func _glyph_size(radius: float, extra: float) -> int:
+	return maxi(8, int(ceil((radius + extra) * 2.0 + 2.0)))
+
+
+## 半径落到 2px 桶：贴图只烘一次，绘制时按桶大小贴，避免每帧新半径都重烘。
+static func _snap(radius: float) -> float:
+	return maxf(3.0, roundf(radius * 0.5) * 2.0)
+
+
+static func star_fill(radius: float) -> Texture2D:
+	radius = _snap(radius)
+	var key := "star_fill:%d" % roundi(radius * 2.0)
+	return _bake(_glyph_size(radius, 1.0), key, func(u: Vector2) -> Color:
+		return Color(1, 1, 1, 1) if Geometry2D.is_point_in_polygon(u, _unit_star()) else Color(0, 0, 0, 0))
+
+
+static func star_shell(radius: float) -> Texture2D:
+	radius = _snap(radius)
+	var key := "star_shell:%d" % roundi(radius * 2.0)
+	var outer := _scaled(_unit_star(), 1.0 + 3.6 / radius)
+	var middle := _scaled(_unit_star(), 1.0 + 1.2 / radius)
+	var core := _unit_star()
+	return _bake(_glyph_size(radius, 5.0), key, func(u: Vector2) -> Color:
+		if not Geometry2D.is_point_in_polygon(u, outer):
+			return Color(0, 0, 0, 0)
+		if Geometry2D.is_point_in_polygon(u, core):
+			if u.length() <= 0.24:
+				return Color(0, 0, 0, 0.82)
+			if _polyline_distance(u, core, true) * radius <= 0.7:
+				return Color(0.07, 0.08, 0.09, 1.0)
+			return Color(0, 0, 0, 0)
+		if not Geometry2D.is_point_in_polygon(u, middle):
+			return Color(0, 0, 0, 0.68)
+		return Color(1, 1, 1, 0.96))
+
+
+## 编辑器时间轴用的细线星形（只描边 + 中心点）。
+static func star_outline(radius: float) -> Texture2D:
+	radius = _snap(radius)
+	var key := "star_line:%d" % roundi(radius * 2.0)
+	var core := _unit_star()
+	return _bake(_glyph_size(radius, 2.0), key, func(u: Vector2) -> Color:
+		if u.length() <= 1.8 / radius:
+			return Color(1, 1, 1, 1)
+		return Color(1, 1, 1, 1) if _polyline_distance(u, core, true) * radius <= 1.0 else Color(0, 0, 0, 0))
+
+
+static func diamond_fill(radius: float) -> Texture2D:
+	radius = _snap(radius)
+	var key := "diamond_fill:%d" % roundi(radius * 2.0)
+	var core := _unit_diamond()
+	return _bake(_glyph_size(radius, 1.0), key, func(u: Vector2) -> Color:
+		return Color(1, 1, 1, 1) if Geometry2D.is_point_in_polygon(u, core) else Color(0, 0, 0, 0))
+
+
+static func diamond_shell(radius: float) -> Texture2D:
+	radius = _snap(radius)
+	var key := "diamond_shell:%d" % roundi(radius * 2.0)
+	var outer := _unit_diamond()
+	var white := _scaled(_unit_diamond(), 0.78)
+	var core := _scaled(_unit_diamond(), 0.40)
+	return _bake(_glyph_size(radius, 3.0), key, func(u: Vector2) -> Color:
+		if Geometry2D.is_point_in_polygon(u, core):
+			return Color(0, 0, 0, 0)
+		if Geometry2D.is_point_in_polygon(u, white):
+			return Color(1, 1, 1, 0.96)
+		if Geometry2D.is_point_in_polygon(u, outer):
+			return Color(0, 0, 0, 0.62)
+		return Color(0, 0, 0, 0))
+
+
+static func diamond_outline(radius: float) -> Texture2D:
+	radius = _snap(radius)
+	var key := "diamond_line:%d" % roundi(radius * 2.0)
+	var core := _unit_diamond()
+	return _bake(_glyph_size(radius, 2.0), key, func(u: Vector2) -> Color:
+		if u.length() <= 2.0 / radius:
+			return Color(1, 1, 1, 1)
+		return Color(1, 1, 1, 1) if _polyline_distance(u, core, true) * radius <= 1.0 else Color(0, 0, 0, 0))
+
+
+static func hex_fill(radius: float) -> Texture2D:
+	radius = _snap(radius)
+	var key := "hex_fill:%d" % roundi(radius * 2.0)
+	var core := _unit_hex()
+	return _bake(_glyph_size(radius, 1.0), key, func(u: Vector2) -> Color:
+		return Color(1, 1, 1, 1) if Geometry2D.is_point_in_polygon(u, core) else Color(0, 0, 0, 0))
+
+
+## 预览里的圆角金头：黑圆底 + 白六边形描边 + 深色中心 + 白点；六边形内部透明，让色块透出。
+static func hex_shell(radius: float, center_color: Color, dot_color: Color) -> Texture2D:
+	radius = _snap(radius)
+	var key := "hex_shell:%d:%s:%s" % [roundi(radius * 2.0), center_color.to_html(), dot_color.to_html()]
+	var core := _unit_hex()
+	return _bake(_glyph_size(radius, 4.0), key, func(u: Vector2) -> Color:
+		if u.length() <= 0.20:
+			return dot_color
+		if u.length() <= 0.34:
+			return center_color
+		if Geometry2D.is_point_in_polygon(u, core):
+			if _polyline_distance(u, core, true) * radius <= 1.3:
+				return Color(1, 1, 1, 0.96)
+			return Color(0, 0, 0, 0)
+		return Color(0, 0, 0, 0.62) if u.length() <= 1.0 + 3.0 / radius else Color(0, 0, 0, 0))
+
+
+## 编辑器时间轴的六边形：只留深色描边和中心点，填充色由绘制时染色。
+static func hex_outline(radius: float, line_color: Color) -> Texture2D:
+	radius = _snap(radius)
+	var key := "hex_line:%d:%s" % [roundi(radius * 2.0), line_color.to_html()]
+	var core := _unit_hex()
+	return _bake(_glyph_size(radius, 2.0), key, func(u: Vector2) -> Color:
+		if u.length() <= 0.35:
+			return line_color
+		if Geometry2D.is_point_in_polygon(u, core):
+			return line_color if _polyline_distance(u, core, true) * radius <= 0.75 else Color(0, 0, 0, 0)
+		return Color(0, 0, 0, 0))
