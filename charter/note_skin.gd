@@ -252,3 +252,141 @@ static func hex_outline(radius: float, line_color: Color) -> Texture2D:
 		if Geometry2D.is_point_in_polygon(u, core):
 			return line_color if _polyline_distance(u, core, true) * radius <= 0.75 else Color(0, 0, 0, 0)
 		return Color(0, 0, 0, 0))
+
+
+# ── 条带 / 轨迹 / 红区用的整段纹理 ─────────────────────────────
+# 全部白色 + alpha，绘制时用顶点色染色；以后皮肤换同名 PNG 即可。
+
+## Hold 身体：从内缘 0.07 到外缘 0.42 的透明度渐变（世界计划式，内暗外亮）。
+static func hold_gradient() -> Texture2D:
+	if _cache.has("hold_gradient"):
+		return _cache["hold_gradient"]
+	var img := Image.create(1, BAND_H, false, Image.FORMAT_RGBA8)
+	for y in BAND_H:
+		var v := float(y) / float(BAND_H - 1)
+		img.set_pixel(0, y, Color(1, 1, 1, lerpf(0.07, 0.42, v)))
+	var tex := ImageTexture.create_from_image(img)
+	_cache["hold_gradient"] = tex
+	return tex
+
+
+## 弯 Hold 的细胶囊：黑边 + 白边 + 透明色芯（色芯单独用染色条画）。
+static func bent_edge(width: float) -> Texture2D:
+	var key := "bent_edge:%d" % roundi(width * 2.0)
+	if _cache.has(key):
+		return _cache[key]
+	var half := width * 0.5
+	var white_half := width * 3.0 / 11.0
+	var core_half := width * 1.5 / 11.0
+	var img := Image.create(1, BAND_H, false, Image.FORMAT_RGBA8)
+	for y in BAND_H:
+		var v := (float(y) + 0.5) / float(BAND_H) * 2.0 - 1.0
+		var d := absf(v) * half
+		var color := Color(0, 0, 0, 0)
+		if d <= core_half:
+			color = Color(1, 1, 1, 0.0)
+		elif d <= white_half:
+			color = Color(1, 1, 1, 0.90)
+		else:
+			color = Color(0, 0, 0, 0.55)
+		img.set_pixel(0, y, color)
+	var tex := ImageTexture.create_from_image(img)
+	_cache[key] = tex
+	return tex
+
+
+## Path 轨迹：黑描边 + 透明核心（轨迹色单独用染色条画）。
+static func path_edge(width: float) -> Texture2D:
+	var key := "path_edge:%d" % roundi(width * 2.0)
+	if _cache.has(key):
+		return _cache[key]
+	var half := width * 0.5
+	var core_half := half - 2.0
+	var img := Image.create(1, BAND_H, false, Image.FORMAT_RGBA8)
+	for y in BAND_H:
+		var v := (float(y) + 0.5) / float(BAND_H) * 2.0 - 1.0
+		var d := absf(v) * half
+		img.set_pixel(0, y, Color(0, 0, 0, 0.0) if d <= core_half else Color(0, 0, 0, 0.55))
+	var tex := ImageTexture.create_from_image(img)
+	_cache[key] = tex
+	return tex
+
+
+## 轨迹/履带的方向箭头（V 形），tip 朝 +x，单位框 [-1,1]。
+static func chevron() -> Texture2D:
+	return _bake(64, "chevron", func(u: Vector2) -> Color:
+		var v := PackedVector2Array([Vector2(-1.0, 0.80), Vector2(0.12, 0.0), Vector2(-1.0, -0.80)])
+		var d := _polyline_distance(u, v, false)
+		return Color(1, 1, 1, 1.0 - smoothstep(0.26, 0.33, d)))
+
+
+## Seek 箭头的壳：tip 在原点，箭尾到 (-1, ±0.42)；黑边 + 白边，空心给主题色。
+static func seek_arrow() -> Texture2D:
+	if _cache.has("seek_arrow"):
+		return _cache["seek_arrow"]
+	var shape := PackedVector2Array([
+		Vector2(0.0, 0.0), Vector2(-1.0, 0.42), Vector2(-1.0, 0.218),
+		Vector2(-0.58, 0.0), Vector2(-1.0, -0.218), Vector2(-1.0, -0.42),
+	])
+	var centre := Vector2.ZERO
+	for p in shape:
+		centre += p
+	centre /= float(shape.size())
+	var outer := _scaled_about(shape, centre, 1.0)
+	var white := _scaled_about(shape, centre, 0.88)
+	var core := _scaled_about(shape, centre, 0.70)
+	var tex := _bake(64, "seek_arrow", func(u: Vector2) -> Color:
+		if Geometry2D.is_point_in_polygon(u, outer):
+			if Geometry2D.is_point_in_polygon(u, white):
+				return Color(0, 0, 0, 0) if Geometry2D.is_point_in_polygon(u, core) else Color(1, 1, 1, 0.95)
+			return Color(0.03, 0.04, 0.07, 0.88)
+		return Color(0, 0, 0, 0))
+	_cache["seek_arrow"] = tex
+	return tex
+
+
+static func _scaled_about(points: PackedVector2Array, centre: Vector2, k: float) -> PackedVector2Array:
+	var out := PackedVector2Array()
+	for p in points:
+		out.append(centre + (p - centre) * k)
+	return out
+
+
+## Limit 墙：外沿（亮）→ 内沿（暗）的两段渐变，v=0 是每段的起始边。
+static func limit_body_outer() -> Texture2D:
+	if _cache.has("limit_outer"):
+		return _cache["limit_outer"]
+	var img := Image.create(1, BAND_H, false, Image.FORMAT_RGBA8)
+	for y in BAND_H:
+		var v := float(y) / float(BAND_H - 1)
+		img.set_pixel(0, y, Color(0.96, 0.12, 0.22, lerpf(0.96, 0.94, v)))
+		img.set_pixel(0, y, Color(0.96, 0.12, 0.22, 0.96).lerp(Color(0.55, 0.045, 0.11, 0.94), v))
+	var tex := ImageTexture.create_from_image(img)
+	_cache["limit_outer"] = tex
+	return tex
+
+
+static func limit_body_inner() -> Texture2D:
+	if _cache.has("limit_inner"):
+		return _cache["limit_inner"]
+	var img := Image.create(1, BAND_H, false, Image.FORMAT_RGBA8)
+	for y in BAND_H:
+		var v := float(y) / float(BAND_H - 1)
+		img.set_pixel(0, y, Color(0.34, 0.020, 0.075, 0.92).lerp(Color(0.13, 0.012, 0.045, 0.62), v))
+	var tex := ImageTexture.create_from_image(img)
+	_cache["limit_inner"] = tex
+	return tex
+
+
+## Limit 警示条纹：中间实、两侧软，沿墙的径向铺（u 是横向）。
+static func limit_stripe() -> Texture2D:
+	if _cache.has("limit_stripe"):
+		return _cache["limit_stripe"]
+	var img := Image.create(8, BAND_H, false, Image.FORMAT_RGBA8)
+	for y in BAND_H:
+		for x in 8:
+			var v := absf((float(x) + 0.5) / 4.0 - 1.0)
+			img.set_pixel(x, y, Color(1, 1, 1, clampf(1.0 - v, 0.0, 1.0)))
+	var tex := ImageTexture.create_from_image(img)
+	_cache["limit_stripe"] = tex
+	return tex

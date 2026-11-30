@@ -267,6 +267,7 @@ func _initialize() -> void:
 		"test_grade_fraction",
 		"test_results_view_data",
 		"test_note_skin_textures",
+		"test_note_band_strip",
 		"test_playtest_pb_round_trip",
 		"test_results_hold",
 		"test_results_backdrop_blur",
@@ -8478,6 +8479,45 @@ func test_note_skin_textures() -> bool:
 	ok(hex_img.get_pixel(1, 1).a < 0.01, "hex fill leaves its corners transparent")
 	ok(hex_img.get_pixel(hex_img.get_width() / 2, hex_img.get_height() / 2).a > 0.5, "hex fill covers its centre")
 	ok(NoteSkin.star_shell(9.0).get_width() > NoteSkin.star_fill(9.0).get_width(), "star shell includes its outline")
+	var hold := NoteSkin.hold_gradient()
+	var hold_img := hold.get_image()
+	ok(hold_img.get_pixel(0, 0).a < hold_img.get_pixel(0, NoteSkin.BAND_H - 1).a,
+		"hold body is darker at the inner edge")
+	var path := NoteSkin.path_edge(20.0)
+	var path_img := path.get_image()
+	ok(path_img.get_pixel(0, path_img.get_height() / 2).a < 0.01, "path edge keeps its core transparent")
+	ok(path_img.get_pixel(0, 0).a > 0.0, "path edge bakes its outline")
+	var chevron := NoteSkin.chevron().get_image()
+	ok(chevron.get_pixel(16, 18).a > 0.5, "chevron texture keeps its V stroke")
+	ok(chevron.get_pixel(chevron.get_width() * 7 / 8, chevron.get_height() * 7 / 8).a < 0.05,
+		"chevron texture leaves the outside empty")
+	var arrow := NoteSkin.seek_arrow().get_image()
+	ok(arrow.get_pixel(16, 32).a < 0.05, "seek arrow bakes a transparent core for the tint")
+	ok(arrow.get_pixel(26, 32).a > 0.5, "seek arrow bakes its white shell")
+	var stripe := NoteSkin.limit_stripe().get_image()
+	ok(stripe.get_pixel(3, 8).a > 0.8, "limit stripe is opaque in the middle")
+	ok(stripe.get_pixel(0, 8).a < 0.5, "limit stripe fades at its edges")
+	return true
+
+
+func test_note_band_strip() -> bool:
+	# 直线条带：3 个点 → 6 个顶点，UV 内侧 0 / 外侧 1，两端各偏出半个带宽。
+	var strip := NoteBand.build_strip(PackedVector2Array([
+		Vector2(0, 0), Vector2(100, 0), Vector2(200, 0),
+	]), 10.0)
+	eq((strip["points"] as PackedVector2Array).size(), 6, "strip builds two vertices per point")
+	eq((strip["indices"] as PackedInt32Array).size(), 12, "strip builds two triangles per segment")
+	var points: PackedVector2Array = strip["points"]
+	var uvs: PackedVector2Array = strip["uvs"]
+	near(points[0].y, 10.0, 0.01, "strip offsets the first edge by half the width")
+	near(points[1].y, -10.0, 0.01, "strip offsets the other edge by half the width")
+	near(uvs[0].y, 1.0, 0.001, "outer edge uses the far side of the cross-section")
+	near(uvs[1].y, 0.0, 0.001, "inner edge uses the near side of the cross-section")
+	# 闭合环带：首尾相接，索引比开放条带多两个三角形。
+	var closed := NoteBand.build_strip(PackedVector2Array([
+		Vector2(0, 0), Vector2(100, 0), Vector2(100, 100), Vector2(0, 100),
+	]), 10.0, true)
+	eq((closed["indices"] as PackedInt32Array).size(), 24, "closed strip joins the last point back to the first")
 	return true
 
 

@@ -251,9 +251,6 @@ var _compat_drawing: bool = false
 ## 音符端点/中心点：一张贴图 + 每实例变换和颜色，一次 draw call 画完全部。
 var _cap_shell_multi: MultiMesh
 var _cap_core_multi: MultiMesh
-## 条带外观走贴图：纯色层（阴影/柔光/核心）和横截面层（黑边/白边/高光）。
-var _band_solid := NoteBatch.new()
-var _band_shell := NoteBatch.new()
 var _cap_capacity: int = 0
 var _cap_pos: PackedVector2Array = []
 var _cap_rad: PackedFloat32Array = []
@@ -3891,16 +3888,21 @@ func _draw_limit_wall_run(canvas: Control, outer: PackedVector2Array, bevel: Pac
 	var size: float = _note_scale()
 	# 配色：外沿是热的警示珊瑚红，墙体向圆心沉成深酒红并变透，
 	# 这样红区又不抢音符，又比一整块实心红更立体。
-	_draw_gradient_band(canvas, bevel, inner, Color(0.34, 0.020, 0.075, 0.92 * alpha),
-		Color(0.13, 0.012, 0.045, 0.62 * alpha))
-	_draw_gradient_band(canvas, outer, bevel, Color(0.96, 0.12, 0.22, 0.96 * alpha),
-		Color(0.55, 0.045, 0.11, 0.94 * alpha))
+	# 墙体渐变和警示条纹都走贴图；两条带分别覆盖 bevel→inner 和 outer→bevel。
+	NoteBand.draw_pairs(canvas, bevel, inner, NoteSkin.limit_body_inner(), Color(1, 1, 1, alpha))
+	NoteBand.draw_pairs(canvas, outer, bevel, NoteSkin.limit_body_outer(), Color(1, 1, 1, alpha))
 	if warning > 0.01:
-		var marks: PackedVector2Array = PackedVector2Array()
+		var quads: Array = []
 		for i in range(0, outer.size() - 1, 2):
-			marks.append(outer[i].lerp(outer[i + 1], 0.20))
-			marks.append(bevel[i].lerp(bevel[i + 1], 0.84))
-		canvas.draw_multiline(marks, Color(0.17, 0.024, 0.05, 0.72 * alpha * warning), 3.0 * size, true)
+			var a: Vector2 = outer[i].lerp(outer[i + 1], 0.20)
+			var b: Vector2 = bevel[i].lerp(bevel[i + 1], 0.84)
+			var delta: Vector2 = b - a
+			if delta.length() < 0.5:
+				continue
+			var side: Vector2 = Vector2(-delta.y, delta.x).normalized() * (1.5 * size)
+			quads.append(PackedVector2Array([a + side, a - side, b - side, b + side]))
+		NoteBand.draw_quads(canvas, quads, NoteSkin.limit_stripe(),
+			Color(0.17, 0.024, 0.05, 0.72 * alpha * warning))
 		# The inset rim still identifies the hazard while Seek shares the judgment line.
 		canvas.draw_polyline(bevel, Color(1.0, 0.46, 0.54, 0.80 * alpha * warning), 2.4 * size, true)
 		canvas.draw_polyline(inner, Color(0.90, 0.18, 0.24, 0.46 * alpha * warning), 1.5 * size, true)
@@ -3908,18 +3910,6 @@ func _draw_limit_wall_run(canvas: Control, outer: PackedVector2Array, bevel: Pac
 		canvas.draw_polyline(outer, Color(0.95, 0.14, 0.24, 0.16 * alpha), 9.0 * size, true)
 	canvas.draw_polyline(outer, Color(1.0, 0.68, 0.76, 0.92 * alpha), 2.0 * size, true)
 	canvas.draw_polyline(inner, Color(0.92, 0.20, 0.26, 0.32 * alpha), 1.2 * size, true)
-
-
-func _draw_gradient_band(canvas: Control, a: PackedVector2Array, b: PackedVector2Array, color_a: Color, color_b: Color) -> void:
-	var polygon: PackedVector2Array = a.duplicate()
-	var colors: PackedColorArray = PackedColorArray()
-	colors.resize(a.size() + b.size())
-	for i in a.size():
-		colors[i] = color_a
-	for i in range(b.size() - 1, -1, -1):
-		colors[polygon.size()] = color_b
-		polygon.append(b[i])
-	canvas.draw_polygon(polygon, colors)
 
 
 ## 红区激活期间的判定多边形（外弧 + 内弧）。
@@ -4311,14 +4301,19 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 			# 同押（同屏还有别的 path）时先垫一圈白描边，重叠加起来的带子才数得清。
 			if visible_count > 1:
 				canvas.draw_polyline(piece, Color(1, 1, 1, 0.34 * trail_dim), band_width * 1.7 + 8.0, false)
-			canvas.draw_polyline(piece, Color(0, 0, 0, 0.55 * trail_dim), band_width * 1.7 + 4.0, false)
+			# 轨迹本体：黑边横截面贴图 + 染色色芯，和环上音符共用同一套条带画法。
+			NoteBand.draw(canvas, piece, band_width * 1.7 + 4.0,
+				NoteSkin.path_edge(band_width * 1.7 + 4.0), Color(1, 1, 1, trail_dim))
 			if path_style == "ribbon":
 				# B 半透明丝带：宽而透的身体 + 一道亮边（Arcaea 式）。
-				canvas.draw_polyline(piece, Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.40 * trail_dim), band_width * 1.55, false)
-				canvas.draw_polyline(piece, Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim), band_width * 0.42, false)
+				NoteBand.draw(canvas, piece, band_width * 1.55, NoteSkin.band_core(),
+					Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.40 * trail_dim))
+				NoteBand.draw(canvas, piece, band_width * 0.42, NoteSkin.band_core(),
+					Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim))
 			else:
 				# A 粗 chevron 履带：实心带 + 内部箭头纹，方向一眼可读。
-				canvas.draw_polyline(piece, Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim), band_width * 1.7, false)
+				NoteBand.draw(canvas, piece, band_width * 1.7, NoteSkin.band_core(),
+					Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim))
 				if not dense_paths:
 					_draw_tread_marks(canvas, piece, band_width * 1.7, Color(0.04, 0.05, 0.08, 0.45 * trail_dim), run_offset, stroke_total)
 			# 方向箭头：丝带靠它读方向；履带本身已经带纹，只在远处留少量箭头。
@@ -4881,7 +4876,8 @@ func _skin() -> Dictionary:
 
 func _stroke_band(canvas: Control, points: PackedVector2Array, color: Color, width: float, alpha: float = 1.0, size_scale: float = -1.0, glow_mul: float = 1.0) -> void:
 	# 所有音符共用同一套描边/高光/发光，换肤只改参数，不改判定。
-	# 条带外观全部走贴图：6 段贴片近似弧线，纯色层一次提交、横截面层一次提交。
+	# 条带本体一次三角带提交（见 NoteBand），横截面贴图负责黑边/白边/高光，
+	# 中间透明区露出下面的纯色色芯。
 	if points.size() < 2:
 		return
 	var skin := _skin()
@@ -4891,30 +4887,20 @@ func _stroke_band(canvas: Control, points: PackedVector2Array, color: Color, wid
 	var glow := float(skin["glow"])
 	var shadow := float(skin["shadow"])
 	var w := width * k * band
-	var end := points.size() - 1
-	var seg := maxi(1, int(ceil(float(end) / 6.0)))
 	if glow > 0.01 and glow_mul > 0.01:
-		for i in range(0, end, seg):
-			_band_solid.add_segment(points[i], points[mini(i + seg, end)], w + 18.0 * glow_mul,
-				Color(color.r, color.g, color.b, 0.10 * glow * glow_mul * alpha))
+		canvas.draw_polyline(points, Color(color.r, color.g, color.b, 0.10 * glow * glow_mul * alpha),
+			w + 18.0 * glow_mul, false)
 	if shadow > 0.01:
-		var offset := Vector2(5, 7) * shadow
-		for i in range(0, end, seg):
-			_band_solid.add_segment(points[i] + offset, points[mini(i + seg, end)] + offset, w + 10.0,
-				Color(0, 0, 0, 0.38 * shadow * alpha))
-	for i in range(0, end, seg):
-		_band_solid.add_segment(points[i], points[mini(i + seg, end)], maxf(3.0, w * 0.62),
-			Color(color.r, color.g, color.b, 0.94 * alpha))
-	_band_solid.flush(canvas)
-	# 黑边 + 白边 + 高光由横截面贴图一次画完；核心的透明区刚好让下面的色块透出来。
-	for i in range(0, end, seg):
-		_band_shell.add_segment(points[i], points[mini(i + seg, end)], w + 5.0 * outline, Color.WHITE)
-	_band_shell.flush(canvas, NoteSkin.band_edge(skin, w))
+		var offset := PackedVector2Array()
+		for p in points:
+			offset.append(p + Vector2(5, 7) * shadow)
+		canvas.draw_polyline(offset, Color(0, 0, 0, 0.38 * shadow * alpha), w + 10.0, false)
+	NoteBand.draw(canvas, points, maxf(3.0, w * 0.62), NoteSkin.band_core(),
+		Color(color.r, color.g, color.b, 0.94 * alpha))
+	NoteBand.draw(canvas, points, w + 5.0 * outline, NoteSkin.band_edge(skin, w),
+		Color(1, 1, 1, alpha))
 	if String(skin["id"]) == "neon":
-		for i in range(0, end, seg):
-			_band_solid.add_segment(points[i], points[mini(i + seg, end)], maxf(2.0, w * 0.20),
-				Color(0.04, 0.06, 0.08, 0.85 * alpha))
-		_band_solid.flush(canvas)
+		canvas.draw_polyline(points, Color(0.04, 0.06, 0.08, 0.85 * alpha), maxf(2.0, w * 0.20), false)
 
 
 ## 环上的圆：星头的落点标记（不再包含星星本体）。
@@ -5012,33 +4998,20 @@ func _draw_hold_sector(canvas: Control, chart: Chart, note: Note, t: float, pre:
 	var center := project_design(Vector2.ZERO)
 	var outer := PackedVector2Array()
 	var inner := PackedVector2Array()
-	var edges := PackedVector2Array()
 	for i in steps + 1:
 		var angle := note.angle - half + width * float(i) / float(steps)
 		var data := _boundary_point(chart, fposmod(angle, 360.0) / 360.0, t)
 		if bool(data.get("gap", false)):
 			continue
 		var edge := project_design(data.point)
-		edges.append(edge)
 		outer.append(center.lerp(edge, outer_scale))
 		inner.append(center.lerp(edge, inner_scale))
 	if outer.size() < 2:
 		return
 	if part == 0:
-		# 头亮尾暗：从内缘到外缘分 10 段渐亮（世界计划式）。
-		var slices := 10
-		for s in slices:
-			var s0 := lerpf(inner_scale, outer_scale, float(s) / float(slices))
-			var s1 := lerpf(inner_scale, outer_scale, float(s + 1) / float(slices))
-			if s1 - s0 < 0.004 or edges.size() < 2:
-				continue
-			var quad := PackedVector2Array()
-			for k in edges.size():
-				quad.append(center.lerp(edges[k], s1))
-			for k in range(edges.size() - 1, -1, -1):
-				quad.append(center.lerp(edges[k], s0))
-			var alpha := lerpf(0.07, 0.42, float(s) / float(maxi(1, slices - 1)))
-			canvas.draw_colored_polygon(quad, Color(tint.r, tint.g, tint.b, alpha * fade))
+		# 身体是一张内暗外亮的横截面贴图，一条三角带画完；颜色和淡出走顶点色。
+		NoteBand.draw_pairs(canvas, inner, outer, NoteSkin.hold_gradient(),
+			Color(tint.r, tint.g, tint.b, fade))
 		# 外弧：贴着判定环的高亮边。
 		canvas.draw_polyline(outer, Color(1, 1, 1, 0.72 * fade), 2.0, false)
 		canvas.draw_polyline(outer, Color(tint.r, tint.g, tint.b, 0.95 * fade), 1.0, false)
@@ -5094,9 +5067,9 @@ func _draw_bent_hold(canvas: Control, chart: Chart, note: Note, t: float, pre: f
 		direction = (boundary - center).normalized()
 	var normal := Vector2(-direction.y, direction.x)
 	if part == 0:
-		canvas.draw_polyline(body, Color(0, 0, 0, 0.55 * fade), 11.0 * cs, false)
-		canvas.draw_polyline(body, Color(1, 1, 1, 0.90 * fade), 6.0 * cs, false)
-		canvas.draw_polyline(body, Color(tint.r, tint.g, tint.b, 0.92 * fade), 3.0 * cs, false)
+		NoteBand.draw(canvas, body, 3.0 * cs, NoteSkin.band_core(),
+			Color(tint.r, tint.g, tint.b, 0.92 * fade))
+		NoteBand.draw(canvas, body, 11.0 * cs, NoteSkin.bent_edge(11.0 * cs), Color(1, 1, 1, fade))
 		# 尾端同为虚化：柔光层代替实心金点。
 		canvas.draw_circle(body[0], 9.0 * cs, Color(tint.r, tint.g, tint.b, 0.10 * fade))
 		canvas.draw_circle(body[0], 6.0 * cs, Color(tint.r, tint.g, tint.b, 0.20 * fade))
@@ -5653,9 +5626,12 @@ func _draw_seek_chevron(canvas: Control, tip: Vector2, direction: Vector2, depth
 		for p in shape:
 			out.append(centre + (p - centre) * k)
 		return out
-	canvas.draw_colored_polygon(scaled.call(1.0), Color(0.03, 0.04, 0.07, 0.88 * alpha))
-	canvas.draw_colored_polygon(scaled.call(0.88), Color(1, 1, 1, 0.95 * alpha))
+	# 主题色芯在下，黑/白壳走贴图（贴图中心透明，正好露出色芯）。
 	canvas.draw_colored_polygon(scaled.call(0.70), Color(color.r, color.g, color.b, alpha))
+	canvas.draw_set_transform(tip, direction.angle(), Vector2.ONE)
+	canvas.draw_texture_rect(NoteSkin.seek_arrow(), Rect2(-depth, -depth, depth * 2.0, depth * 2.0), false,
+		Color(1, 1, 1, alpha))
+	canvas.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 
 ## 判定环上的 Seek 弧带：材质和 Tap 完全相同（同样的 _stroke_band、同样的圆头），
@@ -6795,12 +6771,11 @@ func _draw_chevron(canvas: Control, point: Vector2, direction: Vector2, color: C
 	var dir := direction.normalized()
 	if dir.length_squared() < 0.1:
 		return
-	var normal := Vector2(-dir.y, dir.x)
-	var tip := point + dir * size * 0.12
-	var left := point - dir * size + normal * size * 0.80
-	var right := point - dir * size - normal * size * 0.80
-	# 一条粗 V 形 polyline：比三层描边少 2/3 draw call，也不产生多边形三角化失败。
-	canvas.draw_polyline(PackedVector2Array([left, tip, right]), color, maxf(2.0, size * 0.52), false)
+	# 箭头走贴图：和履带纹、方向箭头共用同一张 V 形，皮肤换一张图即可。
+	var box := maxf(2.0, size * 2.0)
+	canvas.draw_set_transform(point, dir.angle(), Vector2.ONE)
+	canvas.draw_texture_rect(NoteSkin.chevron(), Rect2(-box * 0.5, -box * 0.5, box, box), false, color)
+	canvas.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 
 func _draw_star(canvas: Control, point: Vector2, radius: float, color: Color) -> void:

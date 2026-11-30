@@ -106,11 +106,14 @@ Trace 只用于手绘擦带，不再由 osu! 滑条生成。
 
 ## 贴图与以后换肤
 
-音符外观正在从逐帧画多边形改成贴图，方便以后做皮肤。默认皮肤仍然按现在的样式在启动时烘出来，外观不变。
+音符外观已经改成贴图，方便以后做皮肤。默认皮肤仍然按现在的样式在启动时烘出来，外观不变。
 
-- **已经走贴图**：Tap / Hold 头 / Bell / Anchor 的条带横截面（黑描边、白边、高光、色芯分层），两端圆头，星形、菱形、六边形、圆环、中心点。纹理是白色/灰度 + alpha，绘制时用音符颜色染色。编辑器时间轴的星 / 菱形 / 六边形 / 圆环也走同一套贴图。
-- **还是程序化**：Path 的轨迹、履带纹、方向箭头，Hold 的身体渐变，Seek / Bell 的整圈弧线，选中和高亮描边；编辑器时间轴的 Tap / Hold 长条仍按编辑图元画。这些和轨迹的实时投影绑定，换肤前需要先改成贴图带。
-- **条带**：`NoteSkin.band_edge(skin, width)` 按实际宽度烘一张 1×64 的横截面；色芯用纯色四边形单独画，所以皮肤可以换描边/白边/高光，色芯仍然跟音符颜色走。
+- **已经走贴图**：Tap / Hold / Bell / Anchor / Seek 的条带横截面（黑描边、白边、高光、色芯分层）和两端圆头；Hold 身体的径向渐变；Path 的轨迹横截面、履带纹、方向箭头；Seek 的箭头外壳；Limit 墙的渐变和警示条纹；星形、菱形、六边形、圆环、中心点。纹理是白色/灰度 + alpha，绘制时用音符颜色染色。编辑器时间轴的星 / 菱形 / 六边形 / 圆环也走同一套贴图。
+- **还是程序化**：判定环、舞台和刻度，光标，命中特效和选中高亮；编辑器时间轴的 Tap / Hold 长条仍按编辑图元画（它们是时间轴 UI，不是游玩音符）。
+- **条带**：`NoteBand` 把折线扩成三角带，一次 `canvas_item_add_triangle_array` 提交；`NoteSkin.band_edge(skin, width)` 按实际宽度烘一张 1×64 的横截面，色芯用纯色条单独画，所以皮肤可以换描边/白边/高光，色芯仍然跟音符颜色走。不能用 `draw_multimesh`：canvas 的绘制命令是延迟执行的，共用缓冲会让一帧里所有条带都画成最后一次 flush 的形状。
+- **Path**：`NoteBand` + `NoteSkin.path_edge(width)` 画轨迹，`NoteSkin.chevron()` 画履带纹和方向箭头；轨迹擦除、颜色压暗和投影逻辑不变。
+- **Hold**：`NoteSkin.hold_gradient()` 是内暗外亮的径向渐变；直 Hold 用内外两条边直接铺，弯 Hold 用 `bent_edge(width)`。
+- **Limit**：`limit_body_outer / limit_body_inner` 是墙体渐变，`limit_stripe()` 是警示条纹。
 - **字形**：`NoteSkin.star_fill / star_shell / star_outline / diamond_fill / diamond_shell / diamond_outline / hex_fill / hex_shell / hex_outline`，按半径缓存。
 - **换肤入口**：把 `NoteSkin` 里对应的纹理换成 PNG 即可；保持「白色/灰度 + alpha、不预乘颜色」的约定，绘制代码不用改。未来的皮肤目录可以按 `assets/note_skins/<id>/` 放同名图，找不到时回退到现在的程序化烘焙。
 - 贴图只影响外观，判定、边界和最近点仍然走 `core/`，不会因为换肤而改变。
