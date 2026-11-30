@@ -202,6 +202,7 @@ func _initialize() -> void:
 		"test_simai_relax_keeps_slow",
 		"test_sentakki_slide_library",
 		"test_editor_tabs",
+		"test_reopen_same_chart",
 		"test_convert_optimizer_fast_path",
 		"test_sweep_runs_to_bells",
 		"test_simai_bpm_jump_star_speed",
@@ -267,6 +268,7 @@ func _initialize() -> void:
 		"test_results_view_data",
 		"test_playtest_pb_round_trip",
 		"test_results_hold",
+		"test_results_backdrop_blur",
 		"test_audio_clock",
 		"test_audio_clock_rate",
 		"test_calibration_offset",
@@ -5575,6 +5577,30 @@ func test_sentakki_slide_library() -> bool:
 	return true
 
 
+func test_reopen_same_chart() -> bool:
+	# 重复打开检测：同一路径（工程文件夹 / set.json / .tmc 包）要能认出来。
+	var app: App = load("res://charter/app.gd").new()
+	app.name = "ReopenTestApp"
+	root.add_child(app)
+	eq(app.source_key(""), "", "an unsaved chart has no key")
+	var dir := "user://test_reopen_project"
+	var abs_dir := ProjectSettings.globalize_path(dir)
+	DirAccess.make_dir_recursive_absolute(abs_dir)
+	var file := FileAccess.open(dir.path_join("set.json"), FileAccess.WRITE)
+	file.store_string("{\"tamaki3-set\": 1}")
+	file.close()
+	eq(app.source_key(dir), app.source_key(dir.path_join("set.json")), "a project folder and its set file share a key")
+	app.set_chart(DemoChart.make_empty({"bpm": 120.0}), dir.path_join("set.json"), false)
+	app.ensure_tab()
+	eq(app.find_open_tab(dir), 0, "the open project is found by its folder")
+	eq(app.find_open_tab(dir.path_join("set.json")), 0, "the open project is found by its set file")
+	eq(app.find_open_tab("user://elsewhere/chart.json"), -1, "another path is not a duplicate")
+	app.queue_free()
+	DirAccess.remove_absolute(abs_dir.path_join("set.json"))
+	DirAccess.remove_absolute(abs_dir)
+	return true
+
+
 func test_editor_tabs() -> bool:
 	# 标签页文档状态机：新建 / 切换 / 关闭都要保住各自的谱面与脏标记。
 	var app = load("res://charter/app.gd").new()
@@ -7649,6 +7675,25 @@ func test_results_hold() -> bool:
 	run._process(0.7)
 	eq(run._results.visible, true, "results appear when the hold elapses")
 	eq(run._pending_results.is_empty(), true, "the pending snapshot is consumed once")
+	run.queue_free()
+	return true
+
+
+func test_results_backdrop_blur() -> bool:
+	# 结算背景用逐级缩放做模糊：硬边必须变成渐变，不能留一步缩小后的条纹。
+	var image := Image.create(400, 200, false, Image.FORMAT_RGBA8)
+	image.fill(Color(0, 0, 0, 1))
+	image.fill_rect(Rect2i(200, 0, 200, 200), Color(1, 1, 1, 1))
+	var run := Playtest.new()
+	root.add_child(run)
+	var blurred: Texture2D = run._backdrop_texture(ImageTexture.create_from_image(image), "blur-test")
+	ok(blurred != null, "a cover turns into a backdrop")
+	ok(run._backdrop_texture(ImageTexture.create_from_image(image), "blur-test") == blurred, "the backdrop is cached per cover")
+	var out: Image = blurred.get_image()
+	ok(out.get_width() > 96, "the backdrop keeps enough resolution to stretch smoothly")
+	var edge := out.get_pixel(200, 100).r
+	ok(edge > 0.15 and edge < 0.85, "the hard edge is averaged into a gradient")
+	ok(out.get_pixel(20, 100).r < 0.2 and out.get_pixel(380, 100).r > 0.8, "flat areas keep black and white")
 	run.queue_free()
 	return true
 

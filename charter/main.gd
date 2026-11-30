@@ -143,6 +143,9 @@ var _import_diff_label: Label = null
 var _tabs: TabBar = null
 var _tab_close_index: int = -1
 var _tab_close_dialog: ConfirmationDialog = null
+var _reopen_dialog: ConfirmationDialog = null
+var _pending_open_path: String = ""
+var _pending_open_tab: int = -1
 var _syncing_tabs: bool = false
 var _snap_option: OptionButton
 var _rail_snap_check: CheckBox
@@ -1806,16 +1809,7 @@ func _build_dialogs() -> void:
 	_open_dialog.filters = PackedStringArray(["*.json,*.lbp ; Tamaki 谱面 / 谱面包"])
 	_open_dialog.title = "打开谱面文件夹 / 单文件 / 谱面包"
 	var open_selected := func(path: String) -> void:
-		_app.ensure_tab()
-		if _can_async_open(path):
-			_begin_async_open(path)
-			return
-		if _app.load_chart(path):
-			_app.add_tab_from_current()
-			_sync_from_app()
-			_refresh_tabs()
-		else:
-			_app.restore_active_tab()
+		_request_open(path)
 	_open_dialog.dir_selected.connect(open_selected)
 	_open_dialog.file_selected.connect(open_selected)
 	add_child(_open_dialog)
@@ -3475,10 +3469,64 @@ func _on_files_dropped(files: PackedStringArray) -> void:
 
 ## 打开拖进来的谱面 / 谱面包（和「文件 → 打开」走同一条路）。
 func _open_chart_path(path: String) -> bool:
+	return _request_open(path)
+
+
+## 同一个文件已经开着时先问：切过去 / 仍然新开 / 取消。
+## 返回 true 表示这次点击已经处理（没弹窗时直接返回打开结果）。
+func _request_open(path: String) -> bool:
+	if _app == null:
+		return false
+	var index: int = _app.find_open_tab(path)
+	if index < 0:
+		return _open_chart_now(path)
+	if index == _app.active_tab:
+		_show_toast("这张谱面已经在当前标签页里打开了", "info")
+		return true
+	_pending_open_path = path
+	_pending_open_tab = index
+	_ensure_reopen_dialog()
+	_reopen_dialog.dialog_text = "「%s」已经打开。\n切过去接着编辑，或者再开一个副本（两个标签保存时会互相覆盖）。" % _app.tab_label(index).trim_prefix("● ")
+	_reopen_dialog.popup_centered()
+	return true
+
+
+func _ensure_reopen_dialog() -> void:
+	if _reopen_dialog != null:
+		return
+	_reopen_dialog = ConfirmationDialog.new()
+	_reopen_dialog.title = "这张谱面已经打开"
+	_reopen_dialog.ok_button_text = "切换到该标签"
+	_reopen_dialog.cancel_button_text = "取消"
+	_reopen_dialog.add_button("仍然新开（保存会互相覆盖）", true, "duplicate")
+	_reopen_dialog.confirmed.connect(func() -> void:
+		if _pending_open_tab >= 0:
+			_on_tab_changed(_pending_open_tab)
+		_pending_open_tab = -1
+		_pending_open_path = ""
+	)
+	_reopen_dialog.custom_action.connect(func(action: StringName) -> void:
+		if action == &"duplicate":
+			var path := _pending_open_path
+			_pending_open_tab = -1
+			_pending_open_path = ""
+			_reopen_dialog.hide()
+			_open_chart_now(path)
+	)
+	_reopen_dialog.canceled.connect(func() -> void:
+		_pending_open_tab = -1
+		_pending_open_path = ""
+	)
+	add_child(_reopen_dialog)
+
+
+func _open_chart_now(path: String) -> bool:
+	_app.ensure_tab()
 	if _can_async_open(path):
 		_begin_async_open(path)
 		return true
 	if not _app.load_chart(path):
+		_app.restore_active_tab()
 		return false
 	_app.add_tab_from_current()
 	_sync_from_app()

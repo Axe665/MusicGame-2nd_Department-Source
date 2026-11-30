@@ -66,12 +66,12 @@ func _init() -> void:
 	_backdrop_image.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	_backdrop_image.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
 	_backdrop_image.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
-	_backdrop_image.modulate = Color(1, 1, 1, 0.45)
+	_backdrop_image.modulate = Color(1, 1, 1, 0.90)
 	_backdrop_image.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_backdrop.add_child(_backdrop_image)
 	_backdrop_image.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	var tint := ColorRect.new()
-	tint.color = Color(0.02, 0.025, 0.035, 0.72)
+	tint.color = Color(0.02, 0.025, 0.035, 0.66)
 	tint.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_backdrop.add_child(tint)
 	tint.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)

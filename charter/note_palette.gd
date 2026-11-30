@@ -113,66 +113,53 @@ func _draw_icon(type: String, center: Vector2, r: float, color: Color) -> void:
 	NoteGlyph.ring(self, center, rx, ry, Color(0, 0, 0, 0.14), 1.2, 36)
 	match type:
 		"tap":
-			# 实心判定位 + 环顶的红色打击条。
-			var disc := center + Vector2(0, r * 0.10)
-			draw_circle(disc + Vector2(0, 1.5), r * 0.48, Color(0, 0, 0, 0.10))
-			draw_circle(disc, r * 0.48, Color(1, 1, 1, 0.96))
-			draw_arc(disc, r * 0.48, 0.0, TAU, 40, Color(0, 0, 0, 0.12), 1.0, true)
-			var bar := center + Vector2(0, -r * 0.40)
-			draw_line(bar + Vector2(-r * 0.50, 0), bar + Vector2(r * 0.50, 0), color, 5.0)
-			draw_circle(bar + Vector2(-r * 0.50, 0), 2.5, color)
-			draw_circle(bar + Vector2(r * 0.50, 0), 2.5, color)
-			draw_line(bar + Vector2(0, -4.0), bar + Vector2(0, 2.0), UITheme.CARD_INK, 1.4)
+			var span := 50.0
+			NoteGlyph.stroke_arc(self, center, rx, ry, -span * 0.5, span * 0.5, color, 4.2, 14)
+			var p := NoteGlyph.ellipse_point(center, rx, ry, 0.0)
+			var n := NoteGlyph.ring_normal(center, rx, ry, 0.0)
+			draw_line(p - n * 5.0, p + n * 4.0, UITheme.CARD_INK, 1.6, true)
+			draw_circle(p, 1.5, UITheme.CARD_INK)
 		"hold":
-			var span := 30.0
-			NoteGlyph.fill_sector(self, center, rx * 0.94, ry * 0.94, -span * 0.58, span * 0.58,
-				Color(color.r, color.g, color.b, 0.22), 16)
-			NoteGlyph.stroke_arc(self, center, rx * 0.94, ry * 0.94, -span, span, color, 5.0, 16)
-			NoteGlyph.stroke_arc(self, center, rx * 0.94, ry * 0.94, -span + 3.0, span - 3.0,
-				Color(1, 1, 1, 0.45), 1.2, 12)
-			var top := center.y - ry * 0.74
-			draw_colored_polygon(PackedVector2Array([
-				Vector2(center.x - r * 0.30, top),
-				Vector2(center.x + r * 0.30, top),
-				Vector2(center.x, center.y - ry * 0.08),
-			]), Color(color.r, color.g, color.b, 0.38))
+			var span := 56.0
+			NoteGlyph.fill_sector(self, center, rx, ry, -span * 0.5, span * 0.5, Color(color.r, color.g, color.b, 0.30), 20)
+			NoteGlyph.stroke_arc(self, center, rx, ry, -span * 0.5, span * 0.5, color, 4.0, 18)
+			NoteGlyph.stroke_arc(self, center, rx, ry, -span * 0.5 + 1.0, span * 0.5 - 1.0, Color(1, 1, 1, 0.38), 1.1, 16)
+			NoteGlyph.stroke_arc(self, center, rx * 0.52, ry * 0.52, -span * 0.5 + 6.0, span * 0.5 - 6.0, Color(color.r, color.g, color.b, 0.58), 1.6, 14)
 		"path":
 			var head := NoteGlyph.ellipse_point(center, rx, ry, 0.0)
-			var tail := NoteGlyph.ellipse_point(center, rx * 0.66, ry * 0.66, 215.0)
-			var control := center + Vector2(-rx * 0.58, -ry * 0.12)
+			var tail := NoteGlyph.ellipse_point(center, rx * 0.60, ry * 0.60, 150.0)
+			var control := center + Vector2(rx * 0.50, -ry * 0.10)
 			var trail := PackedVector2Array()
 			for i in 13:
 				var t := float(i) / 12.0
 				var q0 := head.lerp(control, t)
 				var q1 := control.lerp(tail, t)
 				trail.append(q0.lerp(q1, t))
-			draw_polyline(trail, color, 2.2, true)
-			NoteGlyph.star(self, head, r * 0.36, color, 2.0)
-			draw_circle(tail, 2.2, color)
+			draw_polyline(trail, color, 2.0, true)
+			NoteGlyph.star(self, head, r * 0.34, color, 1.8)
+			draw_circle(tail, 2.0, color)
 		"seek":
+			NoteGlyph.stroke_arc(self, center, rx, ry, 0.0, 360.0, color, 2.2, 36)
 			for i in 8:
-				var start := float(i) * 45.0 + 7.0
-				NoteGlyph.stroke_arc(self, center, rx * 0.90, ry * 0.90, start, start + 26.0, color, 2.6, 8)
-				var a := float(i) * 45.0 + 42.0
-				var p := NoteGlyph.ellipse_point(center, rx * 0.90, ry * 0.90, a)
-				var n := NoteGlyph.ring_normal(center, rx * 0.90, ry * 0.90, a)
-				var side := Vector2(-n.y, n.x) * 2.4
-				draw_colored_polygon(PackedVector2Array([p - n * 4.2, p + side, p - side]), color)
+				var a := float(i) * 45.0
+				var p := NoteGlyph.ellipse_point(center, rx, ry, a)
+				var n := NoteGlyph.ring_normal(center, rx, ry, a)
+				var tip := p - n * 4.0
+				var side := Vector2(-n.y, n.x) * 2.2
+				draw_colored_polygon(PackedVector2Array([tip, p + side, p - side]), color)
 		"anchor":
 			var p := NoteGlyph.ellipse_point(center, rx, ry, 0.0)
-			NoteGlyph.diamond(self, p, r * 0.36, color, 2.2)
-			var q := center + Vector2(0, r * 0.10)
-			draw_line(p + Vector2(0, r * 0.36), q, Color(color.r, color.g, color.b, 0.8), 1.4, true)
-			draw_circle(q, 2.2, color)
+			NoteGlyph.diamond(self, p, r * 0.32, color, 1.8)
+			var q := p + Vector2(0, r * 0.50)
+			draw_line(p, q, Color(color.r, color.g, color.b, 0.75), 1.2, true)
+			draw_circle(q, 1.7, color)
 		"bell":
-			var span := 32.0
-			NoteGlyph.bell_band(self, center, rx, ry, -span, span, 7.0, 3.5)
-			draw_circle(center, r * 0.15, UITheme.KEY_YELLOW)
-			draw_arc(center, r * 0.15, 0.0, TAU, 20, Color(1, 1, 1, 0.92), 1.3, true)
+			var span := 60.0
+			NoteGlyph.bell_band(self, center, rx, ry, -span * 0.5, span * 0.5, 6.0, 3.0)
 		"limit":
-			var span := 40.0
-			NoteGlyph.fill_sector(self, center, rx, ry, -span, span, Color(color.r, color.g, color.b, 0.26), 20)
-			NoteGlyph.stroke_arc(self, center, rx, ry, -span, span, color, 3.4, 18)
+			var span := 80.0
+			NoteGlyph.fill_sector(self, center, rx, ry, -span * 0.5, span * 0.5, Color(color.r, color.g, color.b, 0.22), 20)
+			NoteGlyph.stroke_arc(self, center, rx, ry, -span * 0.5, span * 0.5, color, 3.0, 18)
 			var top := NoteGlyph.ellipse_point(center, rx, ry, 0.0)
 			draw_dashed_line(center, top, Color(color.r, color.g, color.b, 0.55), 1.2, 3.0, true, true)
 
