@@ -6671,18 +6671,7 @@ func _hud_arc(canvas: Control, affine: Array, from_deg: float, to_deg: float, ra
 
 
 func _rank_color(rank: String) -> Color:
-	match rank:
-		"AAA":
-			return UITheme.GOLD
-		"AA":
-			return UITheme.CYAN
-		"A":
-			return UITheme.MINT
-		"B":
-			return UITheme.AMBER
-		"C":
-			return UITheme.CORAL
-	return UITheme.MUTED
+	return UITheme.rank_color(rank)
 
 
 func _tier_color(tier: String) -> Color:

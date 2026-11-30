@@ -1,0 +1,756 @@
+class_name ResultsView
+extends Control
+
+## 试玩结算页：三环（封面 / 五档占比 / 评级刻度）＋ 右列数字 ＋ 底部动作。
+## 只管显示与入场动画；动作通过 action(id) 交回 Playtest，音频通过信号交给它播。
+## 版式按 1600×900 设计，整体等比缩放居中，窗口比例变化时不会把环拉成椭圆。
+
+signal action(id: String)
+## 准确率滚动时的 tick；参数是音高。
+signal roll_tick(pitch: float)
+## 评级徽章落下的一声。
+signal badge_landed
+
+const DESIGN := Vector2(1600.0, 900.0)
+## lazer 的节奏：200ms 出现 + 450ms 延迟 + 3000ms 准确率滚动。
+const INTRO_SEC := 3.65
+const RING_RECT := Rect2(24.0, 30.0, 720.0, 720.0)
+const RIGHT_RECT := Rect2(800.0, 34.0, 744.0, 724.0)
+const PANEL_RECT := Rect2(24.0, 408.0, 1552.0, 352.0)
+
+const BAND_FROM := [0.0, 60.0, 70.0, 80.0, 90.0, 95.0]
+const BAND_TO := [60.0, 70.0, 80.0, 90.0, 95.0, 100.0]
+const BAND_LABEL := ["D", "C", "B", "A", "S", "S+"]
+const TIER_ORDER := ["PERFECT", "GREAT", "GOOD", "BAD", "MISS"]
+
+const ACTION_TEXT := {
+	"apply_bias": "把本局偏差写进本谱面",
+	"replay": "回放本局",
+	"export_replay": "导出回放",
+	"export_video": "导出视频",
+	"retry": "重试",
+	"exit": "返回编辑器（Esc）",
+	"toggle_analysis": "展开分析",
+	"toggle_log": "事件日志",
+	"screenshot": "保存截图",
+}
+
+
+## 准确率在评级环上的位置 0–1：六档各占 60°，档内按阈值区间推进。
+static func grade_fraction(accuracy: float) -> float:
+	if accuracy < 0.0:
+		return 0.0
+	for i in BAND_FROM.size():
+		var low := float(BAND_FROM[i])
+		var high := float(BAND_TO[i])
+		if accuracy < high or i == BAND_FROM.size() - 1:
+			var t := clampf((accuracy - low) / maxf(0.001, high - low), 0.0, 1.0)
+			return (float(i) + t) / float(BAND_FROM.size())
+	return 1.0
+
+
+func _init() -> void:
+	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	mouse_filter = Control.MOUSE_FILTER_STOP
+
+	var scrim := ColorRect.new()
+	scrim.color = Color(0.02, 0.025, 0.035, 0.72)
+	scrim.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(scrim)
+	scrim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+
+	_build_design()
+	resized.connect(_layout)
+	_layout()
+	set_process(false)
+
+
+func _build_design() -> void:
+	_design = Control.new()
+	_design.size = DESIGN
+	_design.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_design)
+
+	_ring = GradeRing.new()
+	_ring.position = RING_RECT.position
+	_ring.size = RING_RECT.size
+	_ring.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_design.add_child(_ring)
+
+	_build_right_column()
+	_build_footer()
+	_build_panels()
+
+
+func _build_right_column() -> void:
+	var column := VBoxContainer.new()
+	column.position = RIGHT_RECT.position
+	column.size = RIGHT_RECT.size
+	column.add_theme_constant_override("separation", 12)
+	_design.add_child(column)
+
+	# 准确率 + 个人最佳
+	var top := HBoxContainer.new()
+	top.add_theme_constant_override("separation", 6)
+	column.add_child(top)
+	_accuracy = Label.new()
+	_accuracy.text = "—"
+	UITheme.style_mono(_accuracy, 104, UITheme.INK)
+	top.add_child(_accuracy)
+	var percent := Label.new()
+	percent.text = "%"
+	UITheme.style_mono(percent, 34, UITheme.MUTED)
+	percent.size_flags_vertical = Control.SIZE_SHRINK_END
+	top.add_child(percent)
+	var push := Control.new()
+	push.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	top.add_child(push)
+	_best = Button.new()
+	_best.flat = true
+	_best.alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_best.add_theme_font_override("font", UITheme.mono_font())
+	_best.add_theme_font_size_override("font_size", 15)
+	_best.add_theme_color_override("font_color", UITheme.CYAN)
+	_best.visible = false
+	_best.pressed.connect(func() -> void: action.emit("play_best"))
+	top.add_child(_best)
+
+	# 评级徽章 + 徽章
+	var badge_row := HBoxContainer.new()
+	badge_row.add_theme_constant_override("separation", 10)
+	column.add_child(badge_row)
+	_badge_row = badge_row
+	_badge = PanelContainer.new()
+	_badge_style = StyleBoxFlat.new()
+	_badge_style.set_corner_radius_all(5)
+	_badge_style.content_margin_left = 18.0
+	_badge_style.content_margin_right = 18.0
+	_badge_style.content_margin_top = 0.0
+	_badge_style.content_margin_bottom = 0.0
+	_badge.add_theme_stylebox_override("panel", _badge_style)
+	badge_row.add_child(_badge)
+	_grade = Label.new()
+	_grade.text = "—"
+	_grade.add_theme_font_override("font", UITheme.bold_font())
+	_grade.add_theme_font_size_override("font_size", 44)
+	_grade.add_theme_color_override("font_color", UITheme.CARD_INK)
+	_badge.add_child(_grade)
+	badge_row.add_child(_chip_label("全连", "FC", UITheme.MINT))
+	badge_row.add_child(_chip_label("全 P", "AP", UITheme.ACCENT))
+	badge_row.add_child(_chip_label("镜像", "MIRROR", UITheme.VIOLET))
+	badge_row.add_child(_chip_label("自动演示", "AUTO", UITheme.AMBER))
+	badge_row.add_child(_chip_label("回放", "REPLAY", UITheme.CYAN))
+
+	# 曲目
+	var song := VBoxContainer.new()
+	song.add_theme_constant_override("separation", 2)
+	column.add_child(song)
+	_title = Label.new()
+	_title.clip_text = true
+	_title.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	UITheme.style_label(_title, 30, UITheme.INK)
+	song.add_child(_title)
+	_artist = Label.new()
+	_artist.clip_text = true
+	UITheme.style_label(_artist, 16, UITheme.MUTED)
+	song.add_child(_artist)
+	_meta = Label.new()
+	_meta.clip_text = true
+	UITheme.style_mono(_meta, 13, UITheme.FAINT)
+	song.add_child(_meta)
+
+	# 关键数字
+	var stats := HBoxContainer.new()
+	stats.add_theme_constant_override("separation", 26)
+	column.add_child(stats)
+	_combo = _stat(stats, "最大连击")
+	_ur = _stat(stats, "不稳定率 UR")
+	_bias = _stat(stats, "平均偏差 ms")
+	_limit = _stat(stats, "Limit 断连")
+	_path_line = Label.new()
+	UITheme.style_mono(_path_line, 13, UITheme.MUTED)
+	column.add_child(_path_line)
+
+	# 五档明细
+	var tiers := VBoxContainer.new()
+	tiers.add_theme_constant_override("separation", 5)
+	column.add_child(tiers)
+	for tier in TIER_ORDER:
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 10)
+		tiers.add_child(row)
+		_tier_rows[tier] = row
+		var name := Label.new()
+		name.text = tier
+		name.custom_minimum_size = Vector2(92, 0)
+		UITheme.style_mono(name, 12, UITheme.MUTED)
+		row.add_child(name)
+		var bar := TierBar.new()
+		bar.custom_minimum_size = Vector2(0, 8)
+		bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		row.add_child(bar)
+		var count := Label.new()
+		count.custom_minimum_size = Vector2(86, 0)
+		count.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		UITheme.style_mono(count, 19, UITheme.INK)
+		row.add_child(count)
+		_tier_bars[tier] = bar
+		_tier_counts[tier] = count
+
+	var spacer := Control.new()
+	spacer.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	column.add_child(spacer)
+
+	_apply_bias = _button(column, "apply_bias")
+	_apply_bias.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_apply_bias.custom_minimum_size = Vector2(0, 42)
+
+	var row2 := HBoxContainer.new()
+	row2.add_theme_constant_override("separation", 10)
+	column.add_child(row2)
+	_action_row = row2
+	for id in ["replay", "export_replay", "export_video"]:
+		var button := _button(row2, id)
+		button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		button.custom_minimum_size = Vector2(0, 44)
+
+
+func _build_footer() -> void:
+	var footer := HBoxContainer.new()
+	footer.position = Vector2(24.0, 792.0)
+	footer.size = Vector2(1552.0, 48.0)
+	footer.add_theme_constant_override("separation", 10)
+	_design.add_child(footer)
+	_footer = footer
+	_button(footer, "retry").custom_minimum_size = Vector2(150, 44)
+	_button(footer, "exit").custom_minimum_size = Vector2(230, 44)
+	var push := Control.new()
+	push.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	footer.add_child(push)
+	_button(footer, "toggle_analysis").custom_minimum_size = Vector2(150, 44)
+	_button(footer, "toggle_log").custom_minimum_size = Vector2(180, 44)
+	_button(footer, "screenshot").custom_minimum_size = Vector2(150, 44)
+
+	_status = Label.new()
+	_status.position = Vector2(24.0, 758.0)
+	_status.size = Vector2(1552.0, 26.0)
+	_status.clip_text = true
+	UITheme.style_label(_status, 13, UITheme.CYAN)
+	_design.add_child(_status)
+
+
+func _build_panels() -> void:
+	_analysis = PanelContainer.new()
+	_analysis.position = PANEL_RECT.position
+	_analysis.size = PANEL_RECT.size
+	_analysis.add_theme_stylebox_override("panel", _panel_style())
+	_analysis.visible = false
+	_design.add_child(_analysis)
+	var charts := HBoxContainer.new()
+	charts.add_theme_constant_override("separation", 18)
+	_analysis.add_child(charts)
+	var left := _chart_column(charts, "判定偏差分布（±150ms）")
+	_timing_chart = TimingChart.new()
+	_timing_chart.custom_minimum_size = Vector2(700, 260)
+	_timing_chart.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	left.add_child(_timing_chart)
+	var right := _chart_column(charts, "判定散布（上 Late / 下 Early）")
+	_scatter_chart = JudgeScatter.new()
+	_scatter_chart.custom_minimum_size = Vector2(700, 260)
+	_scatter_chart.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	right.add_child(_scatter_chart)
+
+	_log_panel = PanelContainer.new()
+	_log_panel.position = PANEL_RECT.position
+	_log_panel.size = PANEL_RECT.size
+	_log_panel.add_theme_stylebox_override("panel", _panel_style())
+	_log_panel.visible = false
+	_design.add_child(_log_panel)
+	_log_text = RichTextLabel.new()
+	_log_text.bbcode_enabled = false
+	_log_text.scroll_active = true
+	_log_text.add_theme_font_override("normal_font", UITheme.mono_font())
+	_log_text.add_theme_font_size_override("normal_font_size", 13)
+	_log_text.add_theme_color_override("default_color", UITheme.MUTED)
+	_log_panel.add_child(_log_text)
+
+
+func _panel_style() -> StyleBoxFlat:
+	var style := StyleBoxFlat.new()
+	style.bg_color = UITheme.PANEL
+	style.border_color = UITheme.BORDER_BRIGHT
+	style.set_border_width_all(1)
+	style.set_corner_radius_all(4)
+	style.content_margin_left = 14.0
+	style.content_margin_right = 14.0
+	style.content_margin_top = 12.0
+	style.content_margin_bottom = 12.0
+	return style
+
+
+func _chart_column(parent: HBoxContainer, title: String) -> VBoxContainer:
+	var column := VBoxContainer.new()
+	column.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	column.add_theme_constant_override("separation", 4)
+	parent.add_child(column)
+	var label := Label.new()
+	label.text = title
+	UITheme.style_mono(label, 12, UITheme.MUTED)
+	column.add_child(label)
+	return column
+
+
+func _style_button(button: Button) -> void:
+	button.add_theme_font_size_override("font_size", 14)
+	button.clip_text = true
+
+
+func _button(parent: Control, id: String) -> Button:
+	var button := Button.new()
+	button.text = String(ACTION_TEXT.get(id, id))
+	_style_button(button)
+	button.pressed.connect(func() -> void: action.emit(id))
+	parent.add_child(button)
+	_buttons[id] = button
+	return button
+
+
+func _chip_label(_caption: String, text: String, color: Color) -> Control:
+	var panel := PanelContainer.new()
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(color.r, color.g, color.b, 0.14)
+	style.border_color = Color(color.r, color.g, color.b, 0.45)
+	style.set_border_width_all(1)
+	style.set_corner_radius_all(3)
+	style.content_margin_left = 8.0
+	style.content_margin_right = 8.0
+	style.content_margin_top = 2.0
+	style.content_margin_bottom = 2.0
+	panel.add_theme_stylebox_override("panel", style)
+	panel.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	var label := Label.new()
+	label.text = text
+	UITheme.style_mono(label, 12, color)
+	panel.add_child(label)
+	panel.visible = false
+	_chips[text] = panel
+	return panel
+
+
+func _stat(parent: HBoxContainer, caption: String) -> Label:
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 0)
+	parent.add_child(box)
+	var value := Label.new()
+	value.text = "—"
+	UITheme.style_mono(value, 26, UITheme.INK)
+	box.add_child(value)
+	var label := Label.new()
+	label.text = caption
+	UITheme.style_label(label, 12, UITheme.FAINT)
+	box.add_child(label)
+	_stat_boxes.append(box)
+	return value
+
+
+func _layout() -> void:
+	if _design == null:
+		return
+	var k: float = minf(size.x / DESIGN.x, size.y / DESIGN.y) if size.x > 1.0 and size.y > 1.0 else 1.0
+	_design.scale = Vector2(k, k)
+	_design.position = (size - DESIGN * k) * 0.5
+
+
+## ── 数据 ────────────────────────────────────────────────────────
+func show_data(data: Dictionary) -> void:
+	_data = data
+	visible = true
+	_analysis.visible = false
+	_log_panel.visible = false
+	_buttons["toggle_analysis"].text = "展开分析"
+	_toggle_open = ""
+
+	_ring.set_result(
+		float(data.get("accuracy", -1.0)),
+		data.get("tiers", {}),
+		int(data.get("judged", 0)),
+		data.get("cover", null),
+		String(data.get("grade", "—"))
+	)
+
+	_target_accuracy = maxf(0.0, float(data.get("accuracy", -1.0)))
+	var band := String(data.get("grade", "—"))
+	_grade.text = band
+	_badge_style.bg_color = UITheme.rank_color(band)
+	_badge_style.border_color = UITheme.rank_color(band)
+
+	_title.text = String(data.get("title", "未命名谱面"))
+	_artist.text = String(data.get("artist", ""))
+	var level := float(data.get("level", -1.0))
+	var meta := String(data.get("difficulty", ""))
+	if level > 0.0:
+		meta += "  %.1f★" % level
+	if not String(data.get("creator", "")).is_empty():
+		meta += "  " + String(data.get("creator", ""))
+	_meta.text = meta
+
+	_set_chip("FC", bool(data.get("fc", false)))
+	_set_chip("AP", bool(data.get("ap", false)))
+	_set_chip("MIRROR", String(data.get("mirror", "off")) != "off")
+	_set_chip("AUTO", bool(data.get("auto", false)))
+	_set_chip("REPLAY", bool(data.get("replay", false)))
+
+	_combo.text = "%d" % int(data.get("max_combo", 0))
+	_ur.text = "%.2f" % float(data.get("ur", 0.0))
+	_bias.text = "%+.1f" % float(data.get("bias", 0.0))
+	_limit.text = "%d" % int(data.get("limit_breaks", 0))
+	_path_line.text = "Path  FULL %d    FRAY %d    LOST %d" % [
+		int(data.get("path_full", 0)), int(data.get("path_fray", 0)), int(data.get("path_lost", 0)),
+	]
+
+	var tiers: Dictionary = data.get("tiers", {})
+	var peak := 1
+	for tier in TIER_ORDER:
+		peak = maxi(peak, int(tiers.get(tier, 0)))
+	for tier in TIER_ORDER:
+		var value := int(tiers.get(tier, 0))
+		var bar: TierBar = _tier_bars[tier]
+		bar.ratio = float(value) / float(peak)
+		bar.fill_color = JudgeScatter.tier_color(tier)
+		bar.queue_redraw()
+		(_tier_counts[tier] as Label).text = "%d" % value
+
+	var best: Dictionary = data.get("best", {})
+	if best.is_empty():
+		_best.visible = false
+	else:
+		_best.visible = true
+		var delta := float(best.get("delta", 0.0))
+		_best.text = "最佳 %.2f%%  %+.2f%%" % [float(best.get("accuracy", 0.0)), delta]
+		_best.disabled = not bool(best.get("can_play", false))
+		_best.tooltip_text = "播放这次最佳回放" if bool(best.get("can_play", false)) else "最佳回放已失效（谱面改过或文件被删）"
+
+	var actions: Dictionary = data.get("actions", {})
+	for id in _buttons.keys():
+		var entry: Dictionary = actions.get(id, {})
+		var button: Button = _buttons[id]
+		button.text = String(entry.get("text", ACTION_TEXT.get(id, id)))
+		button.disabled = not bool(entry.get("enabled", true))
+		button.tooltip_text = String(entry.get("tooltip", ""))
+
+	_log_text.text = "\n".join(data.get("log", []))
+	_status.text = String(data.get("status", ""))
+
+	var errors: Array[float] = []
+	for value in data.get("errors", []):
+		errors.append(float(value))
+	_timing_chart.set_errors(errors)
+	_scatter_chart.set_hits(data.get("hits", []), float(data.get("span_ms", 0.0)))
+
+	_start_intro(bool(data.get("reduce_motion", false)))
+
+
+func _set_chip(key: String, value: bool) -> void:
+	var chip: Control = _chips.get(key, null)
+	if chip != null:
+		chip.visible = value
+
+
+func set_status(text: String) -> void:
+	_status.text = text
+
+
+func set_action(id: String, text: String, enabled: bool, tooltip: String = "") -> void:
+	var button: Button = _buttons.get(id, null)
+	if button == null:
+		return
+	button.text = text
+	button.disabled = not enabled
+	button.tooltip_text = tooltip
+
+
+## ── 入场 ────────────────────────────────────────────────────────
+func _start_intro(reduce_motion: bool) -> void:
+	_apply_intro(0.0)
+	if reduce_motion:
+		finish_intro()
+		return
+	_intro_time = 0.0
+	_intro_active = true
+	_tick_accum = 0.0
+	_badge_landed = false
+	set_process(true)
+
+
+func finish_intro() -> void:
+	_intro_active = false
+	_intro_time = INTRO_SEC
+	_apply_intro(INTRO_SEC)
+	set_process(false)
+
+
+func _process(delta: float) -> void:
+	if not _intro_active or not visible:
+		return
+	_intro_time += delta
+	_apply_intro(_intro_time)
+	if _intro_time >= INTRO_SEC:
+		finish_intro()
+		return
+	# 滚动音：间隔从 60ms 收紧到 12ms，音高往上抬，像 lazer 的计分 tick。
+	var p := clampf((_intro_time - 0.45) / 3.0, 0.0, 1.0)
+	if p > 0.0 and p < 1.0:
+		_tick_accum += delta
+		var interval := lerpf(0.06, 0.012, p)
+		while _tick_accum >= interval:
+			_tick_accum -= interval
+			roll_tick.emit(1.0 + 0.25 * p)
+	if not _badge_landed and _intro_time >= 1.5:
+		_badge_landed = true
+		badge_landed.emit()
+
+
+func _apply_intro(t: float) -> void:
+	var appear := _quint_out(clampf(t / 0.2, 0.0, 1.0))
+	modulate.a = appear
+	_ring.reveal = _quint_out(clampf((t - 0.15) / 0.8, 0.0, 1.0))
+	var roll := clampf((t - 0.45) / 3.0, 0.0, 1.0)
+	var eased := 1.0 - pow(1.0 - roll, 10.0)
+	_ring.donut_reveal = eased
+	var shown := _target_accuracy * eased
+	_accuracy.text = "%.2f" % shown if _target_accuracy > 0.0 else "—"
+	_ring.shown_accuracy = shown
+	_ring.queue_redraw()
+
+	var badge := _quint_out(clampf((t - 1.5) / 0.22, 0.0, 1.0))
+	_badge.modulate.a = badge
+	_badge_row.modulate.a = badge
+	if _badge.size.x > 0.0:
+		_badge.pivot_offset = _badge.size * 0.5
+		_badge.scale = Vector2.ONE * lerpf(1.35, 1.0, badge)
+
+	for i in _stat_boxes.size():
+		var start := 1.9 + float(i) * 0.2
+		(_stat_boxes[i] as Control).modulate.a = _quint_out(clampf((t - start) / 0.25, 0.0, 1.0))
+	_path_line.modulate.a = _quint_out(clampf((t - 2.1) / 0.3, 0.0, 1.0))
+	for tier in TIER_ORDER:
+		(_tier_rows[tier] as Control).modulate.a = _quint_out(clampf((t - 2.2) / 0.3, 0.0, 1.0))
+	_footer.modulate.a = _quint_out(clampf((t - 2.5) / 0.35, 0.0, 1.0))
+	var actions_alpha := _quint_out(clampf((t - 2.5) / 0.35, 0.0, 1.0))
+	if _apply_bias != null:
+		_apply_bias.modulate.a = actions_alpha
+	if _action_row != null:
+		_action_row.modulate.a = actions_alpha
+
+
+static func _quint_out(x: float) -> float:
+	return 1.0 - pow(1.0 - x, 5.0)
+
+
+func _input(event: InputEvent) -> void:
+	if not _intro_active or not visible:
+		return
+	var key := event as InputEventKey
+	var click := event as InputEventMouseButton
+	var pressed := (key != null and key.pressed and not key.echo) or (click != null and click.pressed)
+	if pressed:
+		finish_intro()
+		get_viewport().set_input_as_handled()
+
+
+func toggle_panel(which: String) -> void:
+	var open := "" if _toggle_open == which else which
+	_toggle_open = open
+	_analysis.visible = open == "analysis"
+	_log_panel.visible = open == "log"
+	_buttons["toggle_analysis"].text = "收起分析" if open == "analysis" else "展开分析"
+
+
+## ── 环 ──────────────────────────────────────────────────────────
+class GradeRing:
+	extends Control
+
+	## 外圈评级刻度的扫开进度 0–1。
+	var reveal := 0.0
+	## 内圈五档占比环的扫开进度 0–1。
+	var donut_reveal := 0.0
+	var accuracy := -1.0
+	## 入场时指针跟着滚动的数值走；-1 = 用最终准确率。
+	var shown_accuracy := -1.0
+	var tiers: Dictionary = {}
+	var judged := 0
+	var cover: Texture2D = null
+	var grade := "—"
+	var _cover_rect: TextureRect = null
+
+	func _init() -> void:
+		_cover_rect = TextureRect.new()
+		_cover_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		_cover_rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+		_cover_rect.mouse_filter = MOUSE_FILTER_IGNORE
+		var mask := ShaderMaterial.new()
+		mask.shader = preload("res://charter/circle_mask.gdshader")
+		_cover_rect.material = mask
+		_cover_rect.visible = false
+		add_child(_cover_rect)
+
+	func set_result(p_accuracy: float, p_tiers: Dictionary, p_judged: int,
+			p_cover: Texture2D, p_grade: String) -> void:
+		accuracy = p_accuracy
+		tiers = p_tiers
+		judged = p_judged
+		cover = p_cover
+		grade = p_grade
+		_cover_rect.texture = p_cover
+		_cover_rect.visible = p_cover != null
+		queue_redraw()
+
+	func _draw() -> void:
+		var center := size * 0.5
+		var radius := minf(size.x, size.y) * 0.5
+		var band_radius := radius - 24.0
+		var band_width := 18.0
+		var font := UITheme.mono_font()
+		var band_count := ResultsView.BAND_LABEL.size()
+
+		# 外圈：六档各 60°，当前档整色，其余压暗。
+		for i in band_count:
+			var start := -PI * 0.5 + TAU * float(i) / float(band_count)
+			var end := start + TAU / float(band_count)
+			var sweep := clampf(reveal * float(band_count) - float(i), 0.0, 1.0)
+			if sweep <= 0.0:
+				continue
+			var drawn_end := start + (end - start) * sweep
+			var color := ResultsView._band_color(i)
+			var active := _band_index(accuracy) == i
+			var alpha := 1.0 if active else 0.32
+			draw_arc(center, band_radius, start + 0.012, drawn_end - 0.012, 40,
+				Color(color.r, color.g, color.b, alpha), band_width, true)
+			if sweep >= 1.0:
+				draw_line(center + Vector2.from_angle(start) * (band_radius - 26.0),
+					center + Vector2.from_angle(start) * (band_radius + 26.0),
+					Color(1, 1, 1, 0.18), 1.5, true)
+				var mid := (start + end) * 0.5
+				var text_pos := center + Vector2.from_angle(mid) * (band_radius - 32.0)
+				draw_string(font, text_pos + Vector2(-9, 5), ResultsView.BAND_LABEL[i],
+					HORIZONTAL_ALIGNMENT_LEFT, -1, 14,
+					Color(color.r, color.g, color.b, alpha if active else 0.55))
+
+		# 指针：准确率在环上的位置。
+		var pointer_value := shown_accuracy if shown_accuracy >= 0.0 else accuracy
+		if pointer_value >= 0.0 and reveal > 0.0:
+			var angle := -PI * 0.5 + TAU * ResultsView.grade_fraction(pointer_value)
+			var dir := Vector2.from_angle(angle)
+			var side := Vector2(-dir.y, dir.x)
+			var points := PackedVector2Array([
+				center + dir * (band_radius - 10.0),
+				center + dir * (band_radius + 14.0) + side * 9.0,
+				center + dir * (band_radius + 14.0) - side * 9.0,
+			])
+			draw_colored_polygon(points, UITheme.ACCENT)
+
+		# 内圈：五档占比。
+		var donut_radius := radius - 108.0
+		var donut_width := 24.0
+		draw_arc(center, donut_radius, 0.0, TAU, 96, Color(1, 1, 1, 0.06), donut_width, true)
+		var total := 0
+		for tier in ResultsView.TIER_ORDER:
+			total += int(tiers.get(tier, 0))
+		if total > 0 and donut_reveal > 0.0:
+			var angle := -PI * 0.5
+			var allowed := TAU * donut_reveal
+			for tier in ResultsView.TIER_ORDER:
+				var value := int(tiers.get(tier, 0))
+				if value <= 0:
+					continue
+				var span := TAU * float(value) / float(total)
+				var drawn := minf(span, maxf(0.0, allowed))
+				if drawn > 0.0:
+					draw_arc(center, donut_radius, angle, angle + drawn, 64,
+						JudgeScatter.tier_color(tier), donut_width, true)
+				angle += span
+				allowed -= span
+
+		# 封面圆：没有封面时用评级字母占位。
+		var cover_radius := donut_radius - donut_width * 0.5 - 12.0
+		draw_circle(center, cover_radius + 2.0, Color(1, 1, 1, 0.05))
+		if cover != null:
+			_cover_rect.position = center - Vector2(cover_radius, cover_radius)
+			_cover_rect.size = Vector2(cover_radius, cover_radius) * 2.0
+		else:
+			draw_string(UITheme.bold_font(), center + Vector2(-70, 44), grade,
+				HORIZONTAL_ALIGNMENT_LEFT, 140, 96, Color(1, 1, 1, 0.10))
+		draw_arc(center, cover_radius + 2.0, 0.0, TAU, 96, Color(1, 1, 1, 0.10), 1.0, true)
+
+	func _band_index(value: float) -> int:
+		if value < 0.0:
+			return -1
+		for i in ResultsView.BAND_FROM.size():
+			if value < float(ResultsView.BAND_TO[i]) or i == ResultsView.BAND_FROM.size() - 1:
+				return i
+		return -1
+
+
+class TierBar:
+	extends Control
+
+	var ratio := 0.0
+	var fill_color := Color.WHITE
+
+	func _draw() -> void:
+		draw_rect(Rect2(Vector2.ZERO, size), Color(1, 1, 1, 0.06))
+		var width: float = size.x * clampf(ratio, 0.0, 1.0)
+		if width > 0.0:
+			draw_rect(Rect2(Vector2.ZERO, Vector2(width, size.y)), fill_color)
+
+
+static func _band_color(index: int) -> Color:
+	match index:
+		0: return UITheme.FAINT
+		1: return UITheme.AMBER
+		2: return UITheme.CYAN
+		3: return UITheme.MINT
+		4: return UITheme.GOLD
+		5: return UITheme.ACCENT
+	return UITheme.MUTED
+
+
+var _design: Control
+var _ring: GradeRing
+var _accuracy: Label
+var _grade: Label
+var _badge: PanelContainer
+var _badge_style: StyleBoxFlat
+var _best: Button
+var _title: Label
+var _artist: Label
+var _meta: Label
+var _combo: Label
+var _ur: Label
+var _bias: Label
+var _limit: Label
+var _path_line: Label
+var _tier_bars: Dictionary = {}
+var _tier_counts: Dictionary = {}
+var _chips: Dictionary = {}
+var _buttons: Dictionary = {}
+var _footer: HBoxContainer
+var _status: Label
+var _analysis: PanelContainer
+var _log_panel: PanelContainer
+var _log_text: RichTextLabel
+var _timing_chart: TimingChart
+var _scatter_chart: JudgeScatter
+var _apply_bias: Button
+var _action_row: HBoxContainer
+var _badge_row: HBoxContainer
+var _stat_boxes: Array[Control] = []
+var _tier_rows: Dictionary = {}
+var _data: Dictionary = {}
+var _target_accuracy := 0.0
+var _intro_time := 0.0
+var _intro_active := false
+var _tick_accum := 0.0
+var _badge_landed := false
+var _toggle_open := ""

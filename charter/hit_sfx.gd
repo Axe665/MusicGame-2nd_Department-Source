@@ -25,6 +25,8 @@ const HEAD_KINDS := ["don", "path"]
 const HIT_CUT_GRACE_MS := 8
 
 var _streams: Dictionary = {}
+var _tick_stream: AudioStreamWAV = null
+var _tick_player: AudioStreamPlayer = null
 var _players: Array[AudioStreamPlayer] = []
 var _index: int = 0
 var style: String = "default"
@@ -121,6 +123,40 @@ func has_custom_slide() -> bool:
 
 
 ## 某个 kind 实际使用的采样来源（导出混音用它解码）。
+## 结算页准确率滚动的 tick：运行时合成 12ms 的短音，不占素材。
+func play_tick(pitch: float = 1.0, db_offset: float = -14.0) -> void:
+	if style == "mute":
+		return
+	if _tick_stream == null:
+		_tick_stream = _make_tick()
+	if _tick_player == null:
+		_tick_player = AudioStreamPlayer.new()
+		_tick_player.bus = "SFX"
+		add_child(_tick_player)
+	_tick_player.stream = _tick_stream
+	_tick_player.pitch_scale = clampf(pitch, 0.5, 2.0)
+	_tick_player.volume_db = db_offset + float(STYLE_DB.get(style, 0.0))
+	_tick_player.play()
+
+
+static func _make_tick() -> AudioStreamWAV:
+	const RATE := 32000
+	const SECONDS := 0.012
+	var frames := int(RATE * SECONDS)
+	var data := PackedByteArray()
+	data.resize(frames * 2)
+	for i in frames:
+		var t := float(i) / float(RATE)
+		var sample := sin(TAU * 2400.0 * t) * exp(-t * 240.0) * 0.5
+		data.encode_s16(i * 2, int(clampf(sample, -1.0, 1.0) * 32767.0))
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = RATE
+	wav.stereo = false
+	wav.data = data
+	return wav
+
+
 func stream_path_for(kind: String) -> String:
 	if kind in HEAD_KINDS and not custom_head_path.is_empty():
 		return custom_head_path
@@ -129,7 +165,7 @@ func stream_path_for(kind: String) -> String:
 	return String(PATHS.get(kind, ""))
 
 
-func play(kind: String, pitch: float = 1.0) -> void:
+func play(kind: String, pitch: float = 1.0, db_offset: float = 0.0) -> void:
 	if style == "mute":
 		return
 	var custom := kind in HEAD_KINDS and _custom_head != null
@@ -152,7 +188,7 @@ func play(kind: String, pitch: float = 1.0) -> void:
 	# 自定义开头音效统一用一个音量基准，避免 don/path 两档不同音量把同一采样拆成两种响度；
 	# Path 启动音只有 slide 一种 kind，仍用它的 0dB 基准，换采样不改变提示音的响度。
 	var base_db: float = VOLUME_DB if custom else float(KIND_DB.get(kind, VOLUME_DB))
-	player.volume_db = base_db + float(STYLE_DB.get(style, 0.0))
+	player.volume_db = base_db + float(STYLE_DB.get(style, 0.0)) + db_offset
 	player.pitch_scale = pitch * float(STYLE_PITCH.get(style, 1.0))
 	player.play()
 
