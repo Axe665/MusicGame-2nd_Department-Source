@@ -20,7 +20,12 @@ static func white() -> Texture2D:
 
 
 ## 条带横截面：黑描边 + 白边 + 透明核心（核心单独用色块画）+ 高光。
-## 按实际宽度烘焙，保证核心宽度与白边位置对得上。
+## 按实际宽度烘焙，保证核心宽度与白边位置对得上；黑边按宽度收上限。
+## 外沿高度由 band_outer() 给绘制侧，两边必须用同一个值。
+static func band_outer(skin: Dictionary, width: float) -> float:
+	return width + 2.0 * minf(0.9 * float(skin["outline"]), width * 0.08)
+
+
 static func band_edge(skin: Dictionary, width: float) -> Texture2D:
 	var id := String(skin.get("id", "sticker"))
 	var key := "band:%s:%d:%d:%d" % [id, roundi(width * 2.0),
@@ -29,7 +34,9 @@ static func band_edge(skin: Dictionary, width: float) -> Texture2D:
 		return _cache[key]
 	var outline := float(skin["outline"])
 	var gloss := float(skin["gloss"])
-	var outer := width + 5.0 * outline
+	# 黑边原来是固定像素，音符变小（短条、小预览）时比白边还厚，看起来像块黑饼；
+	# 按条带宽度收上限，正常尺寸完全不变。绘制侧要用 band_outer() 取同一个高度。
+	var outer := band_outer(skin, width)
 	var half := outer * 0.5
 	var white_half := width * 0.5
 	var core_half := maxf(3.0, width * 0.62) * 0.5
@@ -390,7 +397,14 @@ static func soft_dot() -> Texture2D:
 
 
 ## Hold 圆头条的横截面：黑描边 + 白边 + 透明色芯；edge 是黑边的像素宽。
+## Hold 圆头条的外沿高度；和 band_outer 一样，绘制侧必须用同一个值。
+static func hold_cap_outer(width: float, edge: float) -> float:
+	return width + 2.0 * minf(edge, width * 0.08)
+
+
 static func hold_cap_edge(width: float, edge: float) -> Texture2D:
+	# 和条带横截面一样：黑边按宽度收上限，避免小音符被一圈黑包住。
+	edge = minf(edge, width * 0.08)
 	var key := "hold_cap:%d:%d" % [roundi(width * 2.0), roundi(edge * 2.0)]
 	if _cache.has(key):
 		return _cache[key]

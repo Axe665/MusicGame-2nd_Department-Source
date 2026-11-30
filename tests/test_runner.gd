@@ -269,6 +269,7 @@ func _initialize() -> void:
 		"test_results_view_data",
 		"test_results_intro_settles_on_badge",
 		"test_note_skin_textures",
+		"test_note_band_outline_thin",
 		"test_note_band_strip",
 		"test_playtest_pb_round_trip",
 		"test_results_hold",
@@ -8511,6 +8512,29 @@ func test_results_view_data() -> bool:
 	eq(view._path_line.text, "Path  FULL 42    FRAY 5    LOST 1", "path results are summarised")
 	eq(view._buttons["apply_bias"].disabled, true, "actions honour their enabled flag")
 	view.queue_free()
+	return true
+
+
+## 黑描边只是细线：按宽度收上限，不能让音符看起来像一块黑。
+func test_note_band_outline_thin() -> bool:
+	var skin := {"id": "test", "outline": 1.55, "gloss": 0.0}
+	near(NoteSkin.band_outer(skin, 40.0), 40.0 + 2.0 * 0.9 * 1.55, 0.001,
+		"a normal band keeps a thin black edge")
+	near(NoteSkin.band_outer(skin, 10.0), 10.0 + 2.0 * 10.0 * 0.08, 0.001,
+		"narrow bands cap the black edge")
+	var img := NoteSkin.band_edge(skin, 40.0).get_image()
+	var black := 0
+	var white := 0
+	for y in NoteSkin.BAND_H:
+		var c := img.get_pixel(0, y)
+		if c.a > 0.5 and maxf(c.r, c.g) < 0.05:
+			black += 1
+		elif c.a > 0.5 and c.r > 0.8:
+			white += 1
+	ok(black > 0, "the black edge is still baked")
+	ok(black <= 8, "the black edge is a thin line, not a slab")
+	ok(white > black, "the white edge stays wider than the black edge")
+	ok(NoteSkin.hold_cap_outer(20.0, 4.0) < 20.0 + 8.0, "hold cap black edge is capped too")
 	return true
 
 
