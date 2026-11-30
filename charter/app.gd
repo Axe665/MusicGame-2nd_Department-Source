@@ -205,6 +205,8 @@ var difficulty_index: int = 0
 var _switching_difficulty: bool = false
 ## 当前窗口在编辑的是一个难度套组文件（非空时保存写回套组）。
 var set_path: String = ""
+## 打开这份文档的来源路径（.tmc 包在 chart_path/set_path 里没有位置，靠它识别重复打开）。
+var source_path: String = ""
 var import_source: String = ""
 var import_kind: String = ""                       # "osu" | "simai"
 var import_difficulties: Array[Dictionary] = []     # [{index, name, label}]（兼容旧下拉）
@@ -439,7 +441,10 @@ func open_set_file(path: String) -> bool:
 	set_path = path
 	import_source = String(loaded.get("source", ""))
 	import_set_changed.emit()
-	return switch_difficulty(0)
+	if not switch_difficulty(0):
+		return false
+	source_path = path
+	return true
 
 
 ## 把难度组写回套组文件；path 为空时写回当前 set_path。
@@ -483,9 +488,12 @@ func switch_difficulty(index: int) -> bool:
 	difficulty_index = index
 	import_index = index
 	var keep_path := set_path if not set_path.is_empty() else chart_path
+	var keep_source := source_path
 	_switching_difficulty = true
 	set_chart(target, keep_path, false)
 	_switching_difficulty = false
+	# 谱面包没有 chart_path/set_path：切难度时别把来源路径洗掉。
+	source_path = keep_source
 	_update_window_title()
 	import_set_changed.emit()
 	difficulties_changed.emit()
@@ -1050,6 +1058,7 @@ func set_chart(new_chart: Chart, path: String = "", mark_dirty: bool = false) ->
 	chart_replaced.emit()
 	chart = new_chart
 	chart_path = path
+	source_path = path
 	dirty = mark_dirty
 	playhead_beat = 0.0
 	undo.clear()
@@ -1497,6 +1506,7 @@ func _write_project(dir: String) -> bool:
 		return false
 	set_path = ChartIO.project_main_path(dir)
 	chart_path = set_path
+	source_path = set_path
 	dirty = false
 	_commands_since_autosave = 0
 	save_state_changed.emit()
@@ -1561,8 +1571,35 @@ func _open_package(path: String) -> bool:
 	if not switch_difficulty(int(pack.get("index", 0))):
 		notice.emit("打开失败：谱面包里没有可用难度", "error")
 		return false
+	source_path = path
 	notice.emit("已打开谱面包 %s（%d 个难度）" % [path.get_file(), entries.size()], "info")
 	return true
+
+
+## 同一张谱面的比较键：统一成绝对路径；工程文件夹和它的 set.json / main.json 算同一个。
+static func source_key(path: String) -> String:
+	if path.is_empty():
+		return ""
+	var full := ProjectSettings.globalize_path(path).simplify_path()
+	if ChartIO.is_project_path(full) or ChartIO.is_three_file_path(full):
+		full = ChartIO.project_dir_for(full)
+	# Windows / macOS 的默认文件系统不区分大小写。
+	if OS.get_name() in ["Windows", "macOS"]:
+		full = full.to_lower()
+	return full
+
+
+## 已经开着的标签里有没有这张谱面；返回标签下标，没有就 -1。
+func find_open_tab(path: String) -> int:
+	var key := source_key(path)
+	if key.is_empty():
+		return -1
+	for i in tabs.size():
+		# 当前标签的实时来源路径比暂存副本新（另存为之后旧路径会过期）。
+		var tab_source: String = source_path if i == active_tab else String(tabs[i].source_path)
+		if source_key(tab_source) == key:
+			return i
+	return -1
 
 
 ## ── 标签页 ─────────────────────────────────────────────────────────────────
@@ -1572,6 +1609,7 @@ class DocTab:
 	var chart: Chart = null
 	var chart_path: String = ""
 	var set_path: String = ""
+	var source_path: String = ""
 	var difficulties: Array[Dictionary] = []
 	var difficulty_index: int = 0
 	var dirty: bool = false
@@ -1603,6 +1641,7 @@ func _copy_current_to(tab: DocTab) -> void:
 	tab.chart = chart
 	tab.chart_path = chart_path
 	tab.set_path = set_path
+	tab.source_path = source_path
 	tab.difficulties = difficulties.duplicate()
 	tab.difficulty_index = difficulty_index
 	tab.dirty = dirty
@@ -1631,6 +1670,7 @@ func activate_tab(index: int) -> void:
 	_switching_difficulty = true
 	set_chart(tab.chart, tab.chart_path, tab.dirty)
 	_switching_difficulty = false
+	source_path = tab.source_path
 	set_path = tab.set_path
 	difficulties = tab.difficulties.duplicate()
 	difficulty_index = tab.difficulty_index

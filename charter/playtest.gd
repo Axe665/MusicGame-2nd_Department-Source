@@ -3616,11 +3616,16 @@ func _backdrop_texture(cover: Texture2D, cache_key: String) -> Texture2D:
 	var image: Image = source.duplicate()
 	if image.is_empty():
 		return null
-	var width := mini(96, image.get_width())
-	if width <= 0:
-		return null
-	var height := maxi(1, int(round(float(image.get_height()) * float(width) / float(maxi(1, image.get_width())))))
-	image.resize(width, height, Image.INTERPOLATE_BILINEAR)
+	# 逐级减半再逐级放大：每一级都是真正的区域平均。一步缩到 96px 只取到 2×2 的样本，
+	# 放大后就是满屏条纹和马赛克（lazer 那边也是先降采样，再按 sigma 做高斯）。
+	var floor_width := maxi(16, image.get_width() / 16)
+	while image.get_width() > floor_width:
+		var half := maxi(1, image.get_width() / 2)
+		image.resize(half, maxi(1, int(round(float(image.get_height()) * float(half) / float(image.get_width())))), Image.INTERPOLATE_BILINEAR)
+	var target_width := mini(source.get_width(), 1280)
+	while image.get_width() < target_width:
+		var next := mini(target_width, image.get_width() * 2)
+		image.resize(next, maxi(1, int(round(float(image.get_height()) * float(next) / float(image.get_width())))), Image.INTERPOLATE_BILINEAR)
 	var texture := ImageTexture.create_from_image(image)
 	_backdrop_cache[cache_key] = texture
 	if _backdrop_cache.size() > 8:
