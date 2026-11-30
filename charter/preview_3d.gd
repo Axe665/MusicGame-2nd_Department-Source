@@ -4491,17 +4491,15 @@ func _path_head_tangent(chart: Chart, note: Note, beat: float, relative: float, 
 
 func _draw_path_head_ball(canvas: Control, point: Vector2, direction: Vector2, width: float, tint: Color, alpha: float) -> void:
 	var radius: float = width * PATH_HEAD_BALL_RATIO * 0.5
-	canvas.draw_circle(point, radius, Color(0.04, 0.055, 0.093, 0.98 * alpha), true, -1.0, true)
-	canvas.draw_circle(point, radius * 0.77, Color(tint.darkened(0.48), alpha), true, -1.0, true)
-	canvas.draw_arc(point, radius * 0.89, 0.0, TAU, 32, Color(tint.lerp(Color.WHITE, 0.52), 0.96 * alpha),
-		radius * 0.17, true)
+	_blit_sized(canvas, NoteSkin.dot_core(), point, radius * 1.54, Color(tint.darkened(0.48), alpha))
+	_blit_sized(canvas, NoteSkin.path_ball_base(), point, radius * 2.0, Color(1, 1, 1, alpha))
+	_blit_sized(canvas, NoteSkin.path_ball_ring(), point, radius * 2.0,
+		Color(tint.lerp(Color.WHITE, 0.52), 0.96 * alpha))
 	if direction.is_zero_approx():
 		return
-	var side: Vector2 = direction.orthogonal() * (radius * 0.33)
-	var front: Vector2 = point + direction * (radius * 0.43)
-	var back: Vector2 = point - direction * (radius * 0.33)
-	canvas.draw_colored_polygon(PackedVector2Array([front, back + side, point - direction * (radius * 0.14), back - side]),
-		Color(1.0, 0.99, 0.98, alpha))
+	canvas.draw_set_transform(point, direction.angle(), Vector2.ONE)
+	_blit_sized(canvas, NoteSkin.path_arrow(), Vector2.ZERO, radius * 2.0, Color(1.0, 0.99, 0.98, alpha))
+	canvas.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 
 ## Use elapsed chart milliseconds so BPM changes inside the wait stay in sync.
@@ -4908,9 +4906,9 @@ func _draw_path_circle(canvas: Control, point: Vector2, scale: float, color: Col
 	if not _valid_point(point):
 		return
 	var s := clampf(scale, 0.2, 2.0) * float(_skin()["scale"]) * PATH_SIZE_SCALE * PATH_HEAD_SCALE
-	canvas.draw_circle(point, 31.0 * s * ring_mul, Color(color.r, color.g, color.b, 0.16 * alpha))
-	canvas.draw_circle(point, 24.0 * s * ring_mul, Color(0, 0, 0, 0.30 * alpha))
-	canvas.draw_arc(point, 24.0 * s * ring_mul, 0.0, TAU, 30, Color(1, 1, 1, 0.30 * alpha), 2.0, false)
+	_blit_sized(canvas, NoteSkin.soft_dot(), point, 62.0 * s * ring_mul, Color(color.r, color.g, color.b, 0.16 * alpha))
+	_blit_sized(canvas, NoteSkin.dot_core(), point, 48.0 * s * ring_mul, Color(0, 0, 0, 0.30 * alpha))
+	_blit_sized(canvas, NoteSkin.ring_line(), point, 48.0 * s * ring_mul, Color(1, 1, 1, 0.30 * alpha))
 
 
 func _draw_star_filled(canvas: Control, point: Vector2, radius: float, color: Color) -> void:
@@ -4924,14 +4922,19 @@ func _blit_texture(canvas: Control, texture: Texture2D, point: Vector2, color: C
 	canvas.draw_texture_rect(texture, Rect2(point - half, half * 2.0), false, color)
 
 
+func _blit_sized(canvas: Control, texture: Texture2D, point: Vector2, diameter: float, color: Color) -> void:
+	var half := diameter * 0.5
+	canvas.draw_texture_rect(texture, Rect2(point - Vector2(half, half), Vector2(diameter, diameter)), false, color)
+
+
 func _draw_path_tail(canvas: Control, point: Vector2, top: bool, scale: float = 1.0, color: Color = UITheme.GOLD, dim: float = 1.0) -> void:
 	if not _valid_point(point):
 		return
 	var alpha := (1.0 if top else 0.45) * dim
 	var s := clampf(scale, 0.2, 2.0) * float(_skin()["scale"]) * PATH_SIZE_SCALE
 	# 尾部不再画星星，只留一个细环标记终点。
-	canvas.draw_circle(point, 8.0 * s, Color(color.r, color.g, color.b, 0.08 * alpha))
-	canvas.draw_arc(point, 6.5 * s, 0.0, TAU, 30, Color(color.r, color.g, color.b, 0.70 * alpha), 1.6, false)
+	_blit_sized(canvas, NoteSkin.soft_dot(), point, 16.0 * s, Color(color.r, color.g, color.b, 0.08 * alpha))
+	_blit_sized(canvas, NoteSkin.ring_line(), point, 13.0 * s, Color(color.r, color.g, color.b, 0.70 * alpha))
 
 
 func _hold_node_screen(chart: Chart, note: Note, relative_beat: float, relative_angle: float, t: float) -> Vector2:
@@ -4950,32 +4953,29 @@ func _hold_node_screen(chart: Chart, note: Note, relative_beat: float, relative_
 func _draw_hold_cap_band(canvas: Control, band_a: Vector2, band_b: Vector2, fade: float, tint: Color = UITheme.GOLD) -> void:
 	var ns := _note_scale()
 	var band_w := 16.0 * ns
-	canvas.draw_line(band_a, band_b, Color(0, 0, 0, 0.55 * fade), band_w + 6.0 * ns, false)
-	canvas.draw_line(band_a, band_b, Color(1, 1, 1, 0.92 * fade), band_w, false)
-	canvas.draw_line(band_a, band_b, Color(tint.r, tint.g, tint.b, 0.95 * fade), band_w * 0.62, false)
-	canvas.draw_circle(band_a, band_w * 0.5, Color(tint.r, tint.g, tint.b, 0.95 * fade))
-	canvas.draw_circle(band_b, band_w * 0.5, Color(tint.r, tint.g, tint.b, 0.95 * fade))
-	canvas.draw_circle(band_a, band_w * 0.5, Color(1, 1, 1, 0.92 * fade), false, 2.0, true)
-	canvas.draw_circle(band_b, band_w * 0.5, Color(1, 1, 1, 0.92 * fade), false, 2.0, true)
-	canvas.draw_line(band_a + Vector2(0, -band_w * 0.18), band_b + Vector2(0, -band_w * 0.18), Color(1, 1, 0.94, 0.45 * fade), band_w * 0.18, false)
+	var edge := 6.0 * ns * 0.5
+	NoteBand.draw(canvas, PackedVector2Array([band_a, band_b]), band_w + edge * 2.0,
+		NoteSkin.hold_cap_edge(band_w, edge), Color(1, 1, 1, fade))
+	NoteBand.draw(canvas, PackedVector2Array([band_a, band_b]), band_w * 0.62, NoteSkin.band_core(),
+		Color(tint.r, tint.g, tint.b, 0.95 * fade))
+	# 两端圆头：染色盘 + 白环，和整条的横截面同一套颜色。
+	for point in [band_a, band_b]:
+		_blit_sized(canvas, NoteSkin.dot_core(), point, band_w, Color(tint.r, tint.g, tint.b, 0.95 * fade))
+		_blit_sized(canvas, NoteSkin.ring_line(), point, band_w, Color(1, 1, 1, 0.92 * fade))
+	canvas.draw_line(band_a + Vector2(0, -band_w * 0.18), band_b + Vector2(0, -band_w * 0.18),
+		Color(1, 1, 0.94, 0.45 * fade), band_w * 0.18, false)
 
 
 ## Hold 尾端：形状同头，但用多层柔光代替锐利描边，一眼就能分清头尾。
 func _draw_hold_tail_band(canvas: Control, band_a: Vector2, band_b: Vector2, fade: float, tint: Color = UITheme.GOLD) -> void:
 	var ns := _note_scale()
 	var band_w := 16.0 * ns
-	for layer in 4:
-		var k := float(layer) / 3.0
-		var w := band_w * lerpf(2.0, 0.9, k)
-		var a := lerpf(0.05, 0.28, k) * fade
-		var c := Color(tint.r, tint.g, tint.b, a)
-		canvas.draw_line(band_a, band_b, c, w, false)
-		canvas.draw_circle(band_a, w * 0.5, c)
-		canvas.draw_circle(band_b, w * 0.5, c)
-	# 中间只留一点白芯，保证尾巴位置读得出来，但不抢头部的注意力。
-	canvas.draw_line(band_a, band_b, Color(1, 1, 1, 0.30 * fade), band_w * 0.34, false)
-	canvas.draw_circle(band_a, band_w * 0.17, Color(1, 1, 1, 0.30 * fade))
-	canvas.draw_circle(band_b, band_w * 0.17, Color(1, 1, 1, 0.30 * fade))
+	var band := PackedVector2Array([band_a, band_b])
+	NoteBand.draw(canvas, band, band_w * 2.0, NoteSkin.hold_tail_glow(band_w),
+		Color(tint.r, tint.g, tint.b, fade))
+	NoteBand.draw(canvas, band, band_w * 0.34, NoteSkin.band_core(), Color(1, 1, 1, 0.30 * fade))
+	for point in [band_a, band_b]:
+		_blit_sized(canvas, NoteSkin.soft_dot(), point, band_w * 2.0, Color(tint.r, tint.g, tint.b, 0.20 * fade))
 
 
 func _draw_hold_sector(canvas: Control, chart: Chart, note: Note, t: float, pre: float, fade: float, hide_head: bool = false, tint: Color = UITheme.GOLD, part: int = 0, highlight: bool = false) -> void:
@@ -5071,10 +5071,10 @@ func _draw_bent_hold(canvas: Control, chart: Chart, note: Note, t: float, pre: f
 			Color(tint.r, tint.g, tint.b, 0.92 * fade))
 		NoteBand.draw(canvas, body, 11.0 * cs, NoteSkin.bent_edge(11.0 * cs), Color(1, 1, 1, fade))
 		# 尾端同为虚化：柔光层代替实心金点。
-		canvas.draw_circle(body[0], 9.0 * cs, Color(tint.r, tint.g, tint.b, 0.10 * fade))
-		canvas.draw_circle(body[0], 6.0 * cs, Color(tint.r, tint.g, tint.b, 0.20 * fade))
-		canvas.draw_circle(body[0], 3.0 * cs, Color(tint.r, tint.g, tint.b, 0.70 * fade))
-		canvas.draw_circle(body[0], 1.6 * cs, Color(1, 1, 1, 0.30 * fade))
+		_blit_sized(canvas, NoteSkin.soft_dot(), body[0], 18.0 * cs, Color(tint.r, tint.g, tint.b, 0.12 * fade))
+		_blit_sized(canvas, NoteSkin.soft_dot(), body[0], 12.0 * cs, Color(tint.r, tint.g, tint.b, 0.20 * fade))
+		_blit_sized(canvas, NoteSkin.dot_core(), body[0], 6.0 * cs, Color(tint.r, tint.g, tint.b, 0.70 * fade))
+		_blit_sized(canvas, NoteSkin.dot_core(), body[0], 3.2 * cs, Color(1, 1, 1, 0.30 * fade))
 		return
 	# 按住中的白点也放在这一遍：同角度有后续 Hold 时不会被身体盖住。
 	if t >= note.beat and t <= note.end_beat:
@@ -5083,18 +5083,20 @@ func _draw_bent_hold(canvas: Control, chart: Chart, note: Note, t: float, pre: f
 		var lower := clampi(int(marker_index), 0, body.size() - 1)
 		var upper := mini(lower + 1, body.size() - 1)
 		var marker := body[lower].lerp(body[upper], marker_index - float(lower))
-		canvas.draw_circle(marker, 12.0 * hs, Color(1, 1, 1, 0.28))
-		canvas.draw_circle(marker, 8.0 * hs, Color(1, 1, 1, 0.96))
-		canvas.draw_circle(marker, 4.0 * hs, tint)
+		_blit_sized(canvas, NoteSkin.soft_dot(), marker, 24.0 * hs, Color(1, 1, 1, 0.28))
+		_blit_sized(canvas, NoteSkin.dot_core(), marker, 16.0 * hs, Color(1, 1, 1, 0.96))
+		_blit_sized(canvas, NoteSkin.dot_core(), marker, 8.0 * hs, tint)
 	# 外端：一小段横杆当"头"，宽度随整体一起放大。
 	var knob := 9.0 * cs
 	if not hide_head:
 		if highlight:
 			canvas.draw_line(boundary - normal * knob, boundary + normal * knob, Color(tint.r, tint.g, tint.b, 0.22 * fade), 15.0 * cs, false)
 			canvas.draw_line(boundary - normal * knob, boundary + normal * knob, Color(1, 1, 1, 0.30 * fade), 11.0 * cs, false)
-		canvas.draw_line(boundary - normal * knob, boundary + normal * knob, Color(0, 0, 0, 0.55 * fade), 7.0 * cs, false)
-		canvas.draw_line(boundary - normal * knob, boundary + normal * knob, Color(1, 1, 1, 0.95 * fade), 5.0 * cs, false)
-		canvas.draw_line(boundary - normal * knob, boundary + normal * knob, Color(tint.r, tint.g, tint.b, 0.95 * fade), 2.6 * cs, false)
+		var knob_band := PackedVector2Array([boundary - normal * knob, boundary + normal * knob])
+		NoteBand.draw(canvas, knob_band, 7.0 * cs, NoteSkin.hold_cap_edge(5.0 * cs, 1.0 * cs),
+			Color(1, 1, 1, fade))
+		NoteBand.draw(canvas, knob_band, 2.6 * cs, NoteSkin.band_core(),
+			Color(tint.r, tint.g, tint.b, 0.95 * fade))
 	if show_debug and t < note.beat + 0.02:
 		var head := _flying_position(chart, note.angle, note.beat, t, pre, note.group_id)
 		if _valid_point(head):
@@ -5281,7 +5283,8 @@ func _draw_length_band(canvas: Control, chart: Chart, angle: float, width: float
 			return Vector2(INF, INF)
 		var dot := project_design((tip.point as Vector2) * radius)
 		if _valid_point(dot):
-			canvas.draw_circle(dot, 7.0 * ns, Color(color.r, color.g, color.b, 0.90 * alpha))
+			_blit_sized(canvas, NoteSkin.dot_core(), dot, 14.0 * ns,
+				Color(color.r, color.g, color.b, 0.90 * alpha))
 		return dot
 	# 省电档也只是降采样，不能再低到把长条画成折线。
 	var steps := clampi(int(width / (4.0 if note_detail_fine else 6.0)), 16, 96)
