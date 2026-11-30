@@ -5,8 +5,6 @@ extends Node
 
 const VOLUME_DB := -3.0
 const KIND_DB := {"don": -3.0, "hold_end": -4.0, "path": -3.5, "anchor": -2.0, "bell": -4.0, "tail": -3.5, "slide": 0.0}
-const STYLE_PITCH := {"default": 1.0, "crisp": 1.18, "deep": 0.84}
-const STYLE_DB := {"default": 0.0, "crisp": -1.0, "deep": 1.5}
 const PATHS := {
 	"don": "res://audio/sfx/tap_don.ogg",
 	"hold_end": "res://audio/sfx/hold_end.ogg",
@@ -29,7 +27,8 @@ var _tick_stream: AudioStreamWAV = null
 var _tick_player: AudioStreamPlayer = null
 var _players: Array[AudioStreamPlayer] = []
 var _index: int = 0
-var style: String = "default"
+## 静音打击音：true 时 play()/play_tick() 直接不发声（编辑器和试玩一致）。
+var muted: bool = false
 ## 自定义开头音效（user:// 路径）。空 = 用内置 don/path；加载失败也退回内置。
 var custom_head_path: String = ""
 var _custom_head: AudioStream = null
@@ -64,8 +63,8 @@ func _ready() -> void:
 		_players.append(player)
 
 
-func set_style(value: String) -> void:
-	style = value
+func set_muted(value: bool) -> void:
+	muted = value
 
 
 ## 指定自定义开头音效；传空字符串恢复内置音。文件丢失或格式不支持时静默退回内置，
@@ -125,7 +124,7 @@ func has_custom_slide() -> bool:
 ## 某个 kind 实际使用的采样来源（导出混音用它解码）。
 ## 结算页准确率滚动的 tick：运行时合成 12ms 的短音，不占素材。
 func play_tick(pitch: float = 1.0, db_offset: float = -14.0) -> void:
-	if style == "mute":
+	if muted:
 		return
 	if _tick_stream == null:
 		_tick_stream = _make_tick()
@@ -135,7 +134,7 @@ func play_tick(pitch: float = 1.0, db_offset: float = -14.0) -> void:
 		add_child(_tick_player)
 	_tick_player.stream = _tick_stream
 	_tick_player.pitch_scale = clampf(pitch, 0.5, 2.0)
-	_tick_player.volume_db = db_offset + float(STYLE_DB.get(style, 0.0))
+	_tick_player.volume_db = db_offset
 	_tick_player.play()
 
 
@@ -166,7 +165,7 @@ func stream_path_for(kind: String) -> String:
 
 
 func play(kind: String, pitch: float = 1.0, db_offset: float = 0.0) -> void:
-	if style == "mute":
+	if muted:
 		return
 	var custom := kind in HEAD_KINDS and _custom_head != null
 	var custom_slide := kind == "slide" and _custom_slide != null
@@ -188,7 +187,7 @@ func play(kind: String, pitch: float = 1.0, db_offset: float = 0.0) -> void:
 	# 自定义开头音效统一用一个音量基准，避免 don/path 两档不同音量把同一采样拆成两种响度；
 	# Path 启动音只有 slide 一种 kind，仍用它的 0dB 基准，换采样不改变提示音的响度。
 	var base_db: float = VOLUME_DB if custom else float(KIND_DB.get(kind, VOLUME_DB))
-	player.volume_db = base_db + float(STYLE_DB.get(style, 0.0)) + db_offset
-	player.pitch_scale = pitch * float(STYLE_PITCH.get(style, 1.0))
+	player.volume_db = base_db + db_offset
+	player.pitch_scale = pitch
 	player.play()
 

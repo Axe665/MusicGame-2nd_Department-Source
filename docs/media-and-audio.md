@@ -96,12 +96,11 @@ BPM 检测、FLAC 转码、变速不变调和视频封装都走同一个入口 `
 - Hold、Path 和 Anchor 使用分层音色（合成的 WAV，由瞬态、音体和短尾组成）。
 - 打击音是 Freesound 上的 CC0 素材（Wood block hit / wood block / ShiningRinging / Fast swipe / Thin bell ding），来源和授权见 [`audio/sfx/ATTRIBUTION.md`](../audio/sfx/ATTRIBUTION.md)。
 
-### 音量与风格
+### 音量与静音
 
-- `HitSfx.KIND_DB` 控制各类音效的音量（dB）。
-- `STYLE_PITCH` / `STYLE_DB` 控制「原声、清脆、厚重」三种风格的音高和音量，它们共用上面这些文件。
+- `HitSfx.KIND_DB` 控制各类音效的音量（dB）；打击音只有默认音色，不再提供清脆 / 低沉变调。
 - 编辑器运输条的「音效」滑杆控制共用的 SFX 总线；「打击音」复选框只控制编辑器预听。
-- 外观设置里的「打击音效 → 静音」同时影响编辑器和试玩，改回「原声」即可解除。
+- 外观设置里的「静音打击音效」复选框同时影响编辑器和试玩，取消勾选即可恢复。
 - 音量滑杆目前是会话级的，不写入谱面或配置文件，重启后回到 100%。
 
 ### 替换音效
@@ -118,7 +117,7 @@ BPM 检测、FLAC 转码、变速不变调和视频封装都走同一个入口 `
 
 ### 自定义音效（编辑器内选择）
 
-**编辑 → 设置… → 音频** 里可以给**音符开头**和 **Path 启动音**分别选一个自定义音效（「开头音效 → 选择…」「Path 启动音 → 选择…」）。前者替换 tap / Hold 头 / Path 头（`HitSfx.HEAD_KINDS = don, path`）的采样，尾音、锚点、起划提示音和铃音不变，并且继续吃「打击音效」的音量与变调；后者只替换星星可以开始划时的那一声提示音（`slide`），响度仍按 `KIND_DB["slide"]` 的 0 dB，不受开头音效的音量基准影响。
+**编辑 → 设置… → 音频** 里可以给**音符开头**和 **Path 启动音**分别选一个自定义音效（「开头音效 → 选择…」「Path 启动音 → 选择…」）。前者替换 tap / Hold 头 / Path 头（`HitSfx.HEAD_KINDS = don, path`）的采样，尾音、锚点、起划提示音和铃音不变，并且统一使用 `HitSfx.VOLUME_DB` 这一个音量基准；后者只替换星星可以开始划时的那一声提示音（`slide`），响度仍按 `KIND_DB["slide"]` 的 0 dB，不受开头音效的音量基准影响。编辑器预览的运输条播放和试玩都会在 `beat + wait` 触发这一声（`Note.slide_start_beat()`），关闭轨迹的 Path 等同 Tap，不触发。
 
 两份文件都会复制到 `user://sfx/`（Path 启动音的副本带 `path-` 前缀，和开头音效互不覆盖；Windows 默认 `%APPDATA%\Godot\app_userdata\Tamaki₃ 制谱器\sfx`），所以源文件删掉也不影响；换文件时上一份副本自动清理，「恢复默认」删掉副本并回到内置音。支持 wav / ogg / mp3 / flac，导出视频时也从同一份文件混音，不需要额外改 `HitSfx.PATHS`。
 

@@ -194,7 +194,6 @@ var _playtest_flow: SpinBox = null
 var _playtest_cursor: SpinBox = null
 var _playtest_offset: SpinBox = null
 var _playtest_latency: SpinBox = null
-var _playtest_sfx: OptionButton = null
 var _playtest_mirror: OptionButton = null
 var _playtest_dynamic: CheckBox = null
 var _playtest_auto: CheckBox = null
@@ -265,7 +264,7 @@ func _ready() -> void:
 	_sfx = HitSfx.new()
 	_sfx.name = "EditorHitSfx"
 	add_child(_sfx)
-	_sfx.set_style(String(_app.hit_sfx_style) if _app != null else "default")
+	_sfx.set_muted(_app != null and bool(_app.mute_hit_sfx))
 	_sfx.set_custom_head(String(_app.hit_sfx_custom_head) if _app != null else "")
 	_sfx.set_custom_slide(String(_app.path_sfx_custom) if _app != null else "")
 	_build_dialogs()
@@ -1928,7 +1927,7 @@ func _sync_appearance() -> void:
 	_preview.cursor_scale = _app.cursor_scale
 	_preview.refresh_style()
 	if _sfx != null:
-		_sfx.set_style(_app.hit_sfx_style)
+		_sfx.set_muted(bool(_app.mute_hit_sfx))
 		_sfx.set_custom_head(_app.hit_sfx_custom_head)
 		_sfx.set_custom_slide(_app.path_sfx_custom)
 
@@ -1947,7 +1946,7 @@ func _sync_from_app() -> void:
 	_preview.note_skin = _app.note_skin
 	_preview.show_perfect_fx = _app.show_perfect_fx
 	_preview.cursor_scale = _app.cursor_scale
-	_sfx.set_style(_app.hit_sfx_style)
+	_sfx.set_muted(bool(_app.mute_hit_sfx))
 	_sfx.set_custom_head(_app.hit_sfx_custom_head)
 	_sfx.set_custom_slide(_app.path_sfx_custom)
 	_canvas.px_per_beat = _app.zoom_px_per_beat
@@ -2248,6 +2247,10 @@ func _build_sfx_events() -> void:
 				_add_sfx_event(note.beat, "don")
 			"path":
 				_add_sfx_event(note.beat, "don")
+				# 星星头沿轨迹开始滑动时还有一声启动音；关掉轨迹的 Path 等同 Tap
+				# 只响头部，和试玩的 _judge_tap_path 一致。
+				if note.show_trail:
+					_add_sfx_event(note.slide_start_beat(), "slide")
 				_add_sfx_event(note.end_beat, "tail")
 			"anchor":
 				_add_sfx_event(note.beat, "anchor", 1.0)
@@ -3600,8 +3603,6 @@ func _open_playtest_setup(from_start: bool) -> void:
 		_playtest_perfect_fx.button_pressed = bool(_app.show_perfect_fx)
 	if _playtest_latency != null:
 		_playtest_latency.value = float(_app.audio_latency_ms)
-	if _playtest_sfx != null:
-		_playtest_sfx.selected = maxi(0, ["default", "crisp", "deep"].find(_app.hit_sfx_style))
 	if _playtest_mirror != null:
 		_playtest_mirror.selected = maxi(0, ["off", "lr", "rot180"].find(_app.playtest_mirror))
 	if _playtest_bias != null:
@@ -3691,24 +3692,6 @@ func _build_audio_rows(parent: Control) -> void:
 	apply_buf.pressed.connect(func() -> void: _app.set_audio_buffer(int(buf.value)))
 	buf_row.add_child(apply_buf)
 	grid.add_child(buf_row)
-	# 打击音色。
-	var sfx_label := Label.new()
-	sfx_label.text = "打击音色"
-	sfx_label.add_theme_font_size_override("font_size", 11)
-	grid.add_child(sfx_label)
-	var sfx_pick := OptionButton.new()
-	for label in ["默认", "清脆", "低沉"]:
-		sfx_pick.add_item(label)
-	sfx_pick.selected = maxi(0, ["default", "crisp", "deep"].find(_app.hit_sfx_style))
-	sfx_pick.item_selected.connect(func(index: int) -> void:
-		var styles := ["default", "crisp", "deep"]
-		_app.hit_sfx_style = styles[clampi(index, 0, 2)]
-		_app.save_settings()
-		_sfx.set_style(_app.hit_sfx_style)
-		if _playtest != null:
-			_playtest._sync_sfx_style()
-	)
-	grid.add_child(sfx_pick)
 	# 音符开头音效：只换 tap / Hold 头 / Path 头用的采样。
 	_sfx_head_label = _add_sfx_file_row(grid, "开头音效",
 			"替换 tap / Hold 头 / Path 头的打击音（wav / ogg / mp3 / flac）；尾音和锚点不变",
@@ -4164,26 +4147,6 @@ func _build_playtest_dialog() -> void:
 	_playtest_section(box, "音频")
 	box.add_child(_volume_slider("音乐", "Music"))
 	box.add_child(_volume_slider("音效", "SFX"))
-	var sfx_row := HBoxContainer.new()
-	sfx_row.add_theme_constant_override("separation", 6)
-	var sfx_label := Label.new()
-	sfx_label.text = "打击音色"
-	sfx_label.custom_minimum_size = Vector2(56, 0)
-	UITheme.style_mono(sfx_label, 12, UITheme.MUTED)
-	sfx_row.add_child(sfx_label)
-	_playtest_sfx = OptionButton.new()
-	for label in ["默认", "清脆", "低沉"]:
-		_playtest_sfx.add_item(label)
-	_playtest_sfx.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_playtest_sfx.item_selected.connect(func(index: int) -> void:
-		_app.hit_sfx_style = ["default", "crisp", "deep"][clampi(index, 0, 2)]
-		_app.save_settings()
-		_sfx.set_style(_app.hit_sfx_style)
-		if _playtest != null:
-			_playtest._sync_sfx_style()
-	)
-	sfx_row.add_child(_playtest_sfx)
-	box.add_child(sfx_row)
 
 	box.add_child(HSeparator.new())
 	_playtest_section(box, "更多")

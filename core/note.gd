@@ -140,6 +140,17 @@ func duration() -> float:
 	return maxf(0.0, end_beat - beat)
 
 
+## 星星头落环后要等待多少拍才开始沿轨迹滑动。等待包含在总时长内，
+## 最多给滑动留 0.001 拍（避免除零）。预览、试玩提示音和轨迹渲染共用这一处。
+func slide_wait() -> float:
+	return clampf(wait_beat, 0.0, maxf(0.0, duration() - 0.001))
+
+
+## 起划时刻（绝对拍）：星星头开始沿轨迹移动、播放 Path 启动音的那一拍。
+func slide_start_beat() -> float:
+	return beat + slide_wait()
+
+
 ## 相对 l 的倍率。Path / Trace / Anchor / Bell 不参与长度系统，返回 1。
 func length_ratio() -> float:
 	if type == "tap":
@@ -439,7 +450,7 @@ func path_angle_at(relative_beat: float) -> float:
 	var total := duration()
 	if total <= 0.000001:
 		return angle
-	var wait := clampf(wait_beat, 0.0, maxf(0.0, total - 0.000001))
+	var wait := slide_wait()
 	var move_total := maxf(0.000001, total - wait)
 	var p := clampf((relative_beat - wait) / move_total, 0.0, 1.0)
 	if visual_pts.is_empty():

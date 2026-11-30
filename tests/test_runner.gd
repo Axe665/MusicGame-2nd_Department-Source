@@ -3669,7 +3669,7 @@ func test_video_export_sfx_capture() -> bool:
 	var exporter := VideoExport.new()
 	var wav := "user://test_export_sfx.wav"
 	var events := [{"t": 1000.0, "k": "don", "p": 1.0}]
-	eq(exporter._render_sfx(events, "default", 0.0, 3000.0, wav), true, "sfx track renders")
+	eq(exporter._render_sfx(events, false, 0.0, 3000.0, wav), true, "sfx track renders")
 	var bytes := FileAccess.get_file_as_bytes(ProjectSettings.globalize_path(wav))
 	eq(bytes.size(), 44 + 132300 * 2, "sfx track is exactly the export span long")
 	if bytes.size() > 48:
@@ -3682,7 +3682,7 @@ func test_video_export_sfx_capture() -> bool:
 		for i in range(44100, 48510):
 			peak_after = maxi(peak_after, absi(bytes.decode_s16(head + i * 2)))
 		ok(peak_after > 1000, "hit sfx is audible after the first hit")
-	eq(exporter._render_sfx([], "default", 0.0, 1000.0, wav), false, "no events means no sfx track")
+	eq(exporter._render_sfx([], false, 0.0, 1000.0, wav), false, "no events means no sfx track")
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(wav))
 	exporter.free()
 	return true

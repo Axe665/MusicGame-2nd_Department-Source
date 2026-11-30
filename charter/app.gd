@@ -109,7 +109,8 @@ var inspector_width: float = 310.0
 var preview_collapsed: bool = false
 ## PERFECT 特效：只有 PERFECT 命中才在判定环外侧亮光扇 + 碎屑。默认开。
 var show_perfect_fx: bool = true
-var hit_sfx_style: String = "default"
+## 静音打击音：编辑器和试玩都只保留这一个开关。
+var mute_hit_sfx: bool = false
 ## 自定义「音符开头」音效（hit：tap / hold 头 / path 头）的 user:// 路径；空 = 内置音。
 var hit_sfx_custom_head: String = ""
 ## 自定义「Path 启动音」（slide：星星可以开始划的提示音）的 user:// 路径；空 = 内置音。
@@ -737,7 +738,8 @@ func _load_settings() -> void:
 			# 旧版的「命中光环」开关并进 PERFECT 特效：以前关掉的，升级后也不亮。
 			if not bool(data.get("hit_ring_light", true)):
 				show_perfect_fx = false
-			hit_sfx_style = String(data.get("hit_sfx_style", hit_sfx_style))
+			# 旧版把音色存成 hit_sfx_style（default/crisp/deep/mute）；只迁移「是否静音」。
+			mute_hit_sfx = bool(data.get("mute_hit_sfx", String(data.get("hit_sfx_style", "")) == "mute"))
 			hit_sfx_custom_head = String(data.get("hit_sfx_custom_head", hit_sfx_custom_head))
 			path_sfx_custom = String(data.get("path_sfx_custom", path_sfx_custom))
 			ffmpeg_path = String(data.get("ffmpeg", ffmpeg_path))
@@ -964,7 +966,7 @@ func queue_save_settings() -> void:
 
 
 func save_settings() -> void:
-	var data := {"settings_version": 1, "path_wait_indicator": path_wait_indicator, "note_skin": note_skin, "show_perfect_fx": show_perfect_fx, "hit_sfx_style": hit_sfx_style, "hit_sfx_custom_head": hit_sfx_custom_head, "path_sfx_custom": path_sfx_custom, "ffmpeg": ffmpeg_path, "frame_cap": frame_cap, "video_encoder": video_encoder, "audio_buffer_ms": audio_buffer_ms, "playtest_offset_ms": playtest_offset_ms, "audio_latency_ms": audio_latency_ms, "music_volume": music_volume, "sfx_volume": sfx_volume, "dynamic_offset": dynamic_offset, "reduce_motion": reduce_motion, "playtest_auto": playtest_auto, "playtest_mirror": playtest_mirror, "playback_scroll": playback_scroll, "background_brightness": background_brightness, "mouse_tilt": mouse_tilt, "startup_tabs": startup_tabs, "osu_favorites": osu_favorites, "last_bias_ms": last_bias_ms, "cursor_scale": cursor_scale, "flow_scale": flow_scale, "aa_2d_level": aa_2d_level, "msaa_3d_level": msaa_3d_level, "ring_pad_rect": ring_pad_rect, "angle_divisions": angle_divisions, "note_detail_fine": note_detail_fine, "note_glow": note_glow, "path_style": path_style, "bpm_lock_ms": bpm_lock_ms, "cursor_trail": cursor_trail, "fx_budget": fx_budget, "ring_3d_scale": ring_3d_scale, "bar_lines": bar_lines, "quality_preset": quality_preset, "auto_quality_preset": auto_quality_preset, "auto_quality_measured": auto_quality_measured, "renderer_mode": renderer_mode,
+	var data := {"settings_version": 1, "path_wait_indicator": path_wait_indicator, "note_skin": note_skin, "show_perfect_fx": show_perfect_fx, "mute_hit_sfx": mute_hit_sfx, "hit_sfx_custom_head": hit_sfx_custom_head, "path_sfx_custom": path_sfx_custom, "ffmpeg": ffmpeg_path, "frame_cap": frame_cap, "video_encoder": video_encoder, "audio_buffer_ms": audio_buffer_ms, "playtest_offset_ms": playtest_offset_ms, "audio_latency_ms": audio_latency_ms, "music_volume": music_volume, "sfx_volume": sfx_volume, "dynamic_offset": dynamic_offset, "reduce_motion": reduce_motion, "playtest_auto": playtest_auto, "playtest_mirror": playtest_mirror, "playback_scroll": playback_scroll, "background_brightness": background_brightness, "mouse_tilt": mouse_tilt, "startup_tabs": startup_tabs, "osu_favorites": osu_favorites, "last_bias_ms": last_bias_ms, "cursor_scale": cursor_scale, "flow_scale": flow_scale, "aa_2d_level": aa_2d_level, "msaa_3d_level": msaa_3d_level, "ring_pad_rect": ring_pad_rect, "angle_divisions": angle_divisions, "note_detail_fine": note_detail_fine, "note_glow": note_glow, "path_style": path_style, "bpm_lock_ms": bpm_lock_ms, "cursor_trail": cursor_trail, "fx_budget": fx_budget, "ring_3d_scale": ring_3d_scale, "bar_lines": bar_lines, "quality_preset": quality_preset, "auto_quality_preset": auto_quality_preset, "auto_quality_measured": auto_quality_measured, "renderer_mode": renderer_mode,
 		"hud_scale": hud_scale, "hud_combo_mode": hud_combo_mode, "hud_progress_style": hud_progress_style,
 		"hud_judge_position": hud_judge_position, "hud_judge_filter": hud_judge_filter, "hud_opacity": hud_opacity,
 		"hud_show_title": hud_show_title, "hud_show_difficulty": hud_show_difficulty,
