@@ -401,7 +401,7 @@ func _draw_playhead_overlay(canvas: CanvasItem) -> void:
 	canvas.draw_string(UITheme.FONT_REGULAR, Vector2(8.0, _rows_bottom() + 16.0), _footer_text(),
 		HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(0.66, 0.7, 0.75, 1.0))
 	canvas.draw_string(UITheme.FONT_REGULAR, Vector2(size.x - 250.0, _rows_bottom() + 16.0),
-		"滚轮滚动 · Ctrl+滚轮缩放 · Shift+滚轮平移", HORIZONTAL_ALIGNMENT_LEFT, -1, 9,
+		"滚轮滚动 Ctrl+滚轮缩放 Shift+滚轮平移", HORIZONTAL_ALIGNMENT_LEFT, -1, 9,
 		Color(0.45, 0.49, 0.54, 1.0))
 
 
@@ -559,7 +559,7 @@ static func _fmt_time(ms: float) -> String:
 
 
 func _ruler_text() -> String:
-	return "点标尺/空白跳转 · L 块只读"
+	return "点标尺/空白跳转 L 块只读"
 
 
 func _footer_text() -> String:
@@ -567,7 +567,7 @@ func _footer_text() -> String:
 	if chart != null:
 		beat = chart.ms_to_beat(maxf(0.0, playhead_ms + chart.offset_ms))
 	var snap := "关" if snap_divisor <= 0.0 else "1/%d 拍" % int(snap_divisor)
-	return "当前 %s  ·  %.2f 拍  ·  总长 %s  ·  %d FPS  ·  吸附 %s  ·  可见 %d 行" % [
+	return "当前 %s  %.2f 拍  总长 %s  %d FPS  吸附 %s  可见 %d 行" % [
 		_fmt_time(playhead_ms), beat, _fmt_time(span_ms), int(Engine.get_frames_per_second()),
 		snap, int(_visible_row_count())]
 

@@ -300,10 +300,10 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 	if not audio.is_empty() or not sfx.is_empty():
 		muxed = out_path.get_basename() + ".mux.mp4"
 		if _mux_audio(temp, audio, sfx, muxed, start_ms, span, chart.offset_ms):
-			audio_note = " · 含音轨" + ("（含打击音）" if not sfx.is_empty() else "")
+			audio_note = " 含音轨" + ("（含打击音）" if not sfx.is_empty() else "")
 		else:
 			_remove_quietly(muxed)
-			audio_note = " · 音轨封装失败（仅视频）"
+			audio_note = " 音轨封装失败（仅视频）"
 	_remove_quietly(sfx)
 	var source := muxed if not muxed.is_empty() and FileAccess.file_exists(muxed) else temp
 	_remove_quietly(out_path)
@@ -317,7 +317,7 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 	var expected := span / 1000.0
 	var actual := _probe_duration(out_path)
 	if actual > 0.0 and absf(actual - expected) > maxf(0.12, 2.0 / float(fps)):
-		finished.emit(out_path, "已导出 %s，但时长 %.2fs ≠ 预期 %.2fs（%s · %dx%d@%d%s）" % [
+		finished.emit(out_path, "已导出 %s，但时长 %.2fs ≠ 预期 %.2fs（%s %dx%d@%d%s）" % [
 			out_path.get_file(), actual, expected, String(encoder["name"]), size.x, size.y, fps, audio_note])
 		return
 	# 成绩对不上说明这局回放没从录制起点/同一张谱面重跑，直接写进提示，别让人以为「导出的就是本局」。
@@ -328,10 +328,10 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 		var want_combo := int(replay.result.get("max_combo", -1))
 		if want_hit >= 0 and (want_hit != int(judged["hit"]) or want_miss != int(judged["miss"])
 				or (want_combo >= 0 and want_combo != int(judged["combo"]))):
-			mismatch = " · ⚠ 判定与录制不一致（命中 %d/%d，失误 %d/%d，最大连击 %d/%d）" % [
+			mismatch = " ⚠ 判定与录制不一致（命中 %d/%d，失误 %d/%d，最大连击 %d/%d）" % [
 				int(judged["hit"]), want_hit, int(judged["miss"]), want_miss,
 				int(judged["combo"]), want_combo]
-	finished.emit(out_path, "已导出 %s（%s · %dx%d@%d · %.2fs%s%s）" % [
+	finished.emit(out_path, "已导出 %s（%s %dx%d@%d %.2fs%s%s）" % [
 		out_path.get_file(), String(encoder["name"]), size.x, size.y, fps, expected, audio_note, mismatch])
 
 

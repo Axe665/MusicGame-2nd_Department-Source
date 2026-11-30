@@ -565,7 +565,7 @@ func _build_ui() -> void:
 	ease_row.add_child(_label("缓动"))
 	_easing_option = OptionButton.new()
 	for id in 36:
-		_easing_option.add_item("%d · %s" % [id, Storyboard.Easing.name_of(id)])
+		_easing_option.add_item("%d %s" % [id, Storyboard.Easing.name_of(id)])
 	_easing_option.item_selected.connect(func(_i: int) -> void: _easing_curve.queue_redraw())
 	ease_row.add_child(_easing_option)
 	_easing_curve = Control.new()
@@ -701,7 +701,7 @@ func _build_ui() -> void:
 	column.add_child(_timeline)
 
 	var help := Label.new()
-	help.text = "点标尺/空白跳到该时间 · 单击对象条只选中 · 双击对象条跳到起点 · 拖条改时间 · 眼睛=显隐 · 锁=只读 · 箭头=展开图层 · 滚轮滚动 / Ctrl+滚轮缩放 / Shift+滚轮平移"
+	help.text = "点标尺/空白跳到该时间 单击对象条只选中 双击对象条跳到起点 拖条改时间 眼睛=显隐 锁=只读 箭头=展开图层 滚轮滚动 / Ctrl+滚轮缩放 / Shift+滚轮平移"
 	help.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	UITheme.style_mono(help, 10, UITheme.FAINT)
 	column.add_child(help)
@@ -846,7 +846,7 @@ func _refresh_objects(rebuild_timeline: bool = true) -> void:
 		for command in s.commands:
 			if not (command as Storyboard.Command).in_block:
 				visible_commands += 1
-		var line := "%s  [%s]  %s ~ %s  · %d 条命令" % [
+		var line := "%s  [%s]  %s ~ %s  %d 条命令" % [
 			s.path.get_file() if not s.path.is_empty() else "(未填路径)", s.layer,
 			_fmt_ms(s.start_time), _fmt_ms(s.end_time), visible_commands]
 		if s.commands.is_empty():
@@ -992,7 +992,7 @@ func _update_readout(ms: float = -1.0) -> void:
 	var mouse_text := "x — y —"
 	if _canvas != null and _canvas.mouse_design.x >= 0.0:
 		mouse_text = "x %d  y %d" % [roundi(_canvas.mouse_design.x), roundi(_canvas.mouse_design.y)]
-	_readout.text = "  %s  ·  %s  ·  可见 %d / %d  ·  缩放 %d%%" % [
+	_readout.text = "  %s  %s  可见 %d / %d  缩放 %d%%" % [
 		_fmt_ms(at), mouse_text, count, total, roundi(zoom * 100.0)]
 
 func _refresh_library() -> void:
@@ -1050,7 +1050,7 @@ func _add_sprite_from_asset(file_name: String, layer: String = "Foreground") -> 
 	_refresh_objects()
 	_select_sprite(_board.sprites.size() - 1)
 	_canvas.queue_redraw()
-	_status.text = "已添加 %s（%s · 居中 · %s 起淡入）" % [file_name, layer, _fmt_ms(ms)]
+	_status.text = "已添加 %s（%s 居中 %s 起淡入）" % [file_name, layer, _fmt_ms(ms)]
 	_set_dirty(true)
 	edited.emit()
 
