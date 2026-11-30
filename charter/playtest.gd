@@ -10,6 +10,8 @@ signal playtest_settings_requested
 const PERFECT_MS := 50.0
 ## 暂停恢复：先在冻结画面上倒计时这么久再继续，给玩家重新就位的时间。
 const RESUME_BUFFER_SEC := 3.0
+## 最后一拍之后先停这么久再出结算（lazer 的 RESULTS_DISPLAY_DELAY）。
+const RESULTS_HOLD_SEC := 1.0
 const GREAT_MS := 100.0
 const GOOD_MS := 150.0
 ## BAD 档：超出 GOOD 但在这一档内算 BAD（不断连、不计命中）。
@@ -242,6 +244,9 @@ var _scatter: Array[Dictionary] = []
 var _judge_ms_now: float = 0.0
 ## 当前难度星级：复用难度组里的 stars，-1 = 未设置。
 var level: float = -1.0
+## 结算页数据与出场倒计时：先冻结画面停 1 秒，再显示结算。
+var _pending_results: Dictionary = {}
+var _results_hold := 0.0
 ## Path 中段结果计数（FULL / FRAY / LOST）。
 var _path_full: int = 0
 var _path_fray: int = 0
@@ -328,6 +333,8 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String, p_level: f
 		_audio.stop()
 	_setup_token += 1
 	var token := _setup_token
+	_pending_results = {}
+	_results_hold = 0.0
 	if _results != null:
 		_results.visible = false
 	if _pause_overlay != null:
@@ -827,7 +834,7 @@ func _build_replay_bar() -> void:
 	_replay_exit_button.tooltip_text = "退出回放，回到结算界面"
 	_replay_exit_button.focus_mode = Control.FOCUS_NONE
 	_replay_exit_button.custom_minimum_size = Vector2(64, 0)
-	_replay_exit_button.pressed.connect(_exit_replay)
+	_replay_exit_button.pressed.connect(func() -> void: _exit_replay(true))
 	row.add_child(_replay_exit_button)
 
 
@@ -1239,6 +1246,11 @@ func _process(delta: float) -> void:
 	if _ready_layer != null and _ready_layer.visible:
 		_process_ready(delta)
 		return
+	if not _pending_results.is_empty():
+		_results_hold -= delta
+		if _results_hold <= 0.0:
+			_show_results()
+		return
 	if not _running or chart == null or _paused:
 		return
 	var chart_ms := _chart_ms()
@@ -1603,14 +1615,14 @@ func _show_toast(message: String) -> void:
 
 
 ## 退出回放：停在这里，把结算界面放回来（和这一局打完时看到的是同一个）。
-func _exit_replay() -> void:
+func _exit_replay(immediate: bool = false) -> void:
 	if not replay_mode:
 		return
 	if not _finished:
-		_finish()
+		_finish(not immediate)
 	if _replay_bar != null:
 		_replay_bar.visible = false
-	if _results != null:
+	if _results != null and _pending_results.is_empty():
 		_results.visible = true
 	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 
@@ -3253,6 +3265,14 @@ func _input(event: InputEvent) -> void:
 				_toggle_auto()
 				get_viewport().set_input_as_handled()
 		return
+	if not _pending_results.is_empty():
+		var pending_key := event as InputEventKey
+		var pending_click := event as InputEventMouseButton
+		if (pending_key != null and pending_key.pressed and not pending_key.echo) \
+				or (pending_click != null and pending_click.pressed):
+			_show_results()
+			get_viewport().set_input_as_handled()
+		return
 	if event is InputEventMouseMotion:
 		if _running and not _paused and not _finished and not auto_play and not replay_mode:
 			var point: Vector2 = _preview.get_global_transform_with_canvas().affine_inverse() * event.position
@@ -3395,7 +3415,7 @@ func _input(event: InputEvent) -> void:
 			get_viewport().set_input_as_handled()
 
 
-func _finish() -> void:
+func _finish(hold: bool = true) -> void:
 	if _finished:
 		return
 	_finished = true
@@ -3435,7 +3455,7 @@ func _finish() -> void:
 		span = chart.timing.beat_to_chart_ms(chart.duration_beats()) + _active_offset()
 		cover = _cover_texture(String(chart.metadata.get("background", "")))
 	var best := _record_best(accuracy)
-	_results.show_data({
+	_pending_results = {
 		"accuracy": accuracy,
 		"best": best,
 		"grade": _rating(accuracy),
@@ -3459,6 +3479,7 @@ func _finish() -> void:
 		"path_lost": _path_lost,
 		"tiers": _tier_counts.duplicate(),
 		"cover": cover,
+		"backdrop": _backdrop_texture(cover, String(chart.metadata.get("background", "")) if chart != null else ""),
 		"errors": _errors.duplicate(),
 		"hits": _scatter.duplicate(),
 		"span_ms": span,
@@ -3475,8 +3496,11 @@ func _finish() -> void:
 		},
 		"log": _log.slice(maxi(0, _log.size() - 60)),
 		"reduce_motion": _reduce_motion(),
-	})
-	_results.visible = true
+	}
+	if hold:
+		_results_hold = RESULTS_HOLD_SEC
+	else:
+		_show_results()
 	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 
 
@@ -3564,6 +3588,44 @@ func _save_replay_to(path: String) -> bool:
 		path += ".replay"
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(path.get_base_dir()))
 	return data.save_to(path) == OK
+
+
+## 1 秒等待结束后真正把结算页放出来。
+func _show_results() -> void:
+	if _pending_results.is_empty():
+		return
+	var data := _pending_results
+	_pending_results = {}
+	_results_hold = 0.0
+	if _results != null:
+		_results.show_data(data)
+
+
+## 结算页背景：把封面缩到 96px 宽再拉伸，等效一次很重的模糊；按路径缓存。
+static var _backdrop_cache: Dictionary = {}
+
+
+func _backdrop_texture(cover: Texture2D, cache_key: String) -> Texture2D:
+	if cover == null:
+		return null
+	if _backdrop_cache.has(cache_key):
+		return _backdrop_cache[cache_key]
+	var source = cover.get_image()
+	if source == null:
+		return null
+	var image: Image = source.duplicate()
+	if image.is_empty():
+		return null
+	var width := mini(96, image.get_width())
+	if width <= 0:
+		return null
+	var height := maxi(1, int(round(float(image.get_height()) * float(width) / float(maxi(1, image.get_width())))))
+	image.resize(width, height, Image.INTERPOLATE_BILINEAR)
+	var texture := ImageTexture.create_from_image(image)
+	_backdrop_cache[cache_key] = texture
+	if _backdrop_cache.size() > 8:
+		_backdrop_cache.erase(_backdrop_cache.keys()[0])
+	return texture
 
 
 func _on_results_action(id: String) -> void:

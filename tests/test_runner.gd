@@ -266,6 +266,7 @@ func _initialize() -> void:
 		"test_grade_fraction",
 		"test_results_view_data",
 		"test_playtest_pb_round_trip",
+		"test_results_hold",
 		"test_audio_clock",
 		"test_audio_clock_rate",
 		"test_calibration_offset",
@@ -7632,6 +7633,26 @@ func test_replay_file_name() -> bool:
 
 ## 试玩界面构建冒烟测试：控件属性名写错时 _build_ui 会中途报错，
 ## 这种错误单测和空跑都抓不到，只有真开一局试玩才会暴露。
+func test_results_hold() -> bool:
+	eq(Playtest.RESULTS_HOLD_SEC, 1.0, "results wait one second after the last beat")
+	var run := Playtest.new()
+	root.add_child(run)
+	run._build_ui()
+	run._pending_results = {
+		"accuracy": 97.34, "grade": "S+", "reduce_motion": true,
+		"tiers": {"PERFECT": 1, "GREAT": 0, "GOOD": 0, "BAD": 0, "MISS": 0},
+		"errors": [], "hits": [], "log": [],
+	}
+	run._results_hold = Playtest.RESULTS_HOLD_SEC
+	run._process(0.4)
+	eq(run._results.visible, false, "results stay hidden during the hold")
+	run._process(0.7)
+	eq(run._results.visible, true, "results appear when the hold elapses")
+	eq(run._pending_results.is_empty(), true, "the pending snapshot is consumed once")
+	run.queue_free()
+	return true
+
+
 func test_playtest_pb_round_trip() -> bool:
 	var previous := PlaytestPB.path_override
 	PlaytestPB.path_override = "user://test_playtest_pb.json"

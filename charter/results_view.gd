@@ -53,11 +53,28 @@ func _init() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	mouse_filter = Control.MOUSE_FILTER_STOP
 
-	var scrim := ColorRect.new()
-	scrim.color = Color(0.02, 0.025, 0.035, 0.72)
-	scrim.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	add_child(scrim)
-	scrim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_backdrop = Control.new()
+	_backdrop.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_backdrop)
+	_backdrop.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var base := ColorRect.new()
+	base.color = UITheme.BG
+	base.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_backdrop.add_child(base)
+	base.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_backdrop_image = TextureRect.new()
+	_backdrop_image.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_backdrop_image.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+	_backdrop_image.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
+	_backdrop_image.modulate = Color(1, 1, 1, 0.45)
+	_backdrop_image.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_backdrop.add_child(_backdrop_image)
+	_backdrop_image.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var tint := ColorRect.new()
+	tint.color = Color(0.02, 0.025, 0.035, 0.72)
+	tint.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_backdrop.add_child(tint)
+	tint.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
 	_build_design()
 	resized.connect(_layout)
@@ -359,7 +376,8 @@ func _layout() -> void:
 		return
 	var k: float = minf(size.x / DESIGN.x, size.y / DESIGN.y) if size.x > 1.0 and size.y > 1.0 else 1.0
 	_design.scale = Vector2(k, k)
-	_design.position = (size - DESIGN * k) * 0.5
+	_base_pos = (size - DESIGN * k) * 0.5
+	_design.position = _base_pos
 
 
 ## ── 数据 ────────────────────────────────────────────────────────
@@ -371,6 +389,7 @@ func show_data(data: Dictionary) -> void:
 	_buttons["toggle_analysis"].text = "展开分析"
 	_toggle_open = ""
 
+	_backdrop_image.texture = data.get("backdrop", null)
 	_ring.set_result(
 		float(data.get("accuracy", -1.0)),
 		data.get("tiers", {}),
@@ -483,7 +502,8 @@ func _start_intro(reduce_motion: bool) -> void:
 		return
 	_intro_time = 0.0
 	_intro_active = true
-	_tick_accum = 0.0
+	_last_tick_step = -1
+	_last_tick_ms = 0
 	_badge_landed = false
 	set_process(true)
 
@@ -503,22 +523,17 @@ func _process(delta: float) -> void:
 	if _intro_time >= INTRO_SEC:
 		finish_intro()
 		return
-	# 滚动音：间隔从 60ms 收紧到 12ms，音高往上抬，像 lazer 的计分 tick。
-	var p := clampf((_intro_time - 0.45) / 3.0, 0.0, 1.0)
-	if p > 0.0 and p < 1.0:
-		_tick_accum += delta
-		var interval := lerpf(0.06, 0.012, p)
-		while _tick_accum >= interval:
-			_tick_accum -= interval
-			roll_tick.emit(1.0 + 0.25 * p)
 	if not _badge_landed and _intro_time >= 1.5:
 		_badge_landed = true
 		badge_landed.emit()
 
 
 func _apply_intro(t: float) -> void:
-	var appear := _quint_out(clampf(t / 0.2, 0.0, 1.0))
-	modulate.a = appear
+	var appear := _quint_out(clampf(t / 0.25, 0.0, 1.0))
+	_backdrop.modulate.a = appear
+	var content := _quint_out(clampf((t - 0.12) / 0.28, 0.0, 1.0))
+	_design.modulate.a = content
+	_design.position = _base_pos + Vector2(0.0, 16.0 * (1.0 - content))
 	_ring.reveal = _quint_out(clampf((t - 0.15) / 0.8, 0.0, 1.0))
 	var roll := clampf((t - 0.45) / 3.0, 0.0, 1.0)
 	var eased := 1.0 - pow(1.0 - roll, 10.0)
@@ -527,6 +542,15 @@ func _apply_intro(t: float) -> void:
 	_accuracy.text = "%.2f" % shown if _target_accuracy > 0.0 else "—"
 	_ring.shown_accuracy = shown
 	_ring.queue_redraw()
+	# tick 跟显示的数字走：数字变一位才响，和游标/读数的速度一致。
+	if _intro_active:
+		var step := int(floor(shown * 100.0 + 0.0001))
+		if step != _last_tick_step:
+			_last_tick_step = step
+			var now := Time.get_ticks_msec()
+			if now - _last_tick_ms >= 14:
+				_last_tick_ms = now
+				roll_tick.emit(1.0 + 0.3 * eased)
 
 	var badge := _quint_out(clampf((t - 1.5) / 0.22, 0.0, 1.0))
 	_badge.modulate.a = badge
@@ -588,17 +612,20 @@ class GradeRing:
 	var cover: Texture2D = null
 	var grade := "—"
 	var _cover_rect: TextureRect = null
+	var _cover_clip: CoverClip = null
 
 	func _init() -> void:
+		# 用父节点画一个圆形、clip_children 裁子节点。shader 的 UV 在
+		# KEEP_ASPECT_COVERED 下不是 0–1，宽图会被裁成圆角方块。
+		_cover_clip = CoverClip.new()
+		add_child(_cover_clip)
 		_cover_rect = TextureRect.new()
 		_cover_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 		_cover_rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
 		_cover_rect.mouse_filter = MOUSE_FILTER_IGNORE
-		var mask := ShaderMaterial.new()
-		mask.shader = preload("res://charter/circle_mask.gdshader")
-		_cover_rect.material = mask
 		_cover_rect.visible = false
-		add_child(_cover_rect)
+		_cover_clip.add_child(_cover_rect)
+		_cover_rect.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
 
 	func set_result(p_accuracy: float, p_tiers: Dictionary, p_judged: int,
 			p_cover: Texture2D, p_grade: String) -> void:
@@ -629,7 +656,7 @@ class GradeRing:
 			var drawn_end := start + (end - start) * sweep
 			var color := ResultsView._band_color(i)
 			var active := _band_index(accuracy) == i
-			var alpha := 1.0 if active else 0.32
+			var alpha := 1.0 if active else 0.4
 			draw_arc(center, band_radius, start + 0.012, drawn_end - 0.012, 40,
 				Color(color.r, color.g, color.b, alpha), band_width, true)
 			if sweep >= 1.0:
@@ -640,7 +667,7 @@ class GradeRing:
 				var text_pos := center + Vector2.from_angle(mid) * (band_radius - 32.0)
 				draw_string(font, text_pos + Vector2(-9, 5), ResultsView.BAND_LABEL[i],
 					HORIZONTAL_ALIGNMENT_LEFT, -1, 14,
-					Color(color.r, color.g, color.b, alpha if active else 0.55))
+					Color(color.r, color.g, color.b, alpha if active else 0.68))
 
 		# 指针：准确率在环上的位置。
 		var pointer_value := shown_accuracy if shown_accuracy >= 0.0 else accuracy
@@ -649,9 +676,9 @@ class GradeRing:
 			var dir := Vector2.from_angle(angle)
 			var side := Vector2(-dir.y, dir.x)
 			var points := PackedVector2Array([
-				center + dir * (band_radius - 10.0),
-				center + dir * (band_radius + 14.0) + side * 9.0,
-				center + dir * (band_radius + 14.0) - side * 9.0,
+				center + dir * (band_radius - 16.0),
+				center + dir * (band_radius + 22.0) + side * 13.0,
+				center + dir * (band_radius + 22.0) - side * 13.0,
 			])
 			draw_colored_polygon(points, UITheme.ACCENT)
 
@@ -680,10 +707,15 @@ class GradeRing:
 		# 封面圆：没有封面时用评级字母占位。
 		var cover_radius := donut_radius - donut_width * 0.5 - 12.0
 		draw_circle(center, cover_radius + 2.0, Color(1, 1, 1, 0.05))
-		if cover != null:
-			_cover_rect.position = center - Vector2(cover_radius, cover_radius)
-			_cover_rect.size = Vector2(cover_radius, cover_radius) * 2.0
-		else:
+		var cover_rect := Rect2(center - Vector2(cover_radius, cover_radius),
+			Vector2(cover_radius, cover_radius) * 2.0)
+		if _cover_clip.position != cover_rect.position or _cover_clip.size != cover_rect.size:
+			_cover_clip.position = cover_rect.position
+			_cover_clip.size = cover_rect.size
+			_cover_clip.radius = cover_radius
+			_cover_clip.queue_redraw()
+		_cover_clip.visible = cover != null
+		if cover == null:
 			draw_string(UITheme.bold_font(), center + Vector2(-70, 44), grade,
 				HORIZONTAL_ALIGNMENT_LEFT, 140, 96, Color(1, 1, 1, 0.10))
 		draw_arc(center, cover_radius + 2.0, 0.0, TAU, 96, Color(1, 1, 1, 0.10), 1.0, true)
@@ -695,6 +727,19 @@ class GradeRing:
 			if value < float(ResultsView.BAND_TO[i]) or i == ResultsView.BAND_FROM.size() - 1:
 				return i
 		return -1
+
+
+class CoverClip:
+	extends Control
+
+	var radius := 0.0
+
+	func _init() -> void:
+		clip_children = CLIP_CHILDREN_ONLY
+		mouse_filter = MOUSE_FILTER_IGNORE
+
+	func _draw() -> void:
+		draw_circle(size * 0.5, radius if radius > 0.0 else minf(size.x, size.y) * 0.5, Color.WHITE)
 
 
 class TierBar:
@@ -722,6 +767,8 @@ static func _band_color(index: int) -> Color:
 
 
 var _design: Control
+var _backdrop: Control
+var _backdrop_image: TextureRect
 var _ring: GradeRing
 var _accuracy: Label
 var _grade: Label
@@ -756,6 +803,8 @@ var _data: Dictionary = {}
 var _target_accuracy := 0.0
 var _intro_time := 0.0
 var _intro_active := false
-var _tick_accum := 0.0
+var _base_pos := Vector2.ZERO
+var _last_tick_step := -1
+var _last_tick_ms := 0
 var _badge_landed := false
 var _toggle_open := ""
