@@ -13,6 +13,8 @@ func _ready() -> void:
 	_app = get_node_or_null("/root/App")
 	custom_minimum_size = Vector2(0, 28)
 	mouse_filter = Control.MOUSE_FILTER_STOP
+	# 关键帧连线和 LIMIT 条只画在事件轨自己的宽度里，别溢到检查器和预览上。
+	clip_contents = true
 	if _app != null:
 		_app.chart_changed.connect(queue_redraw)
 		_app.chart_live_changed.connect(queue_redraw)
@@ -73,24 +75,29 @@ func _draw() -> void:
 		if x < -6.0 or x > size.x + 6.0:
 			continue
 		var next_beat := float(keys[i + 1].get("beat", float(keys[i].get("beat", 0.0)))) if i + 1 < keys.size() else float(keys[i].get("beat", 0.0))
-		var x1 := _beat_to_x(next_beat)
+		# 下一个关键帧可能在视野外：连线截到轨道右缘，别画到相邻面板上。
+		var x1 := clampf(_beat_to_x(next_beat), 0.0, size.x)
 		if x1 > x + 2.0:
 			draw_line(Vector2(x, 13), Vector2(x1, 13), Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.25), 3.0)
 		var diamond := PackedVector2Array([Vector2(x, 9), Vector2(x + 5, 14), Vector2(x, 19), Vector2(x - 5, 14)])
 		draw_colored_polygon(diamond, UITheme.CYAN)
-		if x1 - x > 30.0:
+		if x1 - x > 30.0 and x + 7.0 < size.x:
 			draw_string(UITheme.mono_font(), Vector2(x + 7, 17), String(keys[i].get("shape_id", "")), HORIZONTAL_ALIGNMENT_LEFT, -1, 8, Color(1, 1, 1, 0.7))
 	for region in chart.regions:
-		var x0 := _beat_to_x(region.start_beat)
-		var x1 := _beat_to_x(region.end_beat)
-		var rect := Rect2(Vector2(x0, 19), Vector2(maxf(2.0, x1 - x0), 7))
+		# 红区可能比视野长得多：两端都截到轨道范围内。
+		var x0 := clampf(_beat_to_x(region.start_beat), 0.0, size.x)
+		var x1 := clampf(_beat_to_x(region.end_beat), 0.0, size.x)
+		if x1 - x0 < 0.5:
+			continue
+		var rect := Rect2(Vector2(x0, 19), Vector2(x1 - x0, 7))
 		var selected: bool = _app.selected_region_id == region.id
 		draw_rect(rect, Color(UITheme.RED.r, UITheme.RED.g, UITheme.RED.b, 0.42 if selected else 0.28))
 		draw_rect(rect, UITheme.RED if selected else Color(UITheme.RED.r, UITheme.RED.g, UITheme.RED.b, 0.55), false, 1.0)
-		if x1 - x0 > 30.0:
+		if x1 - x0 > 30.0 and x0 + 40.0 < size.x:
 			draw_string(UITheme.mono_font(), Vector2(x0 + 3, 25), "LIMIT", HORIZONTAL_ALIGNMENT_LEFT, -1, 8, Color(1, 1, 1, 0.75))
 	var playhead_x := _beat_to_x(_app.playhead_beat)
-	draw_line(Vector2(playhead_x, 0), Vector2(playhead_x, size.y), Color(UITheme.CORAL.r, UITheme.CORAL.g, UITheme.CORAL.b, 0.9), 1.5)
+	if playhead_x >= 0.0 and playhead_x <= size.x:
+		draw_line(Vector2(playhead_x, 0), Vector2(playhead_x, size.y), Color(UITheme.CORAL.r, UITheme.CORAL.g, UITheme.CORAL.b, 0.9), 1.5)
 	if chart.shape_keys.is_empty() and chart.regions.is_empty():
 		draw_string(UITheme.mono_font(), Vector2(8, 18), "形状关键帧：视图 → 环编辑", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.30))
 
