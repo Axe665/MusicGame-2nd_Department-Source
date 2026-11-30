@@ -1359,6 +1359,8 @@ func _build_region_page(page: VBoxContainer) -> void:
 
 func _build_view_page(page: VBoxContainer) -> void:
 	_section(page, "音符与音效")
+	# 每次进设置页重扫 skins/：玩家新放的皮肤不用重启就能选。
+	NoteSkins.rescan()
 	var skin_presets := Preview3D.skin_presets()
 	var skin_keys: Array = skin_presets.keys()
 	var skin_labels: Array[String] = []
@@ -1389,7 +1391,7 @@ func _build_view_page(page: VBoxContainer) -> void:
 	_check(page, "正对镜头（忽略倾斜）", bool(_app.chart.metadata.get("face_camera", true)), func(value: bool) -> void:
 		_app.mutate(func() -> void: _app.chart.metadata["face_camera"] = value)
 	)
-	_check(page, "HUD（H）", _app.hud_visible, func(value: bool) -> void: _app.hud_visible = value)
+	_check(page, "HUD（H）", _app.hud_visible, func(value: bool) -> void: _app.set_hud_visible(value))
 	_check(page, "调试叠层", _app.debug_overlay, func(value: bool) -> void: _app.debug_overlay = value)
 	_check(page, "3D 环网格（GPU）", _app.use_3d_ring, func(value: bool) -> void:
 		_app.use_3d_ring = value

@@ -3878,6 +3878,8 @@ func _notify_result(message: String) -> void:
 
 
 func _cycle_note_skin(step: int) -> void:
+	# 每次切换都重扫 skins/：玩家刚放的皮肤不用重启就能切到。
+	NoteSkins.rescan()
 	var keys := Preview3D.skin_presets().keys()
 	var index := keys.find(_preview.note_skin)
 	_preview.note_skin = String(keys[posmod(index + step, keys.size())])

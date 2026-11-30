@@ -9,6 +9,86 @@ const TEX := 64
 
 static var _cache := {}
 static var _white: ImageTexture
+## 当前皮肤目录；空 = 全走程序化烘焙（兜底）。
+static var _dir := ""
+## 组件名 → 覆盖 PNG（没有就是 null）；_fitted 是按目标尺寸缩放后的副本。
+static var _overrides := {}
+static var _fitted := {}
+static var _core_ratios := {}
+
+
+## 切到某个皮肤目录，清空覆盖缓存。dir 为空 = 全用程序化烘焙。
+static func use(dir: String) -> void:
+	_dir = dir
+	_overrides.clear()
+	_fitted.clear()
+	_core_ratios.clear()
+
+
+## 重扫皮肤后调用：留在同一个目录，但重新读一遍 PNG。
+static func reload() -> void:
+	_overrides.clear()
+	_fitted.clear()
+	_core_ratios.clear()
+
+
+## 组件覆盖图：skins/<id>/<组件名>.png；文件名和下面的函数名一一对应。
+static func _override(name: String) -> Texture2D:
+	if _overrides.has(name):
+		return _overrides[name]
+	var tex: Texture2D = null
+	if not _dir.is_empty():
+		var path := _dir.path_join(name + ".png")
+		if FileAccess.file_exists(path):
+			var image := Image.load_from_file(path)
+			if image != null:
+				tex = ImageTexture.create_from_image(image)
+	_overrides[name] = tex
+	return tex
+
+
+## 图形类覆盖图按请求尺寸缩放；和程序化烘焙一样按目标尺寸缓存。
+static func _fit(tex: Texture2D, key: String, size: int) -> Texture2D:
+	if _fitted.has(key):
+		return _fitted[key]
+	var image := tex.get_image()
+	if image != null and (image.get_width() != size or image.get_height() != size):
+		image = image.duplicate()
+		image.resize(size, size, Image.INTERPOLATE_LANCZOS)
+	var out: Texture2D = ImageTexture.create_from_image(image) if image != null else tex
+	_fitted[key] = out
+	return out
+
+
+## 剖面 PNG 中间透明色芯占高度的比例；没有覆盖时返回 -1，调用方沿用旧算法。
+## 染色条要正好落在透明区里，否则某些宽度下会从色芯边缘漏出底色。
+static func core_ratio(name: String) -> float:
+	if _core_ratios.has(name):
+		return _core_ratios[name]
+	var ratio := -1.0
+	var tex := _override(name)
+	var image: Image = tex.get_image() if tex != null else null
+	if image != null and image.get_height() > 2:
+		var x := image.get_width() / 2
+		var mid := image.get_height() / 2
+		if image.get_pixel(x, mid).a >= 0.05:
+			ratio = 0.0
+		else:
+			var top := mid
+			while top > 0 and image.get_pixel(x, top - 1).a < 0.05:
+				top -= 1
+			var bottom := mid
+			while bottom < image.get_height() - 1 and image.get_pixel(x, bottom + 1).a < 0.05:
+				bottom += 1
+			ratio = float(bottom - top + 1) / float(image.get_height())
+	_core_ratios[name] = ratio
+	return ratio
+
+
+## 剖面按 height 绘制时染色色芯应占的宽度；没有覆盖就返回 fallback。
+static func profile_core(name: String, height: float, fallback: float) -> float:
+	var ratio := core_ratio(name)
+	return height * ratio if ratio >= 0.0 else fallback
 
 
 static func white() -> Texture2D:
@@ -22,6 +102,9 @@ static func white() -> Texture2D:
 ## 条带横截面：黑描边 + 白边 + 透明核心（核心单独用色块画）+ 高光。
 ## 按实际宽度烘焙，保证核心宽度与白边位置对得上。
 static func band_edge(skin: Dictionary, width: float) -> Texture2D:
+	var over := _override("band_edge")
+	if over != null:
+		return over
 	var id := String(skin.get("id", "candy"))
 	var key := "band:%s:%d:%d:%d" % [id, roundi(width * 2.0),
 		roundi(float(skin["outline"]) * 8.0), roundi(float(skin["gloss"]) * 8.0)]
@@ -147,6 +230,9 @@ static func _snap(radius: float) -> float:
 static func star_fill(radius: float) -> Texture2D:
 	radius = _snap(radius)
 	var key := "star_fill:%d" % roundi(radius * 2.0)
+	var over := _override("star_fill")
+	if over != null:
+		return _fit(over, key, _glyph_size(radius, 1.0))
 	return _bake(_glyph_size(radius, 1.0), key, func(u: Vector2) -> Color:
 		return Color(1, 1, 1, 1) if Geometry2D.is_point_in_polygon(u, _unit_star()) else Color(0, 0, 0, 0))
 
@@ -154,6 +240,9 @@ static func star_fill(radius: float) -> Texture2D:
 static func star_shell(radius: float) -> Texture2D:
 	radius = _snap(radius)
 	var key := "star_shell:%d" % roundi(radius * 2.0)
+	var over := _override("star_shell")
+	if over != null:
+		return _fit(over, key, _glyph_size(radius, 5.0))
 	var outer := _scaled(_unit_star(), 1.0 + 3.6 / radius)
 	var middle := _scaled(_unit_star(), 1.0 + 1.2 / radius)
 	var core := _unit_star()
@@ -175,6 +264,9 @@ static func star_shell(radius: float) -> Texture2D:
 static func star_outline(radius: float) -> Texture2D:
 	radius = _snap(radius)
 	var key := "star_line:%d" % roundi(radius * 2.0)
+	var over := _override("star_outline")
+	if over != null:
+		return _fit(over, key, _glyph_size(radius, 2.0))
 	var core := _unit_star()
 	return _bake(_glyph_size(radius, 2.0), key, func(u: Vector2) -> Color:
 		if u.length() <= 1.8 / radius:
@@ -185,6 +277,9 @@ static func star_outline(radius: float) -> Texture2D:
 static func diamond_fill(radius: float) -> Texture2D:
 	radius = _snap(radius)
 	var key := "diamond_fill:%d" % roundi(radius * 2.0)
+	var over := _override("diamond_fill")
+	if over != null:
+		return _fit(over, key, _glyph_size(radius, 1.0))
 	var core := _unit_diamond()
 	return _bake(_glyph_size(radius, 1.0), key, func(u: Vector2) -> Color:
 		return Color(1, 1, 1, 1) if Geometry2D.is_point_in_polygon(u, core) else Color(0, 0, 0, 0))
@@ -193,6 +288,9 @@ static func diamond_fill(radius: float) -> Texture2D:
 static func diamond_shell(radius: float) -> Texture2D:
 	radius = _snap(radius)
 	var key := "diamond_shell:%d" % roundi(radius * 2.0)
+	var over := _override("diamond_shell")
+	if over != null:
+		return _fit(over, key, _glyph_size(radius, 3.0))
 	var outer := _unit_diamond()
 	var white := _scaled(_unit_diamond(), 0.78)
 	var core := _scaled(_unit_diamond(), 0.40)
@@ -209,6 +307,9 @@ static func diamond_shell(radius: float) -> Texture2D:
 static func diamond_outline(radius: float) -> Texture2D:
 	radius = _snap(radius)
 	var key := "diamond_line:%d" % roundi(radius * 2.0)
+	var over := _override("diamond_outline")
+	if over != null:
+		return _fit(over, key, _glyph_size(radius, 2.0))
 	var core := _unit_diamond()
 	return _bake(_glyph_size(radius, 2.0), key, func(u: Vector2) -> Color:
 		if u.length() <= 2.0 / radius:
@@ -219,6 +320,9 @@ static func diamond_outline(radius: float) -> Texture2D:
 static func hex_fill(radius: float) -> Texture2D:
 	radius = _snap(radius)
 	var key := "hex_fill:%d" % roundi(radius * 2.0)
+	var over := _override("hex_fill")
+	if over != null:
+		return _fit(over, key, _glyph_size(radius, 1.0))
 	var core := _unit_hex()
 	return _bake(_glyph_size(radius, 1.0), key, func(u: Vector2) -> Color:
 		return Color(1, 1, 1, 1) if Geometry2D.is_point_in_polygon(u, core) else Color(0, 0, 0, 0))
@@ -228,6 +332,9 @@ static func hex_fill(radius: float) -> Texture2D:
 static func hex_shell(radius: float, center_color: Color, dot_color: Color) -> Texture2D:
 	radius = _snap(radius)
 	var key := "hex_shell:%d:%s:%s" % [roundi(radius * 2.0), center_color.to_html(), dot_color.to_html()]
+	var over := _override("hex_shell")
+	if over != null:
+		return _fit(over, key, _glyph_size(radius, 4.0))
 	var core := _unit_hex()
 	return _bake(_glyph_size(radius, 4.0), key, func(u: Vector2) -> Color:
 		if u.length() <= 0.20:
@@ -245,6 +352,9 @@ static func hex_shell(radius: float, center_color: Color, dot_color: Color) -> T
 static func hex_outline(radius: float, line_color: Color) -> Texture2D:
 	radius = _snap(radius)
 	var key := "hex_line:%d:%s" % [roundi(radius * 2.0), line_color.to_html()]
+	var over := _override("hex_outline")
+	if over != null:
+		return _fit(over, key, _glyph_size(radius, 2.0))
 	var core := _unit_hex()
 	return _bake(_glyph_size(radius, 2.0), key, func(u: Vector2) -> Color:
 		if u.length() <= 0.35:
@@ -259,6 +369,9 @@ static func hex_outline(radius: float, line_color: Color) -> Texture2D:
 
 ## Hold 身体：从内缘 0.07 到外缘 0.42 的透明度渐变（世界计划式，内暗外亮）。
 static func hold_gradient() -> Texture2D:
+	var over := _override("hold_gradient")
+	if over != null:
+		return over
 	if _cache.has("hold_gradient"):
 		return _cache["hold_gradient"]
 	var img := Image.create(1, BAND_H, false, Image.FORMAT_RGBA8)
@@ -272,6 +385,9 @@ static func hold_gradient() -> Texture2D:
 
 ## 弯 Hold 的细胶囊：黑边 + 白边 + 透明色芯（色芯单独用染色条画）。
 static func bent_edge(width: float) -> Texture2D:
+	var over := _override("bent_edge")
+	if over != null:
+		return over
 	var key := "bent_edge:%d" % roundi(width * 2.0)
 	if _cache.has(key):
 		return _cache[key]
@@ -297,6 +413,9 @@ static func bent_edge(width: float) -> Texture2D:
 
 ## Path 轨迹：黑描边 + 透明核心（轨迹色单独用染色条画）。
 static func path_edge(width: float) -> Texture2D:
+	var over := _override("path_edge")
+	if over != null:
+		return over
 	var key := "path_edge:%d" % roundi(width * 2.0)
 	if _cache.has(key):
 		return _cache[key]
@@ -314,6 +433,9 @@ static func path_edge(width: float) -> Texture2D:
 
 ## 轨迹/履带的方向箭头（V 形），tip 朝 +x，单位框 [-1,1]。
 static func chevron() -> Texture2D:
+	var over := _override("chevron")
+	if over != null:
+		return over
 	return _bake(64, "chevron", func(u: Vector2) -> Color:
 		var v := PackedVector2Array([Vector2(-1.0, 0.80), Vector2(0.12, 0.0), Vector2(-1.0, -0.80)])
 		var d := _polyline_distance(u, v, false)
@@ -322,6 +444,9 @@ static func chevron() -> Texture2D:
 
 ## Seek 箭头的壳：tip 在原点，箭尾到 (-1, ±0.42)；黑边 + 白边，空心给主题色。
 static func seek_arrow() -> Texture2D:
+	var over := _override("seek_arrow")
+	if over != null:
+		return over
 	if _cache.has("seek_arrow"):
 		return _cache["seek_arrow"]
 	var shape := PackedVector2Array([
@@ -354,6 +479,9 @@ static func _scaled_about(points: PackedVector2Array, centre: Vector2, k: float)
 
 ## Limit 墙：外沿（亮）→ 内沿（暗）的两段渐变，v=0 是每段的起始边。
 static func limit_body_outer() -> Texture2D:
+	var over := _override("limit_body_outer")
+	if over != null:
+		return over
 	if _cache.has("limit_outer"):
 		return _cache["limit_outer"]
 	var img := Image.create(1, BAND_H, false, Image.FORMAT_RGBA8)
@@ -367,6 +495,9 @@ static func limit_body_outer() -> Texture2D:
 
 
 static func limit_body_inner() -> Texture2D:
+	var over := _override("limit_body_inner")
+	if over != null:
+		return over
 	if _cache.has("limit_inner"):
 		return _cache["limit_inner"]
 	var img := Image.create(1, BAND_H, false, Image.FORMAT_RGBA8)
@@ -380,6 +511,9 @@ static func limit_body_inner() -> Texture2D:
 
 ## Limit 警示条纹：中间实、两侧软，沿墙的径向铺（u 是横向）。
 static func limit_stripe() -> Texture2D:
+	var over := _override("limit_stripe")
+	if over != null:
+		return over
 	if _cache.has("limit_stripe"):
 		return _cache["limit_stripe"]
 	var img := Image.create(8, BAND_H, false, Image.FORMAT_RGBA8)
@@ -396,12 +530,18 @@ static func limit_stripe() -> Texture2D:
 
 ## 纯色圆盘：Hold 圆头、Path 球芯、落点环的底色。
 static func dot_core() -> Texture2D:
+	var over := _override("dot_core")
+	if over != null:
+		return over
 	return _bake(64, "dot_core", func(u: Vector2) -> Color:
 		return Color(1, 1, 1, 1.0 - smoothstep(0.93, 0.98, u.length())))
 
 
 ## 细圆环：Hold 圆头的白边、Path 尾环和落点环。
 static func ring_line() -> Texture2D:
+	var over := _override("ring_line")
+	if over != null:
+		return over
 	return _bake(64, "ring_line", func(u: Vector2) -> Color:
 		var d := absf(u.length() - 0.88)
 		return Color(1, 1, 1, 1.0 - smoothstep(0.100, 0.140, d)))
@@ -409,6 +549,9 @@ static func ring_line() -> Texture2D:
 
 ## 柔光圆点：Hold 尾端、Path 尾点的外发光。
 static func soft_dot() -> Texture2D:
+	var over := _override("soft_dot")
+	if over != null:
+		return over
 	return _bake(64, "soft_dot", func(u: Vector2) -> Color:
 		var r := clampf(u.length(), 0.0, 1.0)
 		return Color(1, 1, 1, pow(1.0 - r, 1.6)))
@@ -416,6 +559,9 @@ static func soft_dot() -> Texture2D:
 
 ## Hold 圆头条的横截面：黑描边 + 白边 + 透明色芯；edge 是黑边的像素宽。
 static func hold_cap_edge(width: float, edge: float) -> Texture2D:
+	var over := _override("hold_cap_edge")
+	if over != null:
+		return over
 	var key := "hold_cap:%d:%d" % [roundi(width * 2.0), roundi(edge * 2.0)]
 	if _cache.has(key):
 		return _cache[key]
@@ -441,6 +587,9 @@ static func hold_cap_edge(width: float, edge: float) -> Texture2D:
 
 ## Hold 尾端：一条柔光横截面（中间最亮，向两侧淡出），宽度是两倍带宽。
 static func hold_tail_glow(width: float) -> Texture2D:
+	var over := _override("hold_tail_glow")
+	if over != null:
+		return over
 	var key := "hold_tail:%d" % roundi(width * 2.0)
 	if _cache.has(key):
 		return _cache[key]
@@ -458,6 +607,9 @@ static func hold_tail_glow(width: float) -> Texture2D:
 
 ## Path 头球：深色外圈（0.77–1.0R），中间留给染色球芯。
 static func path_ball_base() -> Texture2D:
+	var over := _override("path_ball_base")
+	if over != null:
+		return over
 	return _bake(64, "path_ball_base", func(u: Vector2) -> Color:
 		var r := u.length()
 		if r < 0.76 or r > 1.0:
@@ -467,6 +619,9 @@ static func path_ball_base() -> Texture2D:
 
 ## Path 头球的白亮环（0.89R）。
 static func path_ball_ring() -> Texture2D:
+	var over := _override("path_ball_ring")
+	if over != null:
+		return over
 	return _bake(64, "path_ball_ring", func(u: Vector2) -> Color:
 		var d := absf(u.length() - 0.89)
 		return Color(1, 1, 1, 1.0 - smoothstep(0.055, 0.090, d)))
@@ -474,6 +629,9 @@ static func path_ball_ring() -> Texture2D:
 
 ## Path 头球的方向箭头：tip 朝 +x，单位框 [-1,1]。
 static func path_arrow() -> Texture2D:
+	var over := _override("path_arrow")
+	if over != null:
+		return over
 	var shape := PackedVector2Array([
 		Vector2(0.43, 0.0), Vector2(-0.33, 0.33), Vector2(-0.14, 0.0), Vector2(-0.33, -0.33),
 	])
