@@ -8450,7 +8450,11 @@ func test_results_view_data() -> bool:
 	})
 	eq(view._grade.text, "S+", "the badge shows the grade")
 	eq(view._accuracy.text, "97.34", "the hero number is the accuracy")
+	ok(view._grade.get_theme_font_size("font_size") > view._accuracy.get_theme_font_size("font_size"),
+		"the grade is larger than the accuracy")
+	eq(view._ring.song_title.text, "T", "the title moved onto the cover")
 	eq(view._meta.text, "Insane  9.7★  C", "the meta line carries the chart level")
+	eq(view._ring.song_meta.text, "Insane  9.7★  C", "the cover meta is the same line")
 	eq(view._path_line.text, "Path  FULL 42    FRAY 5    LOST 1", "path results are summarised")
 	eq(view._buttons["apply_bias"].disabled, true, "actions honour their enabled flag")
 	view.queue_free()

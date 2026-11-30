@@ -108,6 +108,10 @@ func _build_design() -> void:
 	_ring.size = RING_RECT.size
 	_ring.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_design.add_child(_ring)
+	# 谱面信息放到封面里，右侧不再重复一份。
+	_title = _ring.song_title
+	_artist = _ring.song_artist
+	_meta = _ring.song_meta
 
 	_build_right_column()
 	_build_footer()
@@ -118,8 +122,29 @@ func _build_right_column() -> void:
 	var column := VBoxContainer.new()
 	column.position = RIGHT_RECT.position
 	column.size = RIGHT_RECT.size
-	column.add_theme_constant_override("separation", 12)
+	column.add_theme_constant_override("separation", 10)
 	_design.add_child(column)
+
+	# 评级徽章：右列的主角，放在最上面；准确率降到它下面。
+	_grade_row = HBoxContainer.new()
+	_grade_row.add_theme_constant_override("separation", 0)
+	column.add_child(_grade_row)
+	_badge = PanelContainer.new()
+	_badge.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	_badge_style = StyleBoxFlat.new()
+	_badge_style.set_corner_radius_all(12)
+	_badge_style.content_margin_left = 30.0
+	_badge_style.content_margin_right = 34.0
+	_badge_style.content_margin_top = 0.0
+	_badge_style.content_margin_bottom = 0.0
+	_badge.add_theme_stylebox_override("panel", _badge_style)
+	_grade_row.add_child(_badge)
+	_grade = Label.new()
+	_grade.text = "—"
+	_grade.add_theme_font_override("font", UITheme.bold_font())
+	_grade.add_theme_font_size_override("font_size", 112)
+	_grade.add_theme_color_override("font_color", UITheme.CARD_INK)
+	_badge.add_child(_grade)
 
 	# 准确率 + 个人最佳
 	var top := HBoxContainer.new()
@@ -127,11 +152,11 @@ func _build_right_column() -> void:
 	column.add_child(top)
 	_accuracy = Label.new()
 	_accuracy.text = "—"
-	UITheme.style_mono(_accuracy, 104, UITheme.INK)
+	UITheme.style_mono(_accuracy, 64, UITheme.INK)
 	top.add_child(_accuracy)
 	var percent := Label.new()
 	percent.text = "%"
-	UITheme.style_mono(percent, 34, UITheme.MUTED)
+	UITheme.style_mono(percent, 22, UITheme.MUTED)
 	percent.size_flags_vertical = Control.SIZE_SHRINK_END
 	top.add_child(percent)
 	var push := Control.new()
@@ -147,49 +172,16 @@ func _build_right_column() -> void:
 	_best.pressed.connect(func() -> void: action.emit("play_best"))
 	top.add_child(_best)
 
-	# 评级徽章 + 徽章
+	# 标记
 	var badge_row := HBoxContainer.new()
 	badge_row.add_theme_constant_override("separation", 10)
 	column.add_child(badge_row)
 	_badge_row = badge_row
-	_badge = PanelContainer.new()
-	_badge_style = StyleBoxFlat.new()
-	_badge_style.set_corner_radius_all(5)
-	_badge_style.content_margin_left = 18.0
-	_badge_style.content_margin_right = 18.0
-	_badge_style.content_margin_top = 0.0
-	_badge_style.content_margin_bottom = 0.0
-	_badge.add_theme_stylebox_override("panel", _badge_style)
-	badge_row.add_child(_badge)
-	_grade = Label.new()
-	_grade.text = "—"
-	_grade.add_theme_font_override("font", UITheme.bold_font())
-	_grade.add_theme_font_size_override("font_size", 44)
-	_grade.add_theme_color_override("font_color", UITheme.CARD_INK)
-	_badge.add_child(_grade)
 	badge_row.add_child(_chip_label("全连", "FC", UITheme.MINT))
 	badge_row.add_child(_chip_label("全 P", "AP", UITheme.ACCENT))
 	badge_row.add_child(_chip_label("镜像", "MIRROR", UITheme.VIOLET))
 	badge_row.add_child(_chip_label("自动演示", "AUTO", UITheme.AMBER))
 	badge_row.add_child(_chip_label("回放", "REPLAY", UITheme.CYAN))
-
-	# 曲目
-	var song := VBoxContainer.new()
-	song.add_theme_constant_override("separation", 2)
-	column.add_child(song)
-	_title = Label.new()
-	_title.clip_text = true
-	_title.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	UITheme.style_label(_title, 30, UITheme.INK)
-	song.add_child(_title)
-	_artist = Label.new()
-	_artist.clip_text = true
-	UITheme.style_label(_artist, 16, UITheme.MUTED)
-	song.add_child(_artist)
-	_meta = Label.new()
-	_meta.clip_text = true
-	UITheme.style_mono(_meta, 13, UITheme.FAINT)
-	song.add_child(_meta)
 
 	# 关键数字
 	var stats := HBoxContainer.new()
@@ -415,17 +407,8 @@ func _refresh_backdrop_blur() -> void:
 	var view := get_viewport_rect().size
 	var screen_scale := maxf(view.x / tex_size.x, view.y / tex_size.y)
 	var sigma := clampf(10.0 / maxf(screen_scale, 0.001), 0.3, 5.0)
-	var weights := PackedFloat32Array()
-	var total := 0.0
-	for i in 17:
-		var offset := float(i - 8)
-		var w := exp(-offset * offset / (2.0 * sigma * sigma))
-		weights.append(w)
-		total += w
-	for i in weights.size():
-		weights[i] /= total
 	var mat := _backdrop_source.material as ShaderMaterial
-	mat.set_shader_parameter("weights", weights)
+	mat.set_shader_parameter("weights", _gaussian_weights(sigma))
 	mat.set_shader_parameter("texel", Vector2(1.0 / tex_size.x, 1.0 / tex_size.y))
 	_backdrop_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 
@@ -474,6 +457,7 @@ func show_data(data: Dictionary) -> void:
 	if not String(data.get("creator", "")).is_empty():
 		meta += "  " + String(data.get("creator", ""))
 	_meta.text = meta
+	_ring.queue_redraw()
 
 	_set_chip("FC", bool(data.get("fc", false)))
 	_set_chip("AP", bool(data.get("ap", false)))
@@ -672,8 +656,14 @@ class GradeRing:
 	var judged := 0
 	var cover: Texture2D = null
 	var grade := "—"
+	var song_title: Label
+	var song_artist: Label
+	var song_meta: Label
 	var _cover_rect: TextureRect = null
 	var _cover_clip: CoverClip = null
+	var _cover_viewport: SubViewport = null
+	var _cover_blur: TextureRect = null
+	var _cover_scrim: TextureRect = null
 
 	func _init() -> void:
 		# 用父节点画一个圆形、clip_children 裁子节点。shader 的 UV 在
@@ -688,6 +678,77 @@ class GradeRing:
 		_cover_clip.add_child(_cover_rect)
 		_cover_rect.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
 
+		# 底部磨砂遮罩：封面先缩到 192px 跑一次高斯，再用渐变 alpha 盖在
+		# 封面下半部；SubViewport 只渲染一次，首帧之后不再产生开销。
+		var blur := ShaderMaterial.new()
+		blur.shader = load("res://charter/backdrop_blur.gdshader")
+		_cover_viewport = SubViewport.new()
+		_cover_viewport.disable_3d = true
+		_cover_viewport.transparent_bg = false
+		_cover_viewport.size = Vector2i(192, 192)
+		_cover_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
+		add_child(_cover_viewport)
+		_cover_blur = TextureRect.new()
+		_cover_blur.size = Vector2(192, 192)
+		_cover_blur.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		_cover_blur.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+		_cover_blur.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
+		_cover_blur.material = blur
+		_cover_viewport.add_child(_cover_blur)
+
+		var scrim_mat := ShaderMaterial.new()
+		scrim_mat.shader = load("res://charter/cover_scrim.gdshader")
+		_cover_scrim = TextureRect.new()
+		_cover_scrim.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		_cover_scrim.stretch_mode = TextureRect.STRETCH_SCALE
+		_cover_scrim.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
+		_cover_scrim.material = scrim_mat
+		_cover_scrim.texture = _cover_viewport.get_texture()
+		_cover_scrim.mouse_filter = MOUSE_FILTER_IGNORE
+		_cover_scrim.visible = false
+		_cover_clip.add_child(_cover_scrim)
+		_cover_scrim.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
+
+		song_title = Label.new()
+		song_title.clip_text = true
+		song_title.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		song_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		song_title.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		song_title.mouse_filter = MOUSE_FILTER_IGNORE
+		song_title.add_theme_font_override("font", UITheme.bold_font())
+		song_title.add_theme_font_size_override("font_size", 23)
+		song_title.add_theme_color_override("font_color", UITheme.INK)
+		song_title.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.62))
+		song_title.add_theme_constant_override("outline_size", 3)
+		_cover_clip.add_child(song_title)
+		song_artist = Label.new()
+		song_artist.clip_text = true
+		song_artist.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		song_artist.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		song_artist.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		song_artist.mouse_filter = MOUSE_FILTER_IGNORE
+		song_artist.add_theme_font_override("font", UITheme.FONT_REGULAR)
+		song_artist.add_theme_font_size_override("font_size", 14)
+		song_artist.add_theme_color_override("font_color", Color(1, 1, 1, 0.86))
+		song_artist.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.55))
+		song_artist.add_theme_constant_override("outline_size", 2)
+		_cover_clip.add_child(song_artist)
+		song_meta = Label.new()
+		song_meta.clip_text = true
+		song_meta.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		song_meta.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		song_meta.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		song_meta.mouse_filter = MOUSE_FILTER_IGNORE
+		song_meta.add_theme_font_override("font", UITheme.mono_font())
+		song_meta.add_theme_font_size_override("font_size", 11)
+		song_meta.add_theme_color_override("font_color", Color(1, 1, 1, 0.66))
+		song_meta.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.55))
+		song_meta.add_theme_constant_override("outline_size", 2)
+		_cover_clip.add_child(song_meta)
+		song_title.visible = false
+		song_artist.visible = false
+		song_meta.visible = false
+
 	func set_result(p_accuracy: float, p_tiers: Dictionary, p_judged: int,
 			p_cover: Texture2D, p_grade: String) -> void:
 		accuracy = p_accuracy
@@ -697,7 +758,25 @@ class GradeRing:
 		grade = p_grade
 		_cover_rect.texture = p_cover
 		_cover_rect.visible = p_cover != null
+		song_title.visible = p_cover != null
+		song_artist.visible = p_cover != null
+		song_meta.visible = p_cover != null
+		_cover_scrim.visible = p_cover != null
+		_refresh_cover_blur()
 		queue_redraw()
+
+	func _refresh_cover_blur() -> void:
+		if cover == null or _cover_blur == null or not is_inside_tree():
+			return
+		var n := 192
+		_cover_blur.size = Vector2(n, n)
+		_cover_blur.texture = cover
+		var mat := _cover_blur.material as ShaderMaterial
+		mat.set_shader_parameter("weights", ResultsView._gaussian_weights(4.0))
+		mat.set_shader_parameter("texel", Vector2(1.0 / float(n), 1.0 / float(n)))
+		# UPDATE_ONCE 已经是当前值时再赋一次不会触发渲染，先停再开。
+		_cover_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
+		_cover_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 
 	func _draw() -> void:
 		var center := size * 0.5
@@ -778,6 +857,17 @@ class GradeRing:
 			_cover_clip.radius = cover_radius
 			_cover_clip.queue_redraw()
 		_cover_clip.visible = cover != null
+		if cover != null:
+			# 文字压在封面底部。位置是 CoverClip 的局部坐标（0,0 = 封面左上）。
+			var text_w := cover_rect.size.x * 0.72
+			var left := (cover_rect.size.x - text_w) * 0.5
+			var bottom := cover_rect.size.y - 26.0
+			song_meta.position = Vector2(left, bottom - 16.0)
+			song_meta.size = Vector2(text_w, 16.0)
+			song_artist.position = Vector2(left, bottom - 36.0)
+			song_artist.size = Vector2(text_w, 20.0)
+			song_title.position = Vector2(left, bottom - 66.0)
+			song_title.size = Vector2(text_w, 30.0)
 		if cover == null:
 			draw_string(UITheme.bold_font(), center + Vector2(-70, 44), grade,
 				HORIZONTAL_ALIGNMENT_LEFT, 140, 96, Color(1, 1, 1, 0.10))
@@ -818,6 +908,20 @@ class TierBar:
 			draw_rect(Rect2(Vector2.ZERO, Vector2(width, size.y)), fill_color)
 
 
+## 半径 8 的一维高斯权重（17 个），sigma 以纹理像素为单位。
+static func _gaussian_weights(sigma: float) -> PackedFloat32Array:
+	var weights := PackedFloat32Array()
+	var total := 0.0
+	for i in 17:
+		var offset := float(i - 8)
+		var w := exp(-offset * offset / (2.0 * sigma * sigma))
+		weights.append(w)
+		total += w
+	for i in weights.size():
+		weights[i] /= total
+	return weights
+
+
 static func _band_color(index: int) -> Color:
 	match index:
 		0: return UITheme.FAINT
@@ -840,6 +944,7 @@ var _accuracy: Label
 var _grade: Label
 var _badge: PanelContainer
 var _badge_style: StyleBoxFlat
+var _grade_row: HBoxContainer
 var _best: Button
 var _title: Label
 var _artist: Label
