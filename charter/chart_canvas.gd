@@ -1317,54 +1317,18 @@ func _draw_type_label(text: String, pos: Vector2, color: Color) -> void:
 
 
 func _draw_star(p: Vector2, r: float, color: Color) -> void:
-	var points := _scaled_polygon(_unit_star(), p, r)
-	draw_polyline(points, color, 2.0, true)
-	_draw_dot(p, 1.8, color)
+	_draw_texture_at(NoteSkin.star_outline(r), p, color)
 
 
-## 单位多边形只算一次：每帧几十个 Star/Hold 图标，重复算三角函数不值。
-static var _star_unit := PackedVector2Array()
-static var _hex_fill_unit := PackedVector2Array()
-static var _hex_outline_unit := PackedVector2Array()
-
-
-static func _unit_star() -> PackedVector2Array:
-	if _star_unit.is_empty():
-		for i in 11:
-			var angle := -PI * 0.5 + TAU * float(i % 10) / 10.0
-			var radius := 1.0 if i % 2 == 0 else 0.45
-			_star_unit.append(Vector2(cos(angle), sin(angle)) * radius)
-	return _star_unit
-
-
-static func _unit_hex_fill() -> PackedVector2Array:
-	if _hex_fill_unit.is_empty():
-		for i in 6:
-			var angle := -PI * 0.5 + TAU * float(i) / 6.0
-			_hex_fill_unit.append(Vector2(cos(angle), sin(angle)))
-	return _hex_fill_unit
-
-
-static func _unit_hex_outline() -> PackedVector2Array:
-	if _hex_outline_unit.is_empty():
-		var fill := _unit_hex_fill()
-		_hex_outline_unit = fill.duplicate()
-		_hex_outline_unit.append(fill[0])
-	return _hex_outline_unit
-
-
-static func _scaled_polygon(unit: PackedVector2Array, p: Vector2, r: float) -> PackedVector2Array:
-	var points := PackedVector2Array()
-	points.resize(unit.size())
-	for i in unit.size():
-		points[i] = p + unit[i] * r
-	return points
+## 贴图字形统一入口：纹理是白色 + alpha，绘制时染色。
+func _draw_texture_at(texture: Texture2D, p: Vector2, color: Color) -> void:
+	var half := Vector2(texture.get_size()) * 0.5
+	draw_texture_rect(texture, Rect2(p - half, half * 2.0), false, color)
 
 
 func _draw_hexagon(p: Vector2, r: float, color: Color) -> void:
-	draw_colored_polygon(_scaled_polygon(_unit_hex_fill(), p, r), color)
-	draw_polyline(_scaled_polygon(_unit_hex_outline(), p, r), UITheme.BG, 1.5, true)
-	_draw_dot(p, r * 0.35, UITheme.BG)
+	_draw_texture_at(NoteSkin.hex_fill(r), p, color)
+	_draw_texture_at(NoteSkin.hex_outline(r, UITheme.BG), p, Color.WHITE)
 
 
 func _draw_ring(p: Vector2, r: float, color: Color) -> void:
@@ -1419,9 +1383,7 @@ func _draw_width_handles(note: Note, y: float) -> void:
 
 
 func _draw_diamond(p: Vector2, r: float, color: Color) -> void:
-	var points := PackedVector2Array([p + Vector2(0, -r), p + Vector2(r, 0), p + Vector2(0, r), p + Vector2(-r, 0), p + Vector2(0, -r)])
-	draw_polyline(points, color, 2.0, true)
-	_draw_dot(p, 2.0, color)
+	_draw_texture_at(NoteSkin.diamond_outline(r), p, color)
 
 
 func _u_intervals(angle: float, width: float) -> Array[Vector2]:

@@ -266,6 +266,7 @@ func _initialize() -> void:
 		"test_grade_scale",
 		"test_grade_fraction",
 		"test_results_view_data",
+		"test_note_skin_textures",
 		"test_playtest_pb_round_trip",
 		"test_results_hold",
 		"test_results_backdrop_blur",
@@ -8458,6 +8459,25 @@ func test_results_view_data() -> bool:
 	eq(view._path_line.text, "Path  FULL 42    FRAY 5    LOST 1", "path results are summarised")
 	eq(view._buttons["apply_bias"].disabled, true, "actions honour their enabled flag")
 	view.queue_free()
+	return true
+
+
+func test_note_skin_textures() -> bool:
+	var skin := {"id": "candy", "outline": 1.0, "gloss": 0.6}
+	var band := NoteSkin.band_edge(skin, 20.0)
+	eq(band.get_height(), NoteSkin.BAND_H, "band edge keeps its cross-section height")
+	var band_img := band.get_image()
+	ok(band_img.get_pixel(0, 38).a < 0.01, "band core stays transparent for the tinted fill")
+	ok(band_img.get_pixel(0, 32).a > 0.0, "band gloss is baked above the core")
+	ok(band_img.get_pixel(0, 0).a > 0.0, "band outline is baked into the texture")
+	var star := NoteSkin.star_fill(9.0)
+	var star_img := star.get_image()
+	ok(star_img.get_pixel(star_img.get_width() / 2, star_img.get_height() / 2).a > 0.5, "star fill covers its centre")
+	var hex := NoteSkin.hex_fill(9.0)
+	var hex_img := hex.get_image()
+	ok(hex_img.get_pixel(1, 1).a < 0.01, "hex fill leaves its corners transparent")
+	ok(hex_img.get_pixel(hex_img.get_width() / 2, hex_img.get_height() / 2).a > 0.5, "hex fill covers its centre")
+	ok(NoteSkin.star_shell(9.0).get_width() > NoteSkin.star_fill(9.0).get_width(), "star shell includes its outline")
 	return true
 
 

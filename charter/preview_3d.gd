@@ -251,6 +251,9 @@ var _compat_drawing: bool = false
 ## 音符端点/中心点：一张贴图 + 每实例变换和颜色，一次 draw call 画完全部。
 var _cap_shell_multi: MultiMesh
 var _cap_core_multi: MultiMesh
+## 条带外观走贴图：纯色层（阴影/柔光/核心）和横截面层（黑边/白边/高光）。
+var _band_solid := NoteBatch.new()
+var _band_shell := NoteBatch.new()
 var _cap_capacity: int = 0
 var _cap_pos: PackedVector2Array = []
 var _cap_rad: PackedFloat32Array = []
@@ -4878,6 +4881,7 @@ func _skin() -> Dictionary:
 
 func _stroke_band(canvas: Control, points: PackedVector2Array, color: Color, width: float, alpha: float = 1.0, size_scale: float = -1.0, glow_mul: float = 1.0) -> void:
 	# 所有音符共用同一套描边/高光/发光，换肤只改参数，不改判定。
+	# 条带外观全部走贴图：6 段贴片近似弧线，纯色层一次提交、横截面层一次提交。
 	if points.size() < 2:
 		return
 	var skin := _skin()
@@ -4885,25 +4889,32 @@ func _stroke_band(canvas: Control, points: PackedVector2Array, color: Color, wid
 	var band := float(skin["band"]) if size_scale < 0.0 else 1.0
 	var outline := float(skin["outline"])
 	var glow := float(skin["glow"])
-	var gloss := float(skin["gloss"])
 	var shadow := float(skin["shadow"])
 	var w := width * k * band
+	var end := points.size() - 1
+	var seg := maxi(1, int(ceil(float(end) / 6.0)))
 	if glow > 0.01 and glow_mul > 0.01:
-		# 柔光层很宽、对比低，关掉 AA 省下的三角形很可观，观感几乎不变。
-		# glow_mul = 0 表示画质项关了柔光：只跳这一层，描边/白边/色带照画。
-		canvas.draw_polyline(points, Color(color.r, color.g, color.b, 0.10 * glow * glow_mul * alpha), w + 18.0 * glow_mul, false)
+		for i in range(0, end, seg):
+			_band_solid.add_segment(points[i], points[mini(i + seg, end)], w + 18.0 * glow_mul,
+				Color(color.r, color.g, color.b, 0.10 * glow * glow_mul * alpha))
 	if shadow > 0.01:
-		var offset := PackedVector2Array()
-		for p in points:
-			offset.append(p + Vector2(5, 7) * shadow)
-		canvas.draw_polyline(offset, Color(0, 0, 0, 0.38 * shadow * alpha), w + 10.0, false)
-	canvas.draw_polyline(points, Color(0, 0, 0, 0.62 * outline * alpha), w + 5.0 * outline, false)
-	canvas.draw_polyline(points, Color(1, 1, 1, 0.92 * alpha), w, false)
-	canvas.draw_polyline(points, Color(color.r, color.g, color.b, 0.94 * alpha), maxf(3.0, w * 0.62), false)
-	if gloss > 0.01:
-		canvas.draw_polyline(points, Color(1, 1, 0.94, 0.34 * gloss * alpha), maxf(1.5, w * 0.16), false)
+		var offset := Vector2(5, 7) * shadow
+		for i in range(0, end, seg):
+			_band_solid.add_segment(points[i] + offset, points[mini(i + seg, end)] + offset, w + 10.0,
+				Color(0, 0, 0, 0.38 * shadow * alpha))
+	for i in range(0, end, seg):
+		_band_solid.add_segment(points[i], points[mini(i + seg, end)], maxf(3.0, w * 0.62),
+			Color(color.r, color.g, color.b, 0.94 * alpha))
+	_band_solid.flush(canvas)
+	# 黑边 + 白边 + 高光由横截面贴图一次画完；核心的透明区刚好让下面的色块透出来。
+	for i in range(0, end, seg):
+		_band_shell.add_segment(points[i], points[mini(i + seg, end)], w + 5.0 * outline, Color.WHITE)
+	_band_shell.flush(canvas, NoteSkin.band_edge(skin, w))
 	if String(skin["id"]) == "neon":
-		canvas.draw_polyline(points, Color(0.04, 0.06, 0.08, 0.85 * alpha), maxf(2.0, w * 0.20), false)
+		for i in range(0, end, seg):
+			_band_solid.add_segment(points[i], points[mini(i + seg, end)], maxf(2.0, w * 0.20),
+				Color(0.04, 0.06, 0.08, 0.85 * alpha))
+		_band_solid.flush(canvas)
 
 
 ## 环上的圆：星头的落点标记（不再包含星星本体）。
@@ -4917,18 +4928,14 @@ func _draw_path_circle(canvas: Control, point: Vector2, scale: float, color: Col
 
 
 func _draw_star_filled(canvas: Control, point: Vector2, radius: float, color: Color) -> void:
-	var points := PackedVector2Array()
-	for layer in 3:
-		points = PackedVector2Array()
-		var layer_radius := radius + (3.6 if layer == 0 else (1.2 if layer == 1 else 0.0))
-		for i in 10:
-			var angle := -PI * 0.5 + TAU * float(i) / 10.0
-			var r := layer_radius if i % 2 == 0 else layer_radius * 0.45
-			points.append(point + Vector2(cos(angle), sin(angle)) * r)
-		canvas.draw_colored_polygon(points, Color(0, 0, 0, 0.68) if layer == 0 else (Color(1, 1, 1, 0.96) if layer == 1 else color))
-		points.append(points[0])
-		canvas.draw_polyline(points, Color(0, 0, 0, 0.7) if layer == 0 else (Color(1, 1, 1, 0.96) if layer == 1 else UITheme.INK), 1.4, false)
-	canvas.draw_circle(point, radius * 0.24, Color(0, 0, 0, 0.82))
+	# 星形本体走贴图：先铺染色核心，再盖黑/白描边和中心点。
+	_blit_texture(canvas, NoteSkin.star_fill(radius), point, color)
+	_blit_texture(canvas, NoteSkin.star_shell(radius), point, Color.WHITE)
+
+
+func _blit_texture(canvas: Control, texture: Texture2D, point: Vector2, color: Color) -> void:
+	var half := Vector2(texture.get_size()) * 0.5
+	canvas.draw_texture_rect(texture, Rect2(point - half, half * 2.0), false, color)
 
 
 func _draw_path_tail(canvas: Control, point: Vector2, top: bool, scale: float = 1.0, color: Color = UITheme.GOLD, dim: float = 1.0) -> void:
@@ -5018,10 +5025,6 @@ func _draw_hold_sector(canvas: Control, chart: Chart, note: Note, t: float, pre:
 	if outer.size() < 2:
 		return
 	if part == 0:
-		var polygon := PackedVector2Array()
-		polygon.append_array(outer)
-		for i in range(inner.size() - 1, -1, -1):
-			polygon.append(inner[i])
 		# 头亮尾暗：从内缘到外缘分 10 段渐亮（世界计划式）。
 		var slices := 10
 		for s in slices:
@@ -5276,18 +5279,8 @@ func _draw_anchor(canvas: Control, chart: Chart, note: Note, beat: float) -> voi
 
 ## 中间菱形：层次和 Tap 的中心圆点一致（黑边 + 白面 + 类型色芯）。
 func _draw_anchor_diamond(canvas: Control, point: Vector2, radius: float, tint: Color, alpha: float) -> void:
-	_diamond_fill(canvas, point, radius, Color(0.0, 0.0, 0.0, 0.62 * alpha))
-	_diamond_fill(canvas, point, radius * 0.78, Color(1.0, 1.0, 1.0, 0.96 * alpha))
-	_diamond_fill(canvas, point, radius * 0.40, Color(tint.r, tint.g, tint.b, alpha))
-
-
-func _diamond_fill(canvas: Control, point: Vector2, radius: float, color: Color) -> void:
-	canvas.draw_colored_polygon(PackedVector2Array([
-		point + Vector2(0.0, -radius),
-		point + Vector2(radius, 0.0),
-		point + Vector2(0.0, radius),
-		point + Vector2(-radius, 0.0),
-	]), color)
+	_blit_texture(canvas, NoteSkin.diamond_fill(radius * 0.40), point, Color(tint.r, tint.g, tint.b, alpha))
+	_blit_texture(canvas, NoteSkin.diamond_shell(radius), point, Color(1, 1, 1, alpha))
 
 
 func _draw_tap_note(canvas: Control, chart: Chart, note: Note, t: float, pre: float) -> void:
@@ -6811,14 +6804,7 @@ func _draw_chevron(canvas: Control, point: Vector2, direction: Vector2, color: C
 
 
 func _draw_star(canvas: Control, point: Vector2, radius: float, color: Color) -> void:
-	var points := PackedVector2Array()
-	for i in 10:
-		var angle := -PI * 0.5 + TAU * float(i) / 10.0
-		var r := radius if i % 2 == 0 else radius * 0.45
-		points.append(point + Vector2(cos(angle), sin(angle)) * r)
-	points.append(points[0])
-	canvas.draw_polyline(points, color, 2.0, false)
-	canvas.draw_circle(point, 2.0, color)
+	_blit_texture(canvas, NoteSkin.star_outline(radius), point, color)
 
 
 func _draw_ring(canvas: Control, point: Vector2, radius: float, color: Color) -> void:
@@ -6827,16 +6813,8 @@ func _draw_ring(canvas: Control, point: Vector2, radius: float, color: Color) ->
 
 
 func _draw_hexagon(canvas: Control, point: Vector2, radius: float, color: Color) -> void:
-	var points := PackedVector2Array()
-	for i in 6:
-		var angle := -PI * 0.5 + TAU * float(i) / 6.0
-		points.append(point + Vector2(cos(angle), sin(angle)) * radius)
-	canvas.draw_circle(point, radius + 3.0, Color(0, 0, 0, 0.62))
-	canvas.draw_colored_polygon(points, color)
-	points.append(points[0])
-	canvas.draw_polyline(points, Color(1, 1, 1, 0.96), 2.6, false)
-	canvas.draw_circle(point, radius * 0.34, UITheme.BG)
-	canvas.draw_circle(point, radius * 0.20, Color(1, 1, 1, 0.9))
+	_blit_texture(canvas, NoteSkin.hex_fill(radius), point, color)
+	_blit_texture(canvas, NoteSkin.hex_shell(radius, UITheme.BG, Color(1, 1, 1, 0.9)), point, Color.WHITE)
 
 
 func _arc_points(angle: float, width: float, beat: float, steps: int) -> PackedVector2Array:
