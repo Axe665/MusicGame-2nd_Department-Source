@@ -1359,19 +1359,6 @@ func _build_region_page(page: VBoxContainer) -> void:
 
 func _build_view_page(page: VBoxContainer) -> void:
 	_section(page, "音符与音效")
-	# 每次进设置页重扫 skins/：玩家新放的皮肤不用重启就能选。
-	NoteSkins.rescan()
-	var skin_presets := Preview3D.skin_presets()
-	var skin_keys: Array = skin_presets.keys()
-	var skin_labels: Array[String] = []
-	for key in skin_keys:
-		skin_labels.append(String(skin_presets[key].get("label", key)))
-	_setting_option(page, "音符皮肤", skin_labels, maxi(0, skin_keys.find(_app.note_skin)), func(index: int) -> void:
-		_app.note_skin = String(skin_keys[index])
-		_app.save_settings()
-		_app.appearance_changed.emit()
-		_app.notice.emit("音符皮肤：%s" % skin_labels[index], "info")
-	)
 	var mute := _check(page, "静音打击音效", bool(_app.mute_hit_sfx), func(pressed: bool) -> void:
 		_app.mute_hit_sfx = pressed
 		_app.save_settings()
@@ -1380,7 +1367,7 @@ func _build_view_page(page: VBoxContainer) -> void:
 		_app.notice.emit("打击音效：%s" % ("静音" if pressed else "默认"), "info")
 	)
 	mute.tooltip_text = "编辑器和试玩同时生效；默认音色不再提供清脆 / 低沉。"
-	_label(page, "试玩中 F6 换皮肤；打击音只保留默认采样，可静音。「开头音效」和「Path 启动音」在 编辑 → 设置 → 音频。", 11, UITheme.MUTED)
+	_label(page, "打击音只保留默认采样，可静音。「开头音效」和「Path 启动音」在 编辑 → 设置 → 音频。", 11, UITheme.MUTED)
 	_section(page, "显示")
 	_setting_option(page, "Path 启动指示", App.PATH_WAIT_LABELS, maxi(0, App.PATH_WAIT_MODES.find(_app.path_wait_indicator)), func(index: int) -> void:
 		_app.path_wait_indicator = App.PATH_WAIT_MODES[index]
