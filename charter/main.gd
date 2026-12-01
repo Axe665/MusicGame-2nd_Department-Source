@@ -51,6 +51,7 @@ const QUALITY_OPTIONS := [
 	{"key": "note_detail_fine", "label": "音符精细度", "choices": [["全画质", 63], ["省电", 64]]},
 	{"key": "note_glow", "label": "音符光晕", "choices": [["开", 65], ["关", 66]]},
 	{"key": "perfect_fx", "label": "PERFECT 特效", "choices": [["开", 73], ["关", 74]]},
+	{"key": "track_glow", "label": "轨道光效", "choices": [["开", 182], ["关", 183]]},
 	{"key": "path_style", "label": "Path 画法", "choices": [["履带（粗，默认）", 180], ["丝带（半透明）", 181]]},
 	{"key": "cursor_trail", "label": "光标拖尾", "choices": [["长", 67], ["短", 68], ["关", 69]]},
 	{"key": "fx_budget", "label": "命中特效", "choices": [["完整", 70], ["精简", 71], ["关", 72]]},
@@ -1420,6 +1421,8 @@ func _quality_index(key: String) -> int:
 			return 0 if _app.note_glow else 1
 		"perfect_fx":
 			return 0 if _app.show_perfect_fx else 1
+		"track_glow":
+			return 0 if _app.track_glow else 1
 		"path_style":
 			return Preview3D.PATH_STYLES.find(_app.path_style)
 		"cursor_trail":
@@ -1473,6 +1476,10 @@ func _set_quality_index(key: String, index: int) -> void:
 			# 试玩中途改设置要立刻生效；回放按录制时的快照走，不覆盖。
 			if _playtest != null and is_instance_valid(_playtest) and not _playtest.replay_mode:
 				_playtest._preview.show_perfect_fx = _app.show_perfect_fx
+		"track_glow":
+			_app.track_glow = index == 0
+			if _playtest != null and is_instance_valid(_playtest) and not _playtest.replay_mode:
+				_playtest._preview.track_glow = _app.track_glow
 		"path_style":
 			_app.path_style = Preview3D.PATH_STYLES[clampi(index, 0, Preview3D.PATH_STYLES.size() - 1)]
 			# 画法只影响画面，不该把「预设」打成自定义。
@@ -1516,6 +1523,7 @@ func _apply_visual_options() -> void:
 	_preview.note_detail_fine = _app.note_detail_fine
 	_preview.note_glow = _app.note_glow
 	_preview.show_perfect_fx = _app.show_perfect_fx
+	_preview.track_glow = _app.track_glow
 	_preview.path_style = _app.path_style
 	_preview.cursor_trail_mode = _app.cursor_trail
 	_preview.fx_budget = _app.fx_budget
@@ -1533,6 +1541,7 @@ func _apply_visual_options() -> void:
 		inner.note_detail_fine = _app.note_detail_fine
 		inner.note_glow = _app.note_glow
 		inner.show_perfect_fx = _app.show_perfect_fx
+		inner.track_glow = _app.track_glow
 		inner.path_style = _app.path_style
 		inner.cursor_trail_mode = _app.cursor_trail
 		inner.fx_budget = _app.fx_budget
@@ -1925,6 +1934,7 @@ func _sync_appearance() -> void:
 	_apply_visual_options()
 	_refresh_view_menu()
 	_preview.show_perfect_fx = _app.show_perfect_fx
+	_preview.track_glow = _app.track_glow
 	_preview.cursor_scale = _app.cursor_scale
 	_preview.refresh_style()
 	if _sfx != null:
@@ -1946,6 +1956,7 @@ func _sync_from_app() -> void:
 	_preview.flow_scale = _app.flow_scale
 	_preview.note_skin = _app.note_skin
 	_preview.show_perfect_fx = _app.show_perfect_fx
+	_preview.track_glow = _app.track_glow
 	_preview.cursor_scale = _app.cursor_scale
 	_sfx.set_muted(bool(_app.mute_hit_sfx))
 	_sfx.set_custom_head(_app.hit_sfx_custom_head)
@@ -4235,6 +4246,7 @@ func _commit_playtest_settings() -> void:
 	_preview.playback_rate = 1.0
 	_preview.cursor_scale = _app.cursor_scale
 	_preview.show_perfect_fx = _app.show_perfect_fx
+	_preview.track_glow = _app.track_glow
 	_preview.request_redraw()
 	# 试玩中从暂停菜单改设置：直接应用到正在跑的预览。
 	if _playtest != null:
@@ -4243,6 +4255,7 @@ func _commit_playtest_settings() -> void:
 		_playtest._preview.flow_scale = _app.flow_scale
 		_playtest._preview.cursor_scale = _app.cursor_scale
 		_playtest._preview.show_perfect_fx = _app.show_perfect_fx
+		_playtest._preview.track_glow = _app.track_glow
 		_playtest._preview.request_redraw()
 	if _editor_flow_spin != null:
 		_editor_flow_spin.value = _app.flow_scale

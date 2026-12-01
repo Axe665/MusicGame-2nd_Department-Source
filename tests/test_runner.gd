@@ -267,6 +267,9 @@ func _initialize() -> void:
 		"test_resume_buffer_ticks",
 		"test_path_exit_fade",
 		"test_hud_accuracy_radius_limit",
+		"test_miss_exit_amount",
+		"test_anchor_link_fade",
+		"test_track_glow_angle",
 		"test_grade_scale",
 		"test_grade_fraction",
 		"test_results_view_data",
@@ -7775,14 +7778,48 @@ func test_playtest_ui_builds() -> bool:
 func test_retry_clears_playtest_visuals() -> bool:
 	var preview := Preview3D.new()
 	preview._pulses = [{"age": 0.2}, {"age": 0.4}]
+	preview._track_hits = [{"age": 0.1}]
 	preview._hud_combo_prev = 37
 	preview._hud_combo_broken = 37
 	preview._hud_combo_break_at = 1234
+	preview.video_paused = true
 	preview.reset_path_cuts()
 	eq(preview._pulses.size(), 0, "重试清空上一局的判定文字/火花")
+	eq(preview._track_hits.size(), 0, "重试清空上一局的轨道命中光")
+	ok(not preview.video_paused, "暂停页重开会解除上一局的 BGA 暂停")
 	eq(preview._hud_combo_prev, 0, "重试复位连击动画缓存")
 	eq(preview._hud_combo_broken, 0, "重试不再显示上一局的断连数字")
 	preview.free()
+	return true
+
+
+func test_miss_exit_amount() -> bool:
+	near(Preview3D.miss_exit_amount(0.0), 0.0, 0.0001, "a fresh miss starts at the ring")
+	near(Preview3D.miss_exit_amount(Preview3D.MISS_EXIT_SEC * 0.5), 0.5, 0.0001,
+		"half the exit time is half the distance")
+	near(Preview3D.miss_exit_amount(Preview3D.MISS_EXIT_SEC), 1.0, 0.0001,
+		"the miss is gone after the exit time")
+	near(Preview3D.miss_exit_amount(1.0), 1.0, 0.0001, "the exit never overshoots")
+	return true
+
+
+func test_anchor_link_fade() -> bool:
+	near(Preview3D.anchor_link_fade(0.0), 0.0, 0.0001, "the link starts invisible at spawn")
+	near(Preview3D.anchor_link_fade(0.15), 0.0, 0.0001, "the link is still off at 15%")
+	near(Preview3D.anchor_link_fade(0.60), 1.0, 0.0001, "the link is fully visible at 60%")
+	near(Preview3D.anchor_link_fade(1.0), 1.0, 0.0001, "the link stays visible at the ring")
+	return true
+
+
+func test_track_glow_angle() -> bool:
+	# 斜的仿射轴也要能反算：x=(2,0), y=(0,3) 时屏幕 (2,3) 就是 45°。
+	var affine := [Vector2.ZERO, Vector2(2, 0), Vector2(0, 3)]
+	near(Preview3D._design_angle_at(Vector2(2, 3), affine), PI * 0.25, 0.0001,
+		"screen point maps back to the design-space angle")
+	near(Preview3D._design_angle_at(Vector2(-4, 0), affine), PI, 0.0001,
+		"the left side is 180 degrees")
+	ok(is_nan(Preview3D._design_angle_at(Vector2(1, 1), [Vector2.ZERO, Vector2.ZERO, Vector2.ZERO])),
+		"a collapsed affine has no angle")
 	return true
 
 

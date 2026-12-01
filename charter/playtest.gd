@@ -375,6 +375,7 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String, p_level: f
 	if _app != null:
 		_preview.note_detail_fine = bool(_app.note_detail_fine)
 		_preview.note_glow = bool(_app.note_glow)
+		_preview.track_glow = bool(_app.track_glow)
 		_preview.path_style = String(_app.path_style)
 		_preview.cursor_trail_mode = String(_app.cursor_trail)
 		_preview.fx_budget = String(_app.fx_budget)
@@ -1330,6 +1331,7 @@ func _start_recording() -> void:
 		"cursor_scale": _preview.cursor_scale,
 		"note_skin": _preview.note_skin,
 		"perfect_fx": _preview.show_perfect_fx,
+		"track_glow": _preview.track_glow,
 		# 回放沿用录制时的打击音设置，声音才对得上（老回放只有 hit_sfx 字符串）。
 		"mute_hit_sfx": bool(_app.mute_hit_sfx) if _app != null else false,
 		# 自定义「音符开头」音效同理：回放/导出要能听到录制时的那一份。
@@ -1382,6 +1384,8 @@ func _enter_replay(data: Replay) -> void:
 		_preview.note_skin = String(data.settings["note_skin"])
 	if data.settings.has("perfect_fx"):
 		_preview.show_perfect_fx = bool(data.settings["perfect_fx"])
+	if data.settings.has("track_glow"):
+		_preview.track_glow = bool(data.settings["track_glow"])
 	if data.settings.has("mute_hit_sfx") and _sfx != null:
 		_sfx.set_muted(bool(data.settings["mute_hit_sfx"]))
 	elif data.settings.has("hit_sfx") and _sfx != null:
@@ -2059,6 +2063,7 @@ func _judge_tap(note: Note, ms: float, beat: float) -> void:
 		_preview.set_note_state(note.id, "hit")
 		_preview.add_note_pop("tap", note, beat)
 		_preview.add_ring_light(note, tier == "PERFECT")
+		_preview.add_track_hit(note.angle, _tier_color(tier))
 		_register_hit(tier)
 		_pulse_at(note.angle, beat, _tier_color(tier), tier, note.arc_width(), "tap", _timing_detail(error, tier))
 		_play_hit("don", randf_range(0.98, 1.02))
@@ -2092,6 +2097,7 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 			_preview.set_note_state(note.id, "holding")
 			_preview.add_note_pop("hold", note, beat)
 			_preview.add_ring_light(note, head_tier == "PERFECT")
+			_preview.add_track_hit(note.angle, _tier_color(head_tier))
 			_pulse_at(note.angle, beat, _tier_color(head_tier), head_tier, note.arc_width(), "hold", _timing_detail(head_error, head_tier))
 			_play_hit("don")
 			_add_log("HOLD #%d HEAD %s" % [note.id, head_tier])
@@ -2128,6 +2134,7 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 		state["done"] = true
 		_preview.set_note_state(note.id, "hit", beat)
 		_register_hit(held_tier)
+		_preview.add_track_hit(note.angle, _tier_color(held_tier))
 		_pulse_at(note.angle, beat, _tier_color(held_tier), held_tier, note.arc_width(), "tap")
 		# 提前松手不算时机样本，避免污染平均偏差和动态 offset。
 		if held_tier == "PERFECT":
@@ -2184,6 +2191,7 @@ func _judge_tap_path(note: Note, ms: float, beat: float) -> void:
 	state["tail_hit"] = true
 	state["done"] = true
 	_register_hit(tier)
+	_preview.add_track_hit(note.path_head_angle(), _tier_color(tier))
 	_play_hit("don", randf_range(0.98, 1.02))
 	_pulse_at(note.path_head_angle(), beat, _tier_color(tier), tier, note.arc_width(), "path",
 		_timing_detail(head_error, tier), head_point)
@@ -2231,6 +2239,7 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 				_record_error(head_error, "PATH #%d HEAD %s" % [note.id, tier], tier, float(press["time"]))
 				_preview.set_path_head_state(note.id, true, beat)
 				_preview.add_note_pop("path", note, beat)
+				_preview.add_track_hit(note.path_head_angle(), _tier_color(tier))
 				state["head_judged"] = true
 			elif ms > head_ms + HIT_WINDOW_MS:
 				state["head_hit"] = false
@@ -2259,6 +2268,7 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 			var tier := tail_tier(tail_error, dwell)
 			state["tail_hit"] = true
 			_register_hit(tier)
+			_preview.add_track_hit(note.tail_angle, _tier_color(tier))
 			_pulse_at(note.tail_angle, beat, _tier_color(tier), tier, note.tail_width, "path", _timing_detail(tail_error, tier))
 			_play_hit("tail", randf_range(0.98, 1.02))
 			_add_log("PATH #%d TAIL %s" % [note.id, tier])
@@ -2274,6 +2284,7 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 			state["tail_hit"] = false
 			if near_complete:
 				_register_hit("GOOD")
+				_preview.add_track_hit(note.tail_angle, _tier_color("GOOD"))
 				_pulse_at(note.tail_angle, beat, _tier_color("GOOD"), "GOOD", note.tail_width, "path")
 				_add_log("PATH #%d TAIL GOOD (remaining %d)" % [note.id, remaining])
 			else:
@@ -2484,6 +2495,7 @@ func _judge_bell(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 		_preview.set_note_state(note.id, "hit")
 		_preview.add_note_pop("bell", note, beat)
 		_preview.add_ring_light(note, true)
+		_preview.add_track_hit(note.angle, _tier_color("PERFECT"))
 		_register_hit("PERFECT")
 		var bell: Dictionary = _preview.bell_screen(note, beat)
 		if not bell.is_empty():
@@ -2570,6 +2582,8 @@ func _judge_anchor_pairs(ms: float, beat: float) -> void:
 			_preview.add_note_pop("anchor", partner_note, beat)
 			_preview.add_ring_light(owner_note, tier == "PERFECT")
 			_preview.add_ring_light(partner_note, tier == "PERFECT")
+			_preview.add_track_hit(owner_note.angle, _tier_color(tier))
+			_preview.add_track_hit(partner_note.angle, _tier_color(tier))
 			# 两颗都算完整命中：连击 +2、准确率两个样本、档位计数 +2。
 			_register_hit(tier)
 			_register_hit(tier)
