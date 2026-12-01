@@ -53,9 +53,11 @@ const LIMIT_INNER_SCALE := 0.68
 const END_FADE_SEC := 0.1
 ## Path 退场：照 osu!lazer DrawableSlider 的 FadeOut(240)，整条一起淡出。
 const PATH_EXIT_FADE_SEC := 0.24
-## 漏掉的单点音符：继续沿径向飞出判定环，再淡出（照 WACCA 的“无打击效果”）。
-const MISS_EXIT_SEC := 0.18
-const MISS_EXIT_DISTANCE := 0.12
+## 漏掉的单点音符：继续沿径向飞出判定环，落出去之后再淡出（照 WACCA 的“无打击效果”）。
+const MISS_EXIT_SEC := 0.22
+const MISS_EXIT_DISTANCE := 0.34
+## 漏判淡出只发生在飞出后半段：先看到音符离开判定环，再消失。
+const MISS_EXIT_FADE_FROM := 0.45
 ## 锚键双押线宽度（乘以音符缩放）：原来 2.0 在高分屏上只有 3px 左右。
 const ANCHOR_LINK_WIDTH := 3.6
 ## 松手补按窗口内的变暗程度（1 = 不变暗）。
@@ -1382,19 +1384,23 @@ func _build_stage() -> void:
 
 func _build_bezel_gpu() -> void:
 	var mesh := ImmediateMesh.new()
-	mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES, _bezel_material)
-	# 4 条金线改到屏幕空间用 AA 折线画（`_draw_bezel_rings`）：
-	# 3D ribbon 在这点间距下必然和像素网格打拍子，摩尔纹消不干净。
-	# 这里只留 5 个方向的小三角刻度。
+	mesh.surface_begin(Mesh.PRIMITIVE_LINES, _bezel_material)
+	# 四条细凹槽
+	for radius in [470.0, 474.0, 478.0, 482.0]:
+		for i in 96:
+			var a0 := TAU * float(i) / 96.0
+			var a1 := TAU * float(i + 1) / 96.0
+			mesh.surface_add_vertex(Vector3(cos(a0) * radius, sin(a0) * radius, 0.0))
+			mesh.surface_add_vertex(Vector3(cos(a1) * radius, sin(a1) * radius, 0.0))
 	# 稀疏刻度：只保留 5 个方向的小三角，模仿菜单里的黄色旗标。
 	for angle in [-101.0, -162.0, -37.0, 29.0, 141.0]:
 		var a := deg_to_rad(angle)
 		var p := Vector2(cos(a), sin(a)) * 455.0
 		var outward := Vector2(cos(a), sin(a))
 		var side := Vector2(-outward.y, outward.x) * 7.0
-		var tip := p + outward * 13.0
 		mesh.surface_add_vertex(Vector3(p.x + side.x, p.y + side.y, 0.0))
-		mesh.surface_add_vertex(Vector3(tip.x, tip.y, 0.0))
+		mesh.surface_add_vertex(Vector3((p + outward * 13.0).x, (p + outward * 13.0).y, 0.0))
+		mesh.surface_add_vertex(Vector3((p + outward * 13.0).x, (p + outward * 13.0).y, 0.0))
 		mesh.surface_add_vertex(Vector3(p.x - side.x, p.y - side.y, 0.0))
 	mesh.surface_end()
 	_bezel_mesh.mesh = mesh
@@ -1687,6 +1693,11 @@ static func note_is_retired(state: String) -> bool:
 ## 漏判飞出进度：0 = 刚判 miss，1 = 完全淡出。按秒算，和 BPM 无关。
 static func miss_exit_amount(age_sec: float) -> float:
 	return clampf(age_sec / MISS_EXIT_SEC, 0.0, 1.0)
+
+
+## 漏判透明度：飞出阶段保持不透明，离开判定环之后才淡出。
+static func miss_exit_alpha(exit: float) -> float:
+	return 1.0 - smoothstep(MISS_EXIT_FADE_FROM, 1.0, clampf(exit, 0.0, 1.0))
 
 
 func clear_note_states() -> void:
@@ -2762,8 +2773,6 @@ func draw_layer(layer: String, canvas: Control) -> void:
 				_draw_flat_stage(canvas, chart, t)
 				_draw_flat_ring(canvas, chart, t)
 				_draw_bezel(canvas, chart, t)
-			else:
-				_draw_bezel_rings(canvas)
 			if playtest_mode and track_glow:
 				_draw_track_hover(canvas, chart, t)
 		"bars":
@@ -3864,24 +3873,6 @@ static func _design_angle_at(screen: Vector2, affine: Array) -> float:
 	var u := (p.x * y_axis.y - p.y * y_axis.x) / det
 	var v := (x_axis.x * p.y - x_axis.y * p.x) / det
 	return atan2(v, u)
-
-
-## 3D 环的 4 条金线：屏幕空间 AA 折线，不会和像素网格打拍子。
-func _draw_bezel_rings(canvas: Control) -> void:
-	var affine := _screen_affine()
-	var center: Vector2 = affine[0]
-	if not _valid_point(center):
-		return
-	var x_axis: Vector2 = affine[1]
-	var y_axis: Vector2 = affine[2]
-	var gold := Color(0.95, 0.90, 0.78, 0.80)
-	for radius in [470.0, 474.0, 478.0, 482.0]:
-		var points := PackedVector2Array()
-		points.resize(97)
-		for i in 97:
-			var a := TAU * float(i) / 96.0
-			points[i] = center + x_axis * (cos(a) * radius) + y_axis * (sin(a) * radius)
-		canvas.draw_polyline(points, gold, 1.2, true)
 
 
 func _draw_bezel(canvas: Control, chart: Chart, t: float) -> void:
@@ -5236,33 +5227,33 @@ static func _note_layer_rank(type: String) -> int:
 	return 2
 
 
-## 双押线透明度：progress 0.15 开始、0.60 全亮；保留两端亮中间淡的渐变。
-static func anchor_link_fade(progress: float) -> float:
-	return smoothstep(0.15, 0.60, clampf(progress, 0.0, 1.0))
+## 双押线两端贴着两颗锚键当前的位置：和胶囊共用 1/6 → 1 的下落曲线，
+## 所以线从环心跟着音符一起长出来，而不是提前挂在判定环上。
+func _anchor_screen_point(chart: Chart, note: Note, beat: float, progress: float) -> Vector2:
+	var data := _boundary_point(chart, fposmod(note.angle, 360.0) / 360.0, beat)
+	if bool(data.get("gap", false)):
+		return Vector2(INF, INF)
+	return project_design((data.point as Vector2) * _note_radius_scale(note, progress))
 
 
 func _draw_anchor(canvas: Control, chart: Chart, note: Note, beat: float, exit: float = 0.0) -> void:
-	var alpha: float = chart.group_alpha(note.group_id) / 255.0 * (1.0 - exit)
-	var landing: Vector2 = project_u(fposmod(note.angle, 360.0) / 360.0, beat)
+	var alpha: float = chart.group_alpha(note.group_id) / 255.0 * miss_exit_alpha(exit)
+	var progress: float = _note_progress(chart, note, beat)
+	var landing: Vector2 = _anchor_screen_point(chart, note, beat, progress)
 	if alpha <= 0.001 or not _valid_point(landing):
 		return
-	var progress: float = _note_progress(chart, note, beat)
 	var ns: float = maxf(1.0, _note_scale())
 	var tint: Color = note.resolved_color(chart, UITheme.VIOLET)
-	var marker: float = smoothstep(0.0, 0.16, progress)
 	var partner: Note = chart.anchor_partner(note)
 	if exit <= 0.001 and partner != null and note.id < partner.id and not note_is_retired(note_state(partner.id)):
 		var partner_progress: float = _note_progress(chart, partner, beat)
-		var partner_marker: float = smoothstep(0.0, 0.16, partner_progress)
-		var partner_point: Vector2 = project_u(fposmod(partner.angle, 360.0) / 360.0, beat)
+		var partner_point: Vector2 = _anchor_screen_point(chart, partner, beat, partner_progress)
 		var offset: Vector2 = partner_point - landing
-		if partner_marker > 0.001 and _valid_point(partner_point) and offset.length_squared() > 4.0:
+		if _valid_point(partner_point) and offset.length_squared() > 4.0:
 			var inset: Vector2 = offset.limit_length(68.0 * ns) * 0.25
 			var start: Vector2 = landing + inset
 			var end: Vector2 = partner_point - inset
-			# 双押线跟着胶囊走：从出生就随下落渐显，60% 全亮。
-			var line_fade: float = anchor_link_fade(minf(progress, partner_progress))
-			var line_alpha: float = minf(marker * alpha, partner_marker * chart.group_alpha(partner.group_id) / 255.0) * line_fade
+			var line_alpha: float = minf(alpha, chart.group_alpha(partner.group_id) / 255.0)
 			var tip: Color = Color(tint, 0.80 * line_alpha)
 			var middle: Color = Color(tint, 0.24 * line_alpha)
 			canvas.draw_polyline_colors(PackedVector2Array([start, start.lerp(end, 0.20), start.lerp(end, 0.80), end]),
@@ -5287,7 +5278,7 @@ func _draw_tap_note(canvas: Control, chart: Chart, note: Note, t: float, pre: fl
 	var q := _note_radius_scale(note, progress) + MISS_EXIT_DISTANCE * exit
 	var tint := _note_tint(note, UITheme.PINK)
 	var center_point := _draw_length_band(canvas, chart, note.angle, note.arc_width(), q, t, tint,
-		chart.group_alpha(note.group_id) / 255.0 * (1.0 - exit))
+		chart.group_alpha(note.group_id) / 255.0 * miss_exit_alpha(exit))
 	if show_debug and _valid_point(center_point):
 		var ns := _note_scale()
 		canvas.draw_string(UITheme.bold_font(), center_point + Vector2(-12, -22), "TAP %.0f°%s" % [note.arc_width(), " ×l %.2f" % note.size_ratio if note.sized else ""], HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(tint.r, tint.g, tint.b, 0.85))
@@ -6598,9 +6589,9 @@ func _draw_ring_gauge(canvas: Control, progress: float, accuracy: float, s: floa
 	canvas.draw_circle(hp, 4.0 * s, _hud_tint(Color(1, 1, 1, 0.95), op))
 	var acc_r := _hud_accuracy_radius(affine, band_r, s)
 	var cyan := Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b)
-	# 准度底轨常驻，但用和进度带同款的深灰空轨：青色底轨在深色环上会读成
-	# 一块暗青色，而不是“这段还没打满”。
-	_hud_arc(canvas, affine, 0.0, 360.0, acc_r, _hud_tint(Color(1, 1, 1, 0.10), op), 2.0 * s)
+	# 准度底轨常驻：准度不满 100% 时那一段空缺才不会看着像弧断了一节；
+	# 开局还没有任何判定时，这一圈淡青就是占位。
+	_hud_arc(canvas, affine, 0.0, 360.0, acc_r, _hud_tint(Color(cyan.r, cyan.g, cyan.b, 0.24), op), 2.0 * s)
 	if accuracy >= 0.0:
 		var acc_ratio := clampf(accuracy / 100.0, 0.0, 1.0)
 		_hud_arc(canvas, affine, 90.0, 90.0 + 360.0 * acc_ratio, acc_r,
@@ -6921,7 +6912,7 @@ func _draw_bell(canvas: Control, chart: Chart, note: Note, t: float, exit: float
 	# 和 Tap / Anchor 同一条胶囊：白壳 + 彩色核心 + 小圆头，中心换成菱形。
 	var progress := _note_progress(chart, note, t)
 	var q := _note_radius_scale(note, progress) + MISS_EXIT_DISTANCE * exit
-	var alpha := chart.group_alpha(note.group_id) / 255.0 * (1.0 - exit)
+	var alpha := chart.group_alpha(note.group_id) / 255.0 * miss_exit_alpha(exit)
 	var tint: Color = note.resolved_color(chart, UITheme.KEY_YELLOW)
 	var center := _draw_length_band(canvas, chart, note.center_u * 360.0, note.bell_width(), q, t, tint, alpha)
 	if _valid_point(center):
