@@ -1373,7 +1373,7 @@ func _build_bezel_gpu() -> void:
 	var half := BEZEL_RIBBON_WIDTH * 0.5
 	# 原来用 PRIMITIVE_LINES 画 1px 圆线，斜角处会断成一排金点；
 	# 改成贴在环平面上的窄 ribbon，宽约 2–3px，边缘交给 _edge_fade_texture 淡出。
-	var steps := 192
+	var steps := 96
 	for radius in [470.0, 474.0, 478.0, 482.0]:
 		for i in steps:
 			var a0 := TAU * float(i) / float(steps)
