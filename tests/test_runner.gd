@@ -264,6 +264,7 @@ func _initialize() -> void:
 		"test_osu_pill_rows",
 		"test_path_chevron_spacing",
 		"test_resume_buffer_label",
+		"test_resume_buffer_ticks",
 		"test_grade_scale",
 		"test_grade_fraction",
 		"test_results_view_data",
@@ -8436,6 +8437,38 @@ func test_resume_buffer_label() -> bool:
 	eq(Playtest.resume_buffer_label(2.2), "3", "partial seconds round up")
 	eq(Playtest.resume_buffer_label(0.4), "1", "the last second stays visible")
 	eq(Playtest.resume_buffer_label(0.0), "", "the countdown clears when the buffer ends")
+	return true
+
+
+class ResumeProbe:
+	extends Playtest
+
+	var ticks: Array[int] = []
+	var finished: int = 0
+
+	func _play_tick(number: int) -> void:
+		ticks.append(number)
+
+	func _finish_resume() -> void:
+		finished += 1
+		_cancel_resume_buffer()
+
+
+func test_resume_buffer_ticks() -> bool:
+	var game := ResumeProbe.new()
+	game._ready_layer = Control.new()
+	game.add_child(game._ready_layer)
+	game._begin_resume_buffer()
+	eq(game.ticks, [3], "resuming starts with the same 3 cue as the opening countdown")
+	game._process_ready(1.0)
+	eq(game.ticks, [3, 2], "the buffer ticks once per second")
+	game._process_ready(1.0)
+	eq(game.ticks, [3, 2, 1], "the last second still ticks")
+	game._process_ready(1.0)
+	eq(game.ticks, [3, 2, 1, 0], "the buffer ends on the GO cue")
+	eq(game.finished, 1, "the GO cue is followed by the actual resume")
+	ok(not game._ready_layer.visible, "the resume overlay hides after GO")
+	game.free()
 	return true
 
 
