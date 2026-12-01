@@ -268,7 +268,7 @@ func _initialize() -> void:
 		"test_path_exit_fade",
 		"test_hud_accuracy_radius_limit",
 		"test_miss_exit_amount",
-		"test_anchor_link_fade",
+		"test_miss_exit_alpha",
 		"test_track_glow_angle",
 		"test_grade_scale",
 		"test_grade_fraction",
@@ -7803,11 +7803,13 @@ func test_miss_exit_amount() -> bool:
 	return true
 
 
-func test_anchor_link_fade() -> bool:
-	near(Preview3D.anchor_link_fade(0.0), 0.0, 0.0001, "the link starts invisible at spawn")
-	near(Preview3D.anchor_link_fade(0.15), 0.0, 0.0001, "the link is still off at 15%")
-	near(Preview3D.anchor_link_fade(0.60), 1.0, 0.0001, "the link is fully visible at 60%")
-	near(Preview3D.anchor_link_fade(1.0), 1.0, 0.0001, "the link stays visible at the ring")
+func test_miss_exit_alpha() -> bool:
+	near(Preview3D.miss_exit_alpha(0.0), 1.0, 0.0001, "a fresh miss stays opaque while it leaves the ring")
+	near(Preview3D.miss_exit_alpha(Preview3D.MISS_EXIT_FADE_FROM), 1.0, 0.0001,
+		"the miss keeps full opacity for the first half of the flight")
+	near(Preview3D.miss_exit_alpha((Preview3D.MISS_EXIT_FADE_FROM + 1.0) * 0.5), 0.5, 0.0001,
+		"the fade starts only after the note is off the ring")
+	near(Preview3D.miss_exit_alpha(1.0), 0.0, 0.0001, "the miss is gone at the end")
 	return true
 
 
