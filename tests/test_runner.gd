@@ -265,6 +265,8 @@ func _initialize() -> void:
 		"test_path_chevron_spacing",
 		"test_resume_buffer_label",
 		"test_resume_buffer_ticks",
+		"test_path_exit_fade",
+		"test_hud_accuracy_radius_limit",
 		"test_grade_scale",
 		"test_grade_fraction",
 		"test_results_view_data",
@@ -8469,6 +8471,34 @@ func test_resume_buffer_ticks() -> bool:
 	eq(game.finished, 1, "the GO cue is followed by the actual resume")
 	ok(not game._ready_layer.visible, "the resume overlay hides after GO")
 	game.free()
+	return true
+
+
+func test_path_exit_fade() -> bool:
+	# 120 BPM 下 0.24s = 0.48 拍。
+	near(Preview3D.path_exit_alpha(0.0, 120.0), 1.0, 0.0001, "a fresh tail is fully visible")
+	near(Preview3D.path_exit_alpha(0.24, 120.0), 0.5, 0.0001, "half of the 240ms fade is half alpha")
+	near(Preview3D.path_exit_alpha(0.48, 120.0), 0.0, 0.0001, "the path is empty after 240ms")
+	near(Preview3D.path_exit_alpha(1.0, 120.0), 0.0, 0.0001, "the fade never goes negative")
+	# 300 BPM 下 0.24s = 1.2 拍，旧的 0.5 拍窗口会提前把轨迹裁掉。
+	near(Preview3D.path_visible_past_beats(300.0), 1.2, 0.0001, "fast songs keep the full 240ms window")
+	near(Preview3D.path_visible_past_beats(60.0), 0.5, 0.0001, "slow songs keep at least half a beat")
+	near(Preview3D.path_exit_alpha(0.6, 300.0), 0.5, 0.0001, "the fade follows the same 240ms at 300 BPM")
+	return true
+
+
+func test_hud_accuracy_radius_limit() -> bool:
+	var preview := Preview3D.new()
+	preview._max_design_radius = 500.0
+	preview.size = Vector2(1600, 900)
+	var roomy := [Vector2(800, 450), Vector2(0.7, 0), Vector2(0, 0.7)]
+	near(preview._hud_accuracy_radius(roomy, 506.0, 1.0), 522.5, 0.01,
+		"the accuracy arc stays outside when the window is roomy")
+	var tight := [Vector2(800, 450), Vector2(0.9, 0), Vector2(0, 0.9)]
+	var fitted: float = preview._hud_accuracy_radius(tight, 506.0, 1.0)
+	ok(fitted < 522.5, "a ring near the screen edge pulls the arc inward")
+	ok(fitted * 0.9 <= 447.01, "the clamped arc stays inside the window")
+	preview.free()
 	return true
 
 

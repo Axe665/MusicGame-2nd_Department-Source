@@ -51,6 +51,12 @@ const LIMIT_INNER_SCALE := 0.68
 ## 命中退场：尾判后尾巴停在判定环上再淡出的真实时长（秒）。
 ## 用真实时间而不是拍数，慢歌不会拖成半秒、快歌也不会一闪就没。
 const END_FADE_SEC := 0.1
+## Path 退场：照 osu!lazer DrawableSlider 的 FadeOut(240)，整条一起淡出。
+const PATH_EXIT_FADE_SEC := 0.24
+## 3D 装饰环：原来 1px 线在斜角会断成点，改成这个宽度的软边 ribbon。
+const BEZEL_RIBBON_WIDTH := 3.0
+## 锚键双押线宽度（乘以音符缩放）：原来 2.0 在高分屏上只有 3px 左右。
+const ANCHOR_LINK_WIDTH := 3.6
 ## 松手补按窗口内的变暗程度（1 = 不变暗）。
 const HOLD_SLIP_DIM := 0.35
 ## 命中后音符整体放大淡出的时长与最终倍数（osu!std 式击打光）。
@@ -888,6 +894,7 @@ func _build_3d() -> void:
 	_bezel_material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	_bezel_material.cull_mode = BaseMaterial3D.CULL_DISABLED
 	_bezel_material.albedo_color = Color(0.95, 0.90, 0.78, 0.80)
+	_bezel_material.albedo_texture = _edge_fade_texture()
 	_bezel_material.render_priority = 4
 
 	_shadow_material = StandardMaterial3D.new()
@@ -1362,23 +1369,44 @@ func _build_stage() -> void:
 
 func _build_bezel_gpu() -> void:
 	var mesh := ImmediateMesh.new()
-	mesh.surface_begin(Mesh.PRIMITIVE_LINES, _bezel_material)
-	# 四条细凹槽
+	mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES, _bezel_material)
+	var half := BEZEL_RIBBON_WIDTH * 0.5
+	# 原来用 PRIMITIVE_LINES 画 1px 圆线，斜角处会断成一排金点；
+	# 改成贴在环平面上的窄 ribbon，宽约 2–3px，边缘交给 _edge_fade_texture 淡出。
+	var steps := 192
 	for radius in [470.0, 474.0, 478.0, 482.0]:
-		for i in 96:
-			var a0 := TAU * float(i) / 96.0
-			var a1 := TAU * float(i + 1) / 96.0
-			mesh.surface_add_vertex(Vector3(cos(a0) * radius, sin(a0) * radius, 0.0))
-			mesh.surface_add_vertex(Vector3(cos(a1) * radius, sin(a1) * radius, 0.0))
+		for i in steps:
+			var a0 := TAU * float(i) / float(steps)
+			var a1 := TAU * float(i + 1) / float(steps)
+			var dir0 := Vector2(cos(a0), sin(a0))
+			var dir1 := Vector2(cos(a1), sin(a1))
+			var p0: Vector2 = dir0 * radius
+			var p1: Vector2 = dir1 * radius
+			var n0: Vector2 = dir0 * half
+			var n1: Vector2 = dir1 * half
+			var u0 := float(i) / float(steps)
+			var u1 := float(i + 1) / float(steps)
+			mesh.surface_set_uv(Vector2(u0, 0.0))
+			mesh.surface_add_vertex(Vector3((p0 + n0).x, (p0 + n0).y, 0.0))
+			mesh.surface_set_uv(Vector2(u0, 1.0))
+			mesh.surface_add_vertex(Vector3((p0 - n0).x, (p0 - n0).y, 0.0))
+			mesh.surface_set_uv(Vector2(u1, 0.0))
+			mesh.surface_add_vertex(Vector3((p1 + n1).x, (p1 + n1).y, 0.0))
+			mesh.surface_set_uv(Vector2(u0, 1.0))
+			mesh.surface_add_vertex(Vector3((p0 - n0).x, (p0 - n0).y, 0.0))
+			mesh.surface_set_uv(Vector2(u1, 1.0))
+			mesh.surface_add_vertex(Vector3((p1 - n1).x, (p1 - n1).y, 0.0))
+			mesh.surface_set_uv(Vector2(u1, 0.0))
+			mesh.surface_add_vertex(Vector3((p1 + n1).x, (p1 + n1).y, 0.0))
 	# 稀疏刻度：只保留 5 个方向的小三角，模仿菜单里的黄色旗标。
 	for angle in [-101.0, -162.0, -37.0, 29.0, 141.0]:
 		var a := deg_to_rad(angle)
 		var p := Vector2(cos(a), sin(a)) * 455.0
 		var outward := Vector2(cos(a), sin(a))
 		var side := Vector2(-outward.y, outward.x) * 7.0
+		var tip := p + outward * 13.0
 		mesh.surface_add_vertex(Vector3(p.x + side.x, p.y + side.y, 0.0))
-		mesh.surface_add_vertex(Vector3((p + outward * 13.0).x, (p + outward * 13.0).y, 0.0))
-		mesh.surface_add_vertex(Vector3((p + outward * 13.0).x, (p + outward * 13.0).y, 0.0))
+		mesh.surface_add_vertex(Vector3(tip.x, tip.y, 0.0))
 		mesh.surface_add_vertex(Vector3(p.x - side.x, p.y - side.y, 0.0))
 	mesh.surface_end()
 	_bezel_mesh.mesh = mesh
@@ -3798,7 +3826,7 @@ func _draw_bezel(canvas: Control, chart: Chart, t: float) -> void:
 			var angle := TAU * float(i) / 96.0
 			points.append(_affine_point(Vector2(cos(angle), sin(angle)) * radius, affine))
 		if points.size() > 1:
-			canvas.draw_polyline(points, Color(1, 1, 1, 0.09), 1.0, false)
+			canvas.draw_polyline(points, Color(1, 1, 1, 0.09), 1.0, true)
 	_draw_affine_arcs(canvas, affine, [[20.0, 44.0], [137.0, 160.0]], 466.0, Color(UITheme.AMBER.r, UITheme.AMBER.g, UITheme.AMBER.b, 0.82), 1.8)
 	_draw_affine_arcs(canvas, affine, [[-40.5, -10.0], [-4.0, 44.0], [138.0, 168.0], [174.0, 204.0], [210.0, 234.0]], 505.0, Color(1, 1, 1, 0.92), 9.8)
 	for angle in [-101.0, -162.0, -37.0, 29.0, 141.0]:
@@ -4010,7 +4038,8 @@ func _update_path_index(chart: Chart) -> void:
 		while part != null and entry.parts.size() < 65:
 			entry.parts.append(part)
 			entry.first_beat = minf(entry.first_beat, part.beat)
-			entry.last_beat = maxf(entry.last_beat, part.end_beat + 0.5)
+			entry.last_beat = maxf(entry.last_beat,
+				part.end_beat + path_visible_past_beats(chart.timing.bpm_at(part.end_beat)))
 			part = by_id.get(part.path_next_id) if part.path_next_id >= 0 else null
 		if entry.parts.size() == 1:
 			entry.note = root
@@ -4046,7 +4075,8 @@ func _visible_paths(chart: Chart, beat: float) -> Array[Note]:
 			continue
 		for part in entry.parts:
 			var spawn_beat := _spawn_beat(chart, part.beat, part.group_id)
-			if beat > part.end_beat + 0.5 or beat < spawn_beat:
+			var tail_beat := part.end_beat + path_visible_past_beats(chart.timing.bpm_at(part.end_beat))
+			if beat > tail_beat or beat < spawn_beat:
 				continue
 			if entry.note == null:
 				entry.note = build_path_chain_note(entry.parts[0], entry.parts)
@@ -4263,9 +4293,10 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 	var group_mul := chart.group_alpha(note.group_id) / 255.0
 	var decorative := not chart.note_enabled(note)
 	var trail_on := note.show_trail
-	# 尾判后 0.1s 内整条轨迹（轨迹 / 进度球 / 尾环）一起淡出，不再等到 end+0.5 拍硬消失。
-	var end_span := end_fade_beats(chart.timing.bpm_at(note.beat))
-	var end_fade := clampf(1.0 - (t - note.end_beat) / end_span, 0.0, 1.0)
+	# 尾判后 240ms 内整条轨迹（轨迹 / 进度球 / 头尾环）一起淡出，不再等到 end+0.5 拍硬消失。
+	var path_bpm := chart.timing.bpm_at(note.end_beat)
+	var end_span := path_exit_fade_beats(path_bpm)
+	var end_fade := path_exit_alpha(t - note.end_beat, path_bpm)
 	# 先铺轨迹，再落星星：轨迹从生成开始淡入，星星落下的那一刻正好铺满。
 	var spawn_beat := _spawn_beat(chart, note.beat, note.group_id)
 	var fall_beat := _fall_beat(chart, note.beat, note.group_id)
@@ -4406,11 +4437,11 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 	# 关掉轨迹：星头像 Tap 一样落下并淡出，没有轨迹参与。
 	var head_fade := 0.0
 	if not trail_on:
-		head_fade = head_alpha * dim * group_mul
+		head_fade = head_alpha * dim * group_mul * end_fade
 	elif decorative:
-		head_fade = clampf(t - note.beat, 0.0, 1.0) * dim * group_mul
+		head_fade = clampf(t - note.beat, 0.0, 1.0) * dim * group_mul * end_fade
 	else:
-		head_fade = head_alpha * dim * trail_fade * group_mul
+		head_fade = head_alpha * dim * trail_fade * group_mul * end_fade
 	var ring_mul := 0.5 if note.path_chain else 1.0
 	var wait_mode := String(_app.path_wait_indicator) if _app != null else "progress"
 	var wait_state := path_wait_indicator_state(chart.timing, note, t)
@@ -4441,7 +4472,7 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 			_draw_path_head_ball(canvas, center.lerp(point, fall_ratio), Vector2.ZERO,
 				ball_width, accent, alpha)
 	elif not trail_on:
-		var tap_fade: float = head_alpha * dim * group_mul
+		var tap_fade: float = head_alpha * dim * group_mul * end_fade
 		if tap_fade > 0.01 and _valid_point(ring_head):
 			_draw_path_head_ball(canvas, ring_head, Vector2.ZERO, ball_width, accent, tap_fade)
 	_draw_path_tail(canvas, tail, true, ns * PATH_SIZE_SCALE, trail_accent, dim * trail_fade * end_fade)
@@ -5152,7 +5183,7 @@ func _draw_anchor(canvas: Control, chart: Chart, note: Note, beat: float) -> voi
 			var tip: Color = Color(tint, 0.80 * line_alpha)
 			var middle: Color = Color(tint, 0.24 * line_alpha)
 			canvas.draw_polyline_colors(PackedVector2Array([start, start.lerp(end, 0.20), start.lerp(end, 0.80), end]),
-				PackedColorArray([tip, middle, middle, tip]), 2.0 * ns, true)
+				PackedColorArray([tip, middle, middle, tip]), ANCHOR_LINK_WIDTH * ns, true)
 	# 本体和 Tap 完全同一条胶囊（同一条 1/6 → 1 的下落曲线），只把中心圆点换成菱形。
 	var q: float = _note_radius_scale(note, progress)
 	var center_point: Vector2 = _draw_length_band(canvas, chart, note.angle, note.anchor_width(), q, beat, tint, alpha)
@@ -5718,6 +5749,21 @@ func add_hit_pulse(point: Vector2, color: Color, label: String = "HIT", kind: St
 ## 命中退场的淡出时长换算成拍：绘制用的是拍时间，手感按秒算。
 static func end_fade_beats(bpm: float) -> float:
 	return END_FADE_SEC * maxf(1.0, bpm) / 60.0
+
+
+## Path 退场：尾判后 240ms 整条淡出（osu!lazer DrawableSlider 的 FadeOut(240)）。
+static func path_exit_fade_beats(bpm: float) -> float:
+	return PATH_EXIT_FADE_SEC * maxf(1.0, bpm) / 60.0
+
+
+## Path 在尾判后还要留在场上多久（拍）：至少 0.5 拍，快歌按 240ms 换算。
+static func path_visible_past_beats(bpm: float) -> float:
+	return maxf(0.5, path_exit_fade_beats(bpm))
+
+
+## 尾判后经过 beats_past 拍的退场 alpha：1 → 0，线性，和 lazer 一致。
+static func path_exit_alpha(beats_past: float, bpm: float) -> float:
+	return clampf(1.0 - beats_past / maxf(0.001, path_exit_fade_beats(bpm)), 0.0, 1.0)
 
 
 ## 档位越差，爆点越小：BAD 看起来不该和 PERFECT 一样大。
@@ -6441,10 +6487,37 @@ func _draw_ring_gauge(canvas: Control, progress: float, accuracy: float, s: floa
 	var hp := _affine_point(Vector2(cos(deg_to_rad(head)), sin(deg_to_rad(head))) * band_r, affine)
 	canvas.draw_circle(hp, 9.0 * s, _hud_tint(Color(1, 1, 1, 0.16), op))
 	canvas.draw_circle(hp, 4.0 * s, _hud_tint(Color(1, 1, 1, 0.95), op))
+	var acc_r := _hud_accuracy_radius(affine, band_r, s)
+	var cyan := Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b)
+	# 准度底轨常驻：准度不满 100% 时那一段空缺才不会看着像弧断了一节；
+	# 开局还没有任何判定时，这一圈淡青就是占位。
+	_hud_arc(canvas, affine, 0.0, 360.0, acc_r, _hud_tint(Color(cyan.r, cyan.g, cyan.b, 0.24), op), 2.0 * s)
 	if accuracy >= 0.0:
 		var acc_ratio := clampf(accuracy / 100.0, 0.0, 1.0)
-		_hud_arc(canvas, affine, 90.0, 90.0 + 360.0 * acc_ratio, _max_design_radius * 1.045,
-			_hud_tint(Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.55), op), 2.0 * s)
+		_hud_arc(canvas, affine, 90.0, 90.0 + 360.0 * acc_ratio, acc_r,
+			_hud_tint(Color(cyan.r, cyan.g, cyan.b, 0.55), op), 2.0 * s)
+
+
+## 准度弧半径：保持外圈 1.045R，但压到窗口内；环太大放不下时贴到白带内缘。
+func _hud_accuracy_radius(affine: Array, band_r: float, s: float) -> float:
+	var want := _max_design_radius * 1.045
+	# 设计空间的圆投影成屏幕椭圆：用包围盒换算「每单位半径占多少像素」。
+	var ux := sqrt(affine[1].x * affine[1].x + affine[2].x * affine[2].x)
+	var uy := sqrt(affine[1].y * affine[1].y + affine[2].y * affine[2].y)
+	if ux <= 0.0001 or uy <= 0.0001:
+		return want
+	var center: Vector2 = affine[0]
+	var margin := 3.0
+	var fit := minf(minf((center.x - margin) / ux, (size.x - center.x - margin) / ux),
+		minf((center.y - margin) / uy, (size.y - center.y - margin) / uy))
+	if fit >= want:
+		return want
+	var px_per_unit := maxf(0.001, minf(ux, uy))
+	var gap := (4.0 * s + 2.0) / px_per_unit
+	if fit >= band_r + gap:
+		return fit
+	# 外圈连白带外沿都放不下：退到白带内缘，至少整圈可见。
+	return minf(fit, band_r - gap)
 
 
 ## 难度胶囊：细边框 + 半透明底，比裸文字更像街机标签。
