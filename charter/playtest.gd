@@ -521,7 +521,12 @@ func _process_ready(delta: float) -> void:
 	if _ready_layer == null:
 		return
 	if _ready_phase == "resume":
+		# 和开局倒计时同一套滴答：每减一秒响一声，归零那声是 GO 的高音。
+		var before := resume_tick_number(_resume_buffer_left)
 		_resume_buffer_left = maxf(0.0, _resume_buffer_left - delta)
+		var after := resume_tick_number(_resume_buffer_left)
+		if after < before:
+			_play_tick(after)
 		if _resume_buffer_left <= 0.0:
 			_finish_resume()
 		else:
@@ -906,6 +911,7 @@ func _set_paused(value: bool) -> void:
 func _begin_resume_buffer() -> void:
 	_resume_buffer_left = RESUME_BUFFER_SEC
 	_ready_phase = "resume"
+	_play_tick(resume_tick_number(_resume_buffer_left))
 	if _ready_layer != null:
 		_ready_layer.visible = true
 		_ready_layer.queue_redraw()
@@ -933,6 +939,11 @@ func _finish_resume() -> void:
 ## 恢复缓冲的倒计时文字（3 / 2 / 1），结束后为空。
 static func resume_buffer_label(left: float) -> String:
 	return str(maxi(1, ceili(left))) if left > 0.0 else ""
+
+
+## 恢复缓冲这一刻该响第几声：剩余秒数向上取整，0 = GO（和开局倒计时同一个高音）。
+static func resume_tick_number(left: float) -> int:
+	return maxi(0, ceili(left))
 
 
 func _build_ui() -> void:
