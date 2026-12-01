@@ -53,8 +53,9 @@ const LIMIT_INNER_SCALE := 0.68
 const END_FADE_SEC := 0.1
 ## Path 退场：照 osu!lazer DrawableSlider 的 FadeOut(240)，整条一起淡出。
 const PATH_EXIT_FADE_SEC := 0.24
-## 3D 装饰环：原来 1px 线在斜角会断成点，改成这个宽度的软边 ribbon。
-const BEZEL_RIBBON_WIDTH := 3.0
+## 漏掉的单点音符：继续沿径向飞出判定环，再淡出（照 WACCA 的“无打击效果”）。
+const MISS_EXIT_SEC := 0.18
+const MISS_EXIT_DISTANCE := 0.12
 ## 锚键双押线宽度（乘以音符缩放）：原来 2.0 在高分屏上只有 3px 左右。
 const ANCHOR_LINK_WIDTH := 3.6
 ## 松手补按窗口内的变暗程度（1 = 不变暗）。
@@ -64,11 +65,17 @@ const HOLD_SLIP_DIM := 0.35
 const NOTE_POP_SEC := 0.28
 const NOTE_POP_SCALE := 1.5
 ## 命中光环（WACCA 式）：判定环外侧的一段柔光扇。
-const RING_LIGHT_SEC := 0.25
+const RING_LIGHT_SEC := 0.30
 ## 同屏光扇预算：满了只留最新的几组。
 const RING_LIGHT_BUDGET := 6
-const RING_LIGHT_SPAN := 25.0
+const RING_LIGHT_SPAN := 32.0
 const RING_LIGHT_INNER := 0.98
+## 轨道光效：鼠标所在角度的整条楔形底光 + 命中时判定环上的扇形闪光。
+const TRACK_GLOW_SPAN := 30.0
+const TRACK_HOVER_ALPHA := 0.075
+const TRACK_HIT_SEC := 0.22
+const TRACK_HIT_SPAN := 30.0
+const TRACK_HIT_BUDGET := 8
 
 var chart_override: Chart = null
 ## 洋葱皮：相邻关键帧的轮廓，由环工作区填。
@@ -394,6 +401,7 @@ var _red_start_beat: float = 0.0
 var _red_start_mouse: Vector2 = Vector2.ZERO
 var _pulses: Array[Dictionary] = []
 var _ring_lights: Array[Dictionary] = []
+var _track_hits: Array[Dictionary] = []
 var _note_pops: Array[Dictionary] = []
 # 音符外观（网页 Note & Hit Lab 里可对比选择）。
 var note_skin: String = "sticker"
@@ -485,6 +493,8 @@ var quality_level: int = 0
 var note_detail_fine: bool = true
 ## 音符粉色柔光 / 拖尾长度 / 命中特效强度 / 小节线：全部来自视图菜单的画质项。
 var note_glow: bool = true
+## 轨道光效：鼠标角度的楔形底光 + 命中环扇形；只影响画面。
+var track_glow: bool = true
 var cursor_trail_mode: String = "long"
 var fx_budget: String = "full"
 var bar_lines_visible: bool = true
@@ -894,7 +904,6 @@ func _build_3d() -> void:
 	_bezel_material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	_bezel_material.cull_mode = BaseMaterial3D.CULL_DISABLED
 	_bezel_material.albedo_color = Color(0.95, 0.90, 0.78, 0.80)
-	_bezel_material.albedo_texture = _edge_fade_texture()
 	_bezel_material.render_priority = 4
 
 	_shadow_material = StandardMaterial3D.new()
@@ -966,6 +975,10 @@ func _process(_delta: float) -> void:
 		_ring_lights[i]["age"] = float(_ring_lights[i].get("age", 0.0)) + _delta
 		if float(_ring_lights[i]["age"]) > RING_LIGHT_SEC:
 			_ring_lights.remove_at(i)
+	for i in range(_track_hits.size() - 1, -1, -1):
+		_track_hits[i]["age"] = float(_track_hits[i].get("age", 0.0)) + _delta
+		if float(_track_hits[i]["age"]) > TRACK_HIT_SEC:
+			_track_hits.remove_at(i)
 	for i in range(_note_pops.size() - 1, -1, -1):
 		_note_pops[i]["age"] = float(_note_pops[i].get("age", 0.0)) + _delta
 		if float(_note_pops[i]["age"]) > NOTE_POP_SEC:
@@ -1061,7 +1074,7 @@ func _process(_delta: float) -> void:
 			var bars_t := Time.get_ticks_usec()
 			_update_bar_multimesh(chart, t)
 			_perf_sections[6] += Time.get_ticks_usec() - bars_t
-	elif not _pulses.is_empty() or not _note_pops.is_empty() or not _ring_lights.is_empty():
+	elif not _pulses.is_empty() or not _note_pops.is_empty() or not _ring_lights.is_empty() or not _track_hits.is_empty():
 		_invalidate_layers(["fx"])
 		_perf_frames += 1
 	if show_storyboard and _storyboard != null and (time_changed or _sb_queued_ms < -1.0e8):
@@ -1370,34 +1383,9 @@ func _build_stage() -> void:
 func _build_bezel_gpu() -> void:
 	var mesh := ImmediateMesh.new()
 	mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES, _bezel_material)
-	var half := BEZEL_RIBBON_WIDTH * 0.5
-	# 原来用 PRIMITIVE_LINES 画 1px 圆线，斜角处会断成一排金点；
-	# 改成贴在环平面上的窄 ribbon，宽约 2–3px，边缘交给 _edge_fade_texture 淡出。
-	var steps := 96
-	for radius in [470.0, 474.0, 478.0, 482.0]:
-		for i in steps:
-			var a0 := TAU * float(i) / float(steps)
-			var a1 := TAU * float(i + 1) / float(steps)
-			var dir0 := Vector2(cos(a0), sin(a0))
-			var dir1 := Vector2(cos(a1), sin(a1))
-			var p0: Vector2 = dir0 * radius
-			var p1: Vector2 = dir1 * radius
-			var n0: Vector2 = dir0 * half
-			var n1: Vector2 = dir1 * half
-			var u0 := float(i) / float(steps)
-			var u1 := float(i + 1) / float(steps)
-			mesh.surface_set_uv(Vector2(u0, 0.0))
-			mesh.surface_add_vertex(Vector3((p0 + n0).x, (p0 + n0).y, 0.0))
-			mesh.surface_set_uv(Vector2(u0, 1.0))
-			mesh.surface_add_vertex(Vector3((p0 - n0).x, (p0 - n0).y, 0.0))
-			mesh.surface_set_uv(Vector2(u1, 0.0))
-			mesh.surface_add_vertex(Vector3((p1 + n1).x, (p1 + n1).y, 0.0))
-			mesh.surface_set_uv(Vector2(u0, 1.0))
-			mesh.surface_add_vertex(Vector3((p0 - n0).x, (p0 - n0).y, 0.0))
-			mesh.surface_set_uv(Vector2(u1, 1.0))
-			mesh.surface_add_vertex(Vector3((p1 - n1).x, (p1 - n1).y, 0.0))
-			mesh.surface_set_uv(Vector2(u1, 0.0))
-			mesh.surface_add_vertex(Vector3((p1 + n1).x, (p1 + n1).y, 0.0))
+	# 4 条金线改到屏幕空间用 AA 折线画（`_draw_bezel_rings`）：
+	# 3D ribbon 在这点间距下必然和像素网格打拍子，摩尔纹消不干净。
+	# 这里只留 5 个方向的小三角刻度。
 	# 稀疏刻度：只保留 5 个方向的小三角，模仿菜单里的黄色旗标。
 	for angle in [-101.0, -162.0, -37.0, 29.0, 141.0]:
 		var a := deg_to_rad(angle)
@@ -1657,8 +1645,11 @@ func reset_path_cuts() -> void:
 	_path_head_state.clear()
 	_path_strokes.clear()
 	clear_note_states()
-	# 上一局的判定文字、命中火花和连击断连动画也会跟着重试活过来：一起清掉。
+	# 上一局的判定文字、命中闪光和连击断连动画也会跟着重试活过来：一起清掉。
 	_pulses.clear()
+	_track_hits.clear()
+	# 暂停页的「重新开始」会带着 BGA 的暂停状态：新一局要解除，否则视频永远停住。
+	set_video_paused(false)
 	_hud_combo_prev = 0
 	_hud_combo_pop_at = -100000
 	_hud_combo_break_at = -100000
@@ -1678,6 +1669,9 @@ func set_note_state(note_id: int, state: String, beat: float = NAN) -> void:
 	note_states[note_id] = state
 	if not is_nan(beat):
 		note_state_beats[note_id] = beat
+	elif state == "miss":
+		# 漏判时 playtest 不一定带拍号：用判定的这一帧作为飞出起点。
+		note_state_beats[note_id] = get_time_beat()
 	if _overlay != null:
 		_redraw_all()
 
@@ -1688,6 +1682,11 @@ func note_state(note_id: int) -> String:
 
 static func note_is_retired(state: String) -> bool:
 	return state == "hit" or state == "miss"
+
+
+## 漏判飞出进度：0 = 刚判 miss，1 = 完全淡出。按秒算，和 BPM 无关。
+static func miss_exit_amount(age_sec: float) -> float:
+	return clampf(age_sec / MISS_EXIT_SEC, 0.0, 1.0)
 
 
 func clear_note_states() -> void:
@@ -2763,6 +2762,10 @@ func draw_layer(layer: String, canvas: Control) -> void:
 				_draw_flat_stage(canvas, chart, t)
 				_draw_flat_ring(canvas, chart, t)
 				_draw_bezel(canvas, chart, t)
+			else:
+				_draw_bezel_rings(canvas)
+			if playtest_mode and track_glow:
+				_draw_track_hover(canvas, chart, t)
 		"bars":
 			# 真实运行走 MultiMesh（在 _process 里更新）；兼容路径保留旧的直接绘制。
 			if _compat_drawing:
@@ -2795,6 +2798,7 @@ func draw_layer(layer: String, canvas: Control) -> void:
 			if show_path_judgement and draw_note_layers:
 				_draw_path_judgement(canvas, chart, t, pre)
 			_draw_ring_lights(canvas, t)
+			_draw_track_hits(canvas, t)
 			if draw_note_layers:
 				_draw_note_pops(canvas)
 			_draw_pulses(canvas)
@@ -3813,6 +3817,71 @@ func _draw_flat_ring_run(canvas: Control, run: PackedVector2Array, glow_color: C
 	canvas.draw_polyline(run, glow_color, glow_width, true)
 	canvas.draw_polyline(run, main_color, main_width, true)
 	canvas.draw_polyline(run, Color(1, 1, 1, 0.18), 1.0, true)
+
+
+## 轨道悬停光：鼠标角度的整条楔形，圆心透明、靠近判定环最亮。
+func _draw_track_hover(canvas: Control, chart: Chart, t: float) -> void:
+	if not custom_cursor_visible or not mouse_inside:
+		return
+	var affine := _screen_affine()
+	var center: Vector2 = affine[0]
+	if not _valid_point(center):
+		return
+	var angle := _design_angle_at(mouse_screen, affine)
+	if is_nan(angle):
+		return
+	var cyan := UITheme.CYAN
+	var half := deg_to_rad(TRACK_GLOW_SPAN * 0.5)
+	var points := PackedVector2Array()
+	var colors := PackedColorArray()
+	# 单个扇形多边形：圆心 alpha 0，外弧按角度余弦衰减；边缘自然柔化。
+	points.append(center)
+	colors.append(Color(cyan.r, cyan.g, cyan.b, 0.0))
+	var samples := 14
+	for i in samples + 1:
+		var q := float(i) / float(samples) * 2.0 - 1.0
+		var a := angle + q * half
+		var data := _boundary_point(chart, fposmod(rad_to_deg(a), 360.0) / 360.0, t)
+		if bool(data.get("gap", false)):
+			points.append(center)
+			colors.append(Color(cyan.r, cyan.g, cyan.b, 0.0))
+			continue
+		points.append(project_design((data.point as Vector2) * 1.01))
+		var envelope := pow(maxf(0.0, cos(q * PI * 0.5)), 1.5)
+		colors.append(Color(cyan.r, cyan.g, cyan.b, TRACK_HOVER_ALPHA * envelope))
+	canvas.draw_polygon(points, colors)
+
+
+## 屏幕点反算成环平面角度：用当前相机/倾斜的仿射轴，鼠标在环外也能算。
+static func _design_angle_at(screen: Vector2, affine: Array) -> float:
+	var center: Vector2 = affine[0]
+	var x_axis: Vector2 = affine[1]
+	var y_axis: Vector2 = affine[2]
+	var p := screen - center
+	var det := x_axis.x * y_axis.y - x_axis.y * y_axis.x
+	if absf(det) < 0.000001:
+		return NAN
+	var u := (p.x * y_axis.y - p.y * y_axis.x) / det
+	var v := (x_axis.x * p.y - x_axis.y * p.x) / det
+	return atan2(v, u)
+
+
+## 3D 环的 4 条金线：屏幕空间 AA 折线，不会和像素网格打拍子。
+func _draw_bezel_rings(canvas: Control) -> void:
+	var affine := _screen_affine()
+	var center: Vector2 = affine[0]
+	if not _valid_point(center):
+		return
+	var x_axis: Vector2 = affine[1]
+	var y_axis: Vector2 = affine[2]
+	var gold := Color(0.95, 0.90, 0.78, 0.80)
+	for radius in [470.0, 474.0, 478.0, 482.0]:
+		var points := PackedVector2Array()
+		points.resize(97)
+		for i in 97:
+			var a := TAU * float(i) / 96.0
+			points[i] = center + x_axis * (cos(a) * radius) + y_axis * (sin(a) * radius)
+		canvas.draw_polyline(points, gold, 1.2, true)
 
 
 func _draw_bezel(canvas: Control, chart: Chart, t: float) -> void:
@@ -5137,15 +5206,24 @@ func _draw_notes(canvas: Control, chart: Chart, t: float, pre: float) -> void:
 			return a.beat > b.beat
 		return _note_layer_rank(a.type) < _note_layer_rank(b.type))
 	for note in visible:
-		if note_is_retired(note_state(note.id)):
+		var state := note_state(note.id)
+		var exit := 0.0
+		if state == "miss" and note.type in ["tap", "anchor", "bell"]:
+			# 漏掉的单点音符继续沿径向飞出判定环，再淡出；命中仍是当帧退场。
+			var age_ms := chart.timing.beat_to_chart_ms(t) \
+				- chart.timing.beat_to_chart_ms(float(note_state_beats.get(note.id, t)))
+			exit = miss_exit_amount(age_ms / 1000.0)
+			if exit >= 1.0:
+				continue
+		elif note_is_retired(state):
 			continue
 		match note.type:
 			"tap":
-				_draw_tap_note(canvas, chart, note, t, pre)
+				_draw_tap_note(canvas, chart, note, t, pre, exit)
 			"anchor":
-				_draw_anchor(canvas, chart, note, t)
+				_draw_anchor(canvas, chart, note, t, exit)
 			"bell":
-				_draw_bell(canvas, chart, note, t)
+				_draw_bell(canvas, chart, note, t, exit)
 
 
 ## 同拍叠放次序（数字小的先画，在下层）：Anchor 宝石最大压底，Tap 次之，Bell 的金键最上。
@@ -5158,8 +5236,13 @@ static func _note_layer_rank(type: String) -> int:
 	return 2
 
 
-func _draw_anchor(canvas: Control, chart: Chart, note: Note, beat: float) -> void:
-	var alpha: float = chart.group_alpha(note.group_id) / 255.0
+## 双押线透明度：progress 0.15 开始、0.60 全亮；保留两端亮中间淡的渐变。
+static func anchor_link_fade(progress: float) -> float:
+	return smoothstep(0.15, 0.60, clampf(progress, 0.0, 1.0))
+
+
+func _draw_anchor(canvas: Control, chart: Chart, note: Note, beat: float, exit: float = 0.0) -> void:
+	var alpha: float = chart.group_alpha(note.group_id) / 255.0 * (1.0 - exit)
 	var landing: Vector2 = project_u(fposmod(note.angle, 360.0) / 360.0, beat)
 	if alpha <= 0.001 or not _valid_point(landing):
 		return
@@ -5168,7 +5251,7 @@ func _draw_anchor(canvas: Control, chart: Chart, note: Note, beat: float) -> voi
 	var tint: Color = note.resolved_color(chart, UITheme.VIOLET)
 	var marker: float = smoothstep(0.0, 0.16, progress)
 	var partner: Note = chart.anchor_partner(note)
-	if partner != null and note.id < partner.id and not note_is_retired(note_state(partner.id)):
+	if exit <= 0.001 and partner != null and note.id < partner.id and not note_is_retired(note_state(partner.id)):
 		var partner_progress: float = _note_progress(chart, partner, beat)
 		var partner_marker: float = smoothstep(0.0, 0.16, partner_progress)
 		var partner_point: Vector2 = project_u(fposmod(partner.angle, 360.0) / 360.0, beat)
@@ -5177,15 +5260,15 @@ func _draw_anchor(canvas: Control, chart: Chart, note: Note, beat: float) -> voi
 			var inset: Vector2 = offset.limit_length(68.0 * ns) * 0.25
 			var start: Vector2 = landing + inset
 			var end: Vector2 = partner_point - inset
-			# 双押线跟着胶囊走：前半段只有两颗音符，走近了才把两颗连起来。
-			var line_fade: float = smoothstep(0.50, 0.75, minf(progress, partner_progress))
+			# 双押线跟着胶囊走：从出生就随下落渐显，60% 全亮。
+			var line_fade: float = anchor_link_fade(minf(progress, partner_progress))
 			var line_alpha: float = minf(marker * alpha, partner_marker * chart.group_alpha(partner.group_id) / 255.0) * line_fade
 			var tip: Color = Color(tint, 0.80 * line_alpha)
 			var middle: Color = Color(tint, 0.24 * line_alpha)
 			canvas.draw_polyline_colors(PackedVector2Array([start, start.lerp(end, 0.20), start.lerp(end, 0.80), end]),
 				PackedColorArray([tip, middle, middle, tip]), ANCHOR_LINK_WIDTH * ns, true)
 	# 本体和 Tap 完全同一条胶囊（同一条 1/6 → 1 的下落曲线），只把中心圆点换成菱形。
-	var q: float = _note_radius_scale(note, progress)
+	var q: float = _note_radius_scale(note, progress) + MISS_EXIT_DISTANCE * exit
 	var center_point: Vector2 = _draw_length_band(canvas, chart, note.angle, note.anchor_width(), q, beat, tint, alpha)
 	if _valid_point(center_point):
 		_draw_anchor_diamond(canvas, center_point, 9.0 * ns, tint, alpha)
@@ -5197,14 +5280,14 @@ func _draw_anchor_diamond(canvas: Control, point: Vector2, radius: float, tint: 
 	_blit_texture(canvas, NoteSkin.diamond_shell(radius), point, Color(1, 1, 1, alpha))
 
 
-func _draw_tap_note(canvas: Control, chart: Chart, note: Note, t: float, pre: float) -> void:
+func _draw_tap_note(canvas: Control, chart: Chart, note: Note, t: float, pre: float, exit: float = 0.0) -> void:
 	# 长度系统：普通 Tap = 0.5 l，大小 Tap = size_ratio × l；条带随半径从 1/6 长到 1。
 	# 修饰：HS 改变下落进度；spawn 抬高出生半径；bounce 让落点外凸/内凹；alpha 整体淡出。
 	var progress := _note_progress(chart, note, t)
-	var q := _note_radius_scale(note, progress)
+	var q := _note_radius_scale(note, progress) + MISS_EXIT_DISTANCE * exit
 	var tint := _note_tint(note, UITheme.PINK)
 	var center_point := _draw_length_band(canvas, chart, note.angle, note.arc_width(), q, t, tint,
-		chart.group_alpha(note.group_id) / 255.0)
+		chart.group_alpha(note.group_id) / 255.0 * (1.0 - exit))
 	if show_debug and _valid_point(center_point):
 		var ns := _note_scale()
 		canvas.draw_string(UITheme.bold_font(), center_point + Vector2(-12, -22), "TAP %.0f°%s" % [note.arc_width(), " ×l %.2f" % note.size_ratio if note.sized else ""], HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(tint.r, tint.g, tint.b, 0.85))
@@ -5853,32 +5936,58 @@ func add_ring_light(note: Note, perfect: bool) -> void:
 		_redraw_all()
 
 
+## 命中环扇形：按拍品等级配色，所有判定档位都出，和 PERFECT 特效分开。
+func add_track_hit(angle: float, color: Color) -> void:
+	if not track_glow or fx_budget == "off":
+		return
+	_track_hits.append({"angle": fposmod(angle, 360.0), "color": color, "age": 0.0})
+	while _track_hits.size() > TRACK_HIT_BUDGET:
+		_track_hits.pop_front()
+	if _overlay != null:
+		_redraw_all()
+
+
 func _draw_ring_lights(canvas: Control, beat: float) -> void:
-	if _ring_lights.is_empty():
+	# 完整：三层按半径叠，贴环最亮、往外越宽越淡；精简：只留贴环那一层。
+	var full := [
+		[RING_LIGHT_INNER * 1.01, 5.5, 0.80, 0.35],
+		[RING_LIGHT_INNER * 1.06, 13.0, 0.36, 0.15],
+		[RING_LIGHT_INNER * 1.13, 24.0, 0.15, 0.05],
+	]
+	_draw_glow_bands(canvas, beat, _ring_lights, RING_LIGHT_SEC, RING_LIGHT_SPAN,
+		full, [full[0]])
+
+
+func _draw_track_hits(canvas: Control, beat: float) -> void:
+	var full := [
+		[0.965, 6.0, 0.70, 0.35],
+		[1.0, 14.0, 0.32, 0.15],
+		[1.05, 26.0, 0.12, 0.05],
+	]
+	_draw_glow_bands(canvas, beat, _track_hits, TRACK_HIT_SEC, TRACK_HIT_SPAN,
+		full, [[0.985, 8.0, 0.55, 0.25]])
+
+
+func _draw_glow_bands(canvas: Control, beat: float, lights: Array, sec: float, span: float,
+		bands_full: Array, bands_compact: Array) -> void:
+	if lights.is_empty():
 		return
 	var size: float = _note_scale()
-	for light in _ring_lights:
+	var bands: Array = bands_full if fx_budget == "full" else bands_compact
+	for light in lights:
 		var age: float = float(light.get("age", 0.0))
-		var p: float = clampf(age / RING_LIGHT_SEC, 0.0, 1.0)
+		var p: float = clampf(age / sec, 0.0, 1.0)
 		if p >= 1.0:
 			continue
 		var alpha: float = pow(1.0 - p, 1.6)
 		var color: Color = light["color"]
 		var base: float = float(light["angle"])
-		# 完整：三层按半径叠，贴环最亮、往外越宽越淡；精简：只留贴环那一层。
-		var bands := [[RING_LIGHT_INNER * 1.01, 5.5, 0.75, 0.35]]
-		if fx_budget == "full":
-			bands = [
-				[RING_LIGHT_INNER * 1.01, 5.5, 0.75, 0.35],
-				[RING_LIGHT_INNER * 1.06, 13.0, 0.32, 0.15],
-				[RING_LIGHT_INNER * 1.13, 24.0, 0.13, 0.05],
-			]
 		for band in bands:
 			var line: PackedVector2Array = PackedVector2Array()
 			var colors: PackedColorArray = PackedColorArray()
 			for i in 17:
 				var q: float = float(i) / 16.0 * 2.0 - 1.0
-				var at: Vector2 = _arc_point_scaled(base + q * RING_LIGHT_SPAN, beat, float(band[0]))
+				var at: Vector2 = _arc_point_scaled(base + q * span, beat, float(band[0]))
 				if not _valid_point(at):
 					continue
 				var envelope: float = pow(maxf(0.0, cos(q * PI * 0.5)), 1.4)
@@ -6489,9 +6598,9 @@ func _draw_ring_gauge(canvas: Control, progress: float, accuracy: float, s: floa
 	canvas.draw_circle(hp, 4.0 * s, _hud_tint(Color(1, 1, 1, 0.95), op))
 	var acc_r := _hud_accuracy_radius(affine, band_r, s)
 	var cyan := Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b)
-	# 准度底轨常驻：准度不满 100% 时那一段空缺才不会看着像弧断了一节；
-	# 开局还没有任何判定时，这一圈淡青就是占位。
-	_hud_arc(canvas, affine, 0.0, 360.0, acc_r, _hud_tint(Color(cyan.r, cyan.g, cyan.b, 0.24), op), 2.0 * s)
+	# 准度底轨常驻，但用和进度带同款的深灰空轨：青色底轨在深色环上会读成
+	# 一块暗青色，而不是“这段还没打满”。
+	_hud_arc(canvas, affine, 0.0, 360.0, acc_r, _hud_tint(Color(1, 1, 1, 0.10), op), 2.0 * s)
 	if accuracy >= 0.0:
 		var acc_ratio := clampf(accuracy / 100.0, 0.0, 1.0)
 		_hud_arc(canvas, affine, 90.0, 90.0 + 360.0 * acc_ratio, acc_r,
@@ -6808,11 +6917,11 @@ func _draw_diamond(canvas: Control, point: Vector2, radius: float, color: Color)
 
 ## 金键：环上一段白描边金键（圆头 + 金色核心）。所有 Bell 都在判定环上。
 ## 长度走 Note.bell_width()，和 Tap 到环时的 31° 同级；不再是一条长 45° 的金板。
-func _draw_bell(canvas: Control, chart: Chart, note: Note, t: float) -> void:
+func _draw_bell(canvas: Control, chart: Chart, note: Note, t: float, exit: float = 0.0) -> void:
 	# 和 Tap / Anchor 同一条胶囊：白壳 + 彩色核心 + 小圆头，中心换成菱形。
 	var progress := _note_progress(chart, note, t)
-	var q := _note_radius_scale(note, progress)
-	var alpha := chart.group_alpha(note.group_id) / 255.0
+	var q := _note_radius_scale(note, progress) + MISS_EXIT_DISTANCE * exit
+	var alpha := chart.group_alpha(note.group_id) / 255.0 * (1.0 - exit)
 	var tint: Color = note.resolved_color(chart, UITheme.KEY_YELLOW)
 	var center := _draw_length_band(canvas, chart, note.center_u * 360.0, note.bell_width(), q, t, tint, alpha)
 	if _valid_point(center):
