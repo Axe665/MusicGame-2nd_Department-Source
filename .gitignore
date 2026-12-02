@@ -11,6 +11,7 @@ release/
 *.zip
 
 # Local
+override.cfg
 .DS_Store
 *.tmp
 *.bak.*
