@@ -204,6 +204,7 @@ var _playtest_dynamic: CheckBox = null
 var _playtest_auto: CheckBox = null
 var _playtest_mouse: CheckBox = null
 var _playtest_perfect_fx: CheckBox = null
+var _playtest_timing_detail: CheckBox = null
 var _playtest_bias: Label = null
 ## 试玩设置底部的「从头开始玩」按钮（试玩中隐藏）。
 var _playtest_start_button: Button = null
@@ -3617,6 +3618,8 @@ func _open_playtest_setup(from_start: bool) -> void:
 		_playtest_mouse.button_pressed = bool(_app.mouse_keys)
 	if _playtest_perfect_fx != null:
 		_playtest_perfect_fx.button_pressed = bool(_app.show_perfect_fx)
+	if _playtest_timing_detail != null:
+		_playtest_timing_detail.button_pressed = bool(_app.show_timing_detail)
 	if _playtest_latency != null:
 		_playtest_latency.value = float(_app.audio_latency_ms)
 	if _playtest_mirror != null:
@@ -4209,6 +4212,10 @@ func _build_playtest_dialog() -> void:
 	_playtest_perfect_fx.text = "显示 PERFECT 特效"
 	_playtest_perfect_fx.tooltip_text = "关闭后 PERFECT 命中不再出爆点、环外光扇和碎屑，只留判定字；默认开启"
 	box.add_child(_playtest_perfect_fx)
+	_playtest_timing_detail = CheckBox.new()
+	_playtest_timing_detail.text = "显示 早 / 晚 偏差"
+	_playtest_timing_detail.tooltip_text = "非 PERFECT 判定字下面显示「早 / 晚 Xms」；默认关闭"
+	box.add_child(_playtest_timing_detail)
 
 	box.add_child(HSeparator.new())
 	_playtest_section(box, "判定与校准")
@@ -4314,6 +4321,8 @@ func _commit_playtest_settings() -> void:
 		_app.mouse_keys = _playtest_mouse.button_pressed
 	if _playtest_perfect_fx != null:
 		_app.show_perfect_fx = _playtest_perfect_fx.button_pressed
+	if _playtest_timing_detail != null:
+		_app.show_timing_detail = _playtest_timing_detail.button_pressed
 	if _playtest_mirror != null:
 		_app.playtest_mirror = ["off", "lr", "rot180"][clampi(_playtest_mirror.selected, 0, 2)]
 	_app.save_settings()

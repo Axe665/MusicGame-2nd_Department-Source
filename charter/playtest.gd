@@ -180,6 +180,8 @@ var _auto_origin_ms: float = 0.0
 var _offset_dirty: bool = false
 ## 自动基准模式：不进音频、按谱面自动出判定，用于无人值守测帧率。
 var bench_mode: bool = false
+## 判定字下面是否写「早 / 晚 Xms」；默认关，回放沿用录制时的选择。
+var timing_detail: bool = false
 ## AUTO 自动演示合成按键和轨迹采样，共用命中、特效、音效和结算逻辑。
 var auto_play: bool = false
 var _auto_index: int = 0
@@ -373,6 +375,7 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String, p_level: f
 	_preview.playback_rate = playback_rate
 	_preview.note_skin = String(_app.note_skin if _app != null else "candy")
 	_preview.show_perfect_fx = bool(_app.show_perfect_fx if _app != null else true)
+	timing_detail = bool(_app.show_timing_detail if _app != null else false)
 	_preview.cursor_scale = float(_app.cursor_scale if _app != null else 1.0)
 	_preview.hud_title = String(chart.metadata.get("title", "")) if chart != null else ""
 	_preview.hud_difficulty = String(chart.difficulty) if chart != null else ""
@@ -1375,6 +1378,7 @@ func _start_recording() -> void:
 		"cursor_scale": _preview.cursor_scale,
 		"note_skin": _preview.note_skin,
 		"perfect_fx": _preview.show_perfect_fx,
+		"timing_detail": timing_detail,
 		"track_glow": _preview.track_glow,
 		# 回放沿用录制时的打击音设置，声音才对得上（老回放只有 hit_sfx 字符串）。
 		"mute_hit_sfx": bool(_app.mute_hit_sfx) if _app != null else false,
@@ -1429,6 +1433,8 @@ func _enter_replay(data: Replay) -> void:
 		_preview.note_skin = String(data.settings["note_skin"])
 	if data.settings.has("perfect_fx"):
 		_preview.show_perfect_fx = bool(data.settings["perfect_fx"])
+	if data.settings.has("timing_detail"):
+		timing_detail = bool(data.settings["timing_detail"])
 	if data.settings.has("track_glow"):
 		_preview.track_glow = bool(data.settings["track_glow"])
 	if data.settings.has("mute_hit_sfx") and _sfx != null:
@@ -3267,7 +3273,7 @@ static func tail_tier(error_ms: float, dwell_ms := 0.0) -> String:
 ## 命中登记：BAD 只扣准确率，不计命中也不断连。
 ## 判定字下面那行：早了还是晚了、差多少毫秒。
 func _timing_detail(error_ms: float, tier: String) -> String:
-	if tier == "PERFECT":
+	if not timing_detail or tier == "PERFECT":
 		return ""
 	return ("早 %.0fms" if error_ms < 0.0 else "晚 %.0fms") % absf(error_ms)
 
