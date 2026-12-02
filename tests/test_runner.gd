@@ -124,6 +124,7 @@ func _initialize() -> void:
 		"test_note_fall_curves_match_tap",
 		"test_seek_warning_order",
 		"test_seek_wysiwyg_direction",
+		"test_seek_burst_pick",
 		"test_seek_preview_breath",
 		"test_limit_dwell_once",
 		"test_bpm_snap_multipliers",
@@ -269,13 +270,14 @@ func _initialize() -> void:
 		"test_hud_accuracy_radius_limit",
 		"test_miss_exit_amount",
 		"test_miss_exit_alpha",
+		"test_note_pass_through_radius",
 		"test_track_glow_angle",
 		"test_grade_scale",
 		"test_grade_fraction",
 		"test_results_view_data",
 		"test_results_intro_settles_on_badge",
 		"test_note_skin_textures",
-		"test_note_band_outline_thin",
+		"test_note_band_no_outline",
 		"test_note_band_strip",
 		"test_playtest_pb_round_trip",
 		"test_results_hold",
@@ -1581,19 +1583,6 @@ func test_press_space_priority() -> bool:
 	ok(not Playtest.press_is_stray(2020.0, 2095.0, -1.0e9), "a normal press is not treated as stray")
 	ok(not Playtest.press_is_stray(2060.0, 2095.0, 2000.0), "a press inside the perfect window is kept")
 	ok(not Playtest.press_is_stray(2095.0, 2095.0, 2000.0), "an on-time press is kept")
-	# 滚轮方向门：上下交替永远凑不出有效方向，同向连滚照常。
-	ok(Playtest.seek_tick_allowed(0, -1, 0.0), "the first wheel tick always counts")
-	ok(Playtest.seek_tick_allowed(0, 0, 5.0), "same-direction ticks keep counting")
-	ok(not Playtest.seek_tick_allowed(0, 1, 79.0), "a reversal inside 80ms is ignored")
-	ok(Playtest.seek_tick_allowed(0, 1, 80.0), "a reversal after 80ms counts")
-	var alternating_ok := Playtest.seek_tick_allowed(0, -1, 0.0)
-	var prev := 0
-	for i in 8:
-		var dir := 1 - (i % 2)
-		if Playtest.seek_tick_allowed(dir, prev, 10.0):
-			alternating_ok = false
-		prev = dir
-	ok(alternating_ok, "alternating wheel ticks never pass the guard")
 	# 双押 Anchor：两个不同键、相差 ≤40ms 才成对，档次取较差的一次。
 	var two_keys := [
 		{"time": 995.0, "lo": 995.0, "hi": 995.0, "key": 65},
@@ -6944,6 +6933,37 @@ func test_seek_wysiwyg_direction() -> bool:
 	return true
 
 
+## Seek = FLICK：同向两格、间隔 ≤120ms、都在 ±200ms 才成组；反向/超时/单格都不算。
+func test_seek_burst_pick() -> bool:
+	var target := 1000.0
+	ok(Playtest.seek_burst_pick([{"time": 1000.0, "orien": 0}], target).is_empty(),
+		"one wheel notch is not a flick")
+	var pair := Playtest.seek_burst_pick([
+		{"time": 965.0, "orien": 0}, {"time": 1005.0, "orien": 0},
+	], target)
+	ok(not pair.is_empty(), "two same-direction notches form a flick")
+	eq(float(pair["judge"]["time"]), 1005.0, "the notch closest to the target judges")
+	ok(Playtest.seek_burst_pick([
+		{"time": 960.0, "orien": 0}, {"time": 980.0, "orien": 1}, {"time": 1000.0, "orien": 0},
+	], target).is_empty(), "a reversal between notches resets the flick")
+	ok(Playtest.seek_burst_pick([
+		{"time": 850.0, "orien": 0}, {"time": 980.0, "orien": 0},
+	], target).is_empty(), "notches more than 120ms apart do not form a flick")
+	ok(Playtest.seek_burst_pick([
+		{"time": 790.0, "orien": 0}, {"time": 810.0, "orien": 0},
+	], target).is_empty(), "both notches must sit inside the hit window")
+	var three := Playtest.seek_burst_pick([
+		{"time": 960.0, "orien": 0}, {"time": 990.0, "orien": 0}, {"time": 1020.0, "orien": 0},
+	], target)
+	eq((three["indices"] as Array).size(), 3, "the whole same-direction run is consumed")
+	eq(float(three["judge"]["time"]), 990.0, "three notches still judge on the closest one")
+	ok(Playtest.seek_burst_pick([
+		{"time": 965.0, "orien": 0}, {"time": 1005.0, "orien": 0},
+	], target, func(tick: Dictionary) -> bool: return float(tick["time"]) < 1000.0).is_empty(),
+		"a narrow seek rejects a flick whose notch is off the arc")
+	return true
+
+
 func test_seek_warning_order() -> bool:
 	var preview: Preview3D = Preview3D.new()
 	var chart: Chart = Chart.new()
@@ -7804,12 +7824,34 @@ func test_miss_exit_amount() -> bool:
 
 
 func test_miss_exit_alpha() -> bool:
-	near(Preview3D.miss_exit_alpha(0.0), 1.0, 0.0001, "a fresh miss stays opaque while it leaves the ring")
-	near(Preview3D.miss_exit_alpha(Preview3D.MISS_EXIT_FADE_FROM), 1.0, 0.0001,
-		"the miss keeps full opacity for the first half of the flight")
-	near(Preview3D.miss_exit_alpha((Preview3D.MISS_EXIT_FADE_FROM + 1.0) * 0.5), 0.5, 0.0001,
-		"the fade starts only after the note is off the ring")
+	near(Preview3D.miss_exit_alpha(0.0), 1.0, 0.0001, "a fresh miss starts fully opaque")
+	near(Preview3D.miss_exit_alpha(0.5), 0.5, 0.0001, "the miss fades evenly over its exit")
 	near(Preview3D.miss_exit_alpha(1.0), 0.0, 0.0001, "the miss is gone at the end")
+	return true
+
+
+## 单点音符过线后继续外移，但判定半径停在落点；提前命中仍跟着音符。
+func test_note_pass_through_radius() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	chart.shapes["S0"] = BoundaryShape.circle("S0", 300.0, 48)
+	chart.default_shape_id = "S0"
+	var tap := Note.new("tap", 4.0, 0.0, 30.0)
+	tap.id = 1
+	chart.notes.append(tap)
+	var preview: Preview3D = Preview3D.new()
+	preview.chart_override = chart
+	preview.playtest_mode = true
+	near(preview._note_visual_radius(tap, 4.0), 1.0, 0.001, "the note lands on the ring at its beat")
+	near(preview._note_visual_radius(tap, 4.2), 1.1, 0.001, "100ms past the line moves 0.1R outward")
+	near(preview._note_hit_radius(tap, 4.2), 1.0, 0.001, "the hit area stays on the landing ring")
+	near(preview._note_visual_radius(tap, 4.4), 1.2, 0.001, "200ms past the line moves 0.2R outward")
+	var early := lerpf(Note.SPAWN_LENGTH_RATIO, 1.0, 0.975)
+	near(preview._note_visual_radius(tap, 3.95), early, 0.001, "an early note follows its current radius")
+	near(preview._note_hit_radius(tap, 3.95), early, 0.001, "an early hit follows the note, not the ring")
+	preview.playtest_mode = false
+	near(preview._note_visual_radius(tap, 4.2), 1.0, 0.001, "the editor preview never passes the line")
+	preview.free()
 	return true
 
 
@@ -8617,13 +8659,11 @@ func test_results_view_data() -> bool:
 	return true
 
 
-## 黑描边只是细线：按宽度收上限，不能让音符看起来像一块黑。
-func test_note_band_outline_thin() -> bool:
+## 音符条带不再有黑色外圈：外沿就是白边，整体比原来窄一点。
+func test_note_band_no_outline() -> bool:
 	var skin := {"id": "test", "outline": 1.55, "gloss": 0.0}
-	near(NoteSkin.band_outer(skin, 40.0), 40.0 + 2.0 * 0.9 * 1.55, 0.001,
-		"a normal band keeps a thin black edge")
-	near(NoteSkin.band_outer(skin, 10.0), 10.0 + 2.0 * 10.0 * 0.08, 0.001,
-		"narrow bands cap the black edge")
+	near(NoteSkin.band_outer(skin, 40.0), 40.0, 0.001, "the band rim is the band width")
+	near(NoteSkin.band_outer(skin, 10.0), 10.0, 0.001, "narrow bands keep the same rim")
 	var img := NoteSkin.band_edge(skin, 40.0).get_image()
 	var black := 0
 	var white := 0
@@ -8633,10 +8673,16 @@ func test_note_band_outline_thin() -> bool:
 			black += 1
 		elif c.a > 0.5 and c.r > 0.8:
 			white += 1
-	ok(black > 0, "the black edge is still baked")
-	ok(black <= 8, "the black edge is a thin line, not a slab")
-	ok(white > black, "the white edge stays wider than the black edge")
-	ok(NoteSkin.hold_cap_outer(20.0, 4.0) < 20.0 + 8.0, "hold cap black edge is capped too")
+	eq(black, 0, "the band no longer bakes a black edge")
+	ok(white > 0, "the white edge is still baked")
+	var cap := NoteSkin.hold_cap_edge(20.0, 4.0).get_image()
+	black = 0
+	for y in NoteSkin.BAND_H:
+		var c := cap.get_pixel(0, y)
+		if c.a > 0.5 and maxf(c.r, c.g) < 0.05:
+			black += 1
+	eq(black, 0, "the hold cap no longer bakes a black edge")
+	near(NoteSkin.hold_cap_outer(20.0, 4.0), 20.0, 0.001, "the hold cap rim is its width")
 	return true
 
 
@@ -8647,7 +8693,7 @@ func test_note_skin_textures() -> bool:
 	var band_img := band.get_image()
 	ok(band_img.get_pixel(0, 38).a < 0.01, "band core stays transparent for the tinted fill")
 	ok(band_img.get_pixel(0, 32).a > 0.0, "band gloss is baked above the core")
-	ok(band_img.get_pixel(0, 0).a > 0.0, "band outline is baked into the texture")
+	ok(band_img.get_pixel(0, 0).a > 0.0 and band_img.get_pixel(0, 0).r > 0.8, "band rim is white, not black")
 	var star := NoteSkin.star_fill(9.0)
 	var star_img := star.get_image()
 	ok(star_img.get_pixel(star_img.get_width() / 2, star_img.get_height() / 2).a > 0.5, "star fill covers its centre")
@@ -8686,7 +8732,7 @@ func test_note_skin_textures() -> bool:
 	var cap := NoteSkin.hold_cap_edge(18.0, 3.0)
 	var cap_img := cap.get_image()
 	ok(cap_img.get_pixel(0, NoteSkin.BAND_H / 2).a < 0.01, "hold cap keeps its core transparent")
-	ok(cap_img.get_pixel(0, 0).a > 0.0, "hold cap bakes its outline")
+	ok(cap_img.get_pixel(0, 0).a > 0.0 and cap_img.get_pixel(0, 0).r > 0.8, "hold cap rim is white, not black")
 	var tail := NoteSkin.hold_tail_glow(18.0)
 	var tail_img := tail.get_image()
 	ok(tail_img.get_pixel(0, NoteSkin.BAND_H / 2).a > 0.2, "hold tail glow peaks in the middle")

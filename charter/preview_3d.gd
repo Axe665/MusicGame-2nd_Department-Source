@@ -53,11 +53,8 @@ const LIMIT_INNER_SCALE := 0.68
 const END_FADE_SEC := 0.1
 ## Path 退场：照 osu!lazer DrawableSlider 的 FadeOut(240)，整条一起淡出。
 const PATH_EXIT_FADE_SEC := 0.24
-## 漏掉的单点音符：继续沿径向飞出判定环，落出去之后再淡出（照 WACCA 的“无打击效果”）。
-const MISS_EXIT_SEC := 0.22
-const MISS_EXIT_DISTANCE := 0.34
-## 漏判淡出只发生在飞出后半段：先看到音符离开判定环，再消失。
-const MISS_EXIT_FADE_FROM := 0.45
+## 漏掉的单点音符：继续沿下落方向飞出判定环，超时后淡出（照 WACCA 的“无打击效果”）。
+const MISS_EXIT_SEC := 0.18
 ## 锚键双押线宽度（乘以音符缩放）：原来 2.0 在高分屏上只有 3px 左右。
 const ANCHOR_LINK_WIDTH := 3.6
 ## 松手补按窗口内的变暗程度（1 = 不变暗）。
@@ -1695,9 +1692,9 @@ static func miss_exit_amount(age_sec: float) -> float:
 	return clampf(age_sec / MISS_EXIT_SEC, 0.0, 1.0)
 
 
-## 漏判透明度：飞出阶段保持不透明，离开判定环之后才淡出。
+## 漏判透明度：从判 MISS 的那一帧开始淡出。
 static func miss_exit_alpha(exit: float) -> float:
-	return 1.0 - smoothstep(MISS_EXIT_FADE_FROM, 1.0, clampf(exit, 0.0, 1.0))
+	return 1.0 - smoothstep(0.0, 1.0, clampf(exit, 0.0, 1.0))
 
 
 func clear_note_states() -> void:
@@ -5185,12 +5182,17 @@ func _draw_holds(canvas: Control, chart: Chart, t: float, pre: float) -> void:
 func _draw_notes(canvas: Control, chart: Chart, t: float, pre: float) -> void:
 	var visible: Array[Note] = _visible_notes_buf
 	visible.clear()
-	# 试玩里音符留到判定出来为止（MISS 窗口最长 0.3s），编辑器预览仍只多留 0.3 拍。
+	# 试玩里音符要留到过线淡出结束（MISS 窗口 200ms + 淡出 180ms）；
+	# 编辑器预览仍只多留 0.3 拍。
 	var tail_beats := 2.0 if playtest_mode else 0.3
 	for note in _notes_around(chart, t, 0.1, 0.1):
 		if note.type in ["path", "hold", "seek"]:
 			continue
-		if t >= _spawn_beat(chart, note.beat, note.group_id) and t <= note.beat + tail_beats:
+		var tail := tail_beats
+		if playtest_mode:
+			tail = maxf(tail_beats,
+				chart.timing.chart_ms_to_beat(chart.timing.beat_to_chart_ms(note.beat) + 600.0) - note.beat)
+		if t >= _spawn_beat(chart, note.beat, note.group_id) and t <= note.beat + tail:
 			visible.append(note)
 	visible.sort_custom(func(a: Note, b: Note) -> bool:
 		if not is_equal_approx(a.beat, b.beat):
@@ -5229,25 +5231,23 @@ static func _note_layer_rank(type: String) -> int:
 
 ## 双押线两端贴着两颗锚键当前的位置：和胶囊共用 1/6 → 1 的下落曲线，
 ## 所以线从环心跟着音符一起长出来，而不是提前挂在判定环上。
-func _anchor_screen_point(chart: Chart, note: Note, beat: float, progress: float) -> Vector2:
+func _anchor_screen_point(chart: Chart, note: Note, beat: float) -> Vector2:
 	var data := _boundary_point(chart, fposmod(note.angle, 360.0) / 360.0, beat)
 	if bool(data.get("gap", false)):
 		return Vector2(INF, INF)
-	return project_design((data.point as Vector2) * _note_radius_scale(note, progress))
+	return project_design((data.point as Vector2) * _note_visual_radius(note, beat))
 
 
 func _draw_anchor(canvas: Control, chart: Chart, note: Note, beat: float, exit: float = 0.0) -> void:
 	var alpha: float = chart.group_alpha(note.group_id) / 255.0 * miss_exit_alpha(exit)
-	var progress: float = _note_progress(chart, note, beat)
-	var landing: Vector2 = _anchor_screen_point(chart, note, beat, progress)
+	var landing: Vector2 = _anchor_screen_point(chart, note, beat)
 	if alpha <= 0.001 or not _valid_point(landing):
 		return
 	var ns: float = maxf(1.0, _note_scale())
 	var tint: Color = note.resolved_color(chart, UITheme.VIOLET)
 	var partner: Note = chart.anchor_partner(note)
 	if exit <= 0.001 and partner != null and note.id < partner.id and not note_is_retired(note_state(partner.id)):
-		var partner_progress: float = _note_progress(chart, partner, beat)
-		var partner_point: Vector2 = _anchor_screen_point(chart, partner, beat, partner_progress)
+		var partner_point: Vector2 = _anchor_screen_point(chart, partner, beat)
 		var offset: Vector2 = partner_point - landing
 		if _valid_point(partner_point) and offset.length_squared() > 4.0:
 			var inset: Vector2 = offset.limit_length(68.0 * ns) * 0.25
@@ -5259,7 +5259,7 @@ func _draw_anchor(canvas: Control, chart: Chart, note: Note, beat: float, exit: 
 			canvas.draw_polyline_colors(PackedVector2Array([start, start.lerp(end, 0.20), start.lerp(end, 0.80), end]),
 				PackedColorArray([tip, middle, middle, tip]), ANCHOR_LINK_WIDTH * ns, true)
 	# 本体和 Tap 完全同一条胶囊（同一条 1/6 → 1 的下落曲线），只把中心圆点换成菱形。
-	var q: float = _note_radius_scale(note, progress) + MISS_EXIT_DISTANCE * exit
+	var q: float = _note_visual_radius(note, beat)
 	var center_point: Vector2 = _draw_length_band(canvas, chart, note.angle, note.anchor_width(), q, beat, tint, alpha)
 	if _valid_point(center_point):
 		_draw_anchor_diamond(canvas, center_point, 9.0 * ns, tint, alpha)
@@ -5274,8 +5274,7 @@ func _draw_anchor_diamond(canvas: Control, point: Vector2, radius: float, tint: 
 func _draw_tap_note(canvas: Control, chart: Chart, note: Note, t: float, pre: float, exit: float = 0.0) -> void:
 	# 长度系统：普通 Tap = 0.5 l，大小 Tap = size_ratio × l；条带随半径从 1/6 长到 1。
 	# 修饰：HS 改变下落进度；spawn 抬高出生半径；bounce 让落点外凸/内凹；alpha 整体淡出。
-	var progress := _note_progress(chart, note, t)
-	var q := _note_radius_scale(note, progress) + MISS_EXIT_DISTANCE * exit
+	var q := _note_visual_radius(note, t)
 	var tint := _note_tint(note, UITheme.PINK)
 	var center_point := _draw_length_band(canvas, chart, note.angle, note.arc_width(), q, t, tint,
 		chart.group_alpha(note.group_id) / 255.0 * miss_exit_alpha(exit))
@@ -6910,8 +6909,7 @@ func _draw_diamond(canvas: Control, point: Vector2, radius: float, color: Color)
 ## 长度走 Note.bell_width()，和 Tap 到环时的 31° 同级；不再是一条长 45° 的金板。
 func _draw_bell(canvas: Control, chart: Chart, note: Note, t: float, exit: float = 0.0) -> void:
 	# 和 Tap / Anchor 同一条胶囊：白壳 + 彩色核心 + 小圆头，中心换成菱形。
-	var progress := _note_progress(chart, note, t)
-	var q := _note_radius_scale(note, progress) + MISS_EXIT_DISTANCE * exit
+	var q := _note_visual_radius(note, t)
 	var alpha := chart.group_alpha(note.group_id) / 255.0 * miss_exit_alpha(exit)
 	var tint: Color = note.resolved_color(chart, UITheme.KEY_YELLOW)
 	var center := _draw_length_band(canvas, chart, note.center_u * 360.0, note.bell_width(), q, t, tint, alpha)
@@ -6950,7 +6948,8 @@ func bell_band_points(note: Note, beat: float, radius_scale: float = 1.0) -> Arr
 		return points
 	var width := note.bell_width()
 	var steps := clampi(int(width / 4.0), 10, 96)
-	var radius := clampf(radius_scale, 0.0, 1.0)
+	# 过线视觉会超过 1 倍半径；上限定在 2 倍，避免异常值把整条带子甩飞。
+	var radius := clampf(radius_scale, 0.0, 2.0)
 	for i in steps + 1:
 		var angle := note.center_u * 360.0 - width * 0.5 + width * float(i) / float(steps)
 		var data := _boundary_point(chart, fposmod(angle, 360.0) / 360.0, beat)
@@ -6962,13 +6961,10 @@ func bell_band_points(note: Note, beat: float, radius_scale: float = 1.0) -> Arr
 	return points
 
 
-## 在场判定：贴住画出来的位置算（Bell 到达前从圆心飞向环）；提前站在判定环上也算。
+## 在场判定：提前跟音符当前半径，到了落点之后固定在判定环。
 func bell_contains(note: Note, beat: float, point: Vector2, tolerance := BELL_RADIAL_TOLERANCE) -> bool:
-	var live := bell_live_band(note, beat)
-	if live.size() >= 2 and JudgeMath.trace_distance(point, live) <= tolerance:
-		return true
-	var ring := bell_band_points(note, beat)
-	return ring.size() >= 2 and JudgeMath.trace_distance(point, ring) <= tolerance
+	var band := bell_hit_band(note, beat)
+	return band.size() >= 2 and JudgeMath.trace_distance(point, band) <= tolerance
 
 
 ## 扫过判定：这一帧光标走过的线段碰到金键带（或判定环）就算在场。
@@ -6976,9 +6972,7 @@ func bell_contains(note: Note, beat: float, point: Vector2, tolerance := BELL_RA
 func bell_swept_contains(note: Note, beat: float, from: Vector2, to: Vector2, tolerance := BELL_RADIAL_TOLERANCE) -> bool:
 	if from.distance_to(to) < 0.5:
 		return bell_contains(note, beat, to, tolerance)
-	if _segment_near_band(bell_live_band(note, beat), from, to, tolerance):
-		return true
-	return _segment_near_band(bell_band_points(note, beat), from, to, tolerance)
+	return _segment_near_band(bell_hit_band(note, beat), from, to, tolerance)
 
 
 func _segment_near_band(band: Array[Vector2], from: Vector2, to: Vector2, tolerance := BELL_RADIAL_TOLERANCE) -> bool:
@@ -6995,20 +6989,28 @@ func _segment_near_band(band: Array[Vector2], from: Vector2, to: Vector2, tolera
 
 ## 金键的屏幕形态：外圈取弧带中点，圆心取圆心金点。
 func bell_screen(note: Note, beat: float) -> Dictionary:
-	var points := bell_live_band(note, beat)
+	var points := bell_hit_band(note, beat)
 	if points.size() < 2:
 		return {}
 	return {"center": points[points.size() / 2], "radius": BELL_BAND_HALF}
 
 
-## 和 _draw_bell 同一套飞入几何：判定与特效都跟着可见位置走。
+## 和 _draw_bell 同一套飞入几何：特效跟着可见位置走（含过线外移）。
 func bell_live_band(note: Note, beat: float) -> Array[Vector2]:
 	var chart := get_chart()
 	var empty: Array[Vector2] = []
 	if chart == null:
 		return empty
-	var grow := lerpf(Note.SPAWN_LENGTH_RATIO, 1.0, _approach(chart, note.beat, beat, note.group_id))
-	return bell_band_points(note, beat, grow)
+	return bell_band_points(note, beat, _note_visual_radius(note, beat))
+
+
+## 判定用的金键带：提前跟音符，过线后固定在落点。
+func bell_hit_band(note: Note, beat: float) -> Array[Vector2]:
+	var chart := get_chart()
+	var empty: Array[Vector2] = []
+	if chart == null:
+		return empty
+	return bell_band_points(note, beat, _note_hit_radius(note, beat))
 
 
 ## 判定用：判定时刻（beat）环上条带的屏幕折线，宽度为角度 width。
@@ -7037,15 +7039,17 @@ func note_band_points(angle_deg: float, width_deg: float, beat: float, scale: fl
 	return points
 
 
-## 判定用：音符此刻画在屏幕上的条带（含飞入半径），和绘制走同一套几何。
+## 音符此刻画在屏幕上的条带（含飞入和过线半径），和绘制走同一套几何。
 func note_live_band(note: Note, beat: float, pad: float = 0.0) -> PackedVector2Array:
 	var chart := get_chart()
 	if chart == null:
 		return PackedVector2Array()
-	var pre := _pre_read_beats(chart, beat)
-	var progress := _approach(chart, note.beat, beat, note.group_id)
-	var grow := lerpf(Note.SPAWN_LENGTH_RATIO, 1.0, progress)
-	return note_band_points(note.angle, note.arc_width() + pad, beat, grow)
+	return note_band_points(note.angle, note.arc_width() + pad, beat, _note_visual_radius(note, beat))
+
+
+## 判定用的条带：提前跟音符，过线后固定在落点（判定环）。
+func note_hit_band(note: Note, beat: float, pad: float = 0.0) -> PackedVector2Array:
+	return note_band_points(note.angle, note.arc_width() + pad, beat, _note_hit_radius(note, beat))
 
 
 ## 鼠标在环平面上的角度（度），用于密集流的扇区判定。
@@ -7056,15 +7060,27 @@ func screen_angle_deg(screen: Vector2) -> float:
 	return fposmod(rad_to_deg(atan2(design.y, design.x)), 360.0)
 
 
-## 音符头部此刻的屏幕位置（和绘制一样从环心飞入）：Anchor 与 Path 头共用。
+## 音符头部此刻的视觉屏幕位置（和绘制一样从环心飞入，含过线外移）。
 func note_head_screen(note: Note, beat: float) -> Vector2:
+	return _note_head_at(note, beat, _note_visual_radius(note, beat))
+
+
+## 判定用的头部位置：提前跟音符，过线后固定在落点。
+func note_hit_head_screen(note: Note, beat: float) -> Vector2:
+	return _note_head_at(note, beat, _note_hit_radius(note, beat))
+
+
+func _note_head_at(note: Note, beat: float, radius_scale: float) -> Vector2:
 	var chart := get_chart()
 	if chart == null:
 		return Vector2(INF, INF)
 	if note.type == "path":
 		# 手绘/导入的轨迹头未必在判定环上，判定点跟画面上的星头走。
 		return _path_screen_point(chart, note, 0.0, beat, false)
-	return _flying_position(chart, note.angle, note.beat, beat, _star_fall_beats(chart, beat), note.group_id)
+	var data := _boundary_point(chart, fposmod(note.angle, 360.0) / 360.0, beat)
+	if bool(data.get("gap", false)):
+		return Vector2(INF, INF)
+	return project_design((data.point as Vector2) * radius_scale)
 
 
 ## Path 头在环上的落点弧（宽度 = note.width 度）。
@@ -7300,6 +7316,35 @@ func _note_radius_scale(note: Note, progress: float) -> float:
 	if note.bounce > 0.001:
 		q = maxf(0.0, q * note.bounce_radius(progress))
 	return q
+
+
+## 单点音符过线后的视觉进度：沿原下落速度继续向外，不再停在判定线上。
+## 编辑器/非试玩不启用，编辑时音符仍停在落点。
+func _note_overflow(note: Note, beat: float) -> float:
+	if not playtest_mode or not note.type in ["tap", "anchor", "bell"]:
+		return 0.0
+	var chart := get_chart()
+	if chart == null:
+		return 0.0
+	var over_ms := chart.timing.beat_to_chart_ms(beat) - chart.timing.beat_to_chart_ms(note.beat)
+	if over_ms <= 0.0:
+		return 0.0
+	var travel := _group_travel_ms(chart, note.beat, note.group_id, _pre_read_ms(chart, note.beat))
+	return over_ms * note.speed_scale() / maxf(1.0, travel)
+
+
+## 视觉半径：下落 + 过线溢出。提前命中/过线命中都先看这个。
+func _note_visual_radius(note: Note, beat: float) -> float:
+	var chart := get_chart()
+	if chart == null:
+		return 0.0
+	var progress := _note_progress(chart, note, beat)
+	return maxf(0.0, _note_radius_scale(note, progress) + _note_overflow(note, beat))
+
+
+## 判定半径：提前跟音符，到了落点之后不再跟着飞出去（固定判定线）。
+func _note_hit_radius(note: Note, beat: float) -> float:
+	return minf(_note_visual_radius(note, beat), _note_radius_scale(note, 1.0))
 
 
 ## 滤镜后处理：整块预览画面走一次屏幕采样 shader。

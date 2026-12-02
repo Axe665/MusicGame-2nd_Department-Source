@@ -702,14 +702,18 @@ func _test_seek_wysiwyg() -> void:
 	run._preview.prepare_playtest_frame(2.0, 0.0)
 	var target := float(run._states[1]["target_ms"])
 	var point: Vector2 = run._preview.seek_screen(top, 2.0)
-	run._seek_presses.append({"time": target, "orien": 0, "mouse": point})
+	for _tick in 2:
+		run._seek_presses.append({"time": target, "orien": 0, "mouse": point})
 	run._judge_seek(top, target, 2.0)
 	check(not bool(run._states[1]["done"]), "an upper seek rejects an up scroll")
-	run._seek_presses.append({"time": target, "orien": 1, "mouse": point})
+	run._seek_presses.clear()
+	for _tick in 2:
+		run._seek_presses.append({"time": target, "orien": 1, "mouse": point})
 	run._judge_seek(top, target, 2.0)
-	check(bool(run._states[1]["done"]), "an upper seek accepts a down scroll")
+	check(bool(run._states[1]["done"]), "an upper seek accepts a two-notch down flick")
 	var full_target := float(run._states[2]["target_ms"])
-	run._seek_presses.append({"time": full_target, "orien": 1})
+	for _tick in 2:
+		run._seek_presses.append({"time": full_target, "orien": 1})
 	run._judge_seek(full, full_target, 4.0)
 	check(bool(run._states[2]["done"]), "a full-circle seek accepts either scroll direction")
 	run.queue_free()
