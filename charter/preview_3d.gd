@@ -72,11 +72,12 @@ const RING_LIGHT_INNER := 0.98
 const TRACK_LANE_MERGE_DEG := 2.0
 ## 连续相邻的音符最多并到这么宽；12 格铺满一圈时不能把整块盘都点亮。
 const TRACK_LANE_MAX_MERGE_DEG := 90.0
-## 三层：常驻淡轨 / 光标强亮 / 独立点击光；命中再叠一条轨道脉冲。
-const TRACK_IDLE_ALPHA := 0.025
-const TRACK_HOVER_ALPHA := 0.42
-const TRACK_PRESS_ALPHA := 0.46
-const TRACK_CLICK_ALPHA := 0.62
+## 光标处一条 30° 柔光；中心透明，只有外弧亮，避免盖住谱面。
+## 点击光按真实轨道宽度闪，命中脉冲按音符弧宽闪。
+const TRACK_GLOW_SPAN := 30.0
+const TRACK_HOVER_ALPHA := 0.10
+const TRACK_PRESS_ALPHA := 0.13
+const TRACK_CLICK_ALPHA := 0.35
 ## 松开后点击光的衰减时长（Estella 的 ClickRelease 也是独立动画）。
 const TRACK_CLICK_RELEASE_SEC := 0.14
 ## 命中时轨道本体的短脉冲时长；判定环扇形仍走 TRACK_HIT_SEC。
@@ -3852,51 +3853,35 @@ func _draw_flat_ring_run(canvas: Control, run: PackedVector2Array, glow_color: C
 	canvas.draw_polyline(run, Color(1, 1, 1, 0.18), 1.0, true)
 
 
-## 轨道光效三层：常驻淡轨 / 光标分轨强亮 / 独立点击光；命中再叠轨道脉冲。
+## 轨道光效：光标处一条 30° 柔光（中心透明、外弧最亮）；点击光按真实轨道宽度闪，
+## 命中脉冲按音符弧宽闪。没有常驻底光，谱面始终能看清。
 func _draw_track_hover(canvas: Control, chart: Chart, t: float) -> void:
 	var affine := _screen_affine()
 	var center: Vector2 = affine[0]
 	if not _valid_point(center):
 		return
 	var cyan := UITheme.CYAN
-	# 第一层：整圈一层极淡底光，只交代盘面轮廓，不画分轨刻度。
-	var idle_inner := Color(cyan.r, cyan.g, cyan.b, TRACK_IDLE_ALPHA * 0.35)
-	var idle_outer := Color(cyan.r, cyan.g, cyan.b, TRACK_IDLE_ALPHA)
-	_track_fill_disk(canvas, chart, t, center, idle_inner, idle_outer, 48)
-	# 第二层：光标所在轨道强亮；鼠标离开窗口时只留常驻淡轨。
 	var angle_deg := NAN
 	if custom_cursor_visible and mouse_inside:
 		var angle := _design_angle_at(mouse_screen, affine)
 		if not is_nan(angle):
 			angle_deg = fposmod(rad_to_deg(angle), 360.0)
 	if not is_nan(angle_deg):
-		var span := track_lane_span(chart, t, angle_deg)
-		var start := float(span.x)
-		var width := clampf(float(span.y), 0.5, 359.0)
 		var pressed := track_pressed
-		var body_alpha := TRACK_PRESS_ALPHA if pressed else TRACK_HOVER_ALPHA
 		var body := cyan.lightened(0.16) if pressed else cyan
-		_track_fill_wedge(canvas, chart, t, center, start, width,
-			Color(body.r, body.g, body.b, body_alpha * 0.20),
-			Color(body.r, body.g, body.b, body_alpha),
-			clampi(int(width / 4.0), 8, 72))
-		var edge_tint := cyan.lightened(0.72)
-		_track_arc_edges(canvas, chart, t, center, start, width,
-			Color(edge_tint.r, edge_tint.g, edge_tint.b, 0.84 if pressed else 0.34),
-			2.0 if pressed else 1.2,
-			Color(1, 1, 1, 0.92) if pressed else Color(cyan.r, cyan.g, cyan.b, 0.52),
-			2.4 if pressed else 1.4, pressed)
-		# 第三层：独立点击光。按下瞬间 1.0，松开后 140ms ease-out 衰减。
+		_track_fill_soft_wedge(canvas, chart, t, center, angle_deg, TRACK_GLOW_SPAN,
+			body, TRACK_PRESS_ALPHA if pressed else TRACK_HOVER_ALPHA)
+		# 独立点击光：按下瞬间 1.0，松开后 140ms ease-out 衰减。
 		if _track_click > 0.001:
+			var span := track_lane_span(chart, t, angle_deg)
+			var start := float(span.x)
+			var width := clampf(float(span.y), 0.5, 359.0)
 			var click := Color(0.82, 1.0, 0.96)
-			var click_alpha := TRACK_CLICK_ALPHA * _track_click
-			_track_fill_wedge(canvas, chart, t, center, start, width,
-				Color(click.r, click.g, click.b, click_alpha * 0.08),
-				Color(click.r, click.g, click.b, click_alpha),
-				clampi(int(width / 3.0), 10, 80))
+			_track_fill_soft_wedge(canvas, chart, t, center, start + width * 0.5, width,
+				click, TRACK_CLICK_ALPHA * _track_click)
 			_track_arc_edges(canvas, chart, t, center, start, width,
-				Color(1, 1, 1, 0.90 * _track_click), 2.4,
-				Color(1, 1, 1, 0.92 * _track_click), 2.8, pressed)
+				Color(1, 1, 1, 0.50 * _track_click), 1.8,
+				Color(1, 1, 1, 0.58 * _track_click), 2.0, false)
 	# 命中脉冲：只用轨道本体闪一下，判定环扇形仍由 _draw_track_hits 画。
 	for light in _track_hits:
 		var age := float(light.get("age", 0.0))
@@ -3913,6 +3898,39 @@ func _draw_track_hover(canvas: Control, chart: Chart, t: float) -> void:
 		_track_arc_edges(canvas, chart, t, center, pulse_start, pulse_width,
 			Color(color.r, color.g, color.b, 0.40 * fade), 1.2,
 			Color(color.r, color.g, color.b, 0.55 * fade), 1.6, false)
+
+
+## 柔光扇：圆心完全透明，外弧按余弦衰减到两侧；遇到红区/缺口自动断开。
+func _track_fill_soft_wedge(canvas: Control, chart: Chart, t: float, center: Vector2,
+		angle_deg: float, span_deg: float, color: Color, alpha: float) -> void:
+	var half := deg_to_rad(span_deg * 0.5)
+	var base := deg_to_rad(angle_deg)
+	var points := PackedVector2Array()
+	var colors := PackedColorArray()
+	var run := false
+	var samples := 14
+	for i in samples + 1:
+		var q := float(i) / float(samples) * 2.0 - 1.0
+		var data := _boundary_point(chart, fposmod(rad_to_deg(base + q * half), 360.0) / 360.0, t)
+		if bool(data.get("gap", false)):
+			if points.size() >= 3:
+				canvas.draw_polygon(points, colors)
+			points = PackedVector2Array()
+			colors = PackedColorArray()
+			run = false
+			continue
+		var p := project_design((data.point as Vector2) * 1.005)
+		if not _valid_point(p):
+			continue
+		if not run:
+			points.append(center)
+			colors.append(Color(color.r, color.g, color.b, 0.0))
+			run = true
+		var envelope := pow(maxf(0.0, cos(q * PI * 0.5)), 1.5)
+		points.append(p)
+		colors.append(Color(color.r, color.g, color.b, alpha * envelope))
+	if points.size() >= 3:
+		canvas.draw_polygon(points, colors)
 
 
 ## 轨道扇形填充：圆心保留少量颜色，外弧按角度微弱收边；遇到红区/缺口就断开。
@@ -3941,34 +3959,6 @@ func _track_fill_wedge(canvas: Control, chart: Chart, t: float, center: Vector2,
 		var envelope := 0.76 + 0.24 * pow(maxf(0.0, cos((q * 2.0 - 1.0) * PI * 0.5)), 0.8)
 		points.append(p)
 		colors.append(Color(outer.r, outer.g, outer.b, outer.a * envelope))
-	if points.size() >= 3:
-		canvas.draw_polygon(points, colors)
-
-
-## 常驻淡轨：整圈一圈淡色底，分轨由贴环刻度说明；比方格逐块采样便宜。
-func _track_fill_disk(canvas: Control, chart: Chart, t: float, center: Vector2,
-		inner: Color, outer: Color, steps: int) -> void:
-	var points := PackedVector2Array()
-	var colors := PackedColorArray()
-	var run := false
-	for i in steps + 1:
-		var data := _boundary_point(chart, fposmod(float(i) / float(steps) * 360.0, 360.0) / 360.0, t)
-		if bool(data.get("gap", false)):
-			if points.size() >= 3:
-				canvas.draw_polygon(points, colors)
-			points = PackedVector2Array()
-			colors = PackedColorArray()
-			run = false
-			continue
-		var p := project_design((data.point as Vector2) * 1.005)
-		if not _valid_point(p):
-			continue
-		if not run:
-			points.append(center)
-			colors.append(inner)
-			run = true
-		points.append(p)
-		colors.append(outer)
 	if points.size() >= 3:
 		canvas.draw_polygon(points, colors)
 
