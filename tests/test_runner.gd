@@ -269,6 +269,9 @@ func _initialize() -> void:
 		"test_path_exit_fade",
 		"test_hud_accuracy_radius_limit",
 		"test_track_glow_angle",
+		"test_track_lane_split",
+		"test_path_head_ball_scale",
+		"test_hit_fx_tiers",
 		"test_grade_scale",
 		"test_grade_fraction",
 		"test_results_view_data",
@@ -7819,6 +7822,67 @@ func test_track_glow_angle() -> bool:
 		"the left side is 180 degrees")
 	ok(is_nan(Preview3D._design_angle_at(Vector2(1, 1), [Vector2.ZERO, Vector2.ZERO, Vector2.ZERO])),
 		"a collapsed affine has no angle")
+	return true
+
+
+## 智能分轨：音符真实弧宽优先；空档按角度等分；相邻轨道合并，跨 0° 也正确。
+func test_track_lane_split() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	chart.shapes["S0"] = BoundaryShape.circle("S0", 300.0, 48)
+	chart.default_shape_id = "S0"
+	var wide := Note.new("tap", 4.0, 0.0, 90.0)
+	wide.id = 1
+	chart.notes.append(wide)
+	var preview := Preview3D.new()
+	preview.chart_override = chart
+	var lane := preview.track_lane_span(chart, 4.0, 0.0)
+	near(lane.x, 337.5, 0.001, "a 90-degree tap becomes a 45-degree lane")
+	near(lane.y, 45.0, 0.001, "the lane uses the note's real arc width")
+	var gap := preview.track_lane_span(chart, 4.0, 90.0)
+	near(gap.x, 90.0, 0.001, "an empty angle falls back to the editor division")
+	near(gap.y, 30.0, 0.001, "the fallback is 360 / angle_divisions")
+	var close := Note.new("tap", 4.0, 38.0, 60.0)
+	close.id = 2
+	chart.notes.append(close)
+	var merged := preview.track_lane_span(chart, 4.0, 0.0)
+	near(merged.x, 337.5, 0.001, "a lane crossing 0 degrees stays normalized")
+	near(merged.y, 75.5, 0.001, "a sub-2-degree gap merges into one wide lane")
+	chart.notes.clear()
+	for i in 12:
+		var dense := Note.new("tap", 4.0, float(i) * 30.0, 60.0)
+		dense.id = 10 + i
+		chart.notes.append(dense)
+	ok(preview.track_lane_span(chart, 4.0, 0.0).y <= Preview3D.TRACK_LANE_MAX_MERGE_DEG + 0.001,
+		"a full ring of adjacent lanes never lights the whole disk")
+	preview.free()
+	return true
+
+
+## Path 星头跟环的屏幕半径走；16:9 保持 30.6px，环放大 1.5 倍时同步到 45.9px。
+func test_path_head_ball_scale() -> bool:
+	var preview := Preview3D.new()
+	preview._avg_radius_cache = 330.0
+	near(preview.path_head_ball_width(), 30.6, 0.001, "the 16:9 reference keeps the old path head")
+	preview._avg_radius_cache = 495.0
+	near(preview.path_head_ball_width(), 45.9, 0.001, "a larger ring grows the path head with it")
+	preview.free()
+	return true
+
+
+## 爆点按档位逐层减：只有 PERFECT 有外环，GOOD 只剩核心环，BAD 换成细环 + 碎光。
+func test_hit_fx_tiers() -> bool:
+	var perfect := Preview3D.fx_tier_layers(0)
+	ok((perfect & Preview3D.FX_OUTER_RING) != 0, "PERFECT keeps the outer ring")
+	ok((perfect & Preview3D.FX_STAR) != 0, "PERFECT keeps the star")
+	var great := Preview3D.fx_tier_layers(1)
+	ok((great & Preview3D.FX_OUTER_RING) == 0, "GREAT drops the outer ring")
+	ok((great & Preview3D.FX_STAR) != 0, "GREAT keeps the star")
+	eq(Preview3D.fx_tier_layers(2), Preview3D.FX_DISK | Preview3D.FX_CORE_RING,
+		"GOOD keeps only the core ring")
+	var bad := Preview3D.fx_tier_layers(3)
+	ok((bad & Preview3D.FX_STAR) == 0 and (bad & Preview3D.FX_SPARKS) != 0,
+		"BAD trades the star for a few sparks")
 	return true
 
 
