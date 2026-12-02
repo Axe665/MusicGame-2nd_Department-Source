@@ -73,7 +73,7 @@ const TRACK_LANE_MERGE_DEG := 2.0
 ## 连续相邻的音符最多并到这么宽；12 格铺满一圈时不能把整块盘都点亮。
 const TRACK_LANE_MAX_MERGE_DEG := 90.0
 ## 三层：常驻淡轨 / 光标强亮 / 独立点击光；命中再叠一条轨道脉冲。
-const TRACK_IDLE_ALPHA := 0.06
+const TRACK_IDLE_ALPHA := 0.025
 const TRACK_HOVER_ALPHA := 0.42
 const TRACK_PRESS_ALPHA := 0.46
 const TRACK_CLICK_ALPHA := 0.62
@@ -3859,15 +3859,10 @@ func _draw_track_hover(canvas: Control, chart: Chart, t: float) -> void:
 	if not _valid_point(center):
 		return
 	var cyan := UITheme.CYAN
-	# 第一层：所有角度等分格常驻淡轨，像 Estella 的 lane body 一样先交代轨道布局。
-	var divisions := _track_divisions()
-	var step := 360.0 / float(divisions)
+	# 第一层：整圈一层极淡底光，只交代盘面轮廓，不画分轨刻度。
 	var idle_inner := Color(cyan.r, cyan.g, cyan.b, TRACK_IDLE_ALPHA * 0.35)
 	var idle_outer := Color(cyan.r, cyan.g, cyan.b, TRACK_IDLE_ALPHA)
 	_track_fill_disk(canvas, chart, t, center, idle_inner, idle_outer, 48)
-	for i in divisions:
-		_track_radial_tick(canvas, chart, t, float(i) * step, 0.80,
-			Color(cyan.r, cyan.g, cyan.b, 0.14), 1.0)
 	# 第二层：光标所在轨道强亮；鼠标离开窗口时只留常驻淡轨。
 	var angle_deg := NAN
 	if custom_cursor_visible and mouse_inside:
@@ -3976,19 +3971,6 @@ func _track_fill_disk(canvas: Control, chart: Chart, t: float, center: Vector2,
 		colors.append(outer)
 	if points.size() >= 3:
 		canvas.draw_polygon(points, colors)
-
-
-## 分轨刻度：只在贴环的一段画径向短线，交代分轨又不把圆心切成雷达。
-func _track_radial_tick(canvas: Control, chart: Chart, t: float, angle: float,
-		from_ratio: float, color: Color, width: float) -> void:
-	var data := _boundary_point(chart, fposmod(angle, 360.0) / 360.0, t)
-	if bool(data.get("gap", false)):
-		return
-	var point: Vector2 = data.point
-	var inner := project_design(point * from_ratio)
-	var outer := project_design(point * 1.005)
-	if _valid_point(inner) and _valid_point(outer):
-		canvas.draw_line(inner, outer, color, width)
 
 
 ## 轨道两侧径向边 + 贴环外弧；arc_width <= 0 时只画径向边。
