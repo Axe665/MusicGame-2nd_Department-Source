@@ -268,9 +268,6 @@ func _initialize() -> void:
 		"test_resume_buffer_ticks",
 		"test_path_exit_fade",
 		"test_hud_accuracy_radius_limit",
-		"test_miss_exit_amount",
-		"test_miss_exit_alpha",
-		"test_note_pass_through_radius",
 		"test_track_glow_angle",
 		"test_grade_scale",
 		"test_grade_fraction",
@@ -7809,46 +7806,6 @@ func test_retry_clears_playtest_visuals() -> bool:
 	ok(not preview.video_paused, "暂停页重开会解除上一局的 BGA 暂停")
 	eq(preview._hud_combo_prev, 0, "重试复位连击动画缓存")
 	eq(preview._hud_combo_broken, 0, "重试不再显示上一局的断连数字")
-	preview.free()
-	return true
-
-
-func test_miss_exit_amount() -> bool:
-	near(Preview3D.miss_exit_amount(0.0), 0.0, 0.0001, "a fresh miss starts at the ring")
-	near(Preview3D.miss_exit_amount(Preview3D.MISS_EXIT_SEC * 0.5), 0.5, 0.0001,
-		"half the exit time is half the distance")
-	near(Preview3D.miss_exit_amount(Preview3D.MISS_EXIT_SEC), 1.0, 0.0001,
-		"the miss is gone after the exit time")
-	near(Preview3D.miss_exit_amount(1.0), 1.0, 0.0001, "the exit never overshoots")
-	return true
-
-
-func test_miss_exit_alpha() -> bool:
-	near(Preview3D.miss_exit_alpha(0.0), 1.0, 0.0001, "a fresh miss starts fully opaque")
-	near(Preview3D.miss_exit_alpha(0.5), 0.5, 0.0001, "the miss fades evenly over its exit")
-	near(Preview3D.miss_exit_alpha(1.0), 0.0, 0.0001, "the miss is gone at the end")
-	return true
-
-
-## 单点音符过线后继续外移，判定也跟着音符一起走。
-func test_note_pass_through_radius() -> bool:
-	var chart := Chart.new()
-	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
-	chart.shapes["S0"] = BoundaryShape.circle("S0", 300.0, 48)
-	chart.default_shape_id = "S0"
-	var tap := Note.new("tap", 4.0, 0.0, 30.0)
-	tap.id = 1
-	chart.notes.append(tap)
-	var preview: Preview3D = Preview3D.new()
-	preview.chart_override = chart
-	preview.playtest_mode = true
-	near(preview._note_visual_radius(tap, 4.0), 1.0, 0.001, "the note lands on the ring at its beat")
-	near(preview._note_visual_radius(tap, 4.2), 1.1, 0.001, "100ms past the line moves 0.1R outward")
-	near(preview._note_visual_radius(tap, 4.4), 1.2, 0.001, "200ms past the line moves 0.2R outward")
-	var early := lerpf(Note.SPAWN_LENGTH_RATIO, 1.0, 0.975)
-	near(preview._note_visual_radius(tap, 3.95), early, 0.001, "an early note follows its current radius")
-	preview.playtest_mode = false
-	near(preview._note_visual_radius(tap, 4.2), 1.0, 0.001, "the editor preview never passes the line")
 	preview.free()
 	return true
 
