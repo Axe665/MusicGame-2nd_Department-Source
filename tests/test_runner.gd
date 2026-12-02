@@ -270,6 +270,8 @@ func _initialize() -> void:
 		"test_hud_accuracy_radius_limit",
 		"test_track_glow_angle",
 		"test_track_lane_split",
+		"test_track_click_release",
+		"test_track_hit_pulse_width",
 		"test_path_head_ball_scale",
 		"test_hit_fx_tiers",
 		"test_grade_scale",
@@ -7855,6 +7857,29 @@ func test_track_lane_split() -> bool:
 		chart.notes.append(dense)
 	ok(preview.track_lane_span(chart, 4.0, 0.0).y <= Preview3D.TRACK_LANE_MAX_MERGE_DEG + 0.001,
 		"a full ring of adjacent lanes never lights the whole disk")
+	preview.free()
+	return true
+
+
+## 点击光松开后 140ms ease-out 衰减；按下瞬间仍是 1。
+func test_track_click_release() -> bool:
+	near(Preview3D.track_click_release(0.0), 1.0, 0.0001, "a fresh release starts at full click light")
+	ok(Preview3D.track_click_release(Preview3D.TRACK_CLICK_RELEASE_SEC * 0.5) < 1.0,
+		"the click light fades after release")
+	near(Preview3D.track_click_release(Preview3D.TRACK_CLICK_RELEASE_SEC), 0.0, 0.0001,
+		"the click light is gone after the release time")
+	near(Preview3D.track_click_release(1.0), 0.0, 0.0001, "release never overshoots")
+	return true
+
+
+## 命中脉冲带上音符真实弧宽；Path/Seek 不传宽度时只保留判定环扇形。
+func test_track_hit_pulse_width() -> bool:
+	var preview := Preview3D.new()
+	preview.add_track_hit(90.0, Color.WHITE, 45.0)
+	eq(preview._track_hits.size(), 1, "a hit adds one track pulse")
+	near(float(preview._track_hits[0]["width"]), 45.0, 0.0001, "the pulse keeps the note width")
+	preview.add_track_hit(0.0, Color.WHITE)
+	near(float(preview._track_hits[1]["width"]), 0.0, 0.0001, "path and seek hits stay fan-only")
 	preview.free()
 	return true
 
