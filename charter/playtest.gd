@@ -182,6 +182,8 @@ var _offset_dirty: bool = false
 var bench_mode: bool = false
 ## 判定字下面是否写「早 / 晚 Xms」；默认关，回放沿用录制时的选择。
 var timing_detail: bool = false
+## 实验粒子轨道光；默认关，回放沿用录制时的选择。
+var track_particles: bool = false
 ## AUTO 自动演示合成按键和轨迹采样，共用命中、特效、音效和结算逻辑。
 var auto_play: bool = false
 var _auto_index: int = 0
@@ -376,6 +378,8 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String, p_level: f
 	_preview.note_skin = String(_app.note_skin if _app != null else "candy")
 	_preview.show_perfect_fx = bool(_app.show_perfect_fx if _app != null else true)
 	timing_detail = bool(_app.show_timing_detail if _app != null else false)
+	track_particles = bool(_app.show_track_particles if _app != null else false)
+	_preview.track_particles = track_particles
 	_preview.cursor_scale = float(_app.cursor_scale if _app != null else 1.0)
 	_preview.hud_title = String(chart.metadata.get("title", "")) if chart != null else ""
 	_preview.hud_difficulty = String(chart.difficulty) if chart != null else ""
@@ -1380,6 +1384,7 @@ func _start_recording() -> void:
 		"perfect_fx": _preview.show_perfect_fx,
 		"timing_detail": timing_detail,
 		"track_glow": _preview.track_glow,
+		"track_particles": track_particles,
 		# 回放沿用录制时的打击音设置，声音才对得上（老回放只有 hit_sfx 字符串）。
 		"mute_hit_sfx": bool(_app.mute_hit_sfx) if _app != null else false,
 		# 自定义「音符开头」音效同理：回放/导出要能听到录制时的那一份。
@@ -1437,6 +1442,9 @@ func _enter_replay(data: Replay) -> void:
 		timing_detail = bool(data.settings["timing_detail"])
 	if data.settings.has("track_glow"):
 		_preview.track_glow = bool(data.settings["track_glow"])
+	if data.settings.has("track_particles"):
+		track_particles = bool(data.settings["track_particles"])
+	_preview.track_particles = track_particles
 	if data.settings.has("mute_hit_sfx") and _sfx != null:
 		_sfx.set_muted(bool(data.settings["mute_hit_sfx"]))
 	elif data.settings.has("hit_sfx") and _sfx != null:

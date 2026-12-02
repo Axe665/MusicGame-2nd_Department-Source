@@ -205,6 +205,7 @@ var _playtest_auto: CheckBox = null
 var _playtest_mouse: CheckBox = null
 var _playtest_perfect_fx: CheckBox = null
 var _playtest_timing_detail: CheckBox = null
+var _playtest_track_particles: CheckBox = null
 var _playtest_bias: Label = null
 ## 试玩设置底部的「从头开始玩」按钮（试玩中隐藏）。
 var _playtest_start_button: Button = null
@@ -3620,6 +3621,8 @@ func _open_playtest_setup(from_start: bool) -> void:
 		_playtest_perfect_fx.button_pressed = bool(_app.show_perfect_fx)
 	if _playtest_timing_detail != null:
 		_playtest_timing_detail.button_pressed = bool(_app.show_timing_detail)
+	if _playtest_track_particles != null:
+		_playtest_track_particles.button_pressed = bool(_app.show_track_particles)
 	if _playtest_latency != null:
 		_playtest_latency.value = float(_app.audio_latency_ms)
 	if _playtest_mirror != null:
@@ -4216,6 +4219,10 @@ func _build_playtest_dialog() -> void:
 	_playtest_timing_detail.text = "显示 早 / 晚 偏差"
 	_playtest_timing_detail.tooltip_text = "非 PERFECT 判定字下面显示「早 / 晚 Xms」；默认关闭"
 	box.add_child(_playtest_timing_detail)
+	_playtest_track_particles = CheckBox.new()
+	_playtest_track_particles.text = "粒子光效（实验）"
+	_playtest_track_particles.tooltip_text = "按下 / 命中光改用粒子层近似 WACCA key beam；悬停光不变。默认关闭"
+	box.add_child(_playtest_track_particles)
 
 	box.add_child(HSeparator.new())
 	_playtest_section(box, "判定与校准")
@@ -4323,6 +4330,8 @@ func _commit_playtest_settings() -> void:
 		_app.show_perfect_fx = _playtest_perfect_fx.button_pressed
 	if _playtest_timing_detail != null:
 		_app.show_timing_detail = _playtest_timing_detail.button_pressed
+	if _playtest_track_particles != null:
+		_app.show_track_particles = _playtest_track_particles.button_pressed
 	if _playtest_mirror != null:
 		_app.playtest_mirror = ["off", "lr", "rot180"][clampi(_playtest_mirror.selected, 0, 2)]
 	_app.save_settings()
@@ -4332,6 +4341,7 @@ func _commit_playtest_settings() -> void:
 	_preview.cursor_scale = _app.cursor_scale
 	_preview.show_perfect_fx = _app.show_perfect_fx
 	_preview.track_glow = _app.track_glow
+	_preview.track_particles = _app.show_track_particles
 	_preview.request_redraw()
 	# 试玩中从暂停菜单改设置：直接应用到正在跑的预览。
 	if _playtest != null:
@@ -4341,6 +4351,8 @@ func _commit_playtest_settings() -> void:
 		_playtest._preview.cursor_scale = _app.cursor_scale
 		_playtest._preview.show_perfect_fx = _app.show_perfect_fx
 		_playtest._preview.track_glow = _app.track_glow
+		_playtest.track_particles = _app.show_track_particles
+		_playtest._preview.track_particles = _app.show_track_particles
 		_playtest._preview.request_redraw()
 	if _editor_flow_spin != null:
 		_editor_flow_spin.value = _app.flow_scale

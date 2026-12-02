@@ -273,6 +273,8 @@ func _initialize() -> void:
 		"test_hud_accuracy_radius_limit",
 		"test_track_glow_angle",
 		"test_track_lane_split",
+		"test_track_hover_hysteresis",
+		"test_track_particles",
 		"test_track_click_release",
 		"test_track_click_flash",
 		"test_track_pulse_envelope",
@@ -7954,6 +7956,59 @@ func test_track_lane_split() -> bool:
 	return true
 
 
+## 悬停换轨：光带内保持，离开 3° 且 120ms 后缓动到新轨道，不再整格跳变。
+func test_track_hover_hysteresis() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	chart.shapes["S0"] = BoundaryShape.circle("S0", 300.0, 48)
+	chart.default_shape_id = "S0"
+	var note := Note.new("tap", 4.0, 0.0, 30.0)
+	note.id = 1
+	chart.notes.append(note)
+	var preview := Preview3D.new()
+	preview.chart_override = chart
+	preview._update_track_hover_span(chart, 4.0, 0.0, 0.016)
+	near(preview._track_hover_span.x, 352.5, 0.001, "hover starts on the note's real lane")
+	near(preview._track_hover_span.y, 15.0, 0.001, "the real lane width is kept")
+	# 10° 只超出 2.5°，仍在 3° 的逃逸边距内：不换。
+	for i in 6:
+		preview._update_track_hover_span(chart, 4.0, 10.0, 0.016)
+	near(preview._track_hover_span.x, 352.5, 0.001, "a 2.5-degree overshoot keeps the current lane")
+	# 15° 超出 7.5°：先离开 120ms，再缓动 100ms。
+	for i in 6:
+		preview._update_track_hover_span(chart, 4.0, 15.0, 0.016)
+	near(preview._track_hover_span.x, 352.5, 0.001, "the lane is held before re-snapping")
+	for i in 12:
+		preview._update_track_hover_span(chart, 4.0, 15.0, 0.016)
+	near(preview._track_hover_span.x, 0.0, 0.001, "the span eases to the new division")
+	near(preview._track_hover_span.y, 30.0, 0.001, "the eased span reaches the new width")
+	# 跨 0° 的包含判断。
+	ok(Preview3D.track_span_contains(Vector2(352.5, 15.0), 5.0), "a wrapped span contains 5 degrees")
+	ok(Preview3D.track_span_contains(Vector2(352.5, 15.0), 355.0), "a wrapped span contains 355 degrees")
+	ok(not Preview3D.track_span_contains(Vector2(352.5, 15.0), 350.0), "350 degrees is before the span")
+	ok(not Preview3D.track_span_contains(Vector2(352.5, 15.0), 20.0), "the same span ends at 20 degrees")
+	near(Preview3D.ease_track_span(Vector2(352.5, 15.0), Vector2(0.0, 30.0), 0.5).x, 356.25, 0.001,
+		"easing across 0 degrees takes the short way")
+	preview.free()
+	return true
+
+
+## 粒子层：预算固定、默认关，火花从环外侧向内漂。
+func test_track_particles() -> bool:
+	var preview := Preview3D.new()
+	eq(preview.track_particles, false, "the particle layer is off by default")
+	preview.track_particles = true
+	preview._track_rng.seed = 7
+	for i in Preview3D.TRACK_PARTICLE_BUDGET + 32:
+		preview._spawn_track_spark(0.0, 30.0, Color.WHITE)
+	eq(preview._track_sparks.size(), Preview3D.TRACK_PARTICLE_BUDGET, "the particle layer keeps a fixed budget")
+	var spark: Dictionary = preview._track_sparks[0]
+	ok(float(spark["radius"]) > 0.05 and float(spark["life"]) > 0.0,
+		"a spark starts above the inner edge with a lifetime")
+	preview.free()
+	return true
+
+
 ## 点击光松开后 150ms ease-out 衰减；按下瞬间仍是 1。
 func test_track_click_release() -> bool:
 	near(Preview3D.track_click_release(0.0), 1.0, 0.0001, "a fresh release starts at full click light")
@@ -7971,9 +8026,9 @@ func test_track_click_flash() -> bool:
 	var rising := Preview3D.track_click_alpha(Preview3D.TRACK_CLICK_ATTACK_SEC * 0.5, 0.0, true)
 	ok(rising > 0.0 and rising < Preview3D.TRACK_CLICK_ALPHA, "the click light attacks")
 	near(Preview3D.track_click_alpha(Preview3D.TRACK_CLICK_ATTACK_SEC, 0.0, true),
-		Preview3D.TRACK_CLICK_ALPHA, 0.0001, "it reaches the 20% peak")
+		Preview3D.TRACK_CLICK_ALPHA, 0.0001, "it reaches the 30% WACCA peak")
 	near(Preview3D.track_click_alpha(Preview3D.TRACK_CLICK_ATTACK_SEC + Preview3D.TRACK_CLICK_SETTLE_SEC, 0.0, true),
-		Preview3D.TRACK_PRESS_ALPHA, 0.0001, "a held press settles to the 10% base")
+		Preview3D.TRACK_PRESS_ALPHA, 0.0001, "a held press keeps the 30% beam")
 	near(Preview3D.track_click_alpha(Preview3D.TRACK_CLICK_ATTACK_SEC + Preview3D.TRACK_CLICK_SETTLE_SEC,
 		Preview3D.TRACK_CLICK_RELEASE_SEC, false), 0.0, 0.0001, "a release fades to zero")
 	near(Preview3D.track_click_alpha(0.2, 0.0, false), Preview3D.TRACK_PRESS_ALPHA, 0.0001,
