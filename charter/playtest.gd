@@ -25,8 +25,13 @@ const EARLY_MS := GREAT_MS
 const PRESS_KEEP_MS := 34.0
 ## 同一个键 50ms 内的重复按下只算一次（手抖双击）。
 const KEY_DEBOUNCE_MS := 50.0
-## 滚轮反向之后，这么短时间内的再次反向滚动不计：上下交替蹭轮凑不出有效方向。
-const SEEK_REVERSE_GUARD_MS := 80.0
+## Seek = WACCA 的 FLICK：同一方向累计 2 个完整滚轮刻度才算一次手势。
+## 高精度滚轮的 factor 会累加，小碎步凑不满一格；反向和超时都会重置。
+const SEEK_BURST_NOTCHES := 2.0
+const SEEK_BURST_GAP_MS := 120.0
+## 单格滚轮最多留这么久，等不到同向第二格就作废。
+const SEEK_KEEP_MS := 260.0
+const SEEK_NOTCH_EPS := 0.002
 ## 双押 Anchor：两颗锚点的两次按键要在这么短时间内按下才算“同时”。
 const ANCHOR_SYNC_MS := 40.0
 ## 鼠标左右键当成两个独立“按键”（和键盘两键一样），用负数避开 Key 枚举。
@@ -142,8 +147,9 @@ var _key_presses: Array[Dictionary] = []
 ## 最近一次真正被按键命中的时间：用来识别“刚打完又蹭一下”的额外按键。
 var _last_hit_press_ms: float = -1.0e9
 var _seek_presses: Array[Dictionary] = []
-var _last_seek_orien: int = -1
-var _last_seek_ms: float = -1.0e9
+var _seek_scroll_dir: int = -1
+var _seek_scroll: float = 0.0
+var _seek_scroll_ms: float = -1.0e9
 ## 上一帧的实际间隔（ms）：输入每帧刷新一次，按键只可能落在这段时间里。
 var _last_frame_ms: float = 16.7
 ## 连续多少个统计窗口装不下目标帧：用来给弱机自动降画质。
@@ -882,6 +888,11 @@ func _set_paused(value: bool) -> void:
 	if not replay_mode:
 		# 回放里清空队列会丢掉「已分派、还没被判定消费」的按键，判定就漂了。
 		_key_presses.clear()
+		# 暂停时半截滚轮手势也不能跨过暂停继续攒。
+		_seek_presses.clear()
+		_seek_scroll_dir = -1
+		_seek_scroll = 0.0
+		_seek_scroll_ms = -1.0e9
 		_last_hit_press_ms = -1.0e9
 	_reset_path_motion()
 	if _replay_play_button != null:
@@ -984,8 +995,9 @@ func _init_states() -> void:
 	_key_presses.clear()
 	_last_hit_press_ms = -1.0e9
 	_seek_presses.clear()
-	_last_seek_orien = -1
-	_last_seek_ms = -1.0e9
+	_seek_scroll_dir = -1
+	_seek_scroll = 0.0
+	_seek_scroll_ms = -1.0e9
 	_last_frame_ms = 16.7
 	_slow_windows = 0
 	_last_press_ms.clear()
@@ -1362,8 +1374,9 @@ func _enter_replay(data: Replay) -> void:
 	_key_presses.clear()
 	_seek_presses.clear()
 	_path_motion_samples.clear()
-	_last_seek_orien = -1
-	_last_seek_ms = -INF
+	_seek_scroll_dir = -1
+	_seek_scroll = 0.0
+	_seek_scroll_ms = -INF
 	_replay_events = data.events
 	_replay_coords = data.coords
 	var recorded_size: Array = data.settings.get("cursor_size", [])
@@ -1468,7 +1481,8 @@ func _prune_input_queues(judge_ms: float) -> void:
 	var keep_ms := PRESS_KEEP_MS
 	while not _key_presses.is_empty() and float(_key_presses[0].get("hi", _key_presses[0].get("time", -INF))) < judge_ms - keep_ms:
 		_key_presses.pop_front()
-	while not _seek_presses.is_empty() and float(_seek_presses[0].get("hi", _seek_presses[0].get("time", -INF))) < judge_ms - keep_ms:
+	# 滚轮要留到同向第二格到来（最多 120ms 间隔），不能按按键的 34ms 清掉。
+	while not _seek_presses.is_empty() and float(_seek_presses[0].get("hi", _seek_presses[0].get("time", -INF))) < judge_ms - SEEK_KEEP_MS:
 		_seek_presses.pop_front()
 
 
@@ -1764,20 +1778,22 @@ func _auto_press_note(note: Note, state: Dictionary, beat: float) -> void:
 		var auto_orien: int = note.seek_orien
 		if note.seek_width() < 359.5:
 			auto_orien = _preview.seek_required_orien(note, beat, seek_point)
-		_seek_presses.append({
-			"time": seek_ms,
-			"orien": auto_orien,
-			"mouse": seek_point,
-		})
-		if _record != null:
-			_record.add_seek(seek_ms, seek_ms, seek_ms, auto_orien, _unit_point(seek_point))
+		# 自动演示也要做完整的 FLICK：同向两格，回放才能按同一套判定复现。
+		for _tick in int(SEEK_BURST_NOTCHES):
+			_seek_presses.append({
+				"time": seek_ms,
+				"orien": auto_orien,
+				"mouse": seek_point,
+			})
+			if _record != null:
+				_record.add_seek(seek_ms, seek_ms, seek_ms, auto_orien, _unit_point(seek_point))
 		return
 	var key := AUTO_KEY_A if _auto_key_phase % 2 == 0 else AUTO_KEY_B
 	_auto_key_phase += 1
 	if note.type == "bell":
 		# 金键只认光标位置，不需要按键。
 		return
-	var point := _preview.note_head_screen(note, beat)
+	var point := _preview.note_hit_head_screen(note, beat)
 	if not point.is_finite():
 		point = _auto_cursor
 	_key_presses.append(auto_press_payload(float(state["target_ms"]), point, note.angle, key))
@@ -1998,36 +2014,24 @@ func _judge_seek(note: Note, ms: float, beat: float) -> void:
 	var target := float(state["target_ms"])
 	if ms < target - HIT_WINDOW_MS:
 		return
-	var width := note.seek_width()
-	var narrow: bool = width < 359.5
-	var full: bool = not narrow
-	var picked := -1
-	var best := INF
-	for i in _seek_presses.size():
-		var press: Dictionary = _seek_presses[i]
-		var stamp := float(press.get("time", -INF))
-		var span_hi := float(press.get("hi", stamp))
-		var span_lo := float(press.get("lo", stamp))
-		if span_hi < target - HIT_WINDOW_MS or span_lo > target + HIT_WINDOW_MS:
-			continue
-		var wheel := int(press.get("orien", -1))
-		if not full:
-			# 所见即所得：滚轮方向跟着光标那一侧的箭头走（超过半圈也一样）。
-			var required := _preview.seek_required_orien(note, beat,
-				press.get("mouse", Vector2.INF))
-			if wheel != required:
-				continue
-		# 窄 Seek：滚轮那一下光标必须已经站在这段弧上（旧回放没有坐标就不检查）。
-		if narrow and press.has("mouse") \
-				and not _preview.seek_contains(note, beat, press["mouse"] as Vector2):
-			continue
-		var distance := absf(press_error(press, target))
-		if distance < best:
-			best = distance
-			picked = i
-	if picked >= 0:
-		var press: Dictionary = _seek_presses[picked]
-		_seek_presses.remove_at(picked)
+	var narrow: bool = note.seek_width() < 359.5
+	var candidate: Dictionary
+	if narrow:
+		candidate = seek_burst_pick(_seek_presses, target,
+			func(tick: Dictionary) -> bool:
+				var point: Vector2 = tick.get("mouse", Vector2.INF)
+				var wheel := int(tick.get("orien", -1))
+				# 所见即所得：滚轮方向跟着光标那一侧的箭头走（超过半圈也一样）。
+				if wheel != _preview.seek_required_orien(note, beat, point):
+					return false
+				return not tick.has("mouse") or _preview.seek_contains(note, beat, point))
+	else:
+		candidate = seek_burst_pick(_seek_presses, target)
+	if not candidate.is_empty():
+		var indices: Array = candidate["indices"]
+		for k in range(indices.size() - 1, -1, -1):
+			_seek_presses.remove_at(int(indices[k]))
+		var press: Dictionary = candidate["judge"]
 		state["done"] = true
 		_preview.set_note_state(note.id, "hit", beat)
 		_register_hit("PERFECT")
@@ -2539,11 +2543,11 @@ func _judge_anchor_pairs(ms: float, beat: float) -> void:
 		var partner_state: Dictionary = _states[partner_id]
 		var owner_note: Note = _note_index.get(owner_id)
 		var partner_note: Note = _note_index.get(partner_id)
-		var pa := _preview.note_head_screen(owner_note, beat)
-		var pb := _preview.note_head_screen(partner_note, beat)
-		# 判定区跟着胶囊：整段 Anchor 胶囊都接按键（和 Tap 的“看到多长 = 能打多长”一致）。
-		var band_a := _preview.note_live_band(owner_note, beat)
-		var band_b := _preview.note_live_band(partner_note, beat)
+		var pa := _preview.note_hit_head_screen(owner_note, beat)
+		var pb := _preview.note_hit_head_screen(partner_note, beat)
+		# 判定区提前跟音符、过线后固定在落点：整段胶囊都接按键。
+		var band_a := _preview.note_hit_band(owner_note, beat)
+		var band_b := _preview.note_hit_band(partner_note, beat)
 		var tolerance := POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius("anchor"))
 		var pending: Array = state.get("anchor_pending", [])
 		# 第一键只留 40ms 等第二键；超时就不算同一组多押。
@@ -2798,12 +2802,47 @@ static func press_is_stray(stamp: float, target: float, last_hit: float) -> bool
 	return stamp < target - PERFECT_MS and stamp > last_hit + 0.1 and stamp - last_hit < STRAY_GUARD_MS
 
 
-## 滚轮只认“干净”的方向：反向后 SEEK_REVERSE_GUARD_MS 内的再次反向丢弃。
-## 上下交替蹭轮永远凑不出有效方向；同向连滚照常算。
-static func seek_tick_allowed(orien: int, last_orien: int, since_ms: float) -> bool:
-	if last_orien < 0 or orien == last_orien:
-		return true
-	return since_ms >= SEEK_REVERSE_GUARD_MS
+## 从滚轮队列里找一组同向、连续、间隔 ≤120ms 的 FLICK 手势。
+## 返回 {"indices": 整组索引, "judge": 离目标最近的那一格}；没有合法两格返回 {}。
+## position_ok 可选：窄 Seek 用来要求两格光标都在弧上且方向正确。
+static func seek_burst_pick(presses: Array, target: float, position_ok := Callable()) -> Dictionary:
+	var best := {}
+	var best_cost := INF
+	var i := 0
+	while i < presses.size():
+		var dir := int(presses[i].get("orien", -1))
+		var run: Array[int] = []
+		var j := i
+		while j < presses.size():
+			var current: Dictionary = presses[j]
+			if int(current.get("orien", -2)) != dir:
+				break
+			if j > i:
+				var previous: Dictionary = presses[j - 1]
+				if float(current.get("time", 0.0)) - float(previous.get("time", 0.0)) > SEEK_BURST_GAP_MS:
+					break
+			run.append(j)
+			j += 1
+		for k in range(run.size() - 1):
+			var a: Dictionary = presses[run[k]]
+			var b: Dictionary = presses[run[k + 1]]
+			if not _seek_tick_in_window(a, target) or not _seek_tick_in_window(b, target):
+				continue
+			if position_ok.is_valid() \
+					and (not bool(position_ok.call(a)) or not bool(position_ok.call(b))):
+				continue
+			var error_a := absf(float(a.get("time", target)) - target)
+			var error_b := absf(float(b.get("time", target)) - target)
+			var cost := minf(error_a, error_b)
+			if cost < best_cost:
+				best_cost = cost
+				best = {"indices": run.duplicate(), "judge": a if error_a <= error_b else b}
+		i = j if j > i else i + 1
+	return best
+
+
+static func _seek_tick_in_window(tick: Dictionary, target: float) -> bool:
+	return absf(float(tick.get("time", -INF)) - target) <= HIT_WINDOW_MS
 
 
 ## 按键分配排序：光标压在图形上的那颗优先；否则按“时间误差 + 晚到代价”，再按距离。
@@ -2835,13 +2874,13 @@ func _press_target(note: Note, ms: float, beat: float) -> Dictionary:
 	match note.type:
 		"tap":
 			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
-				_preview.note_live_band(note, beat, 0.0),
+				_preview.note_hit_band(note, beat, 0.0),
 				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius(note.type)), 0.0)
 		"hold":
 			if bool(state.get("started", false)):
 				return {}
 			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
-				_preview.note_live_band(note, beat, HOLD_ARC_PAD),
+				_preview.note_hit_band(note, beat, HOLD_ARC_PAD),
 				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius(note.type)), HOLD_ARC_PAD)
 		"path":
 			if bool(state.get("head_judged", false)) or ms < target - EARLY_MS:
@@ -3013,7 +3052,7 @@ func _bench_tick(ms: float, beat: float) -> void:
 			continue
 		_key_presses.append({
 			"time": ms,
-			"mouse": _preview.note_head_screen(note, beat),
+			"mouse": _preview.note_hit_head_screen(note, beat),
 			"angle": note.angle,
 			"u": note.angle / 360.0,
 			"valid": true,
@@ -3307,23 +3346,35 @@ func _input(event: InputEvent) -> void:
 				_record.add_move(move_ms, _unit_point(point))
 		return
 	if event is InputEventMouseButton and event.pressed and (event.button_index == MOUSE_BUTTON_WHEEL_UP or event.button_index == MOUSE_BUTTON_WHEEL_DOWN):
+		# 只有正在跑的一局才收滚轮：暂停菜单、结算页和回放里的滚动不能攒成 Seek。
+		if not _running or _paused or _finished or auto_play or replay_mode:
+			return
 		var now_ms := _chart_ms() + float(_app.playtest_offset_ms if _app != null else 0.0)
 		var span := _input_interval(now_ms)
 		var orien := 0 if event.button_index == MOUSE_BUTTON_WHEEL_UP else 1
 		var point: Vector2 = _preview.get_global_transform_with_canvas().affine_inverse() * event.position
-		if not replay_mode and seek_tick_allowed(orien, _last_seek_orien, now_ms - _last_seek_ms):
+		# Seek 是 FLICK，不是点一下：累计滚轮刻度，凑满一格才记一次。
+		# 高精度滚轮的 factor 可能小于 1；不支持 factor 的平台按一格算。
+		var step := 1.0
+		if absf(event.factor) > 0.0:
+			step = absf(event.factor)
+		if _seek_scroll_dir != orien or now_ms - _seek_scroll_ms > SEEK_BURST_GAP_MS:
+			_seek_scroll_dir = orien
+			_seek_scroll = 0.0
+		_seek_scroll += step
+		_seek_scroll_ms = now_ms
+		var tick_time := (span.x + span.y) * 0.5
+		while _seek_scroll >= 1.0 - SEEK_NOTCH_EPS:
+			_seek_scroll -= 1.0
 			_seek_presses.append({
-				"time": (span.x + span.y) * 0.5,
+				"time": tick_time,
 				"lo": span.x,
 				"hi": span.y,
 				"orien": orien,
 				"mouse": point,
 			})
 			if _recording and _record != null:
-				_record.add_seek((span.x + span.y) * 0.5, span.x, span.y, orien, _unit_point(point))
-		# 被丢弃的那一笔也要记账，否则上下交替时每一笔都被上一次同向放行。
-		_last_seek_orien = orien
-		_last_seek_ms = now_ms
+				_record.add_seek(tick_time, span.x, span.y, orien, _unit_point(point))
 		get_viewport().set_input_as_handled()
 		return
 	if event is InputEventMouseButton and (event.button_index == MOUSE_BUTTON_LEFT or event.button_index == MOUSE_BUTTON_RIGHT):
