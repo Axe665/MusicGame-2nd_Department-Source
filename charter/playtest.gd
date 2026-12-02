@@ -2070,7 +2070,7 @@ func _judge_tap(note: Note, ms: float, beat: float) -> void:
 		_preview.set_note_state(note.id, "hit")
 		_preview.add_note_pop("tap", note, beat)
 		_preview.add_ring_light(note, tier == "PERFECT")
-		_preview.add_track_hit(note.angle, _tier_color(tier))
+		_preview.add_track_hit(note.angle, _tier_color(tier), note.arc_width())
 		_register_hit(tier)
 		_pulse_at(note.angle, beat, _tier_color(tier), tier, note.arc_width(), "tap", _timing_detail(error, tier))
 		_play_hit("don", randf_range(0.98, 1.02))
@@ -2104,7 +2104,7 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 			_preview.set_note_state(note.id, "holding")
 			_preview.add_note_pop("hold", note, beat)
 			_preview.add_ring_light(note, head_tier == "PERFECT")
-			_preview.add_track_hit(note.angle, _tier_color(head_tier))
+			_preview.add_track_hit(note.angle, _tier_color(head_tier), note.arc_width())
 			_pulse_at(note.angle, beat, _tier_color(head_tier), head_tier, note.arc_width(), "hold", _timing_detail(head_error, head_tier))
 			_play_hit("don")
 			_add_log("HOLD #%d HEAD %s" % [note.id, head_tier])
@@ -2141,7 +2141,7 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 		state["done"] = true
 		_preview.set_note_state(note.id, "hit", beat)
 		_register_hit(held_tier)
-		_preview.add_track_hit(note.angle, _tier_color(held_tier))
+		_preview.add_track_hit(note.angle, _tier_color(held_tier), note.arc_width())
 		_pulse_at(note.angle, beat, _tier_color(held_tier), held_tier, note.arc_width(), "tap")
 		# 提前松手不算时机样本，避免污染平均偏差和动态 offset。
 		if held_tier == "PERFECT":
@@ -2502,7 +2502,7 @@ func _judge_bell(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 		_preview.set_note_state(note.id, "hit")
 		_preview.add_note_pop("bell", note, beat)
 		_preview.add_ring_light(note, true)
-		_preview.add_track_hit(note.angle, _tier_color("PERFECT"))
+		_preview.add_track_hit(note.angle, _tier_color("PERFECT"), note.bell_width())
 		_register_hit("PERFECT")
 		var bell: Dictionary = _preview.bell_screen(note, beat)
 		if not bell.is_empty():
@@ -2589,8 +2589,8 @@ func _judge_anchor_pairs(ms: float, beat: float) -> void:
 			_preview.add_note_pop("anchor", partner_note, beat)
 			_preview.add_ring_light(owner_note, tier == "PERFECT")
 			_preview.add_ring_light(partner_note, tier == "PERFECT")
-			_preview.add_track_hit(owner_note.angle, _tier_color(tier))
-			_preview.add_track_hit(partner_note.angle, _tier_color(tier))
+			_preview.add_track_hit(owner_note.angle, _tier_color(tier), owner_note.anchor_width())
+			_preview.add_track_hit(partner_note.angle, _tier_color(tier), partner_note.anchor_width())
 			# 两颗都算完整命中：连击 +2、准确率两个样本、档位计数 +2。
 			_register_hit(tier)
 			_register_hit(tier)
