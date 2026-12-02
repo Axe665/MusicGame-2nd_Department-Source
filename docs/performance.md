@@ -1,0 +1,49 @@
+# 性能对照：Estella / WACCA
+
+这份笔记记录 2026-12 对 Estella（同引擎的商业参考）和 WACCA（Lily 开源重实现）的对照结果，以及对我们自己热路径的实测。结论先行：**我们的试玩 CPU 没有一处 ≥0.5ms 的低风险改动可拿**；真正的差异在渲染架构，照搬不划算。
+
+## Estella（已用 REA 验证出货文件）
+
+对象：`Estella Demo/data_ESTELLA_windows_x86_64/ESTELLA.dll`，sha256 `ffc1c90925d41f7b6daa7093a6fc961101f6a95f44d8767411c442b6070f2d3a`，.NET 8，引擎 Godot 4.7.2（和我们同版本）。
+
+- **音符渲染**：每种材质一个 `MultiMeshInstance3D`。`NoteRenderer` 持有预分配的 `float[]`，容量按 16 → 翻倍增长；每帧只写可见音符的 16 个 float，再用 `RenderingServer.MultimeshSetBuffer` 上传，`VisibleInstanceCount` 控制实例数。全场景约 8 个 draw call。
+- **可见性**：`NoteVisualManager` 把音符按 1 秒分桶（`NoteChunks`），`ScanRange` 只给当前时间窗内的桶算可见性；`ActiveNotesList` 在插入时保持有序，**不每帧排序**；热路径基本零分配。
+- **预热**：`GameplayPipelineWarmup` / `PrewarmProbe` 在进谱前把 MultiMesh 和管线跑一遍，避免第一颗音符的编译抖动。
+
+## 我们的试玩（10k 音符 / 200 关键帧压力谱）
+
+测量方式：`tests/perf_harness.tscn --scenario=playtest --notes=10000 --keys=200`，用 `xvfb-run` 跑（headless 不会真正调用 `_draw`）。分层耗时：
+
+| 层 | ms/场景帧 |
+|---|---|
+| path | 2.8 |
+| notes | 0.74 |
+| hud | 0.40 |
+| hold | 0.32 |
+| track | 0.12 |
+| cursor | 0.05 |
+
+单条 Path 的 0.41ms 拆分：`_path_stroke_runs`（缓存命中）0.12、两条 `NoteBand` 条带 0.08、履带纹 0.05、箭头 0.04、星头/尾环/等待环约 0.11。也就是说 2.8ms 是**几条 Path 的几何录制**之和，不是某一处浪费。
+
+## 差异与可借鉴性
+
+- **MultiMesh 不平移**：我们的音符和 Path 是 2D 条带，已经按贴图合批（1k / 10k 音符都是 120 个 2D draw call）。再上 MultiMesh 在 #202 失败过，实测也没有收益。
+- **扫描窗口已有等价物**：`_notes_in_range` 对按拍排序的数组二分，`_visible_paths` 用前缀表 + 二分；不需要 Estella 的 1 秒分桶。
+- **可借鉴但收益不够**：
+  - 每帧排序/分配：`_draw_notes`、`_draw_holds` 每帧 `sort_custom`，可以改成 Estella 式的有序活动列表；但 notes + holds 合计约 1ms，改动面大，收益远低于 0.5ms。
+  - 条带法线复用：同一条 Path 的黑边和色芯各跑一次 `NoteBand.build_strip`，共享法线/斜接可以省约 0.04ms/条；不够阈值。
+  - 采样数 96 → 64：能省约 0.1ms/条，但会牺牲长 Path 的圆滑度。
+  - 进试玩预热一帧：只影响第一帧，不是每帧成本。
+- **不值得做**：把 2D 条带改成 3D 实例网格；我们的环边界是可变形的，Path 几何必须逐帧重建，Estella 的“固定网格 + 实例变换”前提不成立。
+
+## WACCA 轨道光
+
+`Lily/crates/wacca-render/src/effects.rs` 里的 2D 光带是**没有特效数据时的 fallback**。真实街机是 Cascade 粒子 `vo_ftap000_00`（材质 `vMX_2_Tap_000`，半径 188，判定环处留缝，松手 0.17s 后和环白边一起直接消失，没有淡出）。
+
+我们的按下光现在对齐 fallback 的数值：线处最亮、向内到 0.45、按住 0.3、松手 0.25s 淡出、保持实际轨道宽、不加外白边。差异是刻意的（颜色、外白边、悬停态）。实验粒子层用程序化软光近似真实粒子，默认关。
+
+## 度量注意
+
+- `PERF playtest.sections` 在 **headless** 下没有意义：没有渲染帧就不会调用 `_draw`，只能测到 3 次左右的初始化帧。要看分层耗时必须用 `xvfb-run`。
+- `_perf_frames` 会被 `_process` 里每 2 秒一次的调试打印清零，`summary()` 的分母会跟着变；不要把它的绝对值当基准。
+- CI 的 `perf` job 只比 `work_p50/p95` 的帧间隔，不跑 GPU；它不阻塞合并。
