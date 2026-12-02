@@ -75,17 +75,27 @@ const TRACK_LANE_MAX_MERGE_DEG := 90.0
 ## 光标处一条 30° 柔光；径向只铺外侧这一段，中心完全透明。
 ## 点击光按真实轨道宽度闪，命中脉冲按音符弧宽闪。
 const TRACK_GLOW_SPAN := 30.0
-## 光带从环半径的这里开始，到判定环为止（0.42 = 外侧 58%）。
-const TRACK_GLOW_INNER := 0.42
+## 光带从环半径的这里开始，到判定环为止（0.45 = 外侧 55%，和 WACCA fallback 的 BEAM_LEN 对齐）。
+const TRACK_GLOW_INNER := 0.45
 const TRACK_HOVER_ALPHA := 0.10
-const TRACK_PRESS_ALPHA := 0.10
-const TRACK_CLICK_ALPHA := 0.20
-## 按下后 30ms 到峰值，再 150ms 落回按住底光；松开后 150ms 衰减到 0。
+## 按住/点击光都用 WACCA 的 0.3；30ms 起光后保持，松手 0.25s 淡出。
+const TRACK_PRESS_ALPHA := 0.30
+const TRACK_CLICK_ALPHA := 0.30
 const TRACK_CLICK_ATTACK_SEC := 0.03
 const TRACK_CLICK_SETTLE_SEC := 0.15
-const TRACK_CLICK_RELEASE_SEC := 0.15
+const TRACK_CLICK_RELEASE_SEC := 0.25
 ## 悬停柔光进出时的淡入淡出。
 const TRACK_HOVER_FADE_SEC := 0.09
+## 悬停换轨：光标在当前光带内就不换；离开边缘 3° 且持续 120ms 才重新吸附，
+## 再用 100ms 缓动过去，避免扫过轨道边缘时宽度整格跳变。
+const TRACK_LANE_ESCAPE_DEG := 3.0
+const TRACK_LANE_HOLD_SEC := 0.12
+const TRACK_SPAN_EASE_SEC := 0.10
+## 实验粒子层：key beam 用程序化软光 + 细粒子近似，默认关。
+const TRACK_PARTICLE_BUDGET := 512
+const TRACK_PARTICLE_RATE := 46.0
+const TRACK_PARTICLE_LIFE := 0.42
+const TRACK_PARTICLE_BURST := 14
 ## 命中脉冲：30ms attack，0.16s 总时长；判定环扇形仍走 TRACK_HIT_SEC。
 const TRACK_PULSE_ALPHA := 0.28
 const TRACK_PULSE_ATTACK_SEC := 0.03
@@ -466,6 +476,10 @@ var _visible_notes_buf: Array[Note] = []
 var _path_head_angle: float = 0.0
 
 
+func _init() -> void:
+	_track_rng.seed = 0x7A11B
+
+
 func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_STOP
 	clip_contents = true
@@ -517,6 +531,8 @@ var note_detail_fine: bool = true
 var note_glow: bool = true
 ## 轨道光效：鼠标角度的楔形底光 + 命中环扇形；只影响画面。
 var track_glow: bool = true
+## 实验粒子层：开启后按下/命中光改由粒子层接管，悬停仍走解析光带。默认关。
+var track_particles: bool = false
 ## 试玩里任意判定输入按住期间为 true；由 playtest 每帧写入。
 var track_pressed: bool = false:
 	set(value):
@@ -534,6 +550,16 @@ var _track_clicks: Array[Dictionary] = []
 ## 悬停柔光进出的淡入淡出；光标离开环时不会瞬间消失。
 var _track_hover_fade: float = 0.0
 var _track_last_angle: float = NAN
+## 悬停光带 (start, width)：迟滞保留当前轨道，换轨时 100ms 缓动。
+var _track_hover_span := Vector2.ZERO
+var _track_hover_from := Vector2.ZERO
+var _track_hover_to := Vector2.ZERO
+var _track_hover_ease := 1.0
+var _track_hover_leave := 0.0
+## 粒子层的火花：pos 用环平面 (angle, radius)，每帧再投影。
+var _track_sparks: Array[Dictionary] = []
+var _track_spark_carry: float = 0.0
+var _track_rng := RandomNumberGenerator.new()
 ## 爆点分层：按判定档位逐层减（借 Estella 的 full/mid/dynamic 结构，形状仍是舞萌式）。
 const FX_FLASH := 1
 const FX_STAR := 2
@@ -1029,13 +1055,22 @@ func _process(_delta: float) -> void:
 				continue
 		track_lights_live = true
 	if playtest_mode and track_glow:
-		var hover_target := 1.0 if not is_nan(_track_cursor_angle()) else 0.0
+		var hover_angle := _track_cursor_angle()
+		var hover_target := 1.0 if not is_nan(hover_angle) else 0.0
 		var hover_before := _track_hover_fade
 		_track_hover_fade = move_toward(_track_hover_fade, hover_target, _delta / TRACK_HOVER_FADE_SEC)
 		if _track_hover_fade != hover_before:
 			track_lights_live = true
-	elif _track_hover_fade != 0.0:
+		if not is_nan(hover_angle):
+			var span_before := _track_hover_span
+			_update_track_hover_span(chart, get_time_beat(), hover_angle, _delta)
+			if _track_hover_span != span_before:
+				track_lights_live = true
+		if track_particles:
+			_update_track_particles(chart, _delta)
+	elif _track_hover_fade != 0.0 or not _track_sparks.is_empty():
 		_track_hover_fade = 0.0
+		_track_sparks.clear()
 		track_lights_live = true
 	if track_lights_live:
 		_invalidate_layers(["track"])
@@ -1724,6 +1759,11 @@ func reset_path_cuts() -> void:
 	# 上一局的判定文字、命中闪光和连击断连动画也会跟着重试活过来：一起清掉。
 	_pulses.clear()
 	_track_hits.clear()
+	_track_clicks.clear()
+	_track_sparks.clear()
+	_track_hover_span = Vector2.ZERO
+	_track_hover_ease = 1.0
+	_track_hover_leave = 0.0
 	# 暂停页的「重新开始」会带着 BGA 的暂停状态：新一局要解除，否则视频永远停住。
 	set_video_paused(false)
 	_hud_combo_prev = 0
@@ -3897,16 +3937,17 @@ func _draw_track_hover(canvas: Control, chart: Chart, t: float) -> void:
 	if not _valid_point(center):
 		return
 	var cyan := UITheme.CYAN
-	if _track_hover_fade > 0.001:
-		var hover_angle := _track_cursor_angle()
-		if not is_nan(hover_angle):
-			var body := cyan.lightened(0.16) if track_pressed else cyan
-			# 悬停吸附到光标所在轨道的真实宽度，和按下光一致；空档才退回角度等分。
-			var span := track_lane_span(chart, t, hover_angle)
-			var width := clampf(span.y, 0.5, 359.0)
-			_track_fill_soft_wedge(canvas, chart, t, center,
-				fposmod(span.x + width * 0.5, 360.0), width,
-				body, TRACK_HOVER_ALPHA * _track_hover_fade)
+	if _track_hover_fade > 0.001 and _track_hover_span != Vector2.ZERO:
+		# 光带在 _process 里带迟滞地更新，这里只负责画，避免扫过边缘时整格跳变。
+		var body := cyan.lightened(0.16) if track_pressed else cyan
+		var width := clampf(_track_hover_span.y, 0.5, 359.0)
+		_track_fill_soft_wedge(canvas, chart, t, center,
+			fposmod(_track_hover_span.x + width * 0.5, 360.0), width,
+			body, TRACK_HOVER_ALPHA * _track_hover_fade)
+	# 粒子层开启时，按下/命中光由 _draw_track_particles 接管；悬停光仍是上面的解析光带。
+	if track_particles:
+		_draw_track_particles(canvas, chart, t)
+		return
 	for light in _track_clicks:
 		var click_alpha := track_click_alpha(float(light.get("age", 0.0)),
 			float(light.get("release", 0.0)), bool(light.get("held", false)))
@@ -3929,8 +3970,8 @@ func _draw_track_hover(canvas: Control, chart: Chart, t: float) -> void:
 			color, pulse_alpha)
 
 
-## 按下瞬间的点击光：30ms 到峰值，再 150ms 落回 10% 按住底光；
-## 松开后按 TRACK_CLICK_RELEASE_SEC 衰减（Estella 的 ClickRelease 也是独立动画）。
+## 按下瞬间的点击光：30ms 到 30% 峰值并保持（WACCA key beam）；
+## 松开后按 TRACK_CLICK_RELEASE_SEC（0.25s）衰减（Estella 的 ClickRelease 也是独立动画）。
 static func track_click_alpha(age: float, release: float, held: bool) -> float:
 	var value := TRACK_PRESS_ALPHA
 	if age < TRACK_CLICK_ATTACK_SEC:
@@ -4094,6 +4135,130 @@ func track_lane_span(chart: Chart, beat: float, angle_deg: float) -> Vector2:
 				return Vector2(fposmod(interval.x, 360.0), minf(interval.y, 359.0))
 	var step := 360.0 / float(_track_divisions())
 	return Vector2(floorf(angle_deg / step) * step, step)
+
+
+## 悬停光带：光标留在当前光带内就不换轨；离开边缘 3° 且持续 120ms 才重新吸附，
+## 再用 100ms 缓动过去。音符退休或扫过轨道边缘时都不会整格跳变。
+func _update_track_hover_span(chart: Chart, beat: float, angle: float, delta: float) -> void:
+	var desired := track_lane_span(chart, beat, angle)
+	if _track_hover_span == Vector2.ZERO:
+		_track_hover_span = desired
+		_track_hover_from = desired
+		_track_hover_to = desired
+		_track_hover_ease = 1.0
+		return
+	if _track_hover_ease < 1.0:
+		_track_hover_ease = minf(1.0, _track_hover_ease + delta / TRACK_SPAN_EASE_SEC)
+		_track_hover_span = ease_track_span(_track_hover_from, _track_hover_to,
+			ease_out_cubic(_track_hover_ease))
+		if _track_hover_ease >= 1.0:
+			_track_hover_span = _track_hover_to
+		return
+	if track_span_contains(_track_hover_span, angle, TRACK_LANE_ESCAPE_DEG):
+		_track_hover_leave = 0.0
+		return
+	_track_hover_leave += delta
+	if _track_hover_leave < TRACK_LANE_HOLD_SEC:
+		return
+	_track_hover_leave = 0.0
+	if desired == _track_hover_span:
+		return
+	_track_hover_from = _track_hover_span
+	_track_hover_to = desired
+	_track_hover_ease = 0.0
+
+
+## 角度是否落在 (start, width) 光带内；margin 是向外放宽的角度。跨 0° 也能判断。
+static func track_span_contains(span: Vector2, angle: float, margin: float = 0.0) -> bool:
+	var offset := fposmod(angle - span.x, 360.0)
+	return offset <= span.y + margin or offset >= 360.0 - margin
+
+
+## 两个 (start, width) 光带之间按最短角度差缓动。
+static func ease_track_span(from: Vector2, to: Vector2, weight: float) -> Vector2:
+	var delta := fposmod(to.x - from.x + 180.0, 360.0) - 180.0
+	return Vector2(fposmod(from.x + delta * weight, 360.0), lerpf(from.y, to.y, weight))
+
+
+## 粒子层：火花按环平面角度/半径存，每帧只推进和淘汰，投影在绘制时做。
+func _update_track_particles(chart: Chart, delta: float) -> void:
+	for i in range(_track_sparks.size() - 1, -1, -1):
+		var spark: Dictionary = _track_sparks[i]
+		spark["age"] = float(spark["age"]) + delta
+		spark["radius"] = float(spark["radius"]) - float(spark["drift"]) * delta
+		if float(spark["age"]) >= float(spark["life"]) or float(spark["radius"]) < 0.05:
+			_track_sparks.remove_at(i)
+	if not track_pressed:
+		return
+	var click := _held_track_click()
+	if click.is_empty():
+		return
+	var angle := float(click["angle"])
+	var width := float(click["width"])
+	_track_spark_carry += TRACK_PARTICLE_RATE * delta
+	while _track_spark_carry >= 1.0:
+		_track_spark_carry -= 1.0
+		_spawn_track_spark(angle, width, Color(0.82, 1.0, 0.96))
+
+
+func _held_track_click() -> Dictionary:
+	for i in range(_track_clicks.size() - 1, -1, -1):
+		if bool(_track_clicks[i].get("held", false)):
+			return _track_clicks[i]
+	return {}
+
+
+func _spawn_track_spark(angle: float, width: float, color: Color) -> void:
+	if _track_sparks.size() >= TRACK_PARTICLE_BUDGET:
+		_track_sparks.pop_front()
+	var spread := clampf(width, 4.0, 60.0) * 0.5
+	_track_sparks.append({
+		"angle": fposmod(angle + _track_rng.randf_range(-spread, spread), 360.0),
+		"radius": _track_rng.randf_range(0.55, 0.98),
+		"drift": _track_rng.randf_range(0.25, 0.7),
+		"size": _track_rng.randf_range(1.2, 3.2),
+		"age": 0.0,
+		"life": TRACK_PARTICLE_LIFE * _track_rng.randf_range(0.6, 1.0),
+		"color": color,
+	})
+
+
+## 粒子层接管按下/命中光：外圈软光 + 内芯 + 沿轨道向内漂的火花。
+func _draw_track_particles(canvas: Control, chart: Chart, t: float) -> void:
+	var center: Vector2 = _screen_affine()[0]
+	if not _valid_point(center):
+		return
+	for light in _track_clicks:
+		var alpha := track_click_alpha(float(light.get("age", 0.0)),
+			float(light.get("release", 0.0)), bool(light.get("held", false)))
+		if alpha <= 0.001:
+			continue
+		var body := Color(0.82, 1.0, 0.96)
+		var width := float(light.get("width", TRACK_GLOW_SPAN))
+		var angle := float(light.get("angle", 0.0))
+		_track_fill_soft_wedge(canvas, chart, t, center, angle, width * 1.12, body, alpha * 0.45)
+		_track_fill_soft_wedge(canvas, chart, t, center, angle, maxf(2.0, width * 0.55), body, alpha * 0.55)
+	for light in _track_hits:
+		var age := float(light.get("age", 0.0))
+		var pulse_width := float(light.get("width", 0.0))
+		if age >= TRACK_PULSE_SEC or pulse_width <= 0.05:
+			continue
+		var pulse_alpha := TRACK_PULSE_ALPHA * track_pulse_envelope(age)
+		if pulse_alpha <= 0.001:
+			continue
+		var color: Color = light["color"]
+		_track_fill_soft_wedge(canvas, chart, t, center, float(light["angle"]), pulse_width,
+			color, pulse_alpha * 0.6)
+	for spark in _track_sparks:
+		var data := _boundary_point(chart, fposmod(float(spark["angle"]), 360.0) / 360.0, t)
+		if bool(data.get("gap", false)):
+			continue
+		var p := project_design((data.point as Vector2) * float(spark["radius"]))
+		if not _valid_point(p):
+			continue
+		var fade := 1.0 - float(spark["age"]) / maxf(0.001, float(spark["life"]))
+		var c: Color = spark["color"]
+		canvas.draw_circle(p, float(spark["size"]), Color(c.r, c.g, c.b, fade * 0.85))
 
 
 ## 屏幕点反算成环平面角度：用当前相机/倾斜的仿射轴，鼠标在环外也能算。
@@ -4794,6 +4959,7 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 		var wait_radius := head_radius if wait_mode == "shrink" else maxf(head_radius, 24.0 * ns * PATH_SIZE_SCALE)
 		_draw_path_wait_indicator(canvas, ring_head, wait_radius,
 			wait_state.x, wait_state.y * dim * trail_fade, wait_mode, accent)
+
 
 
 static func cursor_main_diameter(scale: float) -> float:
@@ -6171,6 +6337,9 @@ func add_track_hit(angle: float, color: Color, width: float = 0.0) -> void:
 		"width": maxf(0.0, width)})
 	while _track_hits.size() > TRACK_HIT_BUDGET:
 		_track_hits.pop_front()
+	if track_particles:
+		for i in TRACK_PARTICLE_BURST:
+			_spawn_track_spark(fposmod(angle, 360.0), maxf(8.0, width), color)
 	if _overlay != null:
 		_redraw_all()
 
