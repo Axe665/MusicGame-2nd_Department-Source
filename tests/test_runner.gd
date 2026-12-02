@@ -125,6 +125,8 @@ func _initialize() -> void:
 		"test_seek_warning_order",
 		"test_seek_wysiwyg_direction",
 		"test_seek_burst_pick",
+		"test_seek_window_cut",
+		"test_seek_miss_clears_presses",
 		"test_seek_preview_breath",
 		"test_limit_dwell_once",
 		"test_bpm_snap_multipliers",
@@ -271,6 +273,8 @@ func _initialize() -> void:
 		"test_track_glow_angle",
 		"test_track_lane_split",
 		"test_track_click_release",
+		"test_track_click_flash",
+		"test_track_pulse_envelope",
 		"test_track_hit_pulse_width",
 		"test_path_head_ball_scale",
 		"test_hit_fx_tiers",
@@ -6937,7 +6941,7 @@ func test_seek_wysiwyg_direction() -> bool:
 	return true
 
 
-## Seek = FLICK：同向两格、间隔 ≤120ms、都在 ±200ms 才成组；反向/超时/单格都不算。
+## Seek = FLICK：同向两格、间隔 ≤120ms、都在 ±150ms 才成组；反向/超时/单格都不算。
 func test_seek_burst_pick() -> bool:
 	var target := 1000.0
 	ok(Playtest.seek_burst_pick([{"time": 1000.0, "orien": 0}], target).is_empty(),
@@ -6946,7 +6950,11 @@ func test_seek_burst_pick() -> bool:
 		{"time": 965.0, "orien": 0}, {"time": 1005.0, "orien": 0},
 	], target)
 	ok(not pair.is_empty(), "two same-direction notches form a flick")
-	eq(float(pair["judge"]["time"]), 1005.0, "the notch closest to the target judges")
+	eq(float(pair["judge"]["time"]), 1005.0, "the completing notch judges, not the nearest one")
+	var late := Playtest.seek_burst_pick([
+		{"time": 995.0, "orien": 0}, {"time": 1020.0, "orien": 0},
+	], target)
+	eq(float(late["judge"]["time"]), 1020.0, "even when the first notch is closer, the second completes the flick")
 	ok(Playtest.seek_burst_pick([
 		{"time": 960.0, "orien": 0}, {"time": 980.0, "orien": 1}, {"time": 1000.0, "orien": 0},
 	], target).is_empty(), "a reversal between notches resets the flick")
@@ -6956,15 +6964,55 @@ func test_seek_burst_pick() -> bool:
 	ok(Playtest.seek_burst_pick([
 		{"time": 790.0, "orien": 0}, {"time": 810.0, "orien": 0},
 	], target).is_empty(), "both notches must sit inside the hit window")
+	ok(Playtest.seek_burst_pick([
+		{"time": 820.0, "orien": 0}, {"time": 840.0, "orien": 0},
+	], target).is_empty(), "the seek window is 150ms, not the tap BAD window")
 	var three := Playtest.seek_burst_pick([
 		{"time": 960.0, "orien": 0}, {"time": 990.0, "orien": 0}, {"time": 1020.0, "orien": 0},
 	], target)
 	eq((three["indices"] as Array).size(), 3, "the whole same-direction run is consumed")
-	eq(float(three["judge"]["time"]), 990.0, "three notches still judge on the closest one")
+	eq(float(three["judge"]["time"]), 990.0, "three notches still judge on the completing notch")
 	ok(Playtest.seek_burst_pick([
 		{"time": 965.0, "orien": 0}, {"time": 1005.0, "orien": 0},
 	], target, func(tick: Dictionary) -> bool: return float(tick["time"]) < 1000.0).is_empty(),
 		"a narrow seek rejects a flick whose notch is off the arc")
+	return true
+
+
+## 相邻 Seek 在中点切窗：1000/1100 时两边最多各 50ms；远的 Seek 不影响。
+func test_seek_window_cut() -> bool:
+	var later := Playtest.seek_window_cut(1000.0, [1100.0])
+	near(later.x, 150.0, 0.001, "the earlier note keeps its full early window")
+	near(later.y, 50.0, 0.001, "the earlier note's late window is cut at the midpoint")
+	var earlier := Playtest.seek_window_cut(1100.0, [1000.0])
+	near(earlier.x, 50.0, 0.001, "the later note's early window is cut at the midpoint")
+	near(earlier.y, 150.0, 0.001, "the later note keeps its full late window")
+	var both := Playtest.seek_window_cut(1100.0, [1000.0, 1200.0])
+	near(both.x, 50.0, 0.001, "two neighbours cut both sides")
+	near(both.y, 50.0, 0.001, "two neighbours cut both sides")
+	var far := Playtest.seek_window_cut(1000.0, [1500.0])
+	near(far.x, 150.0, 0.001, "a far seek does not shrink the window")
+	near(far.y, 150.0, 0.001, "a far seek does not shrink the window")
+	ok(Playtest.seek_arcs_overlap(Note.new("seek", 0.0, 0.0, 360.0), Note.new("seek", 1.0, 0.0, 360.0)),
+		"a full-circle seek overlaps every seek")
+	ok(not Playtest.seek_arcs_overlap(Note.new("seek", 0.0, 0.0, 20.0), Note.new("seek", 1.0, 180.0, 20.0)),
+		"narrow seeks on opposite sides do not cut each other")
+	return true
+
+
+## MISS 后窗口内的滚轮格必须清掉，否则会被下一颗 Seek 捡走。
+func test_seek_miss_clears_presses() -> bool:
+	var playtest := Playtest.new()
+	var presses: Array[Dictionary] = [
+		{"time": 900.0, "orien": 0},
+		{"time": 1010.0, "orien": 0},
+		{"time": 1200.0, "orien": 0},
+	]
+	playtest._seek_presses = presses
+	playtest._drop_seek_presses(850.0, 1150.0)
+	eq(playtest._seek_presses.size(), 1, "only the notch outside the missed window survives")
+	near(float(playtest._seek_presses[0]["time"]), 1200.0, 0.001, "the leftover is the later notch")
+	playtest.free()
 	return true
 
 
@@ -7892,7 +7940,7 @@ func test_track_lane_split() -> bool:
 	return true
 
 
-## 点击光松开后 140ms ease-out 衰减；按下瞬间仍是 1。
+## 点击光松开后 150ms ease-out 衰减；按下瞬间仍是 1。
 func test_track_click_release() -> bool:
 	near(Preview3D.track_click_release(0.0), 1.0, 0.0001, "a fresh release starts at full click light")
 	ok(Preview3D.track_click_release(Preview3D.TRACK_CLICK_RELEASE_SEC * 0.5) < 1.0,
@@ -7900,6 +7948,35 @@ func test_track_click_release() -> bool:
 	near(Preview3D.track_click_release(Preview3D.TRACK_CLICK_RELEASE_SEC), 0.0, 0.0001,
 		"the click light is gone after the release time")
 	near(Preview3D.track_click_release(1.0), 0.0, 0.0001, "release never overshoots")
+	return true
+
+
+## 按下点击光：30ms 到峰值 20%，150ms 落回 10% 按住底光，松开后归零。
+func test_track_click_flash() -> bool:
+	near(Preview3D.track_click_alpha(0.0, 0.0, true), 0.0, 0.0001, "the click light starts dark")
+	var rising := Preview3D.track_click_alpha(Preview3D.TRACK_CLICK_ATTACK_SEC * 0.5, 0.0, true)
+	ok(rising > 0.0 and rising < Preview3D.TRACK_CLICK_ALPHA, "the click light attacks")
+	near(Preview3D.track_click_alpha(Preview3D.TRACK_CLICK_ATTACK_SEC, 0.0, true),
+		Preview3D.TRACK_CLICK_ALPHA, 0.0001, "it reaches the 20% peak")
+	near(Preview3D.track_click_alpha(Preview3D.TRACK_CLICK_ATTACK_SEC + Preview3D.TRACK_CLICK_SETTLE_SEC, 0.0, true),
+		Preview3D.TRACK_PRESS_ALPHA, 0.0001, "a held press settles to the 10% base")
+	near(Preview3D.track_click_alpha(Preview3D.TRACK_CLICK_ATTACK_SEC + Preview3D.TRACK_CLICK_SETTLE_SEC,
+		Preview3D.TRACK_CLICK_RELEASE_SEC, false), 0.0, 0.0001, "a release fades to zero")
+	near(Preview3D.track_click_alpha(0.2, 0.0, false), Preview3D.TRACK_PRESS_ALPHA, 0.0001,
+		"a released hold settles to the base before fading")
+	return true
+
+
+## 命中脉冲：30ms attack，之后 ease-out，0.16s 收干净。
+func test_track_pulse_envelope() -> bool:
+	near(Preview3D.track_pulse_envelope(0.0), 0.0, 0.0001, "the pulse starts dark")
+	near(Preview3D.track_pulse_envelope(Preview3D.TRACK_PULSE_ATTACK_SEC), 1.0, 0.0001,
+		"the pulse peaks after its attack")
+	ok(Preview3D.track_pulse_envelope(Preview3D.TRACK_PULSE_ATTACK_SEC * 3.0) < 1.0,
+		"the pulse decays after the attack")
+	near(Preview3D.track_pulse_envelope(Preview3D.TRACK_PULSE_SEC), 0.0, 0.0001,
+		"the pulse is gone after its lifetime")
+	near(Preview3D.track_pulse_envelope(1.0), 0.0, 0.0001, "the pulse never overshoots")
 	return true
 
 

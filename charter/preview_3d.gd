@@ -67,21 +67,31 @@ const RING_LIGHT_SEC := 0.25
 const RING_LIGHT_BUDGET := 6
 const RING_LIGHT_SPAN := 25.0
 const RING_LIGHT_INNER := 0.98
-## 轨道光效：按音符实际宽度分轨的楔形底光 + 命中时判定环上的扇形闪光。
+## 轨道光效：一圈 30° 的柔光带，只铺判定环外侧一段；没有常驻底光，也没有描边。
 ## 空档按 360 / angle_divisions 分；相邻轨道间隙小于合并容差就并成一条宽轨。
 const TRACK_LANE_MERGE_DEG := 2.0
 ## 连续相邻的音符最多并到这么宽；12 格铺满一圈时不能把整块盘都点亮。
 const TRACK_LANE_MAX_MERGE_DEG := 90.0
-## 光标处一条 30° 柔光；中心透明，只有外弧亮，避免盖住谱面。
+## 光标处一条 30° 柔光；径向只铺外侧这一段，中心完全透明。
 ## 点击光按真实轨道宽度闪，命中脉冲按音符弧宽闪。
 const TRACK_GLOW_SPAN := 30.0
+## 光带从环半径的这里开始，到判定环为止（0.42 = 外侧 58%）。
+const TRACK_GLOW_INNER := 0.42
 const TRACK_HOVER_ALPHA := 0.10
-const TRACK_PRESS_ALPHA := 0.13
-const TRACK_CLICK_ALPHA := 0.35
-## 松开后点击光的衰减时长（Estella 的 ClickRelease 也是独立动画）。
-const TRACK_CLICK_RELEASE_SEC := 0.14
-## 命中时轨道本体的短脉冲时长；判定环扇形仍走 TRACK_HIT_SEC。
-const TRACK_PULSE_SEC := 0.12
+const TRACK_PRESS_ALPHA := 0.10
+const TRACK_CLICK_ALPHA := 0.20
+## 按下后 30ms 到峰值，再 150ms 落回按住底光；松开后 150ms 衰减到 0。
+const TRACK_CLICK_ATTACK_SEC := 0.03
+const TRACK_CLICK_SETTLE_SEC := 0.15
+const TRACK_CLICK_RELEASE_SEC := 0.15
+## 悬停柔光进出时的淡入淡出。
+const TRACK_HOVER_FADE_SEC := 0.09
+## 命中脉冲：30ms attack，0.16s 总时长；判定环扇形仍走 TRACK_HIT_SEC。
+const TRACK_PULSE_ALPHA := 0.28
+const TRACK_PULSE_ATTACK_SEC := 0.03
+const TRACK_PULSE_SEC := 0.16
+## 同时保留的点击光数量。
+const TRACK_CLICK_BUDGET := 4
 const TRACK_HIT_SEC := 0.22
 const TRACK_HIT_SPAN := 30.0
 const TRACK_HIT_BUDGET := 8
@@ -511,14 +521,16 @@ var track_pressed: bool = false:
 			return
 		track_pressed = value
 		if value:
-			_track_click = 1.0
-			_track_release = 0.0
+			_begin_track_press()
 		else:
-			_track_release = 0.0
+			_end_track_press()
 		_playhead_redraw_pending = true
-## 点击光强度：按下瞬间 1，松开后按 TRACK_CLICK_RELEASE_SEC 衰减。
-var _track_click: float = 0.0
-var _track_release: float = 0.0
+## 每盏点击光钉在按下时的轨道上：angle / width / age / release / held。
+## 换轨不会把旧光拖走；松开后各自按 TRACK_CLICK_RELEASE_SEC 衰减。
+var _track_clicks: Array[Dictionary] = []
+## 悬停柔光进出的淡入淡出；光标离开环时不会瞬间消失。
+var _track_hover_fade: float = 0.0
+var _track_last_angle: float = NAN
 ## 爆点分层：按判定档位逐层减（借 Estella 的 full/mid/dynamic 结构，形状仍是舞萌式）。
 const FX_FLASH := 1
 const FX_STAR := 2
@@ -998,11 +1010,26 @@ func _process(_delta: float) -> void:
 		_last_fit_key = ""
 		_last_mesh_key = ""
 	_update_mouse_tilt(_delta)
-	if not track_pressed and _track_click > 0.0:
-		_track_release += _delta
-		_track_click = track_click_release(_track_release)
-		if _track_click <= 0.001:
-			_track_click = 0.0
+	var track_lights_live := false
+	for i in range(_track_clicks.size() - 1, -1, -1):
+		var light: Dictionary = _track_clicks[i]
+		light["age"] = float(light["age"]) + _delta
+		if not bool(light["held"]):
+			light["release"] = float(light["release"]) + _delta
+			if float(light["release"]) >= TRACK_CLICK_RELEASE_SEC:
+				_track_clicks.remove_at(i)
+				continue
+		track_lights_live = true
+	if playtest_mode and track_glow:
+		var hover_target := 1.0 if not is_nan(_track_cursor_angle()) else 0.0
+		var hover_before := _track_hover_fade
+		_track_hover_fade = move_toward(_track_hover_fade, hover_target, _delta / TRACK_HOVER_FADE_SEC)
+		if _track_hover_fade != hover_before:
+			track_lights_live = true
+	elif _track_hover_fade != 0.0:
+		_track_hover_fade = 0.0
+		track_lights_live = true
+	if track_lights_live:
 		_invalidate_layers(["stage"])
 	for i in range(_pulses.size() - 1, -1, -1):
 		_pulses[i]["age"] = float(_pulses[i].get("age", 0.0)) + _delta
@@ -3853,149 +3880,152 @@ func _draw_flat_ring_run(canvas: Control, run: PackedVector2Array, glow_color: C
 	canvas.draw_polyline(run, Color(1, 1, 1, 0.18), 1.0, true)
 
 
-## 轨道光效：光标处一条 30° 柔光（中心透明、外弧最亮）；点击光按真实轨道宽度闪，
-## 命中脉冲按音符弧宽闪。没有常驻底光，谱面始终能看清。
+## 轨道光效：一条只铺判定环外侧的 30° 柔光带。点击光/命中脉冲各自淡入淡出，
+## 按下时的光钉在当时的轨道上；没有径向线，也没有贴环描边。
 func _draw_track_hover(canvas: Control, chart: Chart, t: float) -> void:
 	var affine := _screen_affine()
 	var center: Vector2 = affine[0]
 	if not _valid_point(center):
 		return
 	var cyan := UITheme.CYAN
-	var angle_deg := NAN
-	if custom_cursor_visible and mouse_inside:
-		var angle := _design_angle_at(mouse_screen, affine)
-		if not is_nan(angle):
-			angle_deg = fposmod(rad_to_deg(angle), 360.0)
-	if not is_nan(angle_deg):
-		var pressed := track_pressed
-		var body := cyan.lightened(0.16) if pressed else cyan
-		_track_fill_soft_wedge(canvas, chart, t, center, angle_deg, TRACK_GLOW_SPAN,
-			body, TRACK_PRESS_ALPHA if pressed else TRACK_HOVER_ALPHA)
-		# 独立点击光：按下瞬间 1.0，松开后 140ms ease-out 衰减。
-		if _track_click > 0.001:
-			var span := track_lane_span(chart, t, angle_deg)
-			var start := float(span.x)
-			var width := clampf(float(span.y), 0.5, 359.0)
-			var click := Color(0.82, 1.0, 0.96)
-			_track_fill_soft_wedge(canvas, chart, t, center, start + width * 0.5, width,
-				click, TRACK_CLICK_ALPHA * _track_click)
-			_track_arc_edges(canvas, chart, t, center, start, width,
-				Color(1, 1, 1, 0.50 * _track_click), 1.8,
-				Color(1, 1, 1, 0.58 * _track_click), 2.0, false)
+	if _track_hover_fade > 0.001:
+		var hover_angle := _track_cursor_angle()
+		if not is_nan(hover_angle):
+			var body := cyan.lightened(0.16) if track_pressed else cyan
+			_track_fill_soft_wedge(canvas, chart, t, center, hover_angle, TRACK_GLOW_SPAN,
+				body, TRACK_HOVER_ALPHA * _track_hover_fade)
+	for light in _track_clicks:
+		var click_alpha := track_click_alpha(float(light.get("age", 0.0)),
+			float(light.get("release", 0.0)), bool(light.get("held", false)))
+		if click_alpha <= 0.001:
+			continue
+		_track_fill_soft_wedge(canvas, chart, t, center,
+			float(light.get("angle", 0.0)), float(light.get("width", TRACK_GLOW_SPAN)),
+			Color(0.82, 1.0, 0.96), click_alpha)
 	# 命中脉冲：只用轨道本体闪一下，判定环扇形仍由 _draw_track_hits 画。
 	for light in _track_hits:
 		var age := float(light.get("age", 0.0))
 		var pulse_width := float(light.get("width", 0.0))
 		if age >= TRACK_PULSE_SEC or pulse_width <= 0.05:
 			continue
-		var fade := 1.0 - age / TRACK_PULSE_SEC
+		var pulse_alpha := TRACK_PULSE_ALPHA * track_pulse_envelope(age)
+		if pulse_alpha <= 0.001:
+			continue
 		var color: Color = light["color"]
-		var pulse_start := fposmod(float(light["angle"]) - pulse_width * 0.5, 360.0)
-		_track_fill_wedge(canvas, chart, t, center, pulse_start, pulse_width,
-			Color(color.r, color.g, color.b, 0.10 * fade),
-			Color(color.r, color.g, color.b, 0.46 * fade),
-			clampi(int(pulse_width / 3.0), 8, 72))
-		_track_arc_edges(canvas, chart, t, center, pulse_start, pulse_width,
-			Color(color.r, color.g, color.b, 0.40 * fade), 1.2,
-			Color(color.r, color.g, color.b, 0.55 * fade), 1.6, false)
+		_track_fill_soft_wedge(canvas, chart, t, center, float(light["angle"]), pulse_width,
+			color, pulse_alpha)
 
 
-## 柔光扇：圆心完全透明，外弧按余弦衰减到两侧；遇到红区/缺口自动断开。
+## 按下瞬间的点击光：30ms 到峰值，再 150ms 落回 10% 按住底光；
+## 松开后按 TRACK_CLICK_RELEASE_SEC 衰减（Estella 的 ClickRelease 也是独立动画）。
+static func track_click_alpha(age: float, release: float, held: bool) -> float:
+	var value := TRACK_PRESS_ALPHA
+	if age < TRACK_CLICK_ATTACK_SEC:
+		value = lerpf(0.0, TRACK_CLICK_ALPHA, ease_out_cubic(age / TRACK_CLICK_ATTACK_SEC))
+	else:
+		var settle := clampf((age - TRACK_CLICK_ATTACK_SEC) / TRACK_CLICK_SETTLE_SEC, 0.0, 1.0)
+		value = lerpf(TRACK_CLICK_ALPHA, TRACK_PRESS_ALPHA, ease_out_cubic(settle))
+	if not held:
+		value *= track_click_release(release)
+	return value
+
+
+## 命中脉冲：30ms attack，之后 ease-out 到 0。
+static func track_pulse_envelope(age: float) -> float:
+	if age <= 0.0:
+		return 0.0
+	var attack := clampf(age / TRACK_PULSE_ATTACK_SEC, 0.0, 1.0)
+	var decay := 1.0 - ease_out_cubic(clampf(
+		(age - TRACK_PULSE_ATTACK_SEC) / maxf(0.001, TRACK_PULSE_SEC - TRACK_PULSE_ATTACK_SEC),
+		0.0, 1.0))
+	return attack * decay
+
+
+## 柔光带：只取判定环外侧一段，内缘和外缘都靠 alpha 过渡；角度两侧按余弦衰减。
+## 遇到红区/缺口自动断开，不画任何硬边。
 func _track_fill_soft_wedge(canvas: Control, chart: Chart, t: float, center: Vector2,
 		angle_deg: float, span_deg: float, color: Color, alpha: float) -> void:
-	var half := deg_to_rad(span_deg * 0.5)
+	if alpha <= 0.001:
+		return
+	var half := deg_to_rad(clampf(span_deg, 1.0, 359.0) * 0.5)
 	var base := deg_to_rad(angle_deg)
-	var points := PackedVector2Array()
-	var colors := PackedColorArray()
-	var run := false
-	var samples := 14
+	var samples := maxi(14, int(span_deg / 3.0))
+	var outer := PackedVector2Array()
+	var inner := PackedVector2Array()
+	var outer_colors := PackedColorArray()
+	var inner_colors := PackedColorArray()
 	for i in samples + 1:
 		var q := float(i) / float(samples) * 2.0 - 1.0
 		var data := _boundary_point(chart, fposmod(rad_to_deg(base + q * half), 360.0) / 360.0, t)
-		if bool(data.get("gap", false)):
-			if points.size() >= 3:
-				canvas.draw_polygon(points, colors)
-			points = PackedVector2Array()
-			colors = PackedColorArray()
-			run = false
-			continue
-		var p := project_design((data.point as Vector2) * 1.005)
+		var p := project_design((data.point as Vector2) * 1.005) if not bool(data.get("gap", false)) else Vector2.INF
 		if not _valid_point(p):
+			_flush_track_band(canvas, outer, inner, outer_colors, inner_colors)
+			outer = PackedVector2Array()
+			inner = PackedVector2Array()
+			outer_colors = PackedColorArray()
+			inner_colors = PackedColorArray()
 			continue
-		if not run:
-			points.append(center)
-			colors.append(Color(color.r, color.g, color.b, 0.0))
-			run = true
 		var envelope := pow(maxf(0.0, cos(q * PI * 0.5)), 1.5)
-		points.append(p)
-		colors.append(Color(color.r, color.g, color.b, alpha * envelope))
-	if points.size() >= 3:
-		canvas.draw_polygon(points, colors)
+		outer.append(p)
+		outer_colors.append(Color(color.r, color.g, color.b, alpha * envelope))
+		inner.append(center + (p - center) * TRACK_GLOW_INNER)
+		inner_colors.append(Color(color.r, color.g, color.b, 0.0))
+	_flush_track_band(canvas, outer, inner, outer_colors, inner_colors)
 
 
-## 轨道扇形填充：圆心保留少量颜色，外弧按角度微弱收边；遇到红区/缺口就断开。
-func _track_fill_wedge(canvas: Control, chart: Chart, t: float, center: Vector2,
-		start: float, width: float, inner: Color, outer: Color, steps: int) -> void:
+func _flush_track_band(canvas: Control, outer: PackedVector2Array, inner: PackedVector2Array,
+		outer_colors: PackedColorArray, inner_colors: PackedColorArray) -> void:
+	if outer.size() < 2:
+		return
 	var points := PackedVector2Array()
 	var colors := PackedColorArray()
-	var run := false
-	for i in steps + 1:
-		var q := float(i) / float(steps)
-		var data := _boundary_point(chart, fposmod(start + width * q, 360.0) / 360.0, t)
-		if bool(data.get("gap", false)):
-			if points.size() >= 3:
-				canvas.draw_polygon(points, colors)
-			points = PackedVector2Array()
-			colors = PackedColorArray()
-			run = false
-			continue
-		var p := project_design((data.point as Vector2) * 1.005)
-		if not _valid_point(p):
-			continue
-		if not run:
-			points.append(center)
-			colors.append(inner)
-			run = true
-		var envelope := 0.76 + 0.24 * pow(maxf(0.0, cos((q * 2.0 - 1.0) * PI * 0.5)), 0.8)
-		points.append(p)
-		colors.append(Color(outer.r, outer.g, outer.b, outer.a * envelope))
-	if points.size() >= 3:
-		canvas.draw_polygon(points, colors)
+	points.append_array(outer)
+	colors.append_array(outer_colors)
+	for i in range(inner.size() - 1, -1, -1):
+		points.append(inner[i])
+		colors.append(inner_colors[i])
+	canvas.draw_polygon(points, colors)
 
 
-## 轨道两侧径向边 + 贴环外弧；arc_width <= 0 时只画径向边。
-func _track_arc_edges(canvas: Control, chart: Chart, t: float, center: Vector2,
-		start: float, width: float, edge: Color, edge_width: float,
-		arc: Color, arc_width: float, glow: bool) -> void:
-	for a in [start, start + width]:
-		var data := _boundary_point(chart, fposmod(a, 360.0) / 360.0, t)
-		if bool(data.get("gap", false)):
-			continue
-		var p := project_design((data.point as Vector2) * 1.005)
-		if _valid_point(p):
-			canvas.draw_line(center, p, edge, edge_width)
-	if arc_width <= 0.0:
+## 光标角度：只在光标可见时有效；同时记住最后一个有效角度，供按下光锚定。
+func _track_cursor_angle() -> float:
+	if not custom_cursor_visible or not mouse_inside:
+		return NAN
+	var angle := _design_angle_at(mouse_screen, _screen_affine())
+	if is_nan(angle):
+		return NAN
+	_track_last_angle = fposmod(rad_to_deg(angle), 360.0)
+	return _track_last_angle
+
+
+## 按下：在当时的轨道上生成一盏点击光；之后光标移走也不跟着跑。
+func _begin_track_press() -> void:
+	var chart := get_chart()
+	if chart == null:
 		return
-	var steps := maxi(6, int(width / 3.0))
-	var runs: Array[PackedVector2Array] = []
-	var arc_run := PackedVector2Array()
-	for i in steps + 1:
-		var q := float(i) / float(steps)
-		var data := _boundary_point(chart, fposmod(start + width * q, 360.0) / 360.0, t)
-		if bool(data.get("gap", false)):
-			if arc_run.size() >= 2:
-				runs.append(arc_run)
-			arc_run = PackedVector2Array()
-			continue
-		var p := project_design((data.point as Vector2) * 1.008)
-		if _valid_point(p):
-			arc_run.append(p)
-	if arc_run.size() >= 2:
-		runs.append(arc_run)
-	for run_points in runs:
-		if glow:
-			canvas.draw_polyline(run_points, Color(arc.r, arc.g, arc.b, arc.a * 0.22), 7.0, true)
-		canvas.draw_polyline(run_points, arc, arc_width, true)
+	var angle := _track_cursor_angle()
+	if is_nan(angle):
+		angle = _track_last_angle
+	if is_nan(angle):
+		return
+	var span := track_lane_span(chart, get_time_beat(), angle)
+	var width := clampf(float(span.y), 0.5, 359.0)
+	_track_clicks.append({
+		"angle": fposmod(float(span.x) + width * 0.5, 360.0),
+		"width": width,
+		"age": 0.0,
+		"release": 0.0,
+		"held": true,
+	})
+	while _track_clicks.size() > TRACK_CLICK_BUDGET:
+		_track_clicks.pop_front()
+
+
+func _end_track_press() -> void:
+	for light in _track_clicks:
+		if bool(light.get("held", false)):
+			light["held"] = false
+			light["release"] = 0.0
 
 
 ## 轨道等分数：和编辑器里画出来的角度格线一致。

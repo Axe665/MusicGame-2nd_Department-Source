@@ -29,6 +29,9 @@ const KEY_DEBOUNCE_MS := 50.0
 ## 高精度滚轮的 factor 会累加，小碎步凑不满一格；反向和超时都会重置。
 const SEEK_BURST_NOTCHES := 2.0
 const SEEK_BURST_GAP_MS := 120.0
+## Seek 的基础判定窗口：WACCA snap 最宽 10 帧 ≈167ms，这里取 150ms；
+## 相邻 Seek 还会按 WACCA 的规则在中点切开。
+const SEEK_WINDOW_MS := 150.0
 ## 单格滚轮最多留这么久，等不到同向第二格就作废。
 const SEEK_KEEP_MS := 260.0
 const SEEK_NOTCH_EPS := 0.002
@@ -138,6 +141,8 @@ var _tick_index: int = -1
 var _tick_player: AudioStreamPlayer = null
 var _setup_token: int = 0
 var _ordered_notes: Array[Note] = []
+## 只含 Seek 的有序表：切相邻窗口时不用扫整张谱。
+var _ordered_seeks: Array[Note] = []
 ## 双押 Anchor：每对的 owner id（较小的一方负责判定），按 id 取 Note。
 var _anchor_owner_ids: Array[int] = []
 var _note_index: Dictionary = {}
@@ -1021,6 +1026,10 @@ func _init_states() -> void:
 	_combo = 0
 	_max_combo = 0
 	_ordered_notes = _judgement_notes()
+	_ordered_seeks.clear()
+	for note in _ordered_notes:
+		if note.type == "seek":
+			_ordered_seeks.append(note)
 	_dense_ids.clear()
 	for i in _ordered_notes.size():
 		var note := _ordered_notes[i]
@@ -1056,6 +1065,26 @@ func _init_states() -> void:
 			"path_auto_index": 0,
 			"armed": false,
 		}
+	# Seek 的窗口是静态的：相邻 Seek 在中点切开，逐帧不再重算。
+	for i in _ordered_seeks.size():
+		var seek_note := _ordered_seeks[i]
+		var seek_target := float(_states[seek_note.id]["target_ms"])
+		var others: Array = []
+		for j in range(i + 1, _ordered_seeks.size()):
+			var other := _ordered_seeks[j]
+			var other_target := float(_states[other.id]["target_ms"])
+			if other_target > seek_target + SEEK_WINDOW_MS * 2.0:
+				break
+			if seek_arcs_overlap(seek_note, other):
+				others.append(other_target)
+		for j in range(i - 1, -1, -1):
+			var other := _ordered_seeks[j]
+			var other_target := float(_states[other.id]["target_ms"])
+			if other_target < seek_target - SEEK_WINDOW_MS * 2.0:
+				break
+			if seek_arcs_overlap(seek_note, other):
+				others.append(other_target)
+		_states[seek_note.id]["seek_window"] = seek_window_cut(seek_target, others)
 	# 双押 Anchor：一对只由 owner 判定，找出同拍反向的伙伴。
 	_note_index.clear()
 	_anchor_owner_ids.clear()
@@ -2015,21 +2044,22 @@ func _judge_all(ms: float, beat: float) -> void:
 func _judge_seek(note: Note, ms: float, beat: float) -> void:
 	var state: Dictionary = _states[note.id]
 	var target := float(state["target_ms"])
-	if ms < target - HIT_WINDOW_MS:
+	var window: Vector2 = state.get("seek_window", Vector2(SEEK_WINDOW_MS, SEEK_WINDOW_MS))
+	if ms < target - window.x:
 		return
 	var narrow: bool = note.seek_width() < 359.5
 	var candidate: Dictionary
 	if narrow:
-		candidate = seek_burst_pick(_seek_presses, target,
-			func(tick: Dictionary) -> bool:
-				var point: Vector2 = tick.get("mouse", Vector2.INF)
-				var wheel := int(tick.get("orien", -1))
-				# 所见即所得：滚轮方向跟着光标那一侧的箭头走（超过半圈也一样）。
-				if wheel != _preview.seek_required_orien(note, beat, point):
-					return false
-				return not tick.has("mouse") or _preview.seek_contains(note, beat, point))
+		var position_ok := func(tick: Dictionary) -> bool:
+			var point: Vector2 = tick.get("mouse", Vector2.INF)
+			var wheel := int(tick.get("orien", -1))
+			# 所见即所得：滚轮方向跟着光标那一侧的箭头走（超过半圈也一样）。
+			if wheel != _preview.seek_required_orien(note, beat, point):
+				return false
+			return not tick.has("mouse") or _preview.seek_contains(note, beat, point)
+		candidate = seek_burst_pick(_seek_presses, target, position_ok, window)
 	else:
-		candidate = seek_burst_pick(_seek_presses, target)
+		candidate = seek_burst_pick(_seek_presses, target, Callable(), window)
 	if not candidate.is_empty():
 		var indices: Array = candidate["indices"]
 		for k in range(indices.size() - 1, -1, -1):
@@ -2045,7 +2075,7 @@ func _judge_seek(note: Note, ms: float, beat: float) -> void:
 		_play_hit("bell", randf_range(0.98, 1.02))
 		_record_error(float(press["time"]) - target, "Seek #%d PERFECT" % note.id, "PERFECT", float(press["time"]))
 		return
-	if ms > target + HIT_WINDOW_MS:
+	if ms > target + window.y:
 		state["done"] = true
 		_preview.set_note_state(note.id, "miss", beat)
 		_miss_count += 1
@@ -2055,6 +2085,17 @@ func _judge_seek(note: Note, ms: float, beat: float) -> void:
 		_pulse_at(note.angle if narrow else 0.0, beat, UITheme.RED, "MISS",
 			note.seek_width() if narrow else 360.0, "seek", "", miss_point)
 		_add_log("MISS Seek #%d @ %.0fms" % [note.id, target])
+		# 这颗已经结束：窗口内的滚轮格不能再留给下一颗（蹭键的另一条路径）。
+		_drop_seek_presses(target - window.x, target + window.y)
+
+
+func _drop_seek_presses(from_ms: float, to_ms: float) -> void:
+	var kept: Array[Dictionary] = []
+	for press in _seek_presses:
+		var at := float(press.get("time", -INF))
+		if at < from_ms or at > to_ms:
+			kept.append(press)
+	_seek_presses = kept
 
 
 func _judge_tap(note: Note, ms: float, beat: float) -> void:
@@ -2806,9 +2847,11 @@ static func press_is_stray(stamp: float, target: float, last_hit: float) -> bool
 
 
 ## 从滚轮队列里找一组同向、连续、间隔 ≤120ms 的 FLICK 手势。
-## 返回 {"indices": 整组索引, "judge": 离目标最近的那一格}；没有合法两格返回 {}。
+## 返回 {"indices": 整组索引, "judge": 第二格（完成 flick 的那格）}；没有合法两格返回 {}。
+## window = (early, late)：基础 ±150ms，相邻 Seek 会在中点进一步切。
 ## position_ok 可选：窄 Seek 用来要求两格光标都在弧上且方向正确。
-static func seek_burst_pick(presses: Array, target: float, position_ok := Callable()) -> Dictionary:
+static func seek_burst_pick(presses: Array, target: float, position_ok := Callable(),
+		window := Vector2(SEEK_WINDOW_MS, SEEK_WINDOW_MS)) -> Dictionary:
 	var best := {}
 	var best_cost := INF
 	var i := 0
@@ -2829,23 +2872,47 @@ static func seek_burst_pick(presses: Array, target: float, position_ok := Callab
 		for k in range(run.size() - 1):
 			var a: Dictionary = presses[run[k]]
 			var b: Dictionary = presses[run[k + 1]]
-			if not _seek_tick_in_window(a, target) or not _seek_tick_in_window(b, target):
+			if not _seek_tick_in_window(a, target, window) or not _seek_tick_in_window(b, target, window):
 				continue
 			if position_ok.is_valid() \
 					and (not bool(position_ok.call(a)) or not bool(position_ok.call(b))):
 				continue
-			var error_a := absf(float(a.get("time", target)) - target)
-			var error_b := absf(float(b.get("time", target)) - target)
-			var cost := minf(error_a, error_b)
+			# 用第二格判：flick 在第二格才算完成（WACCA snap 按完成动作的那次接触）。
+			var cost := absf(float(b.get("time", target)) - target) \
+				+ absf(float(a.get("time", target)) - target) * 0.001
 			if cost < best_cost:
 				best_cost = cost
-				best = {"indices": run.duplicate(), "judge": a if error_a <= error_b else b}
+				best = {"indices": run.duplicate(), "judge": b}
 		i = j if j > i else i + 1
 	return best
 
 
-static func _seek_tick_in_window(tick: Dictionary, target: float) -> bool:
-	return absf(float(tick.get("time", -INF)) - target) <= HIT_WINDOW_MS
+## WACCA cut_overlaps：相邻 Seek 的晚/早窗口在中点切开。
+static func seek_window_cut(target: float, others: Array, window: float = SEEK_WINDOW_MS) -> Vector2:
+	var early := window
+	var late := window
+	for other in others:
+		var dt := float(other) - target
+		if dt > 0.0001:
+			late = minf(late, dt * 0.5)
+		elif dt < -0.0001:
+			early = minf(early, -dt * 0.5)
+	return Vector2(early, late)
+
+
+## 窄 Seek 只有弧带重叠时才互相切窗口；整圈和任何 Seek 都重叠。
+static func seek_arcs_overlap(a: Note, b: Note) -> bool:
+	var aw := a.seek_width()
+	var bw := b.seek_width()
+	if aw >= 359.5 or bw >= 359.5:
+		return true
+	var delta := absf(fposmod(a.angle - b.angle + 180.0, 360.0) - 180.0)
+	return delta <= (aw + bw) * 0.5
+
+
+static func _seek_tick_in_window(tick: Dictionary, target: float, window: Vector2) -> bool:
+	var at := float(tick.get("time", -INF))
+	return at >= target - window.x and at <= target + window.y
 
 
 ## 按键分配排序：光标压在图形上的那颗优先；否则按“时间误差 + 晚到代价”，再按距离。
