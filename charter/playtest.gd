@@ -1267,6 +1267,9 @@ func _start_audio() -> void:
 
 func _process(delta: float) -> void:
 	LoadTrace.frame_tick(delta)
+	if _preview != null:
+		# 轨道光效的「按下」只认判定输入：键盘或左右键按住期间亮，暂停/结算/倒计时回落。
+		_preview.track_pressed = _running and not _paused and not _finished and not _keys_held.is_empty()
 	if _ready_layer != null and _ready_layer.visible:
 		_process_ready(delta)
 		return

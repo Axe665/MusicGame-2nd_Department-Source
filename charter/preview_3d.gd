@@ -67,9 +67,14 @@ const RING_LIGHT_SEC := 0.25
 const RING_LIGHT_BUDGET := 6
 const RING_LIGHT_SPAN := 25.0
 const RING_LIGHT_INNER := 0.98
-## 轨道光效：鼠标所在角度的整条楔形底光 + 命中时判定环上的扇形闪光。
-const TRACK_GLOW_SPAN := 30.0
-const TRACK_HOVER_ALPHA := 0.075
+## 轨道光效：按音符实际宽度分轨的楔形底光 + 命中时判定环上的扇形闪光。
+## 空档按 360 / angle_divisions 分；相邻轨道间隙小于合并容差就并成一条宽轨。
+const TRACK_LANE_MERGE_DEG := 2.0
+## 连续相邻的音符最多并到这么宽；12 格铺满一圈时不能把整块盘都点亮。
+const TRACK_LANE_MAX_MERGE_DEG := 90.0
+## 非按下时只亮光标所在轨道；按下时整条填满并加亮边。
+const TRACK_HOVER_ALPHA := 0.14
+const TRACK_PRESS_ALPHA := 0.55
 const TRACK_HIT_SEC := 0.22
 const TRACK_HIT_SPAN := 30.0
 const TRACK_HIT_BUDGET := 8
@@ -492,6 +497,20 @@ var note_detail_fine: bool = true
 var note_glow: bool = true
 ## 轨道光效：鼠标角度的楔形底光 + 命中环扇形；只影响画面。
 var track_glow: bool = true
+## 试玩里任意判定输入按住期间为 true；由 playtest 每帧写入。
+var track_pressed: bool = false:
+	set(value):
+		if track_pressed == value:
+			return
+		track_pressed = value
+		_playhead_redraw_pending = true
+## 爆点分层：按判定档位逐层减（借 Estella 的 full/mid/dynamic 结构，形状仍是舞萌式）。
+const FX_FLASH := 1
+const FX_STAR := 2
+const FX_DISK := 4
+const FX_CORE_RING := 8
+const FX_OUTER_RING := 16
+const FX_SPARKS := 32
 var cursor_trail_mode: String = "long"
 var fx_budget: String = "full"
 var bar_lines_visible: bool = true
@@ -3813,7 +3832,7 @@ func _draw_flat_ring_run(canvas: Control, run: PackedVector2Array, glow_color: C
 	canvas.draw_polyline(run, Color(1, 1, 1, 0.18), 1.0, true)
 
 
-## 轨道悬停光：鼠标角度的整条楔形，圆心透明、靠近判定环最亮。
+## 轨道悬停光：光标所在分轨从圆心铺到判定环；非按下淡、按住整条亮起。
 func _draw_track_hover(canvas: Control, chart: Chart, t: float) -> void:
 	if not custom_cursor_visible or not mouse_inside:
 		return
@@ -3824,26 +3843,126 @@ func _draw_track_hover(canvas: Control, chart: Chart, t: float) -> void:
 	var angle := _design_angle_at(mouse_screen, affine)
 	if is_nan(angle):
 		return
+	var angle_deg := fposmod(rad_to_deg(angle), 360.0)
+	var span := track_lane_span(chart, t, angle_deg)
+	var start := float(span.x)
+	var width := clampf(float(span.y), 0.5, 359.0)
+	var pressed := track_pressed
+	var fill := TRACK_PRESS_ALPHA if pressed else TRACK_HOVER_ALPHA
 	var cyan := UITheme.CYAN
-	var half := deg_to_rad(TRACK_GLOW_SPAN * 0.5)
+	var glow := cyan.lightened(0.18) if pressed else cyan
+	var inner := Color(glow.r, glow.g, glow.b, fill * 0.22)
+	var edge_tint := cyan.lightened(0.72)
+	var edge := Color(edge_tint.r, edge_tint.g, edge_tint.b, 0.82 if pressed else 0.28)
+	var arc_color := Color(1, 1, 1, 0.92) if pressed else Color(cyan.r, cyan.g, cyan.b, 0.46)
+	# 填充：整条分轨一路铺到判定环，圆心保留少量颜色，外弧按横向位置轻微收边。
+	var steps := clampi(int(width / 3.0), 8, 96)
 	var points := PackedVector2Array()
 	var colors := PackedColorArray()
-	# 单个扇形多边形：圆心 alpha 0，外弧按角度余弦衰减；边缘自然柔化。
-	points.append(center)
-	colors.append(Color(cyan.r, cyan.g, cyan.b, 0.0))
-	var samples := 14
-	for i in samples + 1:
-		var q := float(i) / float(samples) * 2.0 - 1.0
-		var a := angle + q * half
-		var data := _boundary_point(chart, fposmod(rad_to_deg(a), 360.0) / 360.0, t)
+	var run := false
+	for i in steps + 1:
+		var q := float(i) / float(steps)
+		var data := _boundary_point(chart, fposmod(start + width * q, 360.0) / 360.0, t)
 		if bool(data.get("gap", false)):
-			points.append(center)
-			colors.append(Color(cyan.r, cyan.g, cyan.b, 0.0))
+			if points.size() >= 3:
+				canvas.draw_polygon(points, colors)
+			points = PackedVector2Array()
+			colors = PackedColorArray()
+			run = false
 			continue
-		points.append(project_design((data.point as Vector2) * 1.01))
-		var envelope := pow(maxf(0.0, cos(q * PI * 0.5)), 1.5)
-		colors.append(Color(cyan.r, cyan.g, cyan.b, TRACK_HOVER_ALPHA * envelope))
-	canvas.draw_polygon(points, colors)
+		var p := project_design((data.point as Vector2) * 1.005)
+		if not _valid_point(p):
+			continue
+		if not run:
+			points.append(center)
+			colors.append(inner)
+			run = true
+		var envelope := 0.74 + 0.26 * pow(maxf(0.0, cos((q * 2.0 - 1.0) * PI * 0.5)), 0.8)
+		points.append(p)
+		colors.append(Color(glow.r, glow.g, glow.b, fill * envelope))
+	if points.size() >= 3:
+		canvas.draw_polygon(points, colors)
+	# 两侧径向亮边：按下时更硬、更亮。
+	var edge_width := 2.0 if pressed else 1.0
+	for a in [start, start + width]:
+		var data := _boundary_point(chart, fposmod(a, 360.0) / 360.0, t)
+		if bool(data.get("gap", false)):
+			continue
+		var p := project_design((data.point as Vector2) * 1.005)
+		if _valid_point(p):
+			canvas.draw_line(center, p, edge, edge_width)
+	# 外弧亮线；按下时先垫一层柔光，贴环的观感更接近街机触摸灯。
+	var arc_steps := maxi(8, int(width / 2.0))
+	var runs: Array[PackedVector2Array] = []
+	var arc_run := PackedVector2Array()
+	for i in arc_steps + 1:
+		var q := float(i) / float(arc_steps)
+		var data := _boundary_point(chart, fposmod(start + width * q, 360.0) / 360.0, t)
+		if bool(data.get("gap", false)):
+			if arc_run.size() >= 2:
+				runs.append(arc_run)
+			arc_run = PackedVector2Array()
+			continue
+		var p := project_design((data.point as Vector2) * 1.008)
+		if _valid_point(p):
+			arc_run.append(p)
+	if arc_run.size() >= 2:
+		runs.append(arc_run)
+	for run_points in runs:
+		if pressed:
+			canvas.draw_polyline(run_points, Color(cyan.r, cyan.g, cyan.b, 0.20), 7.0, true)
+		canvas.draw_polyline(run_points, arc_color, 2.4 if pressed else 1.4, true)
+
+
+## 光标所在轨道：优先用附近音符的真实弧宽；空档退回 360 / 角度等分。
+## 返回 (起始角度, 宽度)；跨 0° 的轨道会归一化成 [345, 35] 这种形式。
+func track_lane_span(chart: Chart, beat: float, angle_deg: float) -> Vector2:
+	var intervals: Array[Vector2] = []
+	for note in _notes_around(chart, beat, 16.0, 0.5):
+		if note_is_retired(note_state(note.id)) or not chart.note_enabled(note):
+			continue
+		var width := 0.0
+		match note.type:
+			"tap", "hold":
+				width = note.arc_width()
+			"anchor":
+				width = note.anchor_width()
+			"bell":
+				width = note.bell_width()
+			_:
+				continue
+		if width <= 0.05:
+			continue
+		# Hold 从头部到尾部都算一条轨道；其它音符只看判定前后一小段。
+		if note.type == "hold":
+			if beat < note.beat - 0.5 or beat > note.end_beat + 0.5:
+				continue
+		elif absf(beat - note.beat) > 1.0:
+			continue
+		intervals.append(Vector2(fposmod(note.angle - width * 0.5, 360.0), width))
+	# 复制到 ±360，跨 0° 的轨道才能正确合并和命中。
+	var expanded: Array[Vector2] = []
+	for interval in intervals:
+		for shift in [-360.0, 0.0, 360.0]:
+			expanded.append(Vector2(interval.x + shift, interval.y))
+	expanded.sort_custom(func(a: Vector2, b: Vector2) -> bool: return a.x < b.x)
+	var merged: Array[Vector2] = []
+	for interval in expanded:
+		var joined_width := interval.x + interval.y - merged[-1].x if not merged.is_empty() else 0.0
+		if not merged.is_empty() and interval.x <= merged[-1].x + merged[-1].y + TRACK_LANE_MERGE_DEG \
+				and maxf(merged[-1].y, joined_width) <= TRACK_LANE_MAX_MERGE_DEG:
+			merged[-1].y = maxf(merged[-1].y, joined_width)
+		else:
+			merged.append(interval)
+	for candidate in [angle_deg, angle_deg - 360.0, angle_deg + 360.0]:
+		for interval in merged:
+			if candidate >= interval.x - 0.001 and candidate <= interval.x + interval.y + 0.001:
+				return Vector2(fposmod(interval.x, 360.0), minf(interval.y, 359.0))
+	var divisions := 12
+	if _app != null and _app.angle_divisions > 0:
+		divisions = _app.angle_divisions
+	var step := 360.0 / float(divisions)
+	return Vector2(floorf(angle_deg / step) * step, step)
 
 
 ## 屏幕点反算成环平面角度：用当前相机/倾斜的仿射轴，鼠标在环外也能算。
@@ -4353,7 +4472,7 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 	var q := clampf((t - note.beat - wait) / maxf(0.001, total - wait), 0.0, 1.0)
 	var progress := 1.0 - pow(1.0 - q, maxf(0.05, note.path_speed))
 	# 轨迹球：所有画法共用同一颗球，大小跟随「光标大小」。
-	var ball_width: float = cursor_main_diameter(cursor_scale)
+	var ball_width: float = path_head_ball_width()
 	# 颜色由 _draw_paths 统一分配（自定义优先，重叠时同色系压明度）。
 	var trail_dim := dim * trail_fade * end_fade
 	var dense_paths := visible_count > 24
@@ -4545,6 +4664,11 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 
 static func cursor_main_diameter(scale: float) -> float:
 	return (2.0 * CURSOR_MAIN_RADIUS + CURSOR_MAIN_STROKE) * clampf(scale, 0.5, 2.0)
+
+
+## Path 星头按环的屏幕半径缩放：16:9 保持原来大小，16:10 等比例跟上判定环。
+func path_head_ball_width() -> float:
+	return cursor_main_diameter(cursor_scale) * _note_scale()
 
 
 func _path_head_tangent(chart: Chart, note: Note, beat: float, relative: float, point: Vector2) -> Vector2:
@@ -6067,12 +6191,13 @@ func _draw_pulses(canvas: Control) -> void:
 		var point: Vector2 = pulse["pos"]
 		var color: Color = pulse["color"]
 		var kind := String(pulse.get("kind", "tap"))
+		var label := String(pulse.get("label", ""))
 		# 星头和 Seek 的功能性提示自带一套，不受「命中特效」三档影响；其余按档位缩放爆点。
 		var own_fx := kind in ["path", "seek", "lock"]
 		# 「PERFECT 特效」关掉时，PERFECT 命中只留判定字：环外的光扇/碎屑早就不画了，
 		# 但爆点还在，看起来就像开关没生效。
 		# 「PERFECT 特效」只管额外装饰（光扇/碎屑）；星星头和 Seek 的功能性提示照常出。
-		var perfect_burst := String(pulse.get("label", "")) in ["PERFECT", "FULL"] and not show_perfect_fx and not own_fx
+		var perfect_burst := label in ["PERFECT", "FULL"] and not show_perfect_fx and not own_fx
 		if (fx_budget != "off" or own_fx) and not perfect_burst:
 			if not own_fx and crowded and index < _pulses.size() - 6:
 				canvas.draw_arc(point, 16.0 + age * 30.0, 0.0, TAU, 16, Color(color.r, color.g, color.b, 0.5 * alpha), 2.0, false)
@@ -6088,15 +6213,16 @@ func _draw_pulses(canvas: Control) -> void:
 				_draw_fx_path_head(canvas, fx_point, color, age)
 			elif kind == "lock":
 				_draw_fx_lock(canvas, fx_point, age)
+			elif label == "MISS":
+				_draw_fx_miss(canvas, fx_point, color, age)
 			else:
-				_draw_fx_burst(canvas, fx_point, color, age)
+				_draw_fx_burst(canvas, fx_point, color, age, judge_tier_rank(label))
 			if scaled:
 				canvas.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
-		var label := String(pulse.get("label", ""))
 		if not judge_label_visible(label, judge_filter):
 			continue
-		# 试玩 HUD 只留档位；偏差明细在结算页和暂停页看。
-		var detail := "" if playtest_mode else String(pulse.get("detail", ""))
+		# 试玩 HUD 也直接显示早/晚：Estella / WACCA 都是即时反馈，不用等暂停页。
+		var detail := String(pulse.get("detail", ""))
 		var label_y := float(pulse.get("label_y", 0.0))
 		var pos := point + Vector2(30, -40 - age * 30 + label_y)
 		var label_alpha := alpha
@@ -6106,7 +6232,7 @@ func _draw_pulses(canvas: Control) -> void:
 		var hud_scale := clampf(float(hud_options.get("scale", 100)) / 100.0, 0.5, 2.0)
 		var judge_base := 26.0 * clampf(canvas.size.y / 900.0, 0.8, 1.8) * hud_scale
 		var font_size := int(round(judge_base * (1.0 + 0.25 * clampf(1.0 - age / 0.10, 0.0, 1.0))))
-		var detail_size := 12
+		var detail_size := int(round(12.0 * clampf(canvas.size.y / 900.0, 0.8, 1.8))) if playtest_mode else 12
 		var outline_size := 6
 		if kind == "path":
 			# 星星判定字：不跟命中特效一起淡；满亮 0.25s，0.55s 淡完；画到白爆环外面。
@@ -6243,32 +6369,92 @@ func _draw_fx_lock(canvas: Control, point: Vector2, age: float) -> void:
 	canvas.draw_circle(point, 3.0 * fade, Color(1, 1, 1, 0.85 * fade))
 
 
-func _draw_fx_burst(canvas: Control, point: Vector2, color: Color, age: float) -> void:
-	# 舞萌式：白闪 + 冲击环 + 锥形碎片，落点最明确。
-	var t := clampf(age / 0.40, 0.0, 1.0)
+## 命中爆点的分层：PERFECT 全开，GREAT 去掉外环，GOOD 只留核心环，BAD 只留细环和少量碎光。
+static func fx_tier_layers(rank: int) -> int:
+	match rank:
+		0:
+			return FX_FLASH | FX_STAR | FX_DISK | FX_CORE_RING | FX_OUTER_RING
+		1:
+			return FX_FLASH | FX_STAR | FX_DISK | FX_CORE_RING
+		2:
+			return FX_DISK | FX_CORE_RING
+		3:
+			return FX_CORE_RING | FX_SPARKS
+	return FX_FLASH | FX_STAR | FX_DISK | FX_CORE_RING | FX_OUTER_RING
+
+
+func _draw_fx_burst(canvas: Control, point: Vector2, color: Color, age: float, rank: int = 0) -> void:
+	# 舞萌式：白闪 + 冲击环 + 四角星；按档位逐层减，低档不再抢高档的视觉重量。
+	var layers := fx_tier_layers(rank)
+	var life := 0.26 if rank >= 3 else (0.30 if rank == 2 else (0.36 if rank == 1 else 0.40))
+	var t := clampf(age / life, 0.0, 1.0)
 	var fade := 1.0 - t
 	var flash := clampf(1.0 - age / 0.16, 0.0, 1.0)
-	if flash > 0.0:
-		canvas.draw_circle(point, 48.0 * flash + 8.0, Color(color.r, color.g, color.b, 0.18 * flash))
-		canvas.draw_circle(point, 26.0 * flash + 5.0, Color(1, 1, 1, 0.30 * flash))
-		canvas.draw_circle(point, 13.0 * flash + 3.0, Color(1, 1, 1, 0.92 * flash))
+	if layers & FX_FLASH and flash > 0.0:
+		var flash_scale := 1.0 if rank == 0 else 0.78
+		canvas.draw_circle(point, (48.0 * flash + 8.0) * flash_scale, Color(color.r, color.g, color.b, 0.18 * flash))
+		canvas.draw_circle(point, (26.0 * flash + 5.0) * flash_scale, Color(1, 1, 1, 0.30 * flash))
+		canvas.draw_circle(point, (13.0 * flash + 3.0) * flash_scale, Color(1, 1, 1, 0.92 * flash))
+	if layers & FX_STAR and flash > 0.0:
 		# 舞萌式四角星：命中瞬间在音符上炸开一颗星。
 		var star_points := PackedVector2Array()
 		var spin := -PI * 0.5 + age * 0.9
+		var star_scale := 1.0 if rank == 0 else 0.78
 		for i in 8:
 			var angle := spin + TAU * float(i) / 8.0
-			var radius := (40.0 * flash + 10.0) if i % 2 == 0 else (13.0 * flash + 5.0)
+			var radius := ((40.0 * flash + 10.0) if i % 2 == 0 else (13.0 * flash + 5.0)) * star_scale
 			star_points.append(point + Vector2(cos(angle), sin(angle)) * radius)
 		canvas.draw_colored_polygon(star_points, Color(1, 1, 1, 0.26 * flash))
 		var star_outline := star_points.duplicate()
 		star_outline.append(star_points[0])
 		canvas.draw_polyline(star_outline, Color(1, 1, 1, 0.78 * flash), 2.0, false)
-	# 实心冲击盘 + 双层环。
-	canvas.draw_circle(point, 30.0 + 42.0 * t, Color(color.r, color.g, color.b, 0.12 * fade))
-	var ring_radius := 14.0 + 82.0 * (1.0 - pow(1.0 - t, 3.0))
-	canvas.draw_arc(point, ring_radius, 0.0, TAU, 20, Color(color.r, color.g, color.b, 0.78 * fade), 3.0 + 6.0 * fade, false)
-	canvas.draw_arc(point, ring_radius * 1.26, 0.0, TAU, 20, Color(color.r, color.g, color.b, 0.24 * fade), 1.2 + 2.0 * fade, false)
-	canvas.draw_circle(point, 8.0 * fade, Color(color.r, color.g, color.b, fade))
+	if layers & FX_DISK:
+		canvas.draw_circle(point, 30.0 + 42.0 * t, Color(color.r, color.g, color.b, 0.12 * fade))
+	if layers & FX_CORE_RING:
+		var core_r := 14.0 + 82.0 * (1.0 - pow(1.0 - t, 3.0))
+		if rank >= 3:
+			core_r = 10.0 + 34.0 * (1.0 - pow(1.0 - t, 2.0))
+		var core_alpha := 0.78 if rank <= 1 else 0.62
+		canvas.draw_arc(point, core_r, 0.0, TAU, 20, Color(color.r, color.g, color.b, core_alpha * fade),
+			3.0 + 6.0 * fade if rank <= 1 else 1.4 + 2.2 * fade, false)
+	if layers & FX_OUTER_RING:
+		canvas.draw_arc(point, (14.0 + 82.0 * (1.0 - pow(1.0 - t, 3.0))) * 1.26, 0.0, TAU, 20,
+			Color(color.r, color.g, color.b, 0.24 * fade), 1.2 + 2.0 * fade, false)
+	if layers & FX_SPARKS:
+		for i in 3:
+			var angle := -PI * 0.5 + TAU * float(i) / 3.0 + 0.4 + t * 0.35
+			var dir := Vector2(cos(angle), sin(angle))
+			var r0 := 12.0 + 26.0 * t
+			var r1 := r0 + 9.0 * fade
+			canvas.draw_line(point + dir * r0, point + dir * r1,
+				Color(color.r, color.g, color.b, 0.70 * fade), 2.2 * fade + 0.5, true)
+	canvas.draw_circle(point, (6.0 if rank >= 3 else 8.0) * fade, Color(color.r, color.g, color.b, fade))
+
+
+## MISS：不延长音符本体，只在判定点炸出碎片 + 一段断轨光，0.18s 收干净。
+func _draw_fx_miss(canvas: Control, point: Vector2, color: Color, age: float) -> void:
+	var t := clampf(age / 0.18, 0.0, 1.0)
+	if t >= 1.0:
+		return
+	var fade := 1.0 - t
+	# 断轨光：三段弧向外散开，像轨道被切断。
+	var ring_r := 10.0 + 34.0 * (1.0 - pow(1.0 - t, 2.0))
+	for i in 3:
+		var a0 := TAU * float(i) / 3.0 + 0.45 + t * 0.35
+		canvas.draw_arc(point, ring_r, a0, a0 + 1.15, 14,
+			Color(color.r, color.g, color.b, 0.70 * fade), 2.0 + 2.5 * fade, false)
+	# 碎片：六片向外飞、逐渐收窄。
+	var shard := Color(color.lightened(0.25).r, color.lightened(0.25).g, color.lightened(0.25).b, 0.85 * fade)
+	for i in 6:
+		var a := TAU * float(i) / 6.0 + 0.22 + t * 0.55
+		var dir := Vector2(cos(a), sin(a))
+		var side := Vector2(-dir.y, dir.x)
+		var r0 := 6.0 + 24.0 * (1.0 - pow(1.0 - t, 2.0))
+		var r1 := r0 + 8.0 * fade + 2.0
+		var half := 2.6 * fade + 0.5
+		var base := point + dir * r0
+		canvas.draw_colored_polygon(PackedVector2Array([
+			base + side * half, base - side * half, point + dir * r1]), shard)
 
 
 ## draw_string 每帧都会重新排版（CJK 尤其贵）：缓存 TextLine，只在文字变化时重建。
