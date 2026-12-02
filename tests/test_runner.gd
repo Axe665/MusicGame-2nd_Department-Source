@@ -127,6 +127,7 @@ func _initialize() -> void:
 		"test_seek_burst_pick",
 		"test_seek_window_cut",
 		"test_seek_miss_clears_presses",
+		"test_timing_detail_toggle",
 		"test_seek_preview_breath",
 		"test_limit_dwell_once",
 		"test_bpm_snap_multipliers",
@@ -277,6 +278,7 @@ func _initialize() -> void:
 		"test_track_pulse_envelope",
 		"test_track_hit_pulse_width",
 		"test_path_head_ball_scale",
+		"test_path_chevron_batch",
 		"test_hit_fx_tiers",
 		"test_grade_scale",
 		"test_grade_fraction",
@@ -7016,6 +7018,18 @@ func test_seek_miss_clears_presses() -> bool:
 	return true
 
 
+## 「早 / 晚 Xms」默认不显示；打开后只给非 PERFECT 判定加这一行。
+func test_timing_detail_toggle() -> bool:
+	var playtest := Playtest.new()
+	eq(playtest._timing_detail(-38.0, "GREAT"), "", "the early/late line is off by default")
+	playtest.timing_detail = true
+	eq(playtest._timing_detail(-38.0, "GREAT"), "早 38ms", "an early hit shows its offset")
+	eq(playtest._timing_detail(42.0, "GOOD"), "晚 42ms", "a late hit shows its offset")
+	eq(playtest._timing_detail(0.0, "PERFECT"), "", "PERFECT never gets an offset line")
+	playtest.free()
+	return true
+
+
 func test_seek_warning_order() -> bool:
 	var preview: Preview3D = Preview3D.new()
 	var chart: Chart = Chart.new()
@@ -7996,9 +8010,28 @@ func test_track_hit_pulse_width() -> bool:
 func test_path_head_ball_scale() -> bool:
 	var preview := Preview3D.new()
 	preview._avg_radius_cache = 330.0
-	near(preview.path_head_ball_width(), 30.6, 0.001, "the 16:9 reference keeps the old path head")
+	near(preview.path_head_ball_width(), 30.6, 0.001, "the 16:9 reference keeps the old path head width")
 	preview._avg_radius_cache = 495.0
-	near(preview.path_head_ball_width(), 45.9, 0.001, "a larger ring grows the path head with it")
+	near(preview.path_head_ball_width(), 45.9, 0.001, "a larger ring grows the path head width with it")
+	preview.free()
+	return true
+
+
+## 箭头/履带纹合批：每个箭头排队成一个旋转好的四边形，中心、朝向和尺寸都要对。
+func test_path_chevron_batch() -> bool:
+	var preview := Preview3D.new()
+	preview._queue_chevron(Vector2(100, 50), Vector2.RIGHT, Color.WHITE, 10.0)
+	eq(preview._chevron_quads.size(), 1, "one chevron queues one quad")
+	var quad: PackedVector2Array = preview._chevron_quads[0]
+	near(quad[0].x, 90.0, 0.001, "the quad starts left of the centre")
+	near(quad[0].y, 40.0, 0.001, "the quad starts above the centre")
+	near(quad[2].x, 110.0, 0.001, "the quad ends right of the centre")
+	near(quad[2].y, 60.0, 0.001, "the quad ends below the centre")
+	preview._queue_chevron(Vector2.ZERO, Vector2.DOWN, Color.BLUE, 5.0)
+	var down: PackedVector2Array = preview._chevron_quads[1]
+	near(down[0].x, 5.0, 0.001, "a downward chevron rotates the quad")
+	near(down[0].y, -5.0, 0.001, "a downward chevron rotates the quad")
+	eq(preview._chevron_tints.size(), 2, "each quad keeps its own tint")
 	preview.free()
 	return true
 

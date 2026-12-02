@@ -82,6 +82,27 @@ static func draw_pairs(canvas: CanvasItem, inner: PackedVector2Array, outer: Pac
 	_submit(canvas, {"points": verts, "uvs": uvs, "indices": indices}, texture, color)
 
 
+## 一组带各自颜色的旋转贴图片（箭头/履带纹），一次提交。
+## 每个 quad 是 4 个已旋转好的角点，uv 固定铺满整张贴图。
+static func draw_quads_tinted(canvas: CanvasItem, quads: Array, tints: PackedColorArray, texture: Texture2D) -> void:
+	var verts := PackedVector2Array()
+	var uvs := PackedVector2Array()
+	var colors := PackedColorArray()
+	var indices := PackedInt32Array()
+	for i in quads.size():
+		var quad: PackedVector2Array = quads[i]
+		if quad.size() < 4:
+			continue
+		var base := verts.size()
+		verts.append_array(PackedVector2Array([quad[0], quad[1], quad[2], quad[3]]))
+		uvs.append_array(PackedVector2Array([Vector2(0, 0), Vector2(1, 0), Vector2(1, 1), Vector2(0, 1)]))
+		var tint := tints[i] if i < tints.size() else Color.WHITE
+		for k in 4:
+			colors.append(tint)
+		indices.append_array(PackedInt32Array([base, base + 1, base + 2, base, base + 2, base + 3]))
+	_submit_arrays(canvas, verts, uvs, colors, indices, texture)
+
+
 ## 一组四边面片（Limit 警示条纹、箭头等），一次提交。
 static func draw_quads(canvas: CanvasItem, quads: Array, texture: Texture2D, color: Color) -> void:
 	if quads.is_empty():
@@ -104,6 +125,13 @@ static func _submit(canvas: CanvasItem, strip: Dictionary, texture: Texture2D, c
 	var colors := PackedColorArray()
 	colors.resize(points.size())
 	colors.fill(color)
+	_submit_arrays(canvas, points, strip["uvs"], colors, strip["indices"], texture)
+
+
+static func _submit_arrays(canvas: CanvasItem, points: PackedVector2Array, uvs: PackedVector2Array,
+		colors: PackedColorArray, indices: PackedInt32Array, texture: Texture2D) -> void:
+	if points.is_empty():
+		return
 	var tex := texture if texture != null else NoteSkin.white()
 	RenderingServer.canvas_item_add_triangle_array(canvas.get_canvas_item(),
-		strip["indices"], points, colors, strip["uvs"], [], [], tex.get_rid())
+		indices, points, colors, uvs, [], [], tex.get_rid())

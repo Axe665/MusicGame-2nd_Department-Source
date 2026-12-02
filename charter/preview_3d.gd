@@ -34,8 +34,8 @@ const PATH_RELAY_DIM := 0.45
 const PATH_STYLES: Array[String] = ["tread", "ribbon"]
 const CURSOR_MAIN_RADIUS := 14.0
 const CURSOR_MAIN_STROKE := 2.6
-## 星头球半径 = 光标主环直径 × 这个比例。
-const PATH_HEAD_BALL_RATIO := 1.15
+## 星头球半径 = 光标主环直径 × 这个比例。原来 1.15 太小，按用户要求放大 1.5×。
+const PATH_HEAD_BALL_RATIO := 1.725
 ## 判定环上的 Seek 弧带厚度：和 Tap 完全一致（18，按音符缩放）。
 const SEEK_BAND_WIDTH := 18.0
 const SEEK_WARNING_MS := 300.0
@@ -266,9 +266,9 @@ var _overlay: Control
 var _cursor_layer: Control
 ## 分层 overlay：每层一个 CanvasItem，只有内容变化的层才 queue_redraw。
 ## 顺序就是绘制顺序（下 → 上），和 draw_overlay() 的历史顺序一致。
-const OVERLAY_LAYERS: Array[String] = ["stage", "combo", "seek", "limit", "path", "hold", "bars", "notes", "fx", "hud_live", "hud_static"]
+const OVERLAY_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes", "fx", "hud_live", "hud_static"]
 ## 时间/镜头/几何变化时，这些层都要重画。
-const OVERLAY_SCENE_LAYERS: Array[String] = ["stage", "combo", "seek", "limit", "path", "hold", "bars", "notes", "fx"]
+const OVERLAY_SCENE_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes", "fx"]
 ## HUD 拆两层只为绘制顺序（连击要压在轨迹下面），和场景层同帧重画。
 ## 早先按 16.7ms/50ms 门限限频：60Hz 屏上 16.7ms 门限会隔帧通过，HUD 实际只有 30Hz；
 ## 信息列 20Hz 更是和画面明显脱节，所以门限整个去掉。
@@ -351,6 +351,9 @@ var _indexed_path_roots: Array[Note] = []
 var _path_index: Array[VisiblePath] = []
 var _path_prefix_end := PackedFloat64Array()
 var _path_strokes: Dictionary[Note, PathStroke] = {}
+## 箭头/履带纹的合批缓冲：每个 run 收集一次，提交后清空。
+var _chevron_quads: Array[PackedVector2Array] = []
+var _chevron_tints: PackedColorArray = PackedColorArray()
 var _path_overlap_samples: Dictionary[Note, PackedVector2Array] = {}
 var _overlap_paths: Array[Note] = []
 var _overlap_any: bool = false
@@ -766,6 +769,11 @@ func _build_layers() -> void:
 		node.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		node.set("preview", self)
 		node.set("layer_name", layer)
+		if layer == "track":
+			# 轨道光走加法混合：叠在判定环上、音符下面，和 WACCA 的 guide lane 一致。
+			var track_material := CanvasItemMaterial.new()
+			track_material.blend_mode = CanvasItemMaterial.BLEND_MODE_ADD
+			node.material = track_material
 		_overlay.add_child(node)
 		node.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 		_layer_nodes[layer] = node
@@ -1030,7 +1038,7 @@ func _process(_delta: float) -> void:
 		_track_hover_fade = 0.0
 		track_lights_live = true
 	if track_lights_live:
-		_invalidate_layers(["stage"])
+		_invalidate_layers(["track"])
 	for i in range(_pulses.size() - 1, -1, -1):
 		_pulses[i]["age"] = float(_pulses[i].get("age", 0.0)) + _delta
 		if float(_pulses[i]["age"]) > 0.62:
@@ -2825,6 +2833,7 @@ func draw_layer(layer: String, canvas: Control) -> void:
 				_draw_flat_stage(canvas, chart, t)
 				_draw_flat_ring(canvas, chart, t)
 				_draw_bezel(canvas, chart, t)
+		"track":
 			if playtest_mode and track_glow:
 				_draw_track_hover(canvas, chart, t)
 		"bars":
@@ -3892,7 +3901,11 @@ func _draw_track_hover(canvas: Control, chart: Chart, t: float) -> void:
 		var hover_angle := _track_cursor_angle()
 		if not is_nan(hover_angle):
 			var body := cyan.lightened(0.16) if track_pressed else cyan
-			_track_fill_soft_wedge(canvas, chart, t, center, hover_angle, TRACK_GLOW_SPAN,
+			# 悬停吸附到光标所在轨道的真实宽度，和按下光一致；空档才退回角度等分。
+			var span := track_lane_span(chart, t, hover_angle)
+			var width := clampf(span.y, 0.5, 359.0)
+			_track_fill_soft_wedge(canvas, chart, t, center,
+				fposmod(span.x + width * 0.5, 360.0), width,
 				body, TRACK_HOVER_ALPHA * _track_hover_fade)
 	for light in _track_clicks:
 		var click_alpha := track_click_alpha(float(light.get("age", 0.0)),
@@ -4628,7 +4641,7 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 				NoteBand.draw(canvas, piece, band_width * 1.7, NoteSkin.band_core(),
 					Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim))
 				if not dense_paths:
-					_draw_tread_marks(canvas, piece, band_width * 1.7, Color(0.04, 0.05, 0.08, 0.45 * trail_dim), run_offset, stroke_total)
+					_draw_tread_marks(piece, band_width * 1.7, Color(0.04, 0.05, 0.08, 0.45 * trail_dim), run_offset, stroke_total)
 			# 方向箭头：丝带靠它读方向；履带本身已经带纹，只在远处留少量箭头。
 			# 同屏 24 条以上时省略箭头/履带纹，保留轨迹本体（省掉大量小图元）。
 			if dense_paths:
@@ -4640,7 +4653,9 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 			for sample in _chevron_samples(piece, chevron_spacing, chevron_size * 1.9, run_offset, stroke_total):
 				# 试玩时轨迹已经被擦到光标处，剩下的每一段都在前方，不该再按“piece 内比例”压暗。
 				var chevron_color := future if playtest_mode else (passed if sample.fraction < progress else future)
-				_draw_chevron(canvas, sample.point, sample.direction, chevron_color, chevron_size)
+				_queue_chevron(sample.point, sample.direction, chevron_color, chevron_size)
+			# 这一个 run 的箭头/履带纹一次提交，绘制次序和逐个画时一致。
+			_flush_chevrons(canvas)
 	if selected and trail_on:
 		# 中间判定点只在选中时绘制，避免多星星铺满采样点拖慢编辑器。
 		for sample_beat in note.path_sample_beats():
@@ -4690,7 +4705,8 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 		if visible_count > 1:
 			for k in 3:
 				var at := tail - dir * float(k + 1) * 11.0 * ns
-				_draw_chevron(canvas, at, -dir, Color(1, 1, 1, 0.75 * trail_dim), 9.0 * ns)
+				_queue_chevron(at, -dir, Color(1, 1, 1, 0.75 * trail_dim), 9.0 * ns)
+			_flush_chevrons(canvas)
 	if _valid_point(ring_head) and t >= spawn_beat and fall_progress < 1.0:
 		# 发车环：星头落到环上之前，一圈由大到小收进来。
 		var landing_radius: float = 13.0 * ns
@@ -7125,24 +7141,37 @@ static func _chevron_samples(points: PackedVector2Array, spacing: float, min_gap
 
 
 ## 履带纹：沿轨迹按固定弧长盖一串暗色 V 纹，读方向、也把实心带区分成“一节一节”。
-func _draw_tread_marks(canvas: Control, piece: PackedVector2Array, width: float, color: Color, offset: float = 0.0, full_total: float = 0.0) -> void:
+func _draw_tread_marks(piece: PackedVector2Array, width: float, color: Color, offset: float = 0.0, full_total: float = 0.0) -> void:
 	if piece.size() < 2 or width < 3.0:
 		return
 	var spacing := maxf(10.0, width * 0.75)
 	var size := width * 0.42
 	for sample in _chevron_samples(piece, spacing, spacing * 0.8, offset, full_total):
-		_draw_chevron(canvas, sample.point, sample.direction, color, size)
+		_queue_chevron(sample.point, sample.direction, color, size)
 
 
-func _draw_chevron(canvas: Control, point: Vector2, direction: Vector2, color: Color, size: float) -> void:
+## 箭头/履带纹先收集成旋转好的四边形，最后整批一次三角数组提交。
+## 原来每只都要 draw_set_transform + draw_texture_rect，长轨迹能到上百次状态切换。
+func _queue_chevron(point: Vector2, direction: Vector2, color: Color, size: float) -> void:
 	var dir := direction.normalized()
 	if dir.length_squared() < 0.1:
 		return
-	# 箭头走贴图：和履带纹、方向箭头共用同一张 V 形，皮肤换一张图即可。
-	var box := maxf(2.0, size * 2.0)
-	canvas.draw_set_transform(point, dir.angle(), Vector2.ONE)
-	canvas.draw_texture_rect(NoteSkin.chevron(), Rect2(-box * 0.5, -box * 0.5, box, box), false, color)
-	canvas.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	var half := maxf(1.0, size)
+	var along := dir * half
+	var across := Vector2(-dir.y, dir.x) * half
+	_chevron_quads.append(PackedVector2Array([
+		point - along - across, point + along - across,
+		point + along + across, point - along + across,
+	]))
+	_chevron_tints.append(color)
+
+
+func _flush_chevrons(canvas: Control) -> void:
+	if _chevron_quads.is_empty():
+		return
+	NoteBand.draw_quads_tinted(canvas, _chevron_quads, _chevron_tints, NoteSkin.chevron())
+	_chevron_quads.clear()
+	_chevron_tints.clear()
 
 
 func _draw_star(canvas: Control, point: Vector2, radius: float, color: Color) -> void:
