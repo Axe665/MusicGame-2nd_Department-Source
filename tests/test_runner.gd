@@ -7830,7 +7830,7 @@ func test_miss_exit_alpha() -> bool:
 	return true
 
 
-## 单点音符过线后继续外移，但判定半径停在落点；提前命中仍跟着音符。
+## 单点音符过线后继续外移，判定也跟着音符一起走。
 func test_note_pass_through_radius() -> bool:
 	var chart := Chart.new()
 	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
@@ -7844,11 +7844,9 @@ func test_note_pass_through_radius() -> bool:
 	preview.playtest_mode = true
 	near(preview._note_visual_radius(tap, 4.0), 1.0, 0.001, "the note lands on the ring at its beat")
 	near(preview._note_visual_radius(tap, 4.2), 1.1, 0.001, "100ms past the line moves 0.1R outward")
-	near(preview._note_hit_radius(tap, 4.2), 1.0, 0.001, "the hit area stays on the landing ring")
 	near(preview._note_visual_radius(tap, 4.4), 1.2, 0.001, "200ms past the line moves 0.2R outward")
 	var early := lerpf(Note.SPAWN_LENGTH_RATIO, 1.0, 0.975)
 	near(preview._note_visual_radius(tap, 3.95), early, 0.001, "an early note follows its current radius")
-	near(preview._note_hit_radius(tap, 3.95), early, 0.001, "an early hit follows the note, not the ring")
 	preview.playtest_mode = false
 	near(preview._note_visual_radius(tap, 4.2), 1.0, 0.001, "the editor preview never passes the line")
 	preview.free()

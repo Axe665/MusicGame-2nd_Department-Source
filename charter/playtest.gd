@@ -1793,7 +1793,7 @@ func _auto_press_note(note: Note, state: Dictionary, beat: float) -> void:
 	if note.type == "bell":
 		# 金键只认光标位置，不需要按键。
 		return
-	var point := _preview.note_hit_head_screen(note, beat)
+	var point := _preview.note_head_screen(note, beat)
 	if not point.is_finite():
 		point = _auto_cursor
 	_key_presses.append(auto_press_payload(float(state["target_ms"]), point, note.angle, key))
@@ -2543,11 +2543,11 @@ func _judge_anchor_pairs(ms: float, beat: float) -> void:
 		var partner_state: Dictionary = _states[partner_id]
 		var owner_note: Note = _note_index.get(owner_id)
 		var partner_note: Note = _note_index.get(partner_id)
-		var pa := _preview.note_hit_head_screen(owner_note, beat)
-		var pb := _preview.note_hit_head_screen(partner_note, beat)
-		# 判定区提前跟音符、过线后固定在落点：整段胶囊都接按键。
-		var band_a := _preview.note_hit_band(owner_note, beat)
-		var band_b := _preview.note_hit_band(partner_note, beat)
+		var pa := _preview.note_head_screen(owner_note, beat)
+		var pb := _preview.note_head_screen(partner_note, beat)
+		# 判定区跟着胶囊当前的位置：整段胶囊都接按键。
+		var band_a := _preview.note_live_band(owner_note, beat)
+		var band_b := _preview.note_live_band(partner_note, beat)
 		var tolerance := POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius("anchor"))
 		var pending: Array = state.get("anchor_pending", [])
 		# 第一键只留 40ms 等第二键；超时就不算同一组多押。
@@ -2874,13 +2874,13 @@ func _press_target(note: Note, ms: float, beat: float) -> Dictionary:
 	match note.type:
 		"tap":
 			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
-				_preview.note_hit_band(note, beat, 0.0),
+				_preview.note_live_band(note, beat, 0.0),
 				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius(note.type)), 0.0)
 		"hold":
 			if bool(state.get("started", false)):
 				return {}
 			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
-				_preview.note_hit_band(note, beat, HOLD_ARC_PAD),
+				_preview.note_live_band(note, beat, HOLD_ARC_PAD),
 				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius(note.type)), HOLD_ARC_PAD)
 		"path":
 			if bool(state.get("head_judged", false)) or ms < target - EARLY_MS:
@@ -3052,7 +3052,7 @@ func _bench_tick(ms: float, beat: float) -> void:
 			continue
 		_key_presses.append({
 			"time": ms,
-			"mouse": _preview.note_hit_head_screen(note, beat),
+			"mouse": _preview.note_head_screen(note, beat),
 			"angle": note.angle,
 			"u": note.angle / 360.0,
 			"valid": true,

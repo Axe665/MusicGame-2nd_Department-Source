@@ -6961,10 +6961,13 @@ func bell_band_points(note: Note, beat: float, radius_scale: float = 1.0) -> Arr
 	return points
 
 
-## 在场判定：提前跟音符当前半径，到了落点之后固定在判定环。
+## 在场判定：贴住画出来的位置算（Bell 到达前从圆心飞向环）；提前站在判定环上也算。
 func bell_contains(note: Note, beat: float, point: Vector2, tolerance := BELL_RADIAL_TOLERANCE) -> bool:
-	var band := bell_hit_band(note, beat)
-	return band.size() >= 2 and JudgeMath.trace_distance(point, band) <= tolerance
+	var live := bell_live_band(note, beat)
+	if live.size() >= 2 and JudgeMath.trace_distance(point, live) <= tolerance:
+		return true
+	var ring := bell_band_points(note, beat)
+	return ring.size() >= 2 and JudgeMath.trace_distance(point, ring) <= tolerance
 
 
 ## 扫过判定：这一帧光标走过的线段碰到金键带（或判定环）就算在场。
@@ -6972,7 +6975,9 @@ func bell_contains(note: Note, beat: float, point: Vector2, tolerance := BELL_RA
 func bell_swept_contains(note: Note, beat: float, from: Vector2, to: Vector2, tolerance := BELL_RADIAL_TOLERANCE) -> bool:
 	if from.distance_to(to) < 0.5:
 		return bell_contains(note, beat, to, tolerance)
-	return _segment_near_band(bell_hit_band(note, beat), from, to, tolerance)
+	if _segment_near_band(bell_live_band(note, beat), from, to, tolerance):
+		return true
+	return _segment_near_band(bell_band_points(note, beat), from, to, tolerance)
 
 
 func _segment_near_band(band: Array[Vector2], from: Vector2, to: Vector2, tolerance := BELL_RADIAL_TOLERANCE) -> bool:
@@ -6989,7 +6994,7 @@ func _segment_near_band(band: Array[Vector2], from: Vector2, to: Vector2, tolera
 
 ## 金键的屏幕形态：外圈取弧带中点，圆心取圆心金点。
 func bell_screen(note: Note, beat: float) -> Dictionary:
-	var points := bell_hit_band(note, beat)
+	var points := bell_live_band(note, beat)
 	if points.size() < 2:
 		return {}
 	return {"center": points[points.size() / 2], "radius": BELL_BAND_HALF}
@@ -7003,14 +7008,6 @@ func bell_live_band(note: Note, beat: float) -> Array[Vector2]:
 		return empty
 	return bell_band_points(note, beat, _note_visual_radius(note, beat))
 
-
-## 判定用的金键带：提前跟音符，过线后固定在落点。
-func bell_hit_band(note: Note, beat: float) -> Array[Vector2]:
-	var chart := get_chart()
-	var empty: Array[Vector2] = []
-	if chart == null:
-		return empty
-	return bell_band_points(note, beat, _note_hit_radius(note, beat))
 
 
 ## 判定用：判定时刻（beat）环上条带的屏幕折线，宽度为角度 width。
@@ -7047,10 +7044,6 @@ func note_live_band(note: Note, beat: float, pad: float = 0.0) -> PackedVector2A
 	return note_band_points(note.angle, note.arc_width() + pad, beat, _note_visual_radius(note, beat))
 
 
-## 判定用的条带：提前跟音符，过线后固定在落点（判定环）。
-func note_hit_band(note: Note, beat: float, pad: float = 0.0) -> PackedVector2Array:
-	return note_band_points(note.angle, note.arc_width() + pad, beat, _note_hit_radius(note, beat))
-
 
 ## 鼠标在环平面上的角度（度），用于密集流的扇区判定。
 func screen_angle_deg(screen: Vector2) -> float:
@@ -7062,15 +7055,6 @@ func screen_angle_deg(screen: Vector2) -> float:
 
 ## 音符头部此刻的视觉屏幕位置（和绘制一样从环心飞入，含过线外移）。
 func note_head_screen(note: Note, beat: float) -> Vector2:
-	return _note_head_at(note, beat, _note_visual_radius(note, beat))
-
-
-## 判定用的头部位置：提前跟音符，过线后固定在落点。
-func note_hit_head_screen(note: Note, beat: float) -> Vector2:
-	return _note_head_at(note, beat, _note_hit_radius(note, beat))
-
-
-func _note_head_at(note: Note, beat: float, radius_scale: float) -> Vector2:
 	var chart := get_chart()
 	if chart == null:
 		return Vector2(INF, INF)
@@ -7080,7 +7064,7 @@ func _note_head_at(note: Note, beat: float, radius_scale: float) -> Vector2:
 	var data := _boundary_point(chart, fposmod(note.angle, 360.0) / 360.0, beat)
 	if bool(data.get("gap", false)):
 		return Vector2(INF, INF)
-	return project_design((data.point as Vector2) * radius_scale)
+	return project_design((data.point as Vector2) * _note_visual_radius(note, beat))
 
 
 ## Path 头在环上的落点弧（宽度 = note.width 度）。
@@ -7341,10 +7325,6 @@ func _note_visual_radius(note: Note, beat: float) -> float:
 	var progress := _note_progress(chart, note, beat)
 	return maxf(0.0, _note_radius_scale(note, progress) + _note_overflow(note, beat))
 
-
-## 判定半径：提前跟音符，到了落点之后不再跟着飞出去（固定判定线）。
-func _note_hit_radius(note: Note, beat: float) -> float:
-	return minf(_note_visual_radius(note, beat), _note_radius_scale(note, 1.0))
 
 
 ## 滤镜后处理：整块预览画面走一次屏幕采样 shader。
