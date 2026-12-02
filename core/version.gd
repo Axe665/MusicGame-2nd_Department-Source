@@ -6,7 +6,7 @@ extends RefCounted
 ## v0.1-beta.<BUILD>，比较时只看尾部的构建号，老 tag 没有尾巴就是 0。
 
 const NAME := "0.1beta"
-const BUILD := 36
+const BUILD := 37
 
 
 static func next_tag() -> String:
