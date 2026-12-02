@@ -195,6 +195,10 @@ var _playtest_flow: SpinBox = null
 var _playtest_cursor: SpinBox = null
 var _playtest_offset: SpinBox = null
 var _playtest_latency: SpinBox = null
+## 设置 → 音频：输出设备下拉和实测延迟读数（设置窗口只建一次，打开时刷新）。
+var _audio_device_option: OptionButton = null
+var _audio_backend_option: OptionButton = null
+var _audio_latency_label: Label = null
 var _playtest_mirror: OptionButton = null
 var _playtest_dynamic: CheckBox = null
 var _playtest_auto: CheckBox = null
@@ -3655,6 +3659,7 @@ func _open_settings() -> void:
 	_refresh_view_menu()
 	_sync_volume_sliders()
 	_settings_dialog.popup_centered_ratio(0.72)
+	_refresh_audio_rows()
 
 
 func _build_audio_rows(parent: Control) -> void:
@@ -3667,9 +3672,30 @@ func _build_audio_rows(parent: Control) -> void:
 	grid.add_theme_constant_override("h_separation", 10)
 	grid.add_theme_constant_override("v_separation", 4)
 	parent.add_child(grid)
+	# 输出设备：立即切换；名字存进设置，下次启动恢复。
+	var dev_label := Label.new()
+	dev_label.text = "输出设备"
+	dev_label.add_theme_font_size_override("font_size", 11)
+	grid.add_child(dev_label)
+	_audio_device_option = OptionButton.new()
+	_audio_device_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_audio_device_option.tooltip_text = "立即切换输出设备；拔掉设备后自动退回系统默认"
+	_audio_device_option.item_selected.connect(func(index: int) -> void:
+		_app.apply_audio_device(String(_audio_device_option.get_item_metadata(index))))
+	grid.add_child(_audio_device_option)
+	# 实测延迟：驱动报告、时钟真正扣掉的值。
+	var real_label := Label.new()
+	real_label.text = "实测延迟"
+	real_label.add_theme_font_size_override("font_size", 11)
+	grid.add_child(real_label)
+	_audio_latency_label = Label.new()
+	_audio_latency_label.add_theme_font_size_override("font_size", 11)
+	_audio_latency_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_audio_latency_label.tooltip_text = "驱动实际报告的输出延迟。系统会把过小的缓冲抬到自己的下限"
+	grid.add_child(_audio_latency_label)
 	# 输出延迟：0 = 用驱动值；>0 = 强制覆盖。
 	var lat_label := Label.new()
-	lat_label.text = "输出延迟"
+	lat_label.text = "手动延迟"
 	lat_label.add_theme_font_size_override("font_size", 11)
 	grid.add_child(lat_label)
 	var lat := SpinBox.new()
@@ -3692,7 +3718,7 @@ func _build_audio_rows(parent: Control) -> void:
 	var buf_row := HBoxContainer.new()
 	buf_row.add_theme_constant_override("separation", 6)
 	var buf := SpinBox.new()
-	buf.min_value = 3
+	buf.min_value = 1
 	buf.max_value = 40
 	buf.step = 1
 	buf.suffix = "ms"
@@ -3704,6 +3730,23 @@ func _build_audio_rows(parent: Control) -> void:
 	apply_buf.pressed.connect(func() -> void: _app.set_audio_buffer(int(buf.value)))
 	buf_row.add_child(apply_buf)
 	grid.add_child(buf_row)
+	# Linux 才有第二个后端：PipeWire 兼容层（PulseAudio）或 ALSA 直连。
+	if OS.get_name() == "Linux":
+		var back_label := Label.new()
+		back_label.text = "音频后端"
+		back_label.add_theme_font_size_override("font_size", 11)
+		grid.add_child(back_label)
+		_audio_backend_option = OptionButton.new()
+		_audio_backend_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		_audio_backend_option.tooltip_text = "写进 override.cfg，重启后生效；ALSA 不经过 PipeWire 的缓冲"
+		for name in ["自动", "PulseAudio", "ALSA"]:
+			_audio_backend_option.add_item(name)
+		var backend_index := ["", "PulseAudio", "ALSA"].find(_app.audio_backend)
+		_audio_backend_option.select(backend_index if backend_index >= 0 else 0)
+		_audio_backend_option.item_selected.connect(func(index: int) -> void:
+			_app.set_audio_backend(["", "PulseAudio", "ALSA"][index]))
+		grid.add_child(_audio_backend_option)
+	_fill_audio_devices()
 	# 音符开头音效：只换 tap / Hold 头 / Path 头用的采样。
 	_sfx_head_label = _add_sfx_file_row(grid, "开头音效",
 			"替换 tap / Hold 头 / Path 头的打击音（wav / ogg / mp3 / flac）；尾音和锚点不变",
@@ -3720,6 +3763,39 @@ func _build_audio_rows(parent: Control) -> void:
 				if _app.set_path_sfx_custom(""):
 					_refresh_sfx_slide_label())
 	_refresh_sfx_slide_label()
+
+
+## 设备列表可能在运行中变化（插拔耳机），每次打开设置都重填一遍。
+func _fill_audio_devices() -> void:
+	if _audio_device_option == null:
+		return
+	var devices := AudioServer.get_output_device_list()
+	if devices.is_empty():
+		devices = PackedStringArray(["Default"])
+	_audio_device_option.clear()
+	for name in devices:
+		_audio_device_option.add_item(name)
+		_audio_device_option.set_item_metadata(_audio_device_option.item_count - 1, name)
+	var current := AudioServer.get_output_device()
+	for i in _audio_device_option.item_count:
+		if String(_audio_device_option.get_item_metadata(i)) == current:
+			_audio_device_option.select(i)
+			break
+
+
+func _audio_latency_text() -> String:
+	if _app.audio_latency_ms > 0.0:
+		return "手动 %dms（覆盖驱动）" % int(_app.audio_latency_ms)
+	var driver := AudioServer.get_output_latency() * 1000.0
+	if driver <= 0.0:
+		return "驱动未报告，按缓冲 %dms 补偿" % _app.audio_buffer_ms
+	return "%.1fms（请求 %dms）" % [driver, _app.audio_buffer_ms]
+
+
+func _refresh_audio_rows() -> void:
+	_fill_audio_devices()
+	if _audio_latency_label != null:
+		_audio_latency_label.text = _audio_latency_text()
 
 
 ## 设置窗口里一行「标签 + 当前文件名 + 选择… + 恢复默认」，返回显示文件名的 Label。

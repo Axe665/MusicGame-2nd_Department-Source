@@ -289,6 +289,8 @@ func _initialize() -> void:
 		"test_calibration_offset",
 		"test_chart_offset_for_bias",
 		"test_audio_buffer_override",
+		"test_audio_latency_fallback",
+		"test_audio_device_pick",
 		"test_bell_center_merges",
 		"test_cursor_trail_is_time_based",
 		"test_dropped_file_kinds",
@@ -7404,7 +7406,36 @@ func test_audio_buffer_override() -> bool:
 	config = ConfigFile.new()
 	config.load(path)
 	eq(int(config.get_value("audio", "driver/output_latency", 0)), 3, "buffer override replaces the old value")
+	# 1ms 是引擎下限；Linux 的后端和缓冲写在同一个 override.cfg。
+	ok(app_script.write_buffer_override(path, 1, "ALSA"), "buffer override accepts the engine minimum")
+	config = ConfigFile.new()
+	config.load(path)
+	eq(int(config.get_value("audio", "driver/output_latency", 0)), 1, "the minimum buffer is kept")
+	if OS.get_name() == "Linux":
+		eq(String(config.get_value("audio", "driver/driver", "")), "ALSA", "the backend is written with the buffer")
+		ok(app_script.write_buffer_override(path, 1, ""), "the backend can go back to auto")
+		config = ConfigFile.new()
+		config.load(path)
+		ok(not config.has_section_key("audio", "driver/driver"), "auto removes the driver override")
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	return true
+
+
+## ALSA 驱动报 0 时用请求缓冲兜底；手动覆盖优先；驱动正数直接信。
+func test_audio_latency_fallback() -> bool:
+	var app_script := load("res://charter/app.gd")
+	near(app_script.latency_sec(0.0, 0.0, 10), 0.01, 0.0001, "a driver reporting zero falls back to the buffer")
+	near(app_script.latency_sec(0.0142, 0.0, 10), 0.0142, 0.0001, "a reported driver latency wins")
+	near(app_script.latency_sec(0.0142, 25.0, 10), 0.025, 0.0001, "the manual override wins over the driver")
+	return true
+
+
+## 输出设备列表里没有存的设备就退回系统默认。
+func test_audio_device_pick() -> bool:
+	var app_script := load("res://charter/app.gd")
+	eq(String(app_script.pick_audio_device("USB", PackedStringArray(["Default", "USB"]))), "USB", "a present device is kept")
+	eq(String(app_script.pick_audio_device("Gone", PackedStringArray(["Default"]))), "Default", "a missing device falls back")
+	eq(String(app_script.pick_audio_device("", PackedStringArray(["Default"]))), "Default", "no saved device uses the default")
 	return true
 
 
