@@ -126,6 +126,10 @@ var frame_cap: String = "120"
 var video_encoder: String = "auto"
 ## 音频缓冲（ms）。Godot 只在启动时读它，改动写进 override.cfg，重启生效。
 var audio_buffer_ms: int = 3
+## 输出设备名；空 = 跟随系统默认。运行时可切，下次启动恢复。
+var audio_device: String = ""
+## Linux 音频后端："PulseAudio" / "ALSA"；空 = 自动。写 override.cfg，重启生效。
+var audio_backend: String = ""
 ## 局内动态校准判定偏移（默认关）。
 var dynamic_offset: bool = false
 ## AUTO 自动演示：试玩时自动完美演奏，用来快速检查谱面（成绩不计入）。
@@ -222,6 +226,7 @@ var active_tab: int = -1
 
 func _ready() -> void:
 	_load_settings()
+	_apply_saved_audio_device()
 	_autosave_timer = Timer.new()
 	_autosave_timer.wait_time = 60.0
 	_autosave_timer.autostart = true
@@ -749,7 +754,10 @@ func _load_settings() -> void:
 			ffmpeg_path = String(data.get("ffmpeg", ffmpeg_path))
 			frame_cap = String(data.get("frame_cap", frame_cap))
 			video_encoder = String(data.get("video_encoder", video_encoder))
-			audio_buffer_ms = clampi(int(data.get("audio_buffer_ms", audio_buffer_ms)), 3, 40)
+			audio_buffer_ms = clampi(int(data.get("audio_buffer_ms", audio_buffer_ms)), 1, 40)
+			audio_device = String(data.get("audio_device", audio_device))
+			var saved_backend := String(data.get("audio_backend", audio_backend))
+			audio_backend = saved_backend if saved_backend in ["", "PulseAudio", "ALSA"] else ""
 			playtest_offset_ms = float(data.get("playtest_offset_ms", playtest_offset_ms))
 			audio_latency_ms = clampf(float(data.get("audio_latency_ms", audio_latency_ms)), 0.0, 250.0)
 			music_volume = clampf(float(data.get("music_volume", music_volume)), 0.0, 100.0)
@@ -931,31 +939,71 @@ func audio_override_path() -> String:
 	return "res://override.cfg"
 
 
-## 音频缓冲是启动期设置（引擎不给运行时接口），只能写 override.cfg 后重启生效。
-static func write_buffer_override(path: String, ms: int) -> bool:
+## 音频缓冲和 Linux 后端都是启动期设置（引擎不给运行时接口），写 override.cfg 后重启生效。
+## backend 为空时删掉 driver 键，让引擎自己选第一个可用驱动。
+static func write_buffer_override(path: String, ms: int, backend: String = "") -> bool:
 	var config := ConfigFile.new()
 	if FileAccess.file_exists(path):
 		config.load(path)
-	config.set_value("audio", "driver/output_latency", clampi(ms, 3, 40))
+	config.set_value("audio", "driver/output_latency", clampi(ms, 1, 40))
+	if OS.get_name() == "Linux":
+		if backend == "":
+			config.erase_section_key("audio", "driver/driver")
+		else:
+			config.set_value("audio", "driver/driver", backend)
 	return config.save(path) == OK
 
 
 func set_audio_buffer(ms: int) -> void:
-	audio_buffer_ms = clampi(ms, 3, 40)
+	audio_buffer_ms = clampi(ms, 1, 40)
 	save_settings()
-	if not write_buffer_override(audio_override_path(), audio_buffer_ms):
+	if not write_buffer_override(audio_override_path(), audio_buffer_ms, audio_backend):
 		notice.emit("写入 override.cfg 失败，音频缓冲没改", "error")
 		return
 	var running := int(ProjectSettings.get_setting("audio/driver/output_latency", 15))
 	notice.emit("音频缓冲 %dms（重启后生效，当前 %dms）" % [audio_buffer_ms, running], "info")
 
 
-## Output latency used by playtest/calibration. A positive setting overrides the
-## driver value in both directions; 0 means "trust the driver".
+## Linux 换后端：PulseAudio（PipeWire 兼容层）或 ALSA 直连；写入 override.cfg 后重启。
+func set_audio_backend(name: String) -> void:
+	audio_backend = name if name in ["", "PulseAudio", "ALSA"] else ""
+	save_settings()
+	if not write_buffer_override(audio_override_path(), audio_buffer_ms, audio_backend):
+		notice.emit("写入 override.cfg 失败，音频后端没改", "error")
+		return
+	notice.emit("音频后端：%s（重启后生效）" % (audio_backend if audio_backend != "" else "自动"), "info")
+
+
+## 设置里存的是设备名；设备不在列表里就退回系统默认。
+static func pick_audio_device(saved: String, devices: PackedStringArray) -> String:
+	return saved if saved != "" and devices.has(saved) else "Default"
+
+
+func apply_audio_device(name: String) -> void:
+	audio_device = name
+	save_settings()
+	AudioServer.set_output_device(pick_audio_device(name, AudioServer.get_output_device_list()))
+	notice.emit("音频输出：%s" % AudioServer.get_output_device(), "info")
+
+
+func _apply_saved_audio_device() -> void:
+	if audio_device == "":
+		return
+	AudioServer.set_output_device(pick_audio_device(audio_device, AudioServer.get_output_device_list()))
+
+
+## 时钟用的输出延迟。手动值优先；驱动报 0（ALSA）时用请求缓冲兜底，
+## 否则时钟完全不扣延迟，音符会比声音早到。
+static func latency_sec(driver_sec: float, override_ms: float, buffer_ms: int) -> float:
+	if override_ms > 0.0:
+		return clampf(override_ms / 1000.0, 0.0, 0.25)
+	if driver_sec > 0.0:
+		return clampf(driver_sec, 0.0, 0.25)
+	return clampf(float(buffer_ms) / 1000.0, 0.0, 0.25)
+
+
 func effective_latency_sec() -> float:
-	if audio_latency_ms > 0.0:
-		return clampf(audio_latency_ms / 1000.0, 0.0, 0.25)
-	return maxf(0.0, AudioServer.get_output_latency())
+	return latency_sec(AudioServer.get_output_latency(), audio_latency_ms, audio_buffer_ms)
 
 
 ## 滑条这类高频改动不要每帧写盘：攒 0.4 秒写一次，退出时补写。
@@ -970,7 +1018,7 @@ func queue_save_settings() -> void:
 
 
 func save_settings() -> void:
-	var data := {"settings_version": 1, "path_wait_indicator": path_wait_indicator, "note_skin": note_skin, "show_perfect_fx": show_perfect_fx, "mute_hit_sfx": mute_hit_sfx, "hit_sfx_custom_head": hit_sfx_custom_head, "path_sfx_custom": path_sfx_custom, "ffmpeg": ffmpeg_path, "frame_cap": frame_cap, "video_encoder": video_encoder, "audio_buffer_ms": audio_buffer_ms, "playtest_offset_ms": playtest_offset_ms, "audio_latency_ms": audio_latency_ms, "music_volume": music_volume, "sfx_volume": sfx_volume, "dynamic_offset": dynamic_offset, "reduce_motion": reduce_motion, "playtest_auto": playtest_auto, "playtest_mirror": playtest_mirror, "playback_scroll": playback_scroll, "background_brightness": background_brightness, "mouse_tilt": mouse_tilt, "startup_tabs": startup_tabs, "osu_favorites": osu_favorites, "last_bias_ms": last_bias_ms, "cursor_scale": cursor_scale, "flow_scale": flow_scale, "aa_2d_level": aa_2d_level, "msaa_3d_level": msaa_3d_level, "ring_pad_rect": ring_pad_rect, "angle_divisions": angle_divisions, "note_detail_fine": note_detail_fine, "note_glow": note_glow, "track_glow": track_glow, "path_style": path_style, "bpm_lock_ms": bpm_lock_ms, "cursor_trail": cursor_trail, "fx_budget": fx_budget, "ring_3d_scale": ring_3d_scale, "bar_lines": bar_lines, "quality_preset": quality_preset, "auto_quality_preset": auto_quality_preset, "auto_quality_measured": auto_quality_measured, "renderer_mode": renderer_mode,
+	var data := {"settings_version": 1, "path_wait_indicator": path_wait_indicator, "note_skin": note_skin, "show_perfect_fx": show_perfect_fx, "mute_hit_sfx": mute_hit_sfx, "hit_sfx_custom_head": hit_sfx_custom_head, "path_sfx_custom": path_sfx_custom, "ffmpeg": ffmpeg_path, "frame_cap": frame_cap, "video_encoder": video_encoder, "audio_buffer_ms": audio_buffer_ms, "audio_device": audio_device, "audio_backend": audio_backend, "playtest_offset_ms": playtest_offset_ms, "audio_latency_ms": audio_latency_ms, "music_volume": music_volume, "sfx_volume": sfx_volume, "dynamic_offset": dynamic_offset, "reduce_motion": reduce_motion, "playtest_auto": playtest_auto, "playtest_mirror": playtest_mirror, "playback_scroll": playback_scroll, "background_brightness": background_brightness, "mouse_tilt": mouse_tilt, "startup_tabs": startup_tabs, "osu_favorites": osu_favorites, "last_bias_ms": last_bias_ms, "cursor_scale": cursor_scale, "flow_scale": flow_scale, "aa_2d_level": aa_2d_level, "msaa_3d_level": msaa_3d_level, "ring_pad_rect": ring_pad_rect, "angle_divisions": angle_divisions, "note_detail_fine": note_detail_fine, "note_glow": note_glow, "track_glow": track_glow, "path_style": path_style, "bpm_lock_ms": bpm_lock_ms, "cursor_trail": cursor_trail, "fx_budget": fx_budget, "ring_3d_scale": ring_3d_scale, "bar_lines": bar_lines, "quality_preset": quality_preset, "auto_quality_preset": auto_quality_preset, "auto_quality_measured": auto_quality_measured, "renderer_mode": renderer_mode,
 		"hud_scale": hud_scale, "hud_combo_mode": hud_combo_mode, "hud_progress_style": hud_progress_style,
 		"hud_judge_position": hud_judge_position, "hud_judge_filter": hud_judge_filter, "hud_opacity": hud_opacity,
 		"hud_show_title": hud_show_title, "hud_show_difficulty": hud_show_difficulty,
