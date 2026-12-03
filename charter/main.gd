@@ -196,9 +196,9 @@ var _playtest_cursor: SpinBox = null
 var _playtest_offset: SpinBox = null
 var _playtest_latency: SpinBox = null
 ## 设置 → 音频：输出设备下拉和实测延迟读数（设置窗口只建一次，打开时刷新）。
-var _audio_device_option: OptionButton = null
-var _audio_backend_option: OptionButton = null
-var _audio_latency_label: Label = null
+var _audio_device_options: Array[OptionButton] = []
+var _audio_backend_options: Array[OptionButton] = []
+var _audio_latency_labels: Array[Label] = []
 var _playtest_mirror: OptionButton = null
 var _playtest_dynamic: CheckBox = null
 var _playtest_auto: CheckBox = null
@@ -206,6 +206,8 @@ var _playtest_mouse: CheckBox = null
 var _playtest_perfect_fx: CheckBox = null
 var _playtest_timing_detail: CheckBox = null
 var _playtest_track_particles: CheckBox = null
+var _playtest_wait_indicator: OptionButton = null
+var _playtest_path_judgement: CheckBox = null
 var _playtest_bias: Label = null
 ## 试玩设置底部的「从头开始玩」按钮（试玩中隐藏）。
 var _playtest_start_button: Button = null
@@ -3623,6 +3625,10 @@ func _open_playtest_setup(from_start: bool) -> void:
 		_playtest_timing_detail.button_pressed = bool(_app.show_timing_detail)
 	if _playtest_track_particles != null:
 		_playtest_track_particles.button_pressed = bool(_app.show_track_particles)
+	if _playtest_wait_indicator != null:
+		_playtest_wait_indicator.select(maxi(0, App.PATH_WAIT_MODES.find(_app.path_wait_indicator)))
+	if _playtest_path_judgement != null:
+		_playtest_path_judgement.button_pressed = bool(_app.show_path_judgement)
 	if _playtest_latency != null:
 		_playtest_latency.value = float(_app.audio_latency_ms)
 	if _playtest_mirror != null:
@@ -3668,7 +3674,7 @@ func _open_settings() -> void:
 	_refresh_audio_rows()
 
 
-func _build_audio_rows(parent: Control) -> void:
+func _build_audio_rows(parent: Control, include_latency: bool = true) -> void:
 	var title := Label.new()
 	title.text = "音频"
 	title.add_theme_font_size_override("font_size", 12)
@@ -3683,39 +3689,42 @@ func _build_audio_rows(parent: Control) -> void:
 	dev_label.text = "输出设备"
 	dev_label.add_theme_font_size_override("font_size", 11)
 	grid.add_child(dev_label)
-	_audio_device_option = OptionButton.new()
-	_audio_device_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_audio_device_option.tooltip_text = "立即切换输出设备；拔掉设备后自动退回系统默认"
-	_audio_device_option.item_selected.connect(func(index: int) -> void:
-		_app.apply_audio_device(String(_audio_device_option.get_item_metadata(index))))
-	grid.add_child(_audio_device_option)
+	var device_option := OptionButton.new()
+	device_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	device_option.tooltip_text = "立即切换输出设备；拔掉设备后自动退回系统默认"
+	device_option.item_selected.connect(func(index: int) -> void:
+		_app.apply_audio_device(String(device_option.get_item_metadata(index))))
+	grid.add_child(device_option)
+	_audio_device_options.append(device_option)
 	# 实测延迟：驱动报告、时钟真正扣掉的值。
 	var real_label := Label.new()
 	real_label.text = "实测延迟"
 	real_label.add_theme_font_size_override("font_size", 11)
 	grid.add_child(real_label)
-	_audio_latency_label = Label.new()
-	_audio_latency_label.add_theme_font_size_override("font_size", 11)
-	_audio_latency_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_audio_latency_label.tooltip_text = "驱动实际报告的输出延迟。系统会把过小的缓冲抬到自己的下限"
-	grid.add_child(_audio_latency_label)
-	# 输出延迟：0 = 用驱动值；>0 = 强制覆盖。
-	var lat_label := Label.new()
-	lat_label.text = "手动延迟"
-	lat_label.add_theme_font_size_override("font_size", 11)
-	grid.add_child(lat_label)
-	var lat := SpinBox.new()
-	lat.min_value = 0.0
-	lat.max_value = 250.0
-	lat.step = 1.0
-	lat.suffix = "ms"
-	lat.value = float(_app.audio_latency_ms)
-	lat.tooltip_text = "0 = 用驱动报告值；>0 = 强制覆盖。驱动明显不准时才手动填"
-	lat.value_changed.connect(func(value: float) -> void:
-		_app.audio_latency_ms = clampf(value, 0.0, 250.0)
-		_app.save_settings()
-	)
-	grid.add_child(lat)
+	var latency_label := Label.new()
+	latency_label.add_theme_font_size_override("font_size", 11)
+	latency_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	latency_label.tooltip_text = "驱动实际报告的输出延迟。系统会把过小的缓冲抬到自己的下限"
+	grid.add_child(latency_label)
+	_audio_latency_labels.append(latency_label)
+	if include_latency:
+		# 输出延迟：0 = 用驱动值；>0 = 强制覆盖。
+		var lat_label := Label.new()
+		lat_label.text = "手动延迟"
+		lat_label.add_theme_font_size_override("font_size", 11)
+		grid.add_child(lat_label)
+		var lat := SpinBox.new()
+		lat.min_value = 0.0
+		lat.max_value = 250.0
+		lat.step = 1.0
+		lat.suffix = "ms"
+		lat.value = float(_app.audio_latency_ms)
+		lat.tooltip_text = "0 = 用驱动报告值；>0 = 强制覆盖。驱动明显不准时才手动填"
+		lat.value_changed.connect(func(value: float) -> void:
+			_app.audio_latency_ms = clampf(value, 0.0, 250.0)
+			_app.save_settings()
+		)
+		grid.add_child(lat)
 	# 音频缓冲是启动期设置，写 override.cfg 后重启生效。
 	var buf_label := Label.new()
 	buf_label.text = "音频缓冲"
@@ -3742,17 +3751,22 @@ func _build_audio_rows(parent: Control) -> void:
 		back_label.text = "音频后端"
 		back_label.add_theme_font_size_override("font_size", 11)
 		grid.add_child(back_label)
-		_audio_backend_option = OptionButton.new()
-		_audio_backend_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		_audio_backend_option.tooltip_text = "写进 override.cfg，重启后生效；ALSA 不经过 PipeWire 的缓冲"
+		var backend_option := OptionButton.new()
+		backend_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		backend_option.tooltip_text = "写进 override.cfg，重启后生效；ALSA 不经过 PipeWire 的缓冲"
 		for name in ["自动", "PulseAudio", "ALSA"]:
-			_audio_backend_option.add_item(name)
+			backend_option.add_item(name)
 		var backend_index := ["", "PulseAudio", "ALSA"].find(_app.audio_backend)
-		_audio_backend_option.select(backend_index if backend_index >= 0 else 0)
-		_audio_backend_option.item_selected.connect(func(index: int) -> void:
+		backend_option.select(backend_index if backend_index >= 0 else 0)
+		backend_option.item_selected.connect(func(index: int) -> void:
 			_app.set_audio_backend(["", "PulseAudio", "ALSA"][index]))
-		grid.add_child(_audio_backend_option)
+		grid.add_child(backend_option)
+		_audio_backend_options.append(backend_option)
 	_fill_audio_devices()
+	_build_sfx_rows(grid)
+
+
+func _build_sfx_rows(grid: GridContainer) -> void:
 	# 音符开头音效：只换 tap / Hold 头 / Path 头用的采样。
 	_sfx_head_label = _add_sfx_file_row(grid, "开头音效",
 			"替换 tap / Hold 头 / Path 头的打击音（wav / ogg / mp3 / flac）；尾音和锚点不变",
@@ -3773,20 +3787,21 @@ func _build_audio_rows(parent: Control) -> void:
 
 ## 设备列表可能在运行中变化（插拔耳机），每次打开设置都重填一遍。
 func _fill_audio_devices() -> void:
-	if _audio_device_option == null:
+	if _audio_device_options.is_empty():
 		return
 	var devices := AudioServer.get_output_device_list()
 	if devices.is_empty():
 		devices = PackedStringArray(["Default"])
-	_audio_device_option.clear()
-	for name in devices:
-		_audio_device_option.add_item(name)
-		_audio_device_option.set_item_metadata(_audio_device_option.item_count - 1, name)
 	var current := AudioServer.get_output_device()
-	for i in _audio_device_option.item_count:
-		if String(_audio_device_option.get_item_metadata(i)) == current:
-			_audio_device_option.select(i)
-			break
+	for option in _audio_device_options:
+		option.clear()
+		for name in devices:
+			option.add_item(name)
+			option.set_item_metadata(option.item_count - 1, name)
+		for i in option.item_count:
+			if String(option.get_item_metadata(i)) == current:
+				option.select(i)
+				break
 
 
 func _audio_latency_text() -> String:
@@ -3800,8 +3815,11 @@ func _audio_latency_text() -> String:
 
 func _refresh_audio_rows() -> void:
 	_fill_audio_devices()
-	if _audio_latency_label != null:
-		_audio_latency_label.text = _audio_latency_text()
+	for label in _audio_latency_labels:
+		label.text = _audio_latency_text()
+	var backend_index := ["", "PulseAudio", "ALSA"].find(_app.audio_backend)
+	for option in _audio_backend_options:
+		option.select(backend_index if backend_index >= 0 else 0)
 
 
 ## 设置窗口里一行「标签 + 当前文件名 + 选择… + 恢复默认」，返回显示文件名的 Label。
@@ -4172,23 +4190,19 @@ func _build_playtest_dialog() -> void:
 	_playtest_dialog = AcceptDialog.new()
 	_playtest_dialog.title = "试玩设置"
 	_playtest_dialog.ok_button_text = "开始"
-	_playtest_dialog.min_size = Vector2i(420, 260)
-	# 选项越加越多，内容放进滚动区，小窗口也不会把按钮挤出屏幕。
-	var scroll := ScrollContainer.new()
-	scroll.custom_minimum_size = Vector2(440, 520)
-	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	_playtest_dialog.add_child(scroll)
-	var box := VBoxContainer.new()
-	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	box.add_theme_constant_override("separation", 8)
-	scroll.add_child(box)
+	_playtest_dialog.min_size = Vector2i(520, 620)
+	var tabs := TabContainer.new()
+	tabs.custom_minimum_size = Vector2(500, 560)
+	tabs.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_playtest_dialog.add_child(tabs)
 
-	_playtest_section(box, "游玩")
-	_playtest_rate = _playtest_spin_row(box, "倍速", 0.5, 2.0, 0.05, 1.0, "×")
+	var play := _playtest_tab(tabs, "演奏")
+	_playtest_section(play, "本局参数")
+	_playtest_rate = _playtest_spin_row(play, "倍速", 0.5, 2.0, 0.05, 1.0, "×")
 	_playtest_rate.tooltip_text = "只对试玩生效，编辑器试听始终 1×；声音不变调（每个新倍速首次生成缓存）；局中修改在重开本局后生效；只对本次运行有效"
-	_playtest_flow = _playtest_spin_row(box, "音符速度", 0.05, 3.0, 0.01, 1.0, "×")
+	_playtest_flow = _playtest_spin_row(play, "音符速度", 0.05, 3.0, 0.01, 1.0, "×")
 	_playtest_flow.tooltip_text = "音符从出现到该打的时间 = 1 秒 ÷ 这个倍率；和 BPM 无关，越高越快"
-	_playtest_cursor = _playtest_spin_row(box, "光标大小", 0.5, 2.0, 0.05, 1.0, "×")
+	_playtest_cursor = _playtest_spin_row(play, "光标大小", 0.5, 2.0, 0.05, 1.0, "×")
 	var mirror_row := HBoxContainer.new()
 	mirror_row.add_theme_constant_override("separation", 6)
 	var mirror_label := Label.new()
@@ -4202,61 +4216,106 @@ func _build_playtest_dialog() -> void:
 	_playtest_mirror.tooltip_text = "只翻试玩用的副本：音符与 Limit 红区一起翻，原谱面不变；下一局生效"
 	_playtest_mirror.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	mirror_row.add_child(_playtest_mirror)
-	box.add_child(mirror_row)
+	play.add_child(mirror_row)
 	_playtest_auto = CheckBox.new()
 	_playtest_auto.text = "AUTO 自动演示（游戏内 F8 切换）"
 	_playtest_auto.tooltip_text = "自动完美演奏所有音符，用来快速看谱面；结算会标注 AUTO"
-	box.add_child(_playtest_auto)
+	play.add_child(_playtest_auto)
+	_playtest_section(play, "操作")
 	_playtest_mouse = CheckBox.new()
 	_playtest_mouse.text = "鼠标左右键算 Tap"
 	_playtest_mouse.tooltip_text = "关掉后左右键不参与判定；鼠标移动、滚轮 Seek 照常（暂停菜单也能改）"
-	box.add_child(_playtest_mouse)
-	_playtest_perfect_fx = CheckBox.new()
-	_playtest_perfect_fx.text = "显示 PERFECT 特效"
-	_playtest_perfect_fx.tooltip_text = "关闭后 PERFECT 命中不再出爆点、环外光扇和碎屑，只留判定字；默认开启"
-	box.add_child(_playtest_perfect_fx)
-	_playtest_timing_detail = CheckBox.new()
-	_playtest_timing_detail.text = "显示 早 / 晚 偏差"
-	_playtest_timing_detail.tooltip_text = "非 PERFECT 判定字下面显示「早 / 晚 Xms」；默认关闭"
-	box.add_child(_playtest_timing_detail)
-	_playtest_track_particles = CheckBox.new()
-	_playtest_track_particles.text = "粒子光效（实验）"
-	_playtest_track_particles.tooltip_text = "按下 / 命中光改用粒子层近似 WACCA key beam；悬停光不变。默认关闭"
-	box.add_child(_playtest_track_particles)
+	play.add_child(_playtest_mouse)
+	var wait_row := HBoxContainer.new()
+	wait_row.add_theme_constant_override("separation", 6)
+	var wait_label := Label.new()
+	wait_label.text = "Path 启动指示"
+	wait_label.custom_minimum_size = Vector2(96, 0)
+	UITheme.style_mono(wait_label, 12, UITheme.MUTED)
+	wait_row.add_child(wait_label)
+	_playtest_wait_indicator = OptionButton.new()
+	for label in App.PATH_WAIT_LABELS:
+		_playtest_wait_indicator.add_item(label)
+	_playtest_wait_indicator.tooltip_text = "星星可以开始划时的提示样式；暂停菜单也能改"
+	_playtest_wait_indicator.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	wait_row.add_child(_playtest_wait_indicator)
+	play.add_child(wait_row)
+	_playtest_path_judgement = CheckBox.new()
+	_playtest_path_judgement.text = "显示 Path 判定区域（F10）"
+	_playtest_path_judgement.tooltip_text = "试玩时画出可跳组 / 尾区提示；默认关闭"
+	play.add_child(_playtest_path_judgement)
 
-	box.add_child(HSeparator.new())
-	_playtest_section(box, "判定与校准")
-	_playtest_offset = _playtest_spin_row(box, "判定偏移", -200.0, 200.0, 1.0, 0.0, "ms")
-	_playtest_latency = _playtest_spin_row(box, "输出延迟", 0.0, 250.0, 1.0, 0.0, "ms")
+	var judge := _playtest_tab(tabs, "判定")
+	_playtest_section(judge, "偏移与延迟")
+	_playtest_offset = _playtest_spin_row(judge, "判定偏移", -200.0, 200.0, 1.0, 0.0, "ms")
+	_playtest_latency = _playtest_spin_row(judge, "输出延迟", 0.0, 250.0, 1.0, 0.0, "ms")
 	_playtest_latency.tooltip_text = "0 = 用驱动报告值；>0 = 强制覆盖（可升可降）。驱动明显不准时才手动填"
 	_playtest_dynamic = CheckBox.new()
 	_playtest_dynamic.text = "动态 offset（局内自动校准，≤±50ms）"
 	_playtest_dynamic.tooltip_text = "至少 8 次命中后，每次命中按偏差的 5% 自动微调判定偏移"
-	box.add_child(_playtest_dynamic)
+	judge.add_child(_playtest_dynamic)
 	_playtest_bias = Label.new()
 	_playtest_bias.text = "上次平均偏差 +0.0ms"
 	_playtest_bias.add_theme_font_size_override("font_size", 11)
 	_playtest_bias.add_theme_color_override("font_color", UITheme.MUTED)
-	box.add_child(_playtest_bias)
+	judge.add_child(_playtest_bias)
+	_playtest_timing_detail = CheckBox.new()
+	_playtest_timing_detail.text = "显示 早 / 晚 偏差"
+	_playtest_timing_detail.tooltip_text = "非 PERFECT 判定字下面显示「早 / 晚 Xms」；默认关闭"
+	judge.add_child(_playtest_timing_detail)
+	_playtest_section(judge, "校准")
 	var calib_hint := Label.new()
-	calib_hint.text = "判定偏移校准在「设置 → 校准」里（8 次点击后自动写回）"
+	calib_hint.text = "跟声音或脉冲点 8 次，写回判定偏移；也可以直接改上面的偏移。"
 	calib_hint.add_theme_font_size_override("font_size", 11)
 	calib_hint.add_theme_color_override("font_color", UITheme.MUTED)
 	calib_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	box.add_child(calib_hint)
+	judge.add_child(calib_hint)
+	var open_cal := Button.new()
+	open_cal.text = "打开校准…"
+	open_cal.pressed.connect(func() -> void:
+		if _playtest_dialog != null:
+			_playtest_dialog.hide()
+		_open_calibration("playtest")
+	)
+	judge.add_child(open_cal)
+	var open_more := Button.new()
+	open_more.text = "缓存 / 更新设置…"
+	open_more.tooltip_text = "打开完整设置窗口：缓存、更新、音频设备等"
+	open_more.pressed.connect(func() -> void:
+		if _playtest_dialog != null:
+			_playtest_dialog.hide()
+		_open_settings()
+	)
+	judge.add_child(open_more)
 
-	box.add_child(HSeparator.new())
-	_playtest_section(box, "音频")
-	box.add_child(_volume_slider("音乐", "Music"))
-	box.add_child(_volume_slider("音效", "SFX"))
+	var visual := _playtest_tab(tabs, "画面")
+	_build_quality_rows(visual)
+	visual.add_child(HSeparator.new())
+	_build_hud_rows(visual)
 
-	box.add_child(HSeparator.new())
-	_playtest_section(box, "更多")
-	var open_settings := Button.new()
-	open_settings.text = "画质 / 界面 / 音频 / 校准设置…"
-	open_settings.tooltip_text = "统一设置窗口：画质、界面、音频与校准"
-	open_settings.pressed.connect(_open_settings)
-	box.add_child(open_settings)
+	var audio := _playtest_tab(tabs, "音频")
+	audio.add_child(_volume_slider("音乐", "Music"))
+	audio.add_child(_volume_slider("音效", "SFX"))
+	audio.add_child(HSeparator.new())
+	_build_audio_rows(audio, false)
+
+	var experiment := _playtest_tab(tabs, "实验")
+	_playtest_section(experiment, "轨道光")
+	_playtest_track_particles = CheckBox.new()
+	_playtest_track_particles.text = "粒子光效（实验）"
+	_playtest_track_particles.tooltip_text = "按下 / 命中光改用粒子层近似 WACCA key beam；悬停光不变。默认关闭"
+	experiment.add_child(_playtest_track_particles)
+	var exp_hint := Label.new()
+	exp_hint.text = "实验项只影响画面，不影响判定；改动会写入设置并随回放记录。"
+	exp_hint.add_theme_font_size_override("font_size", 11)
+	exp_hint.add_theme_color_override("font_color", UITheme.MUTED)
+	exp_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	experiment.add_child(exp_hint)
+
+	_playtest_perfect_fx = CheckBox.new()
+	_playtest_perfect_fx.text = "显示 PERFECT 特效"
+	_playtest_perfect_fx.tooltip_text = "关闭后 PERFECT 命中不再出爆点、环外光扇和碎屑，只留判定字；默认开启"
+	visual.add_child(_playtest_perfect_fx)
 	# 底部只留两种开始方式：继续游玩（播放头）、从头开始玩；
 	# 试玩中从暂停菜单打开时只剩「完成」。
 	_playtest_start_button = _playtest_dialog.add_button("从头开始玩", true, "start_from_beginning")
@@ -4270,6 +4329,19 @@ func _build_playtest_dialog() -> void:
 	)
 	# × 或 Esc 关闭时同样保留设置（只保存，不开始试玩）。
 	_playtest_dialog.canceled.connect(_commit_playtest_settings)
+
+
+func _playtest_tab(tabs: TabContainer, title: String) -> VBoxContainer:
+	var scroll := ScrollContainer.new()
+	scroll.name = title
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	var box := VBoxContainer.new()
+	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	box.add_theme_constant_override("separation", 8)
+	scroll.add_child(box)
+	tabs.add_child(scroll)
+	return box
 
 
 func _playtest_section(parent: VBoxContainer, title: String) -> void:
@@ -4332,6 +4404,10 @@ func _commit_playtest_settings() -> void:
 		_app.show_timing_detail = _playtest_timing_detail.button_pressed
 	if _playtest_track_particles != null:
 		_app.show_track_particles = _playtest_track_particles.button_pressed
+	if _playtest_wait_indicator != null:
+		_app.path_wait_indicator = App.PATH_WAIT_MODES[clampi(_playtest_wait_indicator.selected, 0, App.PATH_WAIT_MODES.size() - 1)]
+	if _playtest_path_judgement != null:
+		_app.show_path_judgement = _playtest_path_judgement.button_pressed
 	if _playtest_mirror != null:
 		_app.playtest_mirror = ["off", "lr", "rot180"][clampi(_playtest_mirror.selected, 0, 2)]
 	_app.save_settings()
@@ -4353,7 +4429,9 @@ func _commit_playtest_settings() -> void:
 		_playtest._preview.track_glow = _app.track_glow
 		_playtest.track_particles = _app.show_track_particles
 		_playtest._preview.track_particles = _app.show_track_particles
+		_playtest._preview.set_path_judgement_visible(_app.show_path_judgement)
 		_playtest._preview.request_redraw()
+	_app.appearance_changed.emit()
 	if _editor_flow_spin != null:
 		_editor_flow_spin.value = _app.flow_scale
 

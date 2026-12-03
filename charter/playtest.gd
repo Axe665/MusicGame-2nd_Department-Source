@@ -288,7 +288,6 @@ var _pause_overlay: Control = null
 var _pause_status: Label
 var _pause_style: Label
 var _pause_tiers: Label
-var _path_judgement_toggle: CheckButton
 var _mouse_keys_toggle: CheckButton
 var _paused: bool = false
 var _resume_buffer_left: float = 0.0
@@ -380,6 +379,7 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String, p_level: f
 	timing_detail = bool(_app.show_timing_detail if _app != null else false)
 	track_particles = bool(_app.show_track_particles if _app != null else false)
 	_preview.track_particles = track_particles
+	_preview.set_path_judgement_visible(bool(_app.show_path_judgement if _app != null else false))
 	_preview.cursor_scale = float(_app.cursor_scale if _app != null else 1.0)
 	_preview.hud_title = String(chart.metadata.get("title", "")) if chart != null else ""
 	_preview.hud_difficulty = String(chart.difficulty) if chart != null else ""
@@ -720,11 +720,6 @@ func _build_pause_overlay() -> void:
 	UITheme.style_mono(_pause_tiers, 11, UITheme.MUTED)
 	box.add_child(_pause_tiers)
 	box.add_child(HSeparator.new())
-	_path_judgement_toggle = CheckButton.new()
-	_path_judgement_toggle.text = "显示 Path 判定区域（F10）"
-	_path_judgement_toggle.focus_mode = Control.FOCUS_NONE
-	_path_judgement_toggle.toggled.connect(_set_path_judgement_visible)
-	box.add_child(_path_judgement_toggle)
 	_mouse_keys_toggle = CheckButton.new()
 	_mouse_keys_toggle.text = "鼠标左右键算 Tap"
 	_mouse_keys_toggle.tooltip_text = "关掉后左右键不参与判定；鼠标移动、滚轮 Seek 照常"
@@ -889,7 +884,9 @@ func _seek_relative(delta_ms: float) -> void:
 
 func _set_path_judgement_visible(value: bool) -> void:
 	_preview.set_path_judgement_visible(value)
-	_path_judgement_toggle.set_pressed_no_signal(value)
+	if _app != null:
+		_app.show_path_judgement = value
+		_app.save_settings()
 	_write_path_input_log({"kind": "judgement_overlay", "enabled": value})
 
 
@@ -920,8 +917,6 @@ func _set_paused(value: bool) -> void:
 		_preview.freeze_ring_3d(true)
 		if _mouse_keys_toggle != null:
 			_mouse_keys_toggle.set_pressed_no_signal(bool(_app.mouse_keys) if _app != null else true)
-		if _path_judgement_toggle != null:
-			_path_judgement_toggle.set_pressed_no_signal(bool(_preview.show_path_judgement) if _preview != null else false)
 		_refresh_pause_status()
 		Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 	elif replay_mode or offline_mode or not _running:
