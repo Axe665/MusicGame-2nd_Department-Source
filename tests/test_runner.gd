@@ -8641,6 +8641,10 @@ func test_playfield_quality_settings() -> bool:
 	preview.apply_playfield_quality(app)
 	ok(preview._viewport_container.visible and preview._force_3d_frame, "reenabling 3D schedules a fresh frame")
 	eq(preview._subviewport.msaa_3d, Viewport.MSAA_4X, "AA changes apply without rebuilding the preview")
+	app.ring_3d_scale = "high"
+	preview.apply_playfield_quality(app)
+	near(preview._subviewport.scaling_3d_scale, 1.0, 0.001,
+		"the high ring scale is native so the 3D path stays sharp")
 	preview.free()
 	app.free()
 	return true

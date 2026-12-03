@@ -623,7 +623,7 @@ func apply_ring_quality() -> void:
 	var scale := 1.0
 	match ring_3d_scale:
 		"high":
-			scale = 0.85
+			scale = 1.0
 		"mid":
 			scale = 0.65
 		"low":
