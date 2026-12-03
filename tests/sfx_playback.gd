@@ -292,6 +292,12 @@ func _run() -> void:
 	optional.set_hold_active(false)
 	await create_timer(0.4).timeout
 	_check(not optional._hold_player.playing, "hold loop fades out after the last release")
+	optional.set_hold_active(true)
+	_check(optional._hold_player.playing, "hold loop restarts after a fade")
+	optional.set_muted(true)
+	await create_timer(0.4).timeout
+	_check(not optional._hold_player.playing, "muting hit sounds stops the hold loop")
+	optional.set_muted(false)
 	var miss := _test_stream(0.08)
 	optional._miss_stream = miss
 	optional._miss_player = AudioStreamPlayer.new()

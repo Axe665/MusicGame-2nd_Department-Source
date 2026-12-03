@@ -128,7 +128,9 @@ xvfb-run -a godot --path . --rendering-driver dummy res://tests/perf_harness.tsc
 - 编辑器交互不会重建检查器的整页。中文 Label 进入场景树时要重新计算最小尺寸，单个标签约 17ms，整页要 0.2–2.3 秒。撤销、读取和选择音符只刷新数值，标签页结构不变时复用已经建好的页。
 - 状态栏和校验栏只在文字或颜色变化时才修改主题（`add_theme_color_override` 单次约 20ms）。
 - 检查器标签 20Hz 更新，事件轨 20Hz，最近点 96 个采样，字号预加载。
-- 粒子光效、打击音音量、Path 3D 走 `settings.json` 往返；固定 60Hz 判定有步进推进/追帧断言。Path 3D 验证网格只有一个 surface、顶点在环平面，且使用环半径设计单位而不是 0–1 归一化坐标。
+- 粒子光效、打击音音量、Path 3D 走 `settings.json` 往返；v1 设置会迁移 Path 3D 为开，迁移后再手动关掉会保留。固定 60Hz 判定有步进推进/追帧断言。Path 3D 验证网格只有一个 surface、顶点在环平面，且使用环半径设计单位而不是 0–1 归一化坐标。
+- 音频钟探针验证 `AudioClock` 的 audio/wall/error 字段一致、没有样本时不显示结算行；MISS 5 秒节流的边界有纯函数断言；可选 hold 循环和 MISS 音在注入临时 WAV 后能起停，素材缺失时保持 no-op。
+- 路径输入从 Dictionary 改成并行 Packed 数组后，队列顺序、断点标记和清空有断言。
 
 **计算**
 

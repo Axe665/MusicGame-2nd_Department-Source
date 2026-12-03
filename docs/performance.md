@@ -64,9 +64,9 @@ Path 子项（dummy）：投影 0.19、条带 0.13、箭头/履带 0.32、头尾
 - 热路径贴图 getter 静态缓存：每次调用从约 8µs 降到接近 0，但每帧只有十几次，收益 <0.1ms。
 - 折返检测跳过 O(n²) 拥挤检查：压力谱的 Path 是 L 形，`total/bbox` 仍 >1.25，检测不触发；真实直 Path 会受益，但无法在本轮压力谱验证。
 
-### 真正的下一步
+### Path 3D（已落地）
 
-把 Path 从屏幕空间条带改成**环局部空间的 3D 面片**，让 GPU 做变换，只在环形状变化时更新顶点。这接近 Estella 的固定网格 + 实例变换，但我们的环边界会按关键帧形变、Path 还会被鼠标擦除，需要把“形变”和“擦除”也搬进网格/着色器，属于独立的大改，本轮没有动。
+把 Path 从屏幕空间条带改成**环局部空间的 3D 面片**，让 GPU 做变换，只在环形状变化时更新顶点。这接近 Estella 的固定网格 + 实例变换；我们的环边界会按关键帧形变、Path 还会被鼠标擦除，所以网格按 boundary key 重建。A/B 数据见文末「第三轮」。
 
 ## 音频对照：我们 vs Estella
 
@@ -113,8 +113,8 @@ Path 子项（dummy）：投影 0.19、条带 0.13、箭头/履带 0.32、头尾
 
 - `Preview3D._notes_in_range` 改成按 4 拍分桶 + 4 个可复用数组，砍掉每帧二分和新建数组。
 - 试玩固定按 16.667ms 步进调用 `_judge_all`，视觉和输入仍按渲染帧；一帧跨过多格时逐格补判。
-- 试玩设置 →「实验」加「Path 3D 面片」，默认关；每个采样点投到当前环边界的设计空间再建 `ArrayMesh`，白描边、黑边、色芯、履带纹和方向箭头都在网格里，缓存到 `MeshInstance3D`，相机和环变换交给 GPU。head/tail、进度球、等待环和选中点仍走 2D。
-- 这些都不改变默认路径；A/B 数据还没跑，先保留开关和回退。
+- 试玩设置 →「实验」加「Path 3D 面片」，默认开（v1 设置自动迁移）；每个采样点投到当前环边界的设计空间再建 `ArrayMesh`，白描边、黑边、色芯、履带纹和方向箭头都在网格里，缓存到 `MeshInstance3D`，相机和环变换交给 GPU。head/tail、进度球、等待环和选中点仍走 2D。
+- Path 3D 的 A/B 数据和回退开关见文末「第三轮」。
 
 ### 音频
 
@@ -146,3 +146,30 @@ Path 子项（dummy）：投影 0.19、条带 0.13、箭头/履带 0.32、头尾
 - **headless 下没有 `_draw`**，只能测初始化帧；分层耗时必须用 `xvfb-run`。想排除软件光栅化、只看脚本/命令录制，用 `--rendering-driver dummy`。
 - CI 的 `perf` job 只比 `work_p50/p95` 的帧间隔，不跑 GPU；它不阻塞合并。
 - 本轮所有 path 微优化都是在 dummy 下 A/B 后回退的，没有把未验证的改动留在热路径里。
+
+## 2026-12 第三轮：剩余差异与落地
+
+这一轮把之前没覆盖的类型过了一遍（`LoadChartSystem`、`GameScenePreprocessor`、`ShaderPrerenderer`、`Settings`、`MousePollingDetector`、`BassAudioGroup`、`BassAudioEngine`），并用 `inspect_managed_members` 核对了成员和调用边。
+
+已经对齐、不用再抄：
+
+- 固定 60Hz 逻辑、音符 1 秒分桶 + 有序 active list、着色器预热、故事板异步解码 + LRU 纹理预算、背景模糊烘一次、渲染后端回退 + Intel 驱动检查、鼠标回报率检测、帧时 p50/p95 + 自动降画质。
+- 音频：per-kind 池、Hit 总线、MusicDuck/失焦 duck、设备热插拔、输出延迟/ALSA、atempo 保音高。实测 `AudioServer.get_output_device_list()` 135µs/次；Estella 把它放后台线程是因为 BASS 枚举更重，我们不需要。
+
+仍然搬不动：
+
+- BASS 的每组 mixer stream、音频线程命令队列、样本级 `SchedulePlaySFX`、文件回调流式解码、`SetPitch` 变频、单 sample 多 voice。Godot 没有等价接口。
+- Estella 的按帧预算生成音符节点 + 线程实例化 PackedScene：我们没有音符节点，开局一次性建 state 在典型谱面只有 1–2ms。
+- C# 的 GC latency mode 对 GDScript 没有对应项。
+
+第三轮落地：
+
+- **Path 3D 默认开**。`perf_harness` 新增 `--path3d=0|1`，在 RX 7600M XT / OpenGL3、2000 音符压力谱上 A/B：
+  - 静态环（`--keys=1`）：Path 段 1.05 → 0.76ms，frame p95 4.04 → 3.25ms。
+  - 形变环（`--keys=200`）：Path 段 1.37 → 0.81ms，frame p95 4.03 → 3.89ms。
+  - 视觉截图无明显退化；v1 设置一次性迁移为开，之后手动关掉会保留。
+- **音频钟探针**：`AudioClock` 暴露每帧 `last_audio_ms / last_wall_ms / last_error_ms`；试玩在 debug build 或 F3 debug overlay 下累计 p95/max，F3 打开时写 `user://logs/audio_clock_*.jsonl`，结算页多一行摘要。
+- **可选 hold 循环 / MISS 音**：`audio/sfx/hold_loop.ogg`、`audio/sfx/miss.ogg` 存在时启用；hold 用单播放器循环 + 0.25s 淡出，MISS 5s 节流。仓库没有素材，所以默认行为不变。
+- **路径采样紧凑化**：`_path_motion_samples` 从每事件一个 Dictionary 改成 `PackedVector2Array + PackedFloat64Array + PackedByteArray`，8kHz 鼠标下不再每帧分配上百个字典。
+
+度量注意：`perf_harness` 的 playtest 采样时间从固定 beat 400 改成按 `--notes` 取谱面中点，并修正了采样 lambda 不推进时间的问题（之前真实 GPU 上只画了 2 帧，数字不可信）。xvfb 的数字是软件光栅化，只能看相对趋势。

@@ -128,6 +128,8 @@ static func _make_loopable(stream: AudioStream) -> AudioStream:
 func set_hold_active(active: bool) -> void:
 	if _hold_stream == null or _hold_player == null:
 		return
+	if muted:
+		active = false
 	if active:
 		if _hold_tween != null:
 			_hold_tween.kill()
@@ -149,6 +151,8 @@ func set_hold_active(active: bool) -> void:
 
 func set_muted(value: bool) -> void:
 	muted = value
+	if muted:
+		set_hold_active(false)
 
 
 ## 指定自定义开头音效；传空字符串恢复内置音。文件丢失或格式不支持时静默退回内置，

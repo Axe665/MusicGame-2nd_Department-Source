@@ -3494,7 +3494,9 @@ func _add_judgement(tier: String) -> void:
 	if tier == "MISS":
 		var now := Time.get_ticks_msec()
 		if miss_sfx_ready(now, _last_miss_sfx_ms):
-			_last_miss_sfx_ms = now
+			# 回放拖动时的静默快进不消耗真实的 5 秒节流窗口。
+			if not _sim_silent:
+				_last_miss_sfx_ms = now
 			_play_hit("miss")
 
 
