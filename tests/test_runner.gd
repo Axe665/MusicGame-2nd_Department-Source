@@ -275,6 +275,9 @@ func _initialize() -> void:
 		"test_track_lane_split",
 		"test_track_hover_hysteresis",
 		"test_track_particles",
+		"test_wacca_experimental_defaults",
+		"test_wacca_hold_state",
+		"test_wacca_hit_sparks",
 		"test_track_click_release",
 		"test_track_click_flash",
 		"test_track_pulse_envelope",
@@ -8006,6 +8009,77 @@ func test_track_particles() -> bool:
 	ok(float(spark["radius"]) > 0.05 and float(spark["life"]) > 0.0,
 		"a spark starts above the inner edge with a lifetime")
 	preview.free()
+	return true
+
+
+## WACCA 实验项：默认关，白边跟点击光淡出，判定档位颜色分开。
+func test_wacca_experimental_defaults() -> bool:
+	var preview := Preview3D.new()
+	ok(not preview.wacca_white_beam, "white key beam is off by default")
+	ok(not preview.wacca_press_rim, "the press rim is off by default")
+	ok(not preview.wacca_hold_glow, "the hold glow is off by default")
+	ok(not preview.wacca_hit_fx, "the hit effect is off by default")
+	near(Preview3D.wacca_rim_alpha(true, 0.0), Preview3D.WACCA_RIM_ALPHA, 0.0001,
+		"a pressed sensor shows the full white rim")
+	near(Preview3D.wacca_rim_alpha(false, Preview3D.TRACK_CLICK_RELEASE_SEC * 0.5),
+		Preview3D.WACCA_RIM_ALPHA * 0.5, 0.0001, "the rim fades with the click light")
+	near(Preview3D.wacca_rim_alpha(false, Preview3D.TRACK_CLICK_RELEASE_SEC), 0.0, 0.0001,
+		"the rim is gone when the click light ends")
+	var perfect := Preview3D.wacca_tier_color("PERFECT")
+	var great := Preview3D.wacca_tier_color("GREAT")
+	var good := Preview3D.wacca_tier_color("GOOD")
+	ok(perfect != great and great != good and perfect != good, "judgement tiers use distinct colours")
+	preview.free()
+	return true
+
+
+## Hold 橙光只覆盖正在按住的 hold：holding 进入、hit/miss/clear 退出。
+func test_wacca_hold_state() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	chart.shapes["S0"] = BoundaryShape.circle("S0", 300.0, 48)
+	chart.default_shape_id = "S0"
+	var hold := Note.new("hold", 4.0, 90.0, 30.0)
+	hold.id = 7
+	hold.end_beat = 8.0
+	chart.notes.append(hold)
+	var preview := Preview3D.new()
+	preview.chart_override = chart
+	preview.set_note_state(7, "holding")
+	ok(preview._held_holds.has(7), "a holding note registers its arc")
+	preview.set_note_state(7, "hit")
+	ok(not preview._held_holds.has(7), "a finished hold stops glowing")
+	preview.set_note_state(7, "holding")
+	preview.clear_note_states()
+	ok(preview._held_holds.is_empty(), "clearing states drops every held arc")
+	preview.free()
+	return true
+
+
+## WACCA 命中火花：PERFECT/GREAT/GOOD 数量不同，且有固定预算。
+func test_wacca_hit_sparks() -> bool:
+	var preview := Preview3D.new()
+	preview.track_glow = true
+	preview.fx_budget = "full"
+	preview.wacca_hit_fx = true
+	preview.add_track_hit(0.0, Color.WHITE, 30.0, "PERFECT")
+	eq(preview._track_hits.size(), 1, "the hit is recorded once")
+	eq(String(preview._track_hits[0]["tier"]), "PERFECT", "the judgement tier is kept for the pop ramp")
+	eq(preview._hit_sparks.size(), 24, "a PERFECT hit bursts 24 sparks")
+	var great := Preview3D.new()
+	great.wacca_hit_fx = true
+	great._spawn_hit_sparks(0.0, 30.0, "GREAT")
+	eq(great._hit_sparks.size(), 6, "a GREAT hit bursts 6 sparks")
+	var good := Preview3D.new()
+	good.wacca_hit_fx = true
+	good._spawn_hit_sparks(0.0, 30.0, "GOOD")
+	eq(good._hit_sparks.size(), 4, "a GOOD hit bursts 4 sparks")
+	for i in Preview3D.WACCA_HIT_SPARK_BUDGET + 40:
+		preview._spawn_hit_sparks(0.0, 30.0, "PERFECT")
+	eq(preview._hit_sparks.size(), Preview3D.WACCA_HIT_SPARK_BUDGET, "hit sparks keep a fixed budget")
+	preview.free()
+	great.free()
+	good.free()
 	return true
 
 

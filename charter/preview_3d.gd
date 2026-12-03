@@ -105,6 +105,23 @@ const TRACK_CLICK_BUDGET := 4
 const TRACK_HIT_SEC := 0.22
 const TRACK_HIT_SPAN := 30.0
 const TRACK_HIT_BUDGET := 8
+## WACCA fallback 的环外白边与 Hold 持续光。实验项单独开关，默认关。
+const WACCA_RIM_WIDTH := 0.133
+const WACCA_RIM_ALPHA := 0.85
+const WACCA_HOLD_GLOW := Color(1.0, 0.65, 0.30, 0.6)
+const WACCA_HOLD_CORE_LEN := 0.15
+const WACCA_HOLD_SPARK_RATE := 40.0
+## 命中：pop 扇区 + 向内飞的楔形 + 白环 + 火花。
+const WACCA_POP_SEC := 0.30
+const WACCA_POP_LEN := 0.55
+const WACCA_POP_CORE := 0.15
+const WACCA_SHOOT_SEC := 0.12
+const WACCA_SHOOT_DIST := 0.75
+const WACCA_SHOOT_LEN := 0.35
+const WACCA_SHOOT_ARC := 0.6
+const WACCA_SHOOT_TAPER := 0.35
+const WACCA_HIT_RIM_SEC := 0.22
+const WACCA_HIT_SPARK_BUDGET := 256
 
 var chart_override: Chart = null
 ## 洋葱皮：相邻关键帧的轮廓，由环工作区填。
@@ -276,9 +293,9 @@ var _overlay: Control
 var _cursor_layer: Control
 ## 分层 overlay：每层一个 CanvasItem，只有内容变化的层才 queue_redraw。
 ## 顺序就是绘制顺序（下 → 上），和 draw_overlay() 的历史顺序一致。
-const OVERLAY_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes", "fx", "hud_live", "hud_static"]
+const OVERLAY_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes", "fx", "wacca", "hud_live", "hud_static"]
 ## 时间/镜头/几何变化时，这些层都要重画。
-const OVERLAY_SCENE_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes", "fx"]
+const OVERLAY_SCENE_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes", "fx", "wacca"]
 ## HUD 拆两层只为绘制顺序（连击要压在轨迹下面），和场景层同帧重画。
 ## 早先按 16.7ms/50ms 门限限频：60Hz 屏上 16.7ms 门限会隔帧通过，HUD 实际只有 30Hz；
 ## 信息列 20Hz 更是和画面明显脱节，所以门限整个去掉。
@@ -533,6 +550,11 @@ var note_glow: bool = true
 var track_glow: bool = true
 ## 实验粒子层：开启后按下/命中光改由粒子层接管，悬停仍走解析光带。默认关。
 var track_particles: bool = false
+## WACCA 实验光效：四项独立开关，默认全关；由试玩设置「实验」页写入。
+var wacca_white_beam: bool = false
+var wacca_press_rim: bool = false
+var wacca_hold_glow: bool = false
+var wacca_hit_fx: bool = false
 ## 试玩里任意判定输入按住期间为 true；由 playtest 每帧写入。
 var track_pressed: bool = false:
 	set(value):
@@ -558,6 +580,12 @@ var _track_hover_ease := 1.0
 var _track_hover_leave := 0.0
 ## 粒子层的火花：pos 用环平面 (angle, radius)，每帧再投影。
 var _track_sparks: Array[Dictionary] = []
+## 正在按住的 hold：note.id -> Note，用于 Hold 橙光与暖色火花。
+var _held_holds: Dictionary = {}
+## WACCA 命中火花：环平面角度 / 半径，和轨道火花分开画在 fx 层。
+var _hit_sparks: Array[Dictionary] = []
+var _hit_spark_carry: float = 0.0
+var _hold_spark_carry: float = 0.0
 var _track_spark_carry: float = 0.0
 var _track_rng := RandomNumberGenerator.new()
 ## 爆点分层：按判定档位逐层减（借 Estella 的 full/mid/dynamic 结构，形状仍是舞萌式）。
@@ -795,11 +823,11 @@ func _build_layers() -> void:
 		node.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		node.set("preview", self)
 		node.set("layer_name", layer)
-		if layer == "track":
-			# 轨道光走加法混合：叠在判定环上、音符下面，和 WACCA 的 guide lane 一致。
-			var track_material := CanvasItemMaterial.new()
-			track_material.blend_mode = CanvasItemMaterial.BLEND_MODE_ADD
-			node.material = track_material
+		if layer in ["track", "wacca"]:
+			# 轨道光和 WACCA 命中特效都走加法混合；wacca 层在音符之上。
+			var add_material := CanvasItemMaterial.new()
+			add_material.blend_mode = CanvasItemMaterial.BLEND_MODE_ADD
+			node.material = add_material
 		_overlay.add_child(node)
 		node.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 		_layer_nodes[layer] = node
@@ -1066,12 +1094,16 @@ func _process(_delta: float) -> void:
 			_update_track_hover_span(chart, get_time_beat(), hover_angle, _delta)
 			if _track_hover_span != span_before:
 				track_lights_live = true
-		if track_particles:
+		if track_particles or wacca_hold_glow:
 			_update_track_particles(chart, _delta)
-	elif _track_hover_fade != 0.0 or not _track_sparks.is_empty():
-		_track_hover_fade = 0.0
-		_track_sparks.clear()
-		track_lights_live = true
+		elif _track_hover_fade != 0.0 or not _track_sparks.is_empty():
+			_track_hover_fade = 0.0
+			_track_sparks.clear()
+			track_lights_live = true
+		if wacca_hit_fx:
+			_update_hit_sparks(_delta)
+		elif not _hit_sparks.is_empty():
+			_hit_sparks.clear()
 	if track_lights_live:
 		_invalidate_layers(["track"])
 	for i in range(_pulses.size() - 1, -1, -1):
@@ -1181,8 +1213,10 @@ func _process(_delta: float) -> void:
 			var bars_t := Time.get_ticks_usec()
 			_update_bar_multimesh(chart, t)
 			_perf_sections[6] += Time.get_ticks_usec() - bars_t
-	elif not _pulses.is_empty() or not _note_pops.is_empty() or not _ring_lights.is_empty() or not _track_hits.is_empty():
+	elif not _pulses.is_empty() or not _note_pops.is_empty() or not _ring_lights.is_empty() or not _track_hits.is_empty() or not _hit_sparks.is_empty():
 		_invalidate_layers(["fx"])
+		if wacca_hit_fx:
+			_invalidate_layers(["wacca"])
 		_perf_frames += 1
 	if show_storyboard and _storyboard != null and (time_changed or _sb_queued_ms < -1.0e8):
 		# 故事板有自己的 2D 坐标，环的形变/镜头变化不会影响它。
@@ -1783,6 +1817,13 @@ func set_path_head_state(note_id: int, hit: bool, beat: float) -> void:
 ## beat 只给 hold 的 MISS 用：整条从这一刻起淡出。
 func set_note_state(note_id: int, state: String, beat: float = NAN) -> void:
 	note_states[note_id] = state
+	if state == "holding":
+		var chart := get_chart()
+		var note: Note = chart.notes_by_id().get(note_id) if chart != null else null
+		if note != null:
+			_held_holds[note_id] = note
+	else:
+		_held_holds.erase(note_id)
 	if not is_nan(beat):
 		note_state_beats[note_id] = beat
 	elif state == "miss":
@@ -1802,6 +1843,9 @@ static func note_is_retired(state: String) -> bool:
 
 func clear_note_states() -> void:
 	_note_pops.clear()
+	_held_holds.clear()
+	_hit_sparks.clear()
+	_hit_spark_carry = 0.0
 	if note_states.is_empty():
 		if _overlay != null:
 			_redraw_all()
@@ -2908,10 +2952,14 @@ func draw_layer(layer: String, canvas: Control) -> void:
 			if show_path_judgement and draw_note_layers:
 				_draw_path_judgement(canvas, chart, t, pre)
 			_draw_ring_lights(canvas, t)
-			_draw_track_hits(canvas, t)
+			if not wacca_hit_fx:
+				_draw_track_hits(canvas, t)
 			if draw_note_layers:
 				_draw_note_pops(canvas)
 			_draw_pulses(canvas)
+		"wacca":
+			if playtest_mode and wacca_hit_fx:
+				_draw_wacca_hits(canvas, chart, t)
 		"hud_live":
 			_draw_onion(canvas, chart, t)
 			_draw_boundary_controls(canvas, chart)
@@ -3945,9 +3993,7 @@ func _draw_track_hover(canvas: Control, chart: Chart, t: float) -> void:
 			fposmod(_track_hover_span.x + width * 0.5, 360.0), width,
 			body, TRACK_HOVER_ALPHA * _track_hover_fade)
 	# 粒子层开启时，按下/命中光由 _draw_track_particles 接管；悬停光仍是上面的解析光带。
-	if track_particles:
-		_draw_track_particles(canvas, chart, t)
-		return
+	var beam_color := Color(1, 1, 1) if wacca_white_beam else Color(0.82, 1.0, 0.96)
 	for light in _track_clicks:
 		var click_alpha := track_click_alpha(float(light.get("age", 0.0)),
 			float(light.get("release", 0.0)), bool(light.get("held", false)))
@@ -3955,19 +4001,30 @@ func _draw_track_hover(canvas: Control, chart: Chart, t: float) -> void:
 			continue
 		_track_fill_soft_wedge(canvas, chart, t, center,
 			float(light.get("angle", 0.0)), float(light.get("width", TRACK_GLOW_SPAN)),
-			Color(0.82, 1.0, 0.96), click_alpha)
+			beam_color, click_alpha)
+		if wacca_press_rim:
+			_draw_press_rim(canvas, chart, t, light)
+	if wacca_hold_glow:
+		_draw_hold_glow(canvas, chart, t)
+		if not track_particles and not _track_sparks.is_empty():
+			_draw_track_sparks(canvas, chart, t)
+	if track_particles:
+		_draw_track_particles(canvas, chart, t)
+		return
 	# 命中脉冲：只用轨道本体闪一下，判定环扇形仍由 _draw_track_hits 画。
-	for light in _track_hits:
-		var age := float(light.get("age", 0.0))
-		var pulse_width := float(light.get("width", 0.0))
-		if age >= TRACK_PULSE_SEC or pulse_width <= 0.05:
-			continue
-		var pulse_alpha := TRACK_PULSE_ALPHA * track_pulse_envelope(age)
-		if pulse_alpha <= 0.001:
-			continue
-		var color: Color = light["color"]
-		_track_fill_soft_wedge(canvas, chart, t, center, float(light["angle"]), pulse_width,
-			color, pulse_alpha)
+	# WACCA 命中特效开启时，轨道脉冲交给 fx 层的 pop / 飞楔，避免叠两层。
+	if not wacca_hit_fx:
+		for light in _track_hits:
+			var age := float(light.get("age", 0.0))
+			var pulse_width := float(light.get("width", 0.0))
+			if age >= TRACK_PULSE_SEC or pulse_width <= 0.05:
+				continue
+			var pulse_alpha := TRACK_PULSE_ALPHA * track_pulse_envelope(age)
+			if pulse_alpha <= 0.001:
+				continue
+			var color: Color = light["color"]
+			_track_fill_soft_wedge(canvas, chart, t, center, float(light["angle"]), pulse_width,
+				color, pulse_alpha)
 
 
 ## 按下瞬间的点击光：30ms 到 30% 峰值并保持（WACCA key beam）；
@@ -4188,17 +4245,24 @@ func _update_track_particles(chart: Chart, delta: float) -> void:
 		spark["radius"] = float(spark["radius"]) - float(spark["drift"]) * delta
 		if float(spark["age"]) >= float(spark["life"]) or float(spark["radius"]) < 0.05:
 			_track_sparks.remove_at(i)
-	if not track_pressed:
-		return
-	var click := _held_track_click()
-	if click.is_empty():
-		return
-	var angle := float(click["angle"])
-	var width := float(click["width"])
-	_track_spark_carry += TRACK_PARTICLE_RATE * delta
-	while _track_spark_carry >= 1.0:
-		_track_spark_carry -= 1.0
-		_spawn_track_spark(angle, width, Color(0.82, 1.0, 0.96))
+	if track_particles and track_pressed:
+		var click := _held_track_click()
+		if not click.is_empty():
+			_track_spark_carry += TRACK_PARTICLE_RATE * delta
+			while _track_spark_carry >= 1.0:
+				_track_spark_carry -= 1.0
+				_spawn_track_spark(float(click["angle"]), float(click["width"]), Color(0.82, 1.0, 0.96))
+	if wacca_hold_glow and not _held_holds.is_empty():
+		_hold_spark_carry += WACCA_HOLD_SPARK_RATE * delta * float(_held_holds.size())
+		var holds: Array = _held_holds.values()
+		var index := 0
+		while _hold_spark_carry >= 1.0:
+			_hold_spark_carry -= 1.0
+			var note: Note = holds[index % holds.size()]
+			index += 1
+			_spawn_hold_spark(note.angle, note.arc_width())
+	else:
+		_hold_spark_carry = 0.0
 
 
 func _held_track_click() -> Dictionary:
@@ -4238,17 +4302,22 @@ func _draw_track_particles(canvas: Control, chart: Chart, t: float) -> void:
 		var angle := float(light.get("angle", 0.0))
 		_track_fill_soft_wedge(canvas, chart, t, center, angle, width * 1.12, body, alpha * 0.45)
 		_track_fill_soft_wedge(canvas, chart, t, center, angle, maxf(2.0, width * 0.55), body, alpha * 0.55)
-	for light in _track_hits:
-		var age := float(light.get("age", 0.0))
-		var pulse_width := float(light.get("width", 0.0))
-		if age >= TRACK_PULSE_SEC or pulse_width <= 0.05:
-			continue
-		var pulse_alpha := TRACK_PULSE_ALPHA * track_pulse_envelope(age)
-		if pulse_alpha <= 0.001:
-			continue
-		var color: Color = light["color"]
-		_track_fill_soft_wedge(canvas, chart, t, center, float(light["angle"]), pulse_width,
-			color, pulse_alpha * 0.6)
+	if not wacca_hit_fx:
+		for light in _track_hits:
+			var age := float(light.get("age", 0.0))
+			var pulse_width := float(light.get("width", 0.0))
+			if age >= TRACK_PULSE_SEC or pulse_width <= 0.05:
+				continue
+			var pulse_alpha := TRACK_PULSE_ALPHA * track_pulse_envelope(age)
+			if pulse_alpha <= 0.001:
+				continue
+			var color: Color = light["color"]
+			_track_fill_soft_wedge(canvas, chart, t, center, float(light["angle"]), pulse_width,
+				color, pulse_alpha * 0.6)
+	_draw_track_sparks(canvas, chart, t)
+
+
+func _draw_track_sparks(canvas: Control, chart: Chart, t: float) -> void:
 	for spark in _track_sparks:
 		var data := _boundary_point(chart, fposmod(float(spark["angle"]), 360.0) / 360.0, t)
 		if bool(data.get("gap", false)):
@@ -4259,6 +4328,206 @@ func _draw_track_particles(canvas: Control, chart: Chart, t: float) -> void:
 		var fade := 1.0 - float(spark["age"]) / maxf(0.001, float(spark["life"]))
 		var c: Color = spark["color"]
 		canvas.draw_circle(p, float(spark["size"]), Color(c.r, c.g, c.b, fade * 0.85))
+
+
+## WACCA 环外白边：按住时固定 0.85，松手后跟点击光一起 0.25s 线性淡出。
+static func wacca_rim_alpha(held: bool, release: float) -> float:
+	if held:
+		return WACCA_RIM_ALPHA
+	return WACCA_RIM_ALPHA * clampf(1.0 - release / TRACK_CLICK_RELEASE_SEC, 0.0, 1.0)
+
+
+## 判定档位颜色：PERFECT 粉紫、GREAT 绿、其余青；对应 WACCA 三段 ramp。
+static func wacca_tier_color(tier: String) -> Color:
+	match tier:
+		"PERFECT":
+			return Color(0.95, 0.52, 0.95)
+		"GREAT":
+			return Color(0.42, 0.93, 0.35)
+		_:
+			return Color(0.20, 0.85, 0.97)
+
+
+func _draw_press_rim(canvas: Control, chart: Chart, t: float, light: Dictionary) -> void:
+	var alpha := wacca_rim_alpha(bool(light.get("held", false)), float(light.get("release", 0.0)))
+	if alpha <= 0.001:
+		return
+	_track_fill_sector(canvas, chart, t, float(light.get("angle", 0.0)),
+		float(light.get("width", TRACK_GLOW_SPAN)), 1.0, 1.0 + WACCA_RIM_WIDTH,
+		Color(1, 1, 1), alpha)
+
+
+## Hold 橙光：核心铺到 0.7，外圈一条橙白边；和按下白光叠加，颜色随判定不换。
+func _draw_hold_glow(canvas: Control, chart: Chart, t: float) -> void:
+	for note in _held_holds.values():
+		var width: float = (note as Note).arc_width()
+		_track_fill_sector(canvas, chart, t, note.angle, width,
+			1.0 - WACCA_HOLD_CORE_LEN * 2.0, 1.0, WACCA_HOLD_GLOW, WACCA_HOLD_GLOW.a)
+		_track_fill_sector(canvas, chart, t, note.angle, width,
+			1.0, 1.0 + WACCA_RIM_WIDTH, WACCA_HOLD_GLOW, WACCA_HOLD_GLOW.a)
+
+
+## 等宽扇区：内/外半径都是环半径的比例，角度方向没有柔化，贴合 WACCA 的硬边。
+func _track_fill_sector(canvas: Control, chart: Chart, t: float, angle_deg: float,
+		span_deg: float, inner_r: float, outer_r: float, color: Color, alpha: float) -> void:
+	if alpha <= 0.001:
+		return
+	var half := deg_to_rad(clampf(span_deg, 1.0, 359.0) * 0.5)
+	var base := deg_to_rad(angle_deg)
+	var samples := maxi(8, int(span_deg / 4.0))
+	var outer := PackedVector2Array()
+	var inner := PackedVector2Array()
+	var colors := PackedColorArray()
+	var tint := Color(color.r, color.g, color.b, alpha)
+	for i in samples + 1:
+		var q := float(i) / float(samples) * 2.0 - 1.0
+		var data := _boundary_point(chart, fposmod(rad_to_deg(base + q * half), 360.0) / 360.0, t)
+		if bool(data.get("gap", false)):
+			_flush_track_band(canvas, outer, inner, colors, colors)
+			outer = PackedVector2Array()
+			inner = PackedVector2Array()
+			colors = PackedColorArray()
+			continue
+		var edge: Vector2 = data.point
+		var p_outer := project_design(edge * outer_r)
+		var p_inner := project_design(edge * inner_r)
+		if not _valid_point(p_outer) or not _valid_point(p_inner):
+			_flush_track_band(canvas, outer, inner, colors, colors)
+			outer = PackedVector2Array()
+			inner = PackedVector2Array()
+			colors = PackedColorArray()
+			continue
+		outer.append(p_outer)
+		inner.append(p_inner)
+		colors.append(tint)
+	_flush_track_band(canvas, outer, inner, colors, colors)
+
+
+## 向内飞的楔形：尾端满宽，头部收到 WACCA_SHOOT_TAPER。
+func _track_fill_tapered(canvas: Control, chart: Chart, t: float, angle_deg: float,
+		span_deg: float, tail_r: float, head_r: float, color: Color, alpha: float) -> void:
+	if alpha <= 0.001:
+		return
+	var half := deg_to_rad(clampf(span_deg, 1.0, 359.0) * 0.5)
+	var head_half := half * WACCA_SHOOT_TAPER
+	var base := deg_to_rad(angle_deg)
+	var samples := maxi(8, int(span_deg / 4.0))
+	var tail := PackedVector2Array()
+	var head := PackedVector2Array()
+	var colors := PackedColorArray()
+	var tint := Color(color.r, color.g, color.b, alpha)
+	for i in samples + 1:
+		var q := float(i) / float(samples) * 2.0 - 1.0
+		var tail_data := _boundary_point(chart, fposmod(rad_to_deg(base + q * half), 360.0) / 360.0, t)
+		var head_data := _boundary_point(chart, fposmod(rad_to_deg(base + q * head_half), 360.0) / 360.0, t)
+		if bool(tail_data.get("gap", false)) or bool(head_data.get("gap", false)):
+			_flush_track_band(canvas, tail, head, colors, colors)
+			tail = PackedVector2Array()
+			head = PackedVector2Array()
+			colors = PackedColorArray()
+			continue
+		var p_tail := project_design((tail_data.point as Vector2) * tail_r)
+		var p_head := project_design((head_data.point as Vector2) * head_r)
+		if not _valid_point(p_tail) or not _valid_point(p_head):
+			_flush_track_band(canvas, tail, head, colors, colors)
+			tail = PackedVector2Array()
+			head = PackedVector2Array()
+			colors = PackedColorArray()
+			continue
+		tail.append(p_tail)
+		head.append(p_head)
+		colors.append(tint)
+	_flush_track_band(canvas, tail, head, colors, colors)
+
+
+func _spawn_hold_spark(angle: float, width: float) -> void:
+	if _track_sparks.size() >= TRACK_PARTICLE_BUDGET:
+		_track_sparks.pop_front()
+	_track_sparks.append({
+		"angle": fposmod(angle + _track_rng.randf_range(-width * 0.5, width * 0.5), 360.0),
+		"radius": _track_rng.randf_range(0.90, 1.0),
+		"drift": _track_rng.randf_range(0.25, 0.55),
+		"size": _track_rng.randf_range(1.0, 2.4),
+		"age": 0.0,
+		"life": _track_rng.randf_range(0.20, 0.40),
+		"color": Color(1.0, 0.80, 0.30),
+	})
+
+
+func _spawn_hit_sparks(angle: float, width: float, tier: String) -> void:
+	var count := 4
+	if tier == "PERFECT":
+		count = 24
+	elif tier == "GREAT":
+		count = 6
+	var colors: Array[Color] = [Color(1, 1, 1), Color(1, 0.95, 0.5), Color(1, 0.55, 0.85)]
+	if tier == "GREAT":
+		colors = [Color(0.6, 1.0, 0.95)]
+	elif tier != "PERFECT":
+		colors = [Color(0.5, 0.85, 1.0)]
+	for i in count:
+		if _hit_sparks.size() >= WACCA_HIT_SPARK_BUDGET:
+			_hit_sparks.pop_front()
+		_hit_sparks.append({
+			"angle": fposmod(angle + _track_rng.randf_range(-width * 0.5, width * 0.5), 360.0),
+			"radius": _track_rng.randf_range(0.6, 1.0),
+			"drift": _track_rng.randf_range(0.3, 1.2),
+			"size": _track_rng.randf_range(1.2, 3.4),
+			"age": 0.0,
+			"life": _track_rng.randf_range(0.2, 0.4),
+			"color": colors[i % colors.size()],
+		})
+
+
+func _update_hit_sparks(delta: float) -> void:
+	for i in range(_hit_sparks.size() - 1, -1, -1):
+		var spark: Dictionary = _hit_sparks[i]
+		spark["age"] = float(spark["age"]) + delta
+		spark["radius"] = float(spark["radius"]) - float(spark["drift"]) * delta
+		if float(spark["age"]) >= float(spark["life"]) or float(spark["radius"]) < 0.05:
+			_hit_sparks.remove_at(i)
+
+
+func _draw_hit_sparks(canvas: Control, chart: Chart, t: float) -> void:
+	for spark in _hit_sparks:
+		var data := _boundary_point(chart, fposmod(float(spark["angle"]), 360.0) / 360.0, t)
+		if bool(data.get("gap", false)):
+			continue
+		var p := project_design((data.point as Vector2) * float(spark["radius"]))
+		if not _valid_point(p):
+			continue
+		var fade := 1.0 - float(spark["age"]) / maxf(0.001, float(spark["life"]))
+		var c: Color = spark["color"]
+		canvas.draw_circle(p, float(spark["size"]), Color(c.r, c.g, c.b, fade))
+
+
+## WACCA 命中：pop 扇区 + 白环 + 向内飞的楔形 + 火花；替换默认三带柔光。
+func _draw_wacca_hits(canvas: Control, chart: Chart, t: float) -> void:
+	for light in _track_hits:
+		var age := float(light.get("age", 0.0))
+		var angle := float(light.get("angle", 0.0))
+		var width := float(light.get("width", TRACK_HIT_SPAN))
+		var tier := String(light.get("tier", "PERFECT"))
+		var color := wacca_tier_color(tier)
+		if age <= WACCA_POP_SEC:
+			var p := clampf(age / WACCA_POP_SEC, 0.0, 1.0)
+			_track_fill_sector(canvas, chart, t, angle, width,
+				1.0 - WACCA_POP_LEN, 1.0, color, 1.0 - p)
+			_track_fill_sector(canvas, chart, t, angle, width,
+				1.0 - WACCA_POP_CORE, 1.0, Color(1, 1, 1), (1.0 - p) * (1.0 - p))
+		if age <= WACCA_HIT_RIM_SEC:
+			var r := clampf(age / WACCA_HIT_RIM_SEC, 0.0, 1.0)
+			_track_fill_sector(canvas, chart, t, angle, width,
+				1.0, 1.0 + WACCA_RIM_WIDTH, Color(1, 1, 1), 1.0 - r * r)
+		if age <= WACCA_SHOOT_SEC:
+			var s := clampf(age / WACCA_SHOOT_SEC, 0.0, 1.0)
+			var head := 1.0 - WACCA_SHOOT_DIST * (1.0 - pow(1.0 - s, 2.0))
+			var tail := minf(1.0, head + WACCA_SHOOT_LEN)
+			# 末段 head 追上 tail，零宽多边形无法三角化；直接收掉。
+			if tail > head + 0.01:
+				_track_fill_tapered(canvas, chart, t, angle, width * WACCA_SHOOT_ARC,
+					tail, head, color, 0.80 * (1.0 - s))
+	_draw_hit_sparks(canvas, chart, t)
 
 
 ## 屏幕点反算成环平面角度：用当前相机/倾斜的仿射轴，鼠标在环外也能算。
@@ -6330,14 +6599,16 @@ func add_ring_light(note: Note, perfect: bool) -> void:
 
 
 ## 命中环扇形：按拍品等级配色，所有判定档位都出，和 PERFECT 特效分开。
-func add_track_hit(angle: float, color: Color, width: float = 0.0) -> void:
+func add_track_hit(angle: float, color: Color, width: float = 0.0, tier: String = "") -> void:
 	if not track_glow or fx_budget == "off":
 		return
 	_track_hits.append({"angle": fposmod(angle, 360.0), "color": color, "age": 0.0,
-		"width": maxf(0.0, width)})
+		"width": maxf(0.0, width), "tier": tier})
 	while _track_hits.size() > TRACK_HIT_BUDGET:
 		_track_hits.pop_front()
-	if track_particles:
+	if wacca_hit_fx:
+		_spawn_hit_sparks(angle, maxf(8.0, width), tier)
+	elif track_particles:
 		for i in TRACK_PARTICLE_BURST:
 			_spawn_track_spark(fposmod(angle, 360.0), maxf(8.0, width), color)
 	if _overlay != null:
