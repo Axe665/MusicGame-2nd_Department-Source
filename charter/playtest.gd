@@ -184,8 +184,7 @@ var bench_mode: bool = false
 var timing_detail: bool = false
 ## 实验粒子轨道光；默认关，回放沿用录制时的选择。
 var track_particles: bool = false
-## 固定 60Hz 判定步长（实验）：true 时按 16.667ms 步进消耗判定，而不是每帧一次。
-var fixed_judgement_step: bool = false
+## 固定 60Hz 判定步长：按 16.667ms 步进消耗判定，而不是每帧一次。
 var _fixed_judge_ms: float = NAN
 ## AUTO 自动演示合成按键和轨迹采样，共用命中、特效、音效和结算逻辑。
 var auto_play: bool = false
@@ -384,7 +383,6 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String, p_level: f
 	_preview.track_particles = track_particles
 	_preview.ring_smooth = bool(_app.ring_smooth if _app != null else true)
 	_preview.path_mesh_3d = bool(_app.path_mesh_3d if _app != null else false)
-	fixed_judgement_step = bool(_app.fixed_judgement_step if _app != null else false)
 	_fixed_judge_ms = NAN
 	_preview.set_path_judgement_visible(bool(_app.show_path_judgement if _app != null else false))
 	_preview.cursor_scale = float(_app.cursor_scale if _app != null else 1.0)
@@ -1335,10 +1333,7 @@ func _process(delta: float) -> void:
 		_auto_step(judge_ms, beat, delta)
 		_preview.mouse_screen = _auto_cursor
 		_preview._update_cursor()
-	if fixed_judgement_step:
-		_judge_fixed_step(judge_ms)
-	else:
-		_judge_all(judge_ms, beat)
+	_judge_fixed_step(judge_ms)
 	_path_motion_samples.clear()
 	if bench_mode:
 		_bench_tick(judge_ms, beat)
@@ -1392,7 +1387,6 @@ func _start_recording() -> void:
 		"track_glow": _preview.track_glow,
 		"track_particles": track_particles,
 		"ring_smooth": _preview.ring_smooth,
-		"fixed_judgement_step": fixed_judgement_step,
 		"path_mesh_3d": _preview.path_mesh_3d,
 		# 回放沿用录制时的打击音设置，声音才对得上（老回放只有 hit_sfx 字符串）。
 		"mute_hit_sfx": bool(_app.mute_hit_sfx) if _app != null else false,
@@ -1456,7 +1450,6 @@ func _enter_replay(data: Replay) -> void:
 	_preview.track_particles = track_particles
 	_preview.ring_smooth = bool(data.settings.get("ring_smooth", true))
 	_preview.path_mesh_3d = bool(data.settings.get("path_mesh_3d", false))
-	fixed_judgement_step = bool(data.settings.get("fixed_judgement_step", false))
 	_fixed_judge_ms = NAN
 	_preview._mesh_dirty = true
 	if data.settings.has("mute_hit_sfx") and _sfx != null:

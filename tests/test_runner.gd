@@ -43,6 +43,7 @@ func _initialize() -> void:
 		"test_style_presets",
 		"test_hud_visible_persists",
 		"test_track_light_persists",
+		"test_fixed_judgement_step",
 		"test_path_mesh_3d",
 		"test_hit_volume_migrates_from_sfx",
 		"test_position_judgement",
@@ -1419,7 +1420,6 @@ func test_track_light_persists() -> bool:
 	app._load_settings()
 	app.show_track_particles = true
 	app.path_mesh_3d = true
-	app.fixed_judgement_step = true
 	app.hit_volume = 63.0
 	app.save_settings()
 	var reread: Node = script.new()
@@ -1435,6 +1435,24 @@ func test_track_light_persists() -> bool:
 		file.close()
 	app.free()
 	reread.free()
+	return true
+
+
+## 判定永远按 16.667ms 步进：一帧内的多格逐个补，未跨格不重复判定。
+func test_fixed_judgement_step() -> bool:
+	var run := Playtest.new()
+	run.chart = DemoChart.make_demo()
+	run._preview = Preview3D.new()
+	run._init_states()
+	run._fixed_judge_ms = 0.0
+	run._judge_fixed_step(10.0)
+	near(run._fixed_judge_ms, 0.0, 0.0001, "a frame shorter than one step waits for the next step")
+	run._judge_fixed_step(20.0)
+	near(run._fixed_judge_ms, 1000.0 / 60.0, 0.001, "crossing the first step advances judgement once")
+	run._judge_fixed_step(40.0)
+	near(run._fixed_judge_ms, 2.0 * 1000.0 / 60.0, 0.001, "a long frame catches up every crossed step")
+	run._preview.free()
+	run.free()
 	return true
 
 

@@ -209,7 +209,6 @@ var _playtest_mouse: CheckBox = null
 var _playtest_perfect_fx: CheckBox = null
 var _playtest_timing_detail: CheckBox = null
 var _playtest_track_particles: CheckBox = null
-var _playtest_fixed_judge: CheckBox = null
 var _playtest_path_mesh_3d: CheckBox = null
 var _playtest_wait_indicator: OptionButton = null
 var _playtest_path_judgement: CheckBox = null
@@ -3710,8 +3709,6 @@ func _open_playtest_setup(from_start: bool) -> void:
 		_playtest_timing_detail.button_pressed = bool(_app.show_timing_detail)
 	if _playtest_track_particles != null:
 		_playtest_track_particles.button_pressed = bool(_app.show_track_particles)
-	if _playtest_fixed_judge != null:
-		_playtest_fixed_judge.button_pressed = bool(_app.fixed_judgement_step)
 	if _playtest_path_mesh_3d != null:
 		_playtest_path_mesh_3d.button_pressed = bool(_app.path_mesh_3d)
 	if _playtest_wait_indicator != null:
@@ -4406,8 +4403,6 @@ func _build_playtest_dialog() -> void:
 	experiment.add_child(_playtest_track_particles)
 
 	_playtest_section(experiment, "性能 / 判定")
-	_playtest_fixed_judge = _experimental_check(experiment, "固定 60Hz 判定步长",
-		"对齐 Estella FrameStabilityContainer：每 16.667ms 推进一次判定，而不是每帧一次。默认关；回放会按录制时的选择重演。")
 	_playtest_path_mesh_3d = _experimental_check(experiment, "Path 3D 面片",
 		"把 Path 的条带和履带纹做成环局部 3D 网格，只在形变/擦除时重建；默认关，关掉走现有 2D 路径。")
 	var exp_hint := Label.new()
@@ -4521,8 +4516,6 @@ func _commit_playtest_settings() -> void:
 		_app.path_wait_indicator = App.PATH_WAIT_MODES[clampi(_playtest_wait_indicator.selected, 0, App.PATH_WAIT_MODES.size() - 1)]
 	if _playtest_path_judgement != null:
 		_app.show_path_judgement = _playtest_path_judgement.button_pressed
-	if _playtest_fixed_judge != null:
-		_app.fixed_judgement_step = _playtest_fixed_judge.button_pressed
 	if _playtest_path_mesh_3d != null:
 		_app.path_mesh_3d = _playtest_path_mesh_3d.button_pressed
 	if _playtest_ring_smooth != null:
@@ -4552,7 +4545,6 @@ func _commit_playtest_settings() -> void:
 		_apply_track_light(_playtest._preview)
 		_playtest._preview.ring_smooth = _app.ring_smooth
 		_playtest._preview.path_mesh_3d = _app.path_mesh_3d
-		_playtest.fixed_judgement_step = _app.fixed_judgement_step
 		_playtest._fixed_judge_ms = NAN
 		_playtest._preview._mesh_dirty = true
 		_playtest._preview.set_path_judgement_visible(_app.show_path_judgement)
