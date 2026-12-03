@@ -43,6 +43,64 @@ static func platform_suffix() -> String:
 	return "-windows.zip" if OS.get_name() == "Windows" else "-linux.zip"
 
 
+## 解析代理地址：http://host:port、host:port、带账号的 URL 都接受。
+## Godot 的 HTTPRequest 只支持 HTTP CONNECT，SOCKS 直接忽略。
+static func parse_proxy(raw: String) -> Array:
+	var text := raw.strip_edges()
+	if text.is_empty():
+		return []
+	var scheme := "http"
+	if text.to_lower().begins_with("socks"):
+		return []
+	if text.contains("://"):
+		var split := text.split("://", true, 1)
+		scheme = split[0].to_lower()
+		text = split[1]
+	text = text.get_slice("/", 0)
+	var at := text.rfind("@")
+	if at >= 0:
+		text = text.substr(at + 1)
+	var host := text
+	var port := 443 if scheme == "https" else 80
+	if text.begins_with("["):
+		var close := text.find("]")
+		if close < 0:
+			return []
+		host = text.substr(1, close - 1)
+		if text.substr(close + 1, 1) == ":":
+			port = int(text.substr(close + 2))
+	elif text.contains(":"):
+		host = text.get_slice(":", 0)
+		port = int(text.get_slice(":", 1))
+	if host.is_empty() or port <= 0 or port > 65535:
+		return []
+	return [host, port]
+
+
+## 系统代理：Godot 不会自动读 HTTPS_PROXY/HTTP_PROXY，没套代理时直连 GitHub
+## 只有几十 KB/s，进度条看起来像卡住。优先 HTTPS_PROXY，SOCKS 跳过。
+static func system_proxy() -> Array:
+	for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]:
+		var parsed := parse_proxy(OS.get_environment(key))
+		if not parsed.is_empty():
+			return parsed
+	var host := String(ProjectSettings.get_setting("network/http_proxy/host", ""))
+	var port := int(ProjectSettings.get_setting("network/http_proxy/port", 0))
+	if not host.is_empty() and port > 0:
+		return [host, port]
+	return []
+
+
+func _new_http(timeout: float) -> HTTPRequest:
+	var http := HTTPRequest.new()
+	http.timeout = timeout
+	var proxy := system_proxy()
+	if not proxy.is_empty():
+		http.set_http_proxy(String(proxy[0]), int(proxy[1]))
+		http.set_https_proxy(String(proxy[0]), int(proxy[1]))
+	return http
+
+
 ## 下载地址优先用 GitHub API 的资产地址。browser_download_url 会 302 到
 ## release-assets.githubusercontent.com，Godot 的 HTTPRequest 在这条跨域跳转上
 ## 连接失败（result=2 / HTTP 0），进度条永远 0；API 地址 + octet-stream 正常。
@@ -259,8 +317,7 @@ func apply_and_restart() -> bool:
 # ---------------------------------------------------------------- 网络
 
 func _request_text(url: String, accept: String = "application/vnd.github+json") -> String:
-	var http := HTTPRequest.new()
-	http.timeout = 30.0
+	var http := _new_http(30.0)
 	add_child(http)
 	var headers := PackedStringArray([
 		"User-Agent: %s" % USER_AGENT,
@@ -289,8 +346,7 @@ func _request_text(url: String, accept: String = "application/vnd.github+json") 
 
 
 func _download(url: String, target_abs: String) -> bool:
-	var http := HTTPRequest.new()
-	http.timeout = 1200.0
+	var http := _new_http(1200.0)
 	http.download_file = target_abs
 	add_child(http)
 	var headers := PackedStringArray([
@@ -314,7 +370,7 @@ func _download(url: String, target_abs: String) -> bool:
 			http.queue_free()
 			return false
 		var got := http.get_downloaded_bytes()
-		if got - last_report > 1024 * 1024:
+		if got - last_report >= 256 * 1024:
 			last_report = got
 			progress_changed.emit(got, http.get_body_size())
 	http.queue_free()

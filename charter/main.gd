@@ -4074,6 +4074,9 @@ func _on_update_progress(got: int, total: int) -> void:
 	if total > 0:
 		_update_progress.value = clampf(float(got) / float(total) * 100.0, 0.0, 100.0)
 		_update_status_label.text = "正在下载 %s / %s" % [_format_bytes(got), _format_bytes(total)]
+	else:
+		# 服务器没给 Content-Length 时至少让已下载字节数动起来。
+		_update_status_label.text = "正在下载 %s" % _format_bytes(got)
 
 
 func _build_update_rows(parent: Control) -> void:
