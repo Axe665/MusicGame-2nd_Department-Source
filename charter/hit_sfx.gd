@@ -22,11 +22,19 @@ const HEAD_KINDS := ["don", "path"]
 ## 同一帧内的合键（间隔 ≤ 这个毫秒数）不互相截断，否则双押等同时按下的音符只响一个。
 const HIT_CUT_GRACE_MS := 8
 
+## 每种音效自己的播放器池：长音（Path/Tail）满员时只轮换同类，
+## 不会把正在响的 Tap 顶掉（EstellaAudio 的 per-audio pool 做法）。
+const POOL_SIZE := 4
+
 var _streams: Dictionary = {}
 var _tick_stream: AudioStreamWAV = null
 var _tick_player: AudioStreamPlayer = null
+## 所有播放器的扁平列表，测试/停音用；实际选池走 _pools。
 var _players: Array[AudioStreamPlayer] = []
+var _pools: Dictionary = {}
+var _pool_cursors: Dictionary = {}
 var _index: int = 0
+var _last_player: AudioStreamPlayer = null
 ## 静音打击音：true 时 play()/play_tick() 直接不发声（编辑器和试玩一致）。
 var muted: bool = false
 ## 自定义开头音效（user:// 路径）。空 = 用内置 don/path；加载失败也退回内置。
@@ -57,12 +65,15 @@ func _ready() -> void:
 		var stream: AudioStream = load(String(PATHS[key]))
 		if stream != null:
 			_streams[key] = stream
-	for i in 10:
-		var player := AudioStreamPlayer.new()
-		player.bus = "SFX"
-		player.volume_db = VOLUME_DB
-		add_child(player)
-		_players.append(player)
+		var pool: Array[AudioStreamPlayer] = []
+		for i in POOL_SIZE:
+			var player := AudioStreamPlayer.new()
+			player.bus = "SFX"
+			player.volume_db = VOLUME_DB
+			add_child(player)
+			pool.append(player)
+			_players.append(player)
+		_pools[key] = pool
 
 
 func set_muted(value: bool) -> void:
@@ -172,10 +183,14 @@ func play(kind: String, pitch: float = 1.0, db_offset: float = 0.0) -> void:
 	var custom := kind in HEAD_KINDS and _custom_head != null
 	var custom_slide := kind == "slide" and _custom_slide != null
 	var stream: AudioStream = _custom_head if custom else (_custom_slide if custom_slide else _streams.get(kind))
-	if stream == null or _players.is_empty():
+	var pool: Array = _pools.get(kind, [])
+	if stream == null or pool.is_empty():
 		return
-	var player := _players[_index % _players.size()]
+	var cursor := int(_pool_cursors.get(kind, 0))
+	var player: AudioStreamPlayer = pool[cursor % pool.size()]
+	_pool_cursors[kind] = cursor + 1
 	_index += 1
+	_last_player = player
 	# 「截停」：开头音效和 Path 启动音各自成组，上一声还在响就直接停掉，连打不会叠成一片。
 	# 同帧合键（间隔 ≤ HIT_CUT_GRACE_MS）保留叠加，双押不会只响一个。
 	if kind in HEAD_KINDS:

@@ -31,6 +31,7 @@ func _ready() -> void:
 	await _frames(2)
 
 	var preview: Preview3D = load("res://tests/bench_preview.gd").new() as Preview3D
+	preview.perf_accumulate = true
 	preview.set_anchors_preset(Control.PRESET_FULL_RECT)
 	add_child(preview)
 	preview.chart_override = chart

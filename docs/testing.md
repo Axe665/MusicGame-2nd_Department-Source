@@ -102,6 +102,15 @@ godot --headless --path . res://tests/perf_harness.tscn -- \
 | `bench_canvas.gd` / `bench_preview.gd` | 画布 / 预览绘制基准 |
 | `perf_harness.tscn` + `perf_baseline.json` | 回退门禁和基线 |
 
+只看脚本和绘制命令录制、不把软件光栅化算进来时，用 dummy 渲染器：
+
+```bash
+xvfb-run -a godot --path . --rendering-driver dummy res://tests/perf_harness.tscn -- \
+  --scenario=playtest --notes=2000 --keys=1 --frames=90 --warmup=20
+```
+
+`bench_preview.gd` 会设 `preview.perf_accumulate = true`，`PERF playtest.sections` 不再被 2 秒调试打印清零，并额外给出 `path_proj / path_strip / path_chev / path_head` 四个 Path 子项。对比基准见 `docs/performance.md`。
+
 ## 已做的性能优化
 
 **渲染**

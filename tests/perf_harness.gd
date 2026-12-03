@@ -257,6 +257,7 @@ func _with_playtest() -> void:
 	if not sb_dir.is_empty():
 		chart.metadata["storyboard"] = sb_dir
 	var preview: Preview3D = load("res://tests/bench_preview.gd").new()
+	preview.perf_accumulate = true
 	add_child(preview)
 	preview.position = Vector2.ZERO
 	preview.size = Vector2(1280, 720)

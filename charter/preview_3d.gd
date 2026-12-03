@@ -404,6 +404,13 @@ var _perf_draw_usec: int = 0
 var _perf_frames: int = 0
 ## [seeks, paths, holds, notes, fx, hud, bar, cursor, audio] 的累计微秒。
 var _perf_sections: Array[int] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+## 基准模式下不要每 2 秒清零，summary() 才能拿到整段运行的每帧均值。
+var perf_accumulate: bool = false
+## Path 子项（微秒）：投影 / 条带 / 箭头履带 / 头尾装饰。
+var _perf_path_proj_usec: int = 0
+var _perf_path_strip_usec: int = 0
+var _perf_path_chevron_usec: int = 0
+var _perf_path_head_usec: int = 0
 var _perf_proc_usec: int = 0
 var _perf_mesh_usec: int = 0
 var _perf_since_usec: int = 0
@@ -1171,7 +1178,7 @@ func _process(_delta: float) -> void:
 		var perf_now := Time.get_ticks_usec()
 		if _perf_since_usec == 0:
 			_perf_since_usec = perf_now
-		elif perf_now - _perf_since_usec >= 2000000 and _perf_frames > 0:
+		elif not perf_accumulate and perf_now - _perf_since_usec >= 2000000 and _perf_frames > 0:
 			var per := float(maxi(1, _perf_frames)) * 1000.0
 			if OS.is_debug_build():
 				print("[perf] fps=%.0f draw=%.2f proc=%.2f mesh=%.2f | path=%.2f hold=%.2f note=%.2f fx=%.2f hud=%.2f bar=%.2f cursor=%.2f audio=%.2f" % [
@@ -4975,6 +4982,7 @@ func _path_stroke_runs(chart: Chart, note: Note, beat: float, projection_key: St
 	var recut: bool = count_changed or cut_version != stroke.cut_version
 	var total: float = note.duration()
 	if reproject:
+		var pt0 := Time.get_ticks_usec()
 		stroke.points.resize(count + 1)
 		stroke.distances.resize(count + 1)
 		var distance: float = 0.0
@@ -4986,6 +4994,7 @@ func _path_stroke_runs(chart: Chart, note: Note, beat: float, projection_key: St
 			stroke.points[i] = point
 			stroke.distances[i] = distance
 		stroke.projection_key = projection_key
+		_perf_path_proj_usec += Time.get_ticks_usec() - pt0
 	if recut:
 		stroke.erased.resize(count + 1)
 		for i in count + 1:
@@ -5062,20 +5071,28 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 			if visible_count > 1:
 				canvas.draw_polyline(piece, Color(1, 1, 1, 0.34 * trail_dim), band_width * 1.7 + 8.0, false)
 			# 轨迹本体：黑边横截面贴图 + 染色色芯，和环上音符共用同一套条带画法。
+			var st := Time.get_ticks_usec()
 			NoteBand.draw(canvas, piece, band_width * 1.7 + 4.0,
 				NoteSkin.path_edge(band_width * 1.7 + 4.0), Color(1, 1, 1, trail_dim))
+			_perf_path_strip_usec += Time.get_ticks_usec() - st
 			if path_style == "ribbon":
 				# B 半透明丝带：宽而透的身体 + 一道亮边（Arcaea 式）。
+				var st2 := Time.get_ticks_usec()
 				NoteBand.draw(canvas, piece, band_width * 1.55, NoteSkin.band_core(),
 					Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.40 * trail_dim))
 				NoteBand.draw(canvas, piece, band_width * 0.42, NoteSkin.band_core(),
 					Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim))
+				_perf_path_strip_usec += Time.get_ticks_usec() - st2
 			else:
 				# A 粗 chevron 履带：实心带 + 内部箭头纹，方向一眼可读。
+				var st3 := Time.get_ticks_usec()
 				NoteBand.draw(canvas, piece, band_width * 1.7, NoteSkin.band_core(),
 					Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim))
+				_perf_path_strip_usec += Time.get_ticks_usec() - st3
 				if not dense_paths:
+					var ct := Time.get_ticks_usec()
 					_draw_tread_marks(piece, band_width * 1.7, Color(0.04, 0.05, 0.08, 0.45 * trail_dim), run_offset, stroke_total)
+					_perf_path_chevron_usec += Time.get_ticks_usec() - ct
 			# 方向箭头：丝带靠它读方向；履带本身已经带纹，只在远处留少量箭头。
 			# 同屏 24 条以上时省略箭头/履带纹，保留轨迹本体（省掉大量小图元）。
 			if dense_paths:
@@ -5084,12 +5101,14 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 			var chevron_spacing := maxf(36.0, chevron_size * 2.3)
 			if path_style == "tread":
 				chevron_spacing *= 2.2
+			var ch := Time.get_ticks_usec()
 			for sample in _chevron_samples(piece, chevron_spacing, chevron_size * 1.9, run_offset, stroke_total):
 				# 试玩时轨迹已经被擦到光标处，剩下的每一段都在前方，不该再按“piece 内比例”压暗。
 				var chevron_color := future if playtest_mode else (passed if sample.fraction < progress else future)
 				_queue_chevron(sample.point, sample.direction, chevron_color, chevron_size)
 			# 这一个 run 的箭头/履带纹一次提交，绘制次序和逐个画时一致。
 			_flush_chevrons(canvas)
+			_perf_path_chevron_usec += Time.get_ticks_usec() - ch
 	if selected and trail_on:
 		# 中间判定点只在选中时绘制，避免多星星铺满采样点拖慢编辑器。
 		for sample_beat in note.path_sample_beats():
@@ -5114,6 +5133,7 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 			if _valid_point(node):
 				_draw_diamond(canvas, node, 5.0, UITheme.CYAN)
 				canvas.draw_circle(node, 1.8, UITheme.INK)
+	var ht := Time.get_ticks_usec()
 	# 星头和 Tap/Bell/Seek 用同一条下落曲线：出生 1/6 半径 → 判定拍落到环上。
 	var fall_progress := _note_progress(chart, note, t)
 	var fall_ratio: float = lerpf(Note.SPAWN_LENGTH_RATIO, 1.0, fall_progress)
@@ -5228,7 +5248,7 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 		var wait_radius := head_radius if wait_mode == "shrink" else maxf(head_radius, 24.0 * ns * PATH_SIZE_SCALE)
 		_draw_path_wait_indicator(canvas, ring_head, wait_radius,
 			wait_state.x, wait_state.y * dim * trail_fade, wait_mode, accent)
-
+	_perf_path_head_usec += Time.get_ticks_usec() - ht
 
 
 static func cursor_main_diameter(scale: float) -> float:
