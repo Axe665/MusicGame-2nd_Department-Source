@@ -40,6 +40,7 @@ var _keys := 200
 var _sample_frames := 120
 var _warmup := 30
 var _chart_path := ""
+var _path3d := true
 var _baseline_path := ""
 var _budget_ms := 0.0
 var _main: Control = null
@@ -89,6 +90,8 @@ func _parse_args() -> void:
 				_warmup = int(value)
 			"chart":
 				_chart_path = value
+			"path3d":
+				_path3d = value != "0" and value != "false"
 			"baseline":
 				_baseline_path = value
 			"budget-ms":
@@ -110,11 +113,11 @@ func _scenario_list() -> Array[String]:
 
 
 func _print_meta() -> void:
-	print("PERF_META godot=%s renderer=%s display=%s max_fps=%d floor_ms=%.2f calibration_ms=%.2f chart=%s notes=%d keys=%d" % [
+	print("PERF_META godot=%s renderer=%s display=%s max_fps=%d floor_ms=%.2f calibration_ms=%.2f chart=%s notes=%d keys=%d path3d=%d" % [
 		Engine.get_version_info()["string"], RenderingServer.get_video_adapter_name(),
 		DisplayServer.get_name(), Engine.max_fps, _floor_ms, _calibration_ms,
 		_chart_path if not _chart_path.is_empty() else "synthetic",
-		_notes, _keys])
+		_notes, _keys, int(_path3d)])
 
 
 ## 固定工作量的耗时（2000 音符谱面序列化）：用来校正不同机器的算力差异，
@@ -268,19 +271,19 @@ func _with_playtest() -> void:
 	preview.show_notes = true
 	preview.show_storyboard = not sb_dir.is_empty()
 	preview.show_storyboard_background = true
-	# 落在密集段：0 拍附近只有一两颗音符，测不出每帧成本。
-	preview.time_beat = 400.0
+	# 落在密集段的中点：0 拍附近只有一两颗音符，测不出每帧成本。
+	var base_beat := maxf(0.0, float(_notes) / 4.0)
+	preview.time_beat = base_beat
+	preview.path_mesh_3d = _path3d
 	await _frames(_warmup)
-	var beat := 400.0
 	var probe: StoryboardProbe = null
 	if not sb_dir.is_empty():
 		probe = StoryboardProbe.new()
 		probe.preview = preview
 		probe.size = Vector2(1280, 720)
 		add_child(probe)
-	await _sample("playtest", func(_index: int) -> void:
-		beat += 1.0 / 60.0
-		preview.time_beat = beat
+	await _sample("playtest", func(index: int) -> void:
+		preview.time_beat = base_beat + float(index) / 60.0
 		if probe != null:
 			probe.queue_redraw())
 	if probe != null:

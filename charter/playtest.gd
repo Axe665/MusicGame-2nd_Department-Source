@@ -55,6 +55,8 @@ const PATH_TAIL_RADIUS := 192.0
 const PATH_TAIL_RADIUS_RATIO := 0.42
 const PathTracker = preload("res://core/path_progress.gd")
 const PATH_INPUT_CAPACITY := 2048
+## MISS 音 5 秒内只响一次（Estella 的 AudioSystem 同款节流）。
+const MISS_SFX_COOLDOWN_MS := 5000
 const PATH_LOG_LIMIT_BYTES := 4 * 1024 * 1024
 ## 尾区早到 GOOD 的基础窗口；实际早到窗口取 max(这个, Perfect 扩展值)。
 const PATH_TAIL_SWEEP_EARLY_MS := 300.0
@@ -191,14 +193,30 @@ var auto_play: bool = false
 var _auto_index: int = 0
 var _auto_cursor: Vector2 = Vector2.ZERO
 var _auto_hold_keys: Dictionary = {}   # note_id -> {"key": int, "end_ms": float}
+## 当前真正按着的 Hold：驱动可选 hold_loop.ogg，松手/完成时移除。
+var _hold_audio_ids: Dictionary = {}
+var _last_miss_sfx_ms: int = -100000
 var _auto_key_phase: int = 0
 ## One bounded batch is shared by all active paths; consuming one never steals
 ## a real movement from another path that overlaps it.
-var _path_motion_samples: Array[Dictionary] = []
+## 并行 Packed 数组：8kHz 鼠标下每帧上百个采样，Dictionary 的分配和 GC 压力太大。
+var _path_motion_points: PackedVector2Array = []
+var _path_motion_times: PackedFloat64Array = []
+var _path_motion_breaks: PackedByteArray = []
 ## Diagnostic capture for the current input investigation; F9 toggles capture.
 var path_input_logging := false
 var _path_input_log: FileAccess
 var _path_input_log_path := ""
+## 音频钟探针：记录“真实播放位置时钟”和“墙钟推算”的差，以及帧间隔。
+## 默认只在 debug build 或 F3 debug overlay 打开时采样；写文件只在 F3 打开时。
+var _clock_err: PackedFloat32Array = []
+var _clock_gap: PackedFloat32Array = []
+var _clock_all_err: PackedFloat32Array = []
+var _clock_all_gap: PackedFloat32Array = []
+var _clock_probe_last_usec: int = 0
+var _clock_probe_since_usec: int = 0
+var _clock_probe_log: FileAccess = null
+var _clock_probe_log_path := ""
 ## 回放：录制本局输入；播放时把录制的事件按时间喂回同一套判定。
 var _record: Replay = null
 var _recording: bool = false
@@ -1006,6 +1024,10 @@ func _init_states() -> void:
 	_states.clear()
 	_red_states.clear()
 	_key_presses.clear()
+	_hold_audio_ids.clear()
+	_last_miss_sfx_ms = -100000
+	if _sfx != null:
+		_sfx.set_hold_active(false)
 	_last_hit_press_ms = -1.0e9
 	_seek_presses.clear()
 	_seek_scroll_dir = -1
@@ -1135,7 +1157,7 @@ func _init_states() -> void:
 	_auto_index = _judge_from
 	_auto_cursor = Vector2.ZERO
 	_auto_hold_keys.clear()
-	_path_motion_samples.clear()
+	_path_motion_clear()
 	# 扫键串：连续 Bell（≤45ms、角度在动）共用整条链的提前量。一次扫过去时
 	# 先经过的铃能提前锁上，到各自判定线再结算，不会因为“扫得太快”漏掉后半段。
 	var previous_bell: Note = null
@@ -1261,6 +1283,7 @@ func _prepare_audio(token: int) -> void:
 
 func _start_audio() -> void:
 	_last_chart_ms = -INF
+	_reset_clock_probe()
 	_clock = AudioClock.new()
 	_audio_delay_ms = 0.0
 	var bench_audio := bench_mode and "--bench-audio" in OS.get_cmdline_user_args()
@@ -1318,6 +1341,7 @@ func _process(delta: float) -> void:
 	if not _running or chart == null or _paused:
 		return
 	var chart_ms := _chart_ms()
+	_clock_probe_sample(chart_ms)
 	if _audio_delay_ms > 0.0 and _audio != null and chart_ms >= chart.offset_ms:
 		_audio_delay_ms = 0.0
 		_audio.play(0.0)
@@ -1334,7 +1358,9 @@ func _process(delta: float) -> void:
 		_preview.mouse_screen = _auto_cursor
 		_preview._update_cursor()
 	_judge_fixed_step(judge_ms)
-	_path_motion_samples.clear()
+	_path_motion_clear()
+	if _sfx != null:
+		_sfx.set_hold_active(not _hold_audio_ids.is_empty())
 	if bench_mode:
 		_bench_tick(judge_ms, beat)
 		_bench_mouse(beat)
@@ -1417,7 +1443,7 @@ func _enter_replay(data: Replay) -> void:
 	_last_press_ms.clear()
 	_key_presses.clear()
 	_seek_presses.clear()
-	_path_motion_samples.clear()
+	_path_motion_clear()
 	_seek_scroll_dir = -1
 	_seek_scroll = 0.0
 	_seek_scroll_ms = -INF
@@ -1572,7 +1598,7 @@ func _seek_replay(fraction: float) -> void:
 		var judge_ms := _replay_ms + _active_offset()
 		_apply_replay_input(judge_ms)
 		_judge_all(judge_ms, chart.timing.chart_ms_to_beat(_replay_ms))
-		_path_motion_samples.clear()
+		_path_motion_clear()
 		_prune_input_queues(judge_ms)
 	_sim_silent = false
 	# 先重锚时钟，再刷新 HUD/画面：_update_hud_state() 会经过 _chart_ms()，
@@ -2190,6 +2216,7 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 			state["key"] = int(press.get("key", 0))
 			state["head_tier"] = head_tier
 			_preview.set_note_state(note.id, "holding")
+			_hold_audio_ids[note.id] = true
 			_preview.add_note_pop("hold", note, beat)
 			_preview.add_ring_light(note, head_tier == "PERFECT")
 			_preview.add_track_hit(note.angle, _tier_color(head_tier), note.arc_width())
@@ -2229,6 +2256,7 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 		state["done"] = true
 		_preview.set_note_state(note.id, "hit", beat)
 		_register_hit(held_tier)
+		_hold_audio_ids.erase(note.id)
 		_preview.add_track_hit(note.angle, _tier_color(held_tier), note.arc_width())
 		_pulse_at(note.angle, beat, _tier_color(held_tier), held_tier, note.arc_width(), "tap")
 		# 提前松手不算时机样本，避免污染平均偏差和动态 offset。
@@ -2244,6 +2272,7 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 		var tier := String(state.get("head_tier", "PERFECT"))
 		state["done"] = true
 		_preview.set_note_state(note.id, "hit", beat)
+		_hold_audio_ids.erase(note.id)
 		_register_hit(tier)
 		_pulse_at(note.angle, beat, _tier_color(tier), tier, note.arc_width(), "tap")
 		_record_error(ms - end_ms, "HOLD #%d COMPLETE %s" % [note.id, tier], tier, ms)
@@ -2449,12 +2478,13 @@ func _update_path_progress(note: Note, state: Dictionary, tracker: PathProgress,
 			index += 1
 		state["path_auto_index"] = index
 	else:
-		for sample in _path_motion_samples:
-			if bool(sample.get("break", false)):
+		for i in _path_motion_points.size():
+			if _path_motion_breaks[i] != 0:
 				tracker.reset_motion()
-			var sample_ms := float(sample["time"])
+			var sample_ms := _path_motion_times[i]
 			if sample_ms <= ms:
-				_feed_path_sample(state, tracker, sample["point"], sample_ms, projected, radius, start_ms, tail_radius)
+				_feed_path_sample(state, tracker, _path_motion_points[i], sample_ms, projected,
+					radius, start_ms, tail_radius)
 		# A stationary cursor supplies contact without skipping unchecked regions.
 		_feed_path_sample(state, tracker, mouse, ms, projected, radius, start_ms, tail_radius)
 	_record_path_input_frame(note, state, tracker, ms, beat, mouse, start_ms, projected, radius)
@@ -2473,19 +2503,29 @@ func _feed_path_sample(state: Dictionary, tracker: PathProgress, point: Vector2,
 
 func _reset_path_motion() -> void:
 	_write_path_input_log({"kind": "motion_reset", "paused": _paused, "auto": auto_play})
-	_path_motion_samples.clear()
+	_path_motion_clear()
+	if _sfx != null:
+		_sfx.set_hold_active(false)
 	for state in _states.values():
 		var tracker: PathProgress = state.get("path_tracker")
 		if tracker != null:
 			tracker.reset_motion()
 
 
+func _path_motion_clear() -> void:
+	_path_motion_points.clear()
+	_path_motion_times.clear()
+	_path_motion_breaks.clear()
+
+
 func _queue_path_motion(point: Vector2, ms: float) -> void:
-	var discontinuity := _path_motion_samples.size() >= PATH_INPUT_CAPACITY
+	var discontinuity := _path_motion_points.size() >= PATH_INPUT_CAPACITY
 	if discontinuity:
 		# Bound stalled-frame memory without joining across discarded movements.
-		_path_motion_samples.clear()
-	_path_motion_samples.append({"point": point, "time": ms, "break": discontinuity})
+		_path_motion_clear()
+	_path_motion_points.append(point)
+	_path_motion_times.append(ms)
+	_path_motion_breaks.append(1 if discontinuity else 0)
 
 
 func _open_path_input_log() -> void:
@@ -2557,12 +2597,14 @@ func _record_path_input_frame(note: Note, state: Dictionary, tracker: PathProgre
 		"count": projected.size(), "cursor": _path_log_point(mouse), "target": _path_log_point(target),
 		"distance": snappedf(distance, 0.01) if is_finite(distance) else -1.0,
 		"radius": radius, "target_radius": target_radius, "target_index": next,
-		"reason": reason, "sample_count": _path_motion_samples.size()}
-	if not _path_motion_samples.is_empty():
-		var first: Dictionary = _path_motion_samples[0]
-		var last: Dictionary = _path_motion_samples[-1]
-		record["sample_from"] = {"time": first["time"], "point": _path_log_point(first["point"])}
-		record["sample_to"] = {"time": last["time"], "point": _path_log_point(last["point"])}
+		"reason": reason, "sample_count": _path_motion_points.size()}
+	if not _path_motion_points.is_empty():
+		var first_time := _path_motion_times[0]
+		var first_point := _path_motion_points[0]
+		var last_time := _path_motion_times[_path_motion_times.size() - 1]
+		var last_point := _path_motion_points[_path_motion_points.size() - 1]
+		record["sample_from"] = {"time": first_time, "point": _path_log_point(first_point)}
+		record["sample_to"] = {"time": last_time, "point": _path_log_point(last_point)}
 	_write_path_input_log(record)
 
 
@@ -3256,6 +3298,111 @@ func _probe_frame_time() -> void:
 	_frame_since_usec = now
 
 
+## 音频钟探针的开关：debug build 或 F3 debug overlay。发布版默认零开销。
+func _clock_probe_active() -> bool:
+	return OS.is_debug_build() or (_app != null and _app.debug_overlay)
+
+
+## 只在 F3 打开时落盘，避免每次从源码跑都生成日志。
+func _clock_probe_logging() -> bool:
+	return _app != null and _app.debug_overlay
+
+
+static func _percentile(values: PackedFloat32Array, q: float) -> float:
+	if values.is_empty():
+		return 0.0
+	var sorted := values.duplicate()
+	sorted.sort()
+	var index := clampi(int(round(float(sorted.size() - 1) * clampf(q, 0.0, 1.0))), 0, sorted.size() - 1)
+	return sorted[index]
+
+
+## 每帧调用：累计音频钟偏差和帧间隔，每秒写一条窗口记录。
+func _clock_probe_sample(chart_ms: float) -> void:
+	if not _clock_probe_active():
+		return
+	var now := Time.get_ticks_usec()
+	if _clock_probe_last_usec > 0:
+		var gap := float(now - _clock_probe_last_usec) / 1000.0
+		_clock_gap.append(gap)
+		_clock_all_gap.append(gap)
+	_clock_probe_last_usec = now
+	if _clock != null and _clock.has_drift:
+		var error := absf(_clock.last_error_ms)
+		_clock_err.append(error)
+		_clock_all_err.append(error)
+	if _clock_probe_since_usec == 0:
+		_clock_probe_since_usec = now
+		return
+	if now - _clock_probe_since_usec < 1000000:
+		return
+	_write_clock_window(chart_ms)
+	_clock_err.clear()
+	_clock_gap.clear()
+	_clock_probe_since_usec = now
+
+
+func _write_clock_window(chart_ms: float) -> void:
+	if not _clock_probe_logging():
+		return
+	if _clock_probe_log == null:
+		_open_clock_probe_log()
+	if _clock_probe_log == null:
+		return
+	_clock_probe_log.store_line(JSON.stringify({
+		"kind": "window",
+		"t": roundi(chart_ms),
+		"n": _clock_err.size(),
+		"err_p95": snappedf(_percentile(_clock_err, 0.95), 0.01),
+		"err_max": snappedf(_percentile(_clock_err, 1.0), 0.01),
+		"gap_p95": snappedf(_percentile(_clock_gap, 0.95), 0.01),
+		"gap_max": snappedf(_percentile(_clock_gap, 1.0), 0.01),
+	}))
+	if _clock_probe_log.get_position() >= 2 * 1024 * 1024:
+		_close_clock_probe()
+
+
+func _open_clock_probe_log() -> void:
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path("user://logs"))
+	var stamp := Time.get_datetime_string_from_system().replace(":", "-")
+	_clock_probe_log_path = "user://logs/audio_clock_%s_%d.jsonl" % [stamp, Time.get_ticks_usec()]
+	_clock_probe_log = FileAccess.open(_clock_probe_log_path, FileAccess.WRITE)
+	if _clock_probe_log == null:
+		return
+	_clock_probe_log.store_line(JSON.stringify({
+		"kind": "session",
+		"chart": chart_path,
+		"godot": Engine.get_version_info()["string"],
+	}))
+
+
+func _close_clock_probe() -> void:
+	if _clock_probe_log != null:
+		_clock_probe_log.close()
+		_clock_probe_log = null
+
+
+func _reset_clock_probe() -> void:
+	_close_clock_probe()
+	_clock_err.clear()
+	_clock_gap.clear()
+	_clock_all_err.clear()
+	_clock_all_gap.clear()
+	_clock_probe_last_usec = 0
+	_clock_probe_since_usec = 0
+
+
+## 结算页那一行；没有样本（音频没起来/发布版没开 F3）就返回空。
+func _clock_probe_summary() -> String:
+	if not _clock_probe_active() or _clock_all_err.is_empty():
+		return ""
+	return "音频钟偏差 p95 %.1fms / max %.1fms · 帧 p95 %.1fms" % [
+		_percentile(_clock_all_err, 0.95),
+		_percentile(_clock_all_err, 1.0),
+		_percentile(_clock_all_gap, 0.95),
+	]
+
+
 ## 按键真实时刻只知道落在一帧的区间里。判定取区间内最靠近判定线的点：
 ## 60fps 最多差 8ms，30fps 17ms，卡顿帧自动覆盖——低帧率不会白掉一档。
 static func press_error(press: Dictionary, target: float) -> float:
@@ -3344,6 +3491,15 @@ func _add_judgement(tier: String) -> void:
 	_accuracy_sum += weight
 	_judged_total += 1
 	_tier_counts[tier] = int(_tier_counts.get(tier, 0)) + 1
+	if tier == "MISS":
+		var now := Time.get_ticks_msec()
+		if miss_sfx_ready(now, _last_miss_sfx_ms):
+			_last_miss_sfx_ms = now
+			_play_hit("miss")
+
+
+static func miss_sfx_ready(now_ms: int, last_ms: int) -> bool:
+	return now_ms - last_ms >= MISS_SFX_COOLDOWN_MS
 
 
 static func _rating(accuracy: float) -> String:
@@ -3608,6 +3764,9 @@ func _finish(hold: bool = true) -> void:
 	if _finished:
 		return
 	_finished = true
+	_hold_audio_ids.clear()
+	if _sfx != null:
+		_sfx.set_hold_active(false)
 	if _replay_bar != null:
 		_replay_bar.visible = false
 	if _record != null and not replay_mode:
@@ -3666,6 +3825,7 @@ func _finish(hold: bool = true) -> void:
 		"path_full": _path_full,
 		"path_fray": _path_fray,
 		"path_lost": _path_lost,
+		"clock_probe": _clock_probe_summary(),
 		"tiers": _tier_counts.duplicate(),
 		"cover": cover,
 		"backdrop": _backdrop_texture(cover, String(chart.metadata.get("background", "")) if chart != null else ""),
@@ -3686,6 +3846,7 @@ func _finish(hold: bool = true) -> void:
 		"log": _log.slice(maxi(0, _log.size() - 60)),
 		"reduce_motion": _reduce_motion(),
 	}
+	_close_clock_probe()
 	if hold:
 		_results_hold = RESULTS_HOLD_SEC
 	else:
@@ -4104,6 +4265,10 @@ func _exit() -> void:
 	if _ready_layer != null:
 		_ready_layer.visible = false
 	_close_path_input_log()
+	_close_clock_probe()
+	_hold_audio_ids.clear()
+	if _sfx != null:
+		_sfx.set_hold_active(false)
 	_fade_out_audio()
 	_flush_offset()
 	Input.set_use_accumulated_input(true)
@@ -4112,6 +4277,7 @@ func _exit() -> void:
 
 
 func _exit_tree() -> void:
+	_close_clock_probe()
 	for job in _audio_load_jobs:
 		job.wait_to_finish()
 	_audio_load_jobs.clear()

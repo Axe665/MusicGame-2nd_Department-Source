@@ -42,8 +42,10 @@ func _initialize() -> void:
 		"test_path_run_split",
 		"test_style_presets",
 		"test_hud_visible_persists",
+		"test_path_3d_settings_migration",
 		"test_track_light_persists",
 		"test_fixed_judgement_step",
+		"test_path_motion_queue_compaction",
 		"test_path_mesh_3d",
 		"test_hit_volume_migrates_from_sfx",
 		"test_position_judgement",
@@ -299,6 +301,8 @@ func _initialize() -> void:
 		"test_results_backdrop_blur",
 		"test_audio_clock",
 		"test_audio_clock_rate",
+		"test_miss_sfx_throttle",
+		"test_clock_probe_summary",
 		"test_calibration_offset",
 		"test_chart_offset_for_bias",
 		"test_audio_buffer_override",
@@ -1411,6 +1415,33 @@ func test_hud_visible_persists() -> bool:
 	return true
 
 
+## Path 3D 在第二轮 A/B 后默认开启；v1 设置里的 false 是一次性迁移，之后用户手动关掉要保留。
+func test_path_3d_settings_migration() -> bool:
+	var path := "user://settings.json"
+	var backup := FileAccess.get_file_as_string(path) if FileAccess.file_exists(path) else ""
+	var file := FileAccess.open(path, FileAccess.WRITE)
+	file.store_string(JSON.stringify({"settings_version": 1, "path_mesh_3d": false}))
+	file.close()
+	var script := load("res://charter/app.gd")
+	var app: Node = script.new()
+	app._load_settings()
+	ok(app.path_mesh_3d, "a v1 settings file is migrated to the 3D path")
+	app.path_mesh_3d = false
+	app.save_settings()
+	var reread: Node = script.new()
+	reread._load_settings()
+	ok(not reread.path_mesh_3d, "after the v2 migration a manual opt-out is respected")
+	if backup.is_empty():
+		DirAccess.remove_absolute(path)
+	else:
+		var restored := FileAccess.open(path, FileAccess.WRITE)
+		restored.store_string(backup)
+		restored.close()
+	app.free()
+	reread.free()
+	return true
+
+
 ## 轨道光的实现/差异项也要写进 settings.json，重启后不能被旧布尔值覆盖。
 func test_track_light_persists() -> bool:
 	var path := "user://settings.json"
@@ -1452,6 +1483,23 @@ func test_fixed_judgement_step() -> bool:
 	run._judge_fixed_step(40.0)
 	near(run._fixed_judge_ms, 2.0 * 1000.0 / 60.0, 0.001, "a long frame catches up every crossed step")
 	run._preview.free()
+	run.free()
+	return true
+
+
+## 路径采样从 Dictionary 改成并行 Packed 数组：顺序、断点、清空都要保持。
+func test_path_motion_queue_compaction() -> bool:
+	var run := Playtest.new()
+	run._queue_path_motion(Vector2(1.0, 2.0), 10.0)
+	run._queue_path_motion(Vector2(3.0, 4.0), 20.0)
+	eq(run._path_motion_points.size(), 2, "two samples are queued")
+	near(run._path_motion_times[1], 20.0, 0.001, "sample time is kept alongside the point")
+	eq(run._path_motion_breaks[0], 0, "the first sample is not a break")
+	eq(run._path_motion_breaks[1], 0, "a normal sample is not a break")
+	run._path_motion_clear()
+	eq(run._path_motion_points.size(), 0, "clearing drops points")
+	eq(run._path_motion_times.size(), 0, "clearing drops times")
+	eq(run._path_motion_breaks.size(), 0, "clearing drops breaks")
 	run.free()
 	return true
 
@@ -7614,6 +7662,7 @@ func test_audio_clock() -> bool:
 	var clock := AudioClock.new()
 	clock.start(1000.0, 0)
 	near(clock.update(16000, false, 0.0, 0.0, 0.0, 0.0), 1016.0, 0.01, "wall clock advances without audio")
+	ok(not clock.has_drift, "the probe stays empty while the clock is not audio-anchored")
 	var before := clock.clock_ms
 	clock.update(32000, true, 9.0, 0.0, 0.0, 0.0)
 	ok(clock.clock_ms - before < 20.0, "a bad forward playback sample cannot teleport the clock")
@@ -7647,12 +7696,38 @@ func test_audio_clock() -> bool:
 	for i in 120:
 		now += 16000
 		drift.update(now, true, float(now) / 1000000.0 + 0.050, 0.0, 0.0, 0.0)
+	ok(drift.has_drift, "an anchored frame exposes drift")
+	near(drift.last_audio_ms - drift.last_wall_ms, drift.last_error_ms, 0.01,
+		"the probe fields stay consistent with each other")
 	ok(absf(drift.clock_ms - (float(now) / 1000.0 + 50.0)) < 3.0,
 		"the clock follows the audio stream once anchored")
 	var hitch := AudioClock.new()
 	hitch.start(0.0, 0)
 	var after_hitch := hitch.update(500000, true, 0.5, 0.0, 0.0, 0.0)
 	near(after_hitch, 500.0, 5.0, "a half-second hitch advances the clock instead of latching behind")
+	return true
+
+
+## MISS 音 5 秒节流：第一声立即响，窗口内不再响，满 5 秒再放行。
+func test_miss_sfx_throttle() -> bool:
+	ok(not Playtest.miss_sfx_ready(1000, 0), "a second miss inside 5s is throttled")
+	ok(not Playtest.miss_sfx_ready(4999, 0), "the 5s window is not inclusive early")
+	ok(Playtest.miss_sfx_ready(5000, 0), "a miss after 5s is allowed")
+	ok(Playtest.miss_sfx_ready(10100, 5000), "the window slides with the last miss")
+	return true
+
+
+## 结算页的音频钟摘要：有样本才显示，p95/max 取整局累计。
+func test_clock_probe_summary() -> bool:
+	var run := Playtest.new()
+	run._clock_all_err = PackedFloat32Array([1.0, 2.0, 3.0, 4.0])
+	run._clock_all_gap = PackedFloat32Array([16.0, 17.0, 18.0])
+	var text := run._clock_probe_summary()
+	ok(text.contains("p95 4.0ms"), "the summary reports the run p95")
+	ok(text.contains("max 4.0ms"), "the summary reports the run max")
+	run._clock_all_err.clear()
+	eq(run._clock_probe_summary(), "", "no samples means no extra results line")
+	run.free()
 	return true
 
 
@@ -7857,7 +7932,7 @@ func test_replay_dispatch() -> bool:
 	replay.add_offset(170.0, -12.0)
 	run._replay_events = replay.events
 	run._dispatch_replay(110.0)
-	eq(run._path_motion_samples.size(), 1, "replay applies move events")
+	eq(run._path_motion_points.size(), 1, "replay applies move events")
 	eq(run._key_presses.size(), 0, "replay waits for future events")
 	run._dispatch_replay(165.0)
 	eq(run._key_presses.size(), 1, "replay applies press events")

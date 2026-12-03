@@ -4404,7 +4404,7 @@ func _build_playtest_dialog() -> void:
 
 	_playtest_section(experiment, "性能 / 判定")
 	_playtest_path_mesh_3d = _experimental_check(experiment, "Path 3D 面片",
-		"把 Path 的条带和履带纹做成环局部 3D 网格，只在形变/擦除时重建；默认关，关掉走现有 2D 路径。")
+		"把 Path 的条带和履带纹做成环局部 3D 网格，只在形变/擦除时重建；默认开，关掉走现有 2D 路径。")
 	var exp_hint := Label.new()
 	exp_hint.text = "实验项只影响画面，不影响判定；改动会写入设置并随回放记录。"
 	exp_hint.add_theme_font_size_override("font_size", 11)

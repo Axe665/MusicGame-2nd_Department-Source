@@ -318,7 +318,7 @@ func _at(run: Playtest, ms: float, point: Vector2, visual_ms := -INF) -> void:
 	run._preview.prepare_playtest_frame(beat, 0.0)
 	run._assign_presses(ms, beat)
 	run._judge_path(run.chart.notes[0], ms, beat, point)
-	run._path_motion_samples.clear()
+	run._path_motion_clear()
 
 
 func _test_playtest() -> void:
@@ -392,13 +392,13 @@ func _test_playtest() -> void:
 	_at(run, 1000.0, head)
 	run._queue_path_motion(bend, 2000.0)
 	run._set_paused(true)
-	check(run._path_motion_samples.is_empty(), "pause clears pending path input")
+	check(run._path_motion_points.is_empty(), "pause clears pending path input")
 	tracker = run._states[1]["path_tracker"]
 	check(not tracker.previous.is_finite(), "pause disconnects the previous position")
 	var event := InputEventMouseMotion.new()
 	event.position = Vector2(500, 500)
 	run._input(event)
-	check(run._path_motion_samples.is_empty(), "paused mouse movements are ignored")
+	check(run._path_motion_points.is_empty(), "paused mouse movements are ignored")
 	run._set_paused(false)
 	_at(run, 3000.0, tail)
 	check(not bool(run._states[1]["tail_hit"]), "resume cannot sweep from the pre-pause head to the tail")
@@ -407,12 +407,12 @@ func _test_playtest() -> void:
 	var wanted := Vector2(220, 330)
 	event.position = run._preview.get_global_transform_with_canvas() * wanted
 	run._input(event)
-	check(run._path_motion_samples.size() == 1, "actual mouse input is collected")
-	check((run._path_motion_samples[0]["point"] as Vector2).distance_to(wanted) < 0.01, "mouse event uses preview-local coordinates")
+	check(run._path_motion_points.size() == 1, "actual mouse input is collected")
+	check(run._path_motion_points[0].distance_to(wanted) < 0.01, "mouse event uses preview-local coordinates")
 	for i in Playtest.PATH_INPUT_CAPACITY + 1:
 		run._queue_path_motion(Vector2(i, 0), 1000.0 + i)
-	check(run._path_motion_samples.size() <= Playtest.PATH_INPUT_CAPACITY, "input memory is bounded during a stalled frame")
-	check(bool(run._path_motion_samples[0].get("break", false)), "overflow cuts the movement across discarded samples")
+	check(run._path_motion_points.size() <= Playtest.PATH_INPUT_CAPACITY, "input memory is bounded during a stalled frame")
+	check(run._path_motion_breaks[0] != 0, "overflow cuts the movement across discarded samples")
 
 	var second := Note.from_dict(note.to_dict())
 	second.id = 2
@@ -799,12 +799,12 @@ func _test_real_motion() -> void:
 			press.pressed = true
 			Input.parse_input_event(press)
 		var now := run._chart_ms()
-		for sample in run._path_motion_samples:
+		for point in run._path_motion_points:
 			received += 1
-			max_error = maxf(max_error, (sample["point"] as Vector2).distance_to(wanted))
+			max_error = maxf(max_error, point.distance_to(wanted))
 		run._assign_presses(now - 49.0, now / 500.0)
 		run._judge_path(note, now - 49.0, now / 500.0, run._preview.get_local_mouse_position())
-		run._path_motion_samples.clear()
+		run._path_motion_clear()
 	check(received >= 25, "real mouse events reach the Path input buffer")
 	check(max_error < 0.05, "real viewport input matches displayed path coordinates")
 	check(bool(run._states[1]["head_hit"]), "real key input hits the Path head")

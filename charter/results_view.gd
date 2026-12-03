@@ -206,6 +206,10 @@ func _build_right_column() -> void:
 	_path_line = Label.new()
 	UITheme.style_mono(_path_line, 13, UITheme.MUTED)
 	column.add_child(_path_line)
+	_clock_line = Label.new()
+	UITheme.style_mono(_clock_line, 12, UITheme.MUTED)
+	_clock_line.visible = false
+	column.add_child(_clock_line)
 
 	# 五档明细
 	var tiers := VBoxContainer.new()
@@ -492,6 +496,9 @@ func show_data(data: Dictionary) -> void:
 	_path_line.text = "Path  FULL %d    FRAY %d    LOST %d" % [
 		int(data.get("path_full", 0)), int(data.get("path_fray", 0)), int(data.get("path_lost", 0)),
 	]
+	var clock_probe := String(data.get("clock_probe", ""))
+	_clock_line.visible = not clock_probe.is_empty()
+	_clock_line.text = clock_probe
 
 	var tiers: Dictionary = data.get("tiers", {})
 	var peak := 1
@@ -862,6 +869,7 @@ var _ur: Label
 var _bias: Label
 var _limit: Label
 var _path_line: Label
+var _clock_line: Label
 var _tier_bars: Dictionary = {}
 var _tier_counts: Dictionary = {}
 var _chips: Dictionary = {}

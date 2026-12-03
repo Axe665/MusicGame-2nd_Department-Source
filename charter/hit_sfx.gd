@@ -25,6 +25,11 @@ const HIT_CUT_GRACE_MS := 8
 ## 每种音效自己的播放器池：长音（Path/Tail）满员时只轮换同类，
 ## 不会把正在响的 Tap 顶掉（EstellaAudio 的 per-audio pool 做法）。
 const POOL_SIZE := 4
+## 可选素材：仓库没有也不影响现有行为，放进去就自动启用。
+const HOLD_LOOP_PATH := "res://audio/sfx/hold_loop.ogg"
+const MISS_PATH := "res://audio/sfx/miss.ogg"
+const HOLD_DB := -8.0
+const HOLD_FADE_SEC := 0.25
 
 var _streams: Dictionary = {}
 var _tick_stream: AudioStreamWAV = null
@@ -35,6 +40,12 @@ var _pools: Dictionary = {}
 var _pool_cursors: Dictionary = {}
 var _index: int = 0
 var _last_player: AudioStreamPlayer = null
+## 可选 hold 循环 / MISS 音：素材不存在时保持 null，调用方不需要分支。
+var _hold_stream: AudioStream = null
+var _hold_player: AudioStreamPlayer = null
+var _hold_tween: Tween = null
+var _miss_stream: AudioStream = null
+var _miss_player: AudioStreamPlayer = null
 ## 静音打击音：true 时 play()/play_tick() 直接不发声（编辑器和试玩一致）。
 var muted: bool = false
 ## 自定义开头音效（user:// 路径）。空 = 用内置 don/path；加载失败也退回内置。
@@ -75,6 +86,65 @@ func _ready() -> void:
 			pool.append(player)
 			_players.append(player)
 		_pools[key] = pool
+	_hold_stream = _load_optional(HOLD_LOOP_PATH)
+	if _hold_stream != null:
+		_hold_stream = _make_loopable(_hold_stream)
+		_hold_player = AudioStreamPlayer.new()
+		_hold_player.bus = "Hit"
+		_hold_player.volume_db = HOLD_DB
+		_hold_player.stream = _hold_stream
+		add_child(_hold_player)
+	_miss_stream = _load_optional(MISS_PATH)
+	if _miss_stream != null:
+		_miss_player = AudioStreamPlayer.new()
+		_miss_player.bus = "Hit"
+		_miss_player.volume_db = VOLUME_DB
+		_miss_player.stream = _miss_stream
+		add_child(_miss_player)
+
+
+static func _load_optional(path: String) -> AudioStream:
+	if not ResourceLoader.exists(path):
+		return null
+	return load(path) as AudioStream
+
+
+## 让 wav/ogg 都能无缝循环；素材本身要已经做成可循环的长度。
+static func _make_loopable(stream: AudioStream) -> AudioStream:
+	if stream is AudioStreamWAV:
+		var wav := stream as AudioStreamWAV
+		wav.loop_mode = AudioStreamWAV.LOOP_FORWARD
+		wav.loop_begin = 0
+		wav.loop_end = 0
+	elif stream is AudioStreamOggVorbis:
+		(stream as AudioStreamOggVorbis).loop = true
+	elif stream is AudioStreamMP3:
+		(stream as AudioStreamMP3).loop = true
+	return stream
+
+
+## 试玩每帧同步一次：有 hold 在按就起循环，最后一条松手后 0.25s 淡出。
+## 没放 hold_loop.ogg 时完全不动现有行为。
+func set_hold_active(active: bool) -> void:
+	if _hold_stream == null or _hold_player == null:
+		return
+	if active:
+		if _hold_tween != null:
+			_hold_tween.kill()
+			_hold_tween = null
+			_hold_player.volume_db = HOLD_DB
+		if not _hold_player.playing:
+			_hold_player.volume_db = HOLD_DB
+			_hold_player.play()
+		return
+	if not _hold_player.playing or _hold_tween != null:
+		return
+	_hold_tween = create_tween()
+	_hold_tween.tween_property(_hold_player, "volume_db", -60.0, HOLD_FADE_SEC)
+	_hold_tween.tween_callback(func() -> void:
+		_hold_player.stop()
+		_hold_player.volume_db = HOLD_DB
+		_hold_tween = null)
 
 
 func set_muted(value: bool) -> void:
@@ -175,11 +245,16 @@ func stream_path_for(kind: String) -> String:
 		return custom_head_path
 	if kind == "slide" and not custom_slide_path.is_empty():
 		return custom_slide_path
+	if kind == "miss":
+		return MISS_PATH
 	return String(PATHS.get(kind, ""))
 
 
 func play(kind: String, pitch: float = 1.0, db_offset: float = 0.0) -> void:
 	if muted:
+		return
+	if kind == "miss":
+		_play_miss(db_offset)
 		return
 	var custom := kind in HEAD_KINDS and _custom_head != null
 	var custom_slide := kind == "slide" and _custom_slide != null
@@ -207,6 +282,15 @@ func play(kind: String, pitch: float = 1.0, db_offset: float = 0.0) -> void:
 	player.volume_db = base_db + db_offset
 	player.pitch_scale = pitch
 	player.play()
+
+
+## MISS 音单独一个播放器：不参与 per-kind 池，也不会顶掉 Tap/Path。
+## 5 秒节流在 Playtest 里做（离线导出也走同一道闸）。
+func _play_miss(db_offset: float) -> void:
+	if _miss_player == null:
+		return
+	_miss_player.volume_db = VOLUME_DB + db_offset
+	_miss_player.play()
 
 
 ## 停掉上一声同类提示音（开头音效 / Path 启动音各自成组），返回这一声的开始时刻。

@@ -72,8 +72,8 @@ var note_glow: bool = true
 ## 轨道光效：鼠标角度楔形底光 + 命中环扇形（只影响画面）。
 var track_glow: bool = true
 var path_style: String = Preview3D.PATH_STYLES[0]
-## Path 3D 面片实验：环局部网格替掉逐帧 2D 条带。默认关。
-var path_mesh_3d: bool = false
+## Path 3D 面片：环局部网格替掉逐帧 2D 条带。默认开，v1 设置会迁移。
+var path_mesh_3d: bool = true
 ## 时间页：改 BPM 时让后面的音符/事件保持真实毫秒位置（而不是保持拍位）。
 var bpm_lock_ms: bool = false
 ## long / short / off
@@ -706,6 +706,7 @@ func _load_settings() -> void:
 		var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(SETTINGS_PATH))
 		if parsed is Dictionary:
 			var data: Dictionary = parsed
+			var settings_version := int(data.get("settings_version", 1))
 			# 皮肤只剩内置的街机贴纸；旧设置里的 candy / neon / glass 静默回退。
 			note_skin = "sticker"
 			# 旧版只有 aa_2d 布尔值，读进来换算成三档。
@@ -723,7 +724,7 @@ func _load_settings() -> void:
 			update_last_check_ms = int(data.get("update_last_check_ms", update_last_check_ms))
 			var style_mode := String(data.get("path_style", path_style))
 			path_style = style_mode if style_mode in Preview3D.PATH_STYLES else Preview3D.PATH_STYLES[0]
-			path_mesh_3d = bool(data.get("path_mesh_3d", path_mesh_3d))
+			path_mesh_3d = settings_version < 2 or bool(data.get("path_mesh_3d", path_mesh_3d))
 			bpm_lock_ms = bool(data.get("bpm_lock_ms", bpm_lock_ms))
 			var trail_mode := String(data.get("cursor_trail", cursor_trail))
 			cursor_trail = trail_mode if trail_mode in ["long", "short", "off"] else "long"
@@ -1070,7 +1071,7 @@ func queue_save_settings() -> void:
 
 
 func save_settings() -> void:
-	var data := {"settings_version": 1, "path_wait_indicator": path_wait_indicator, "note_skin": note_skin, "show_perfect_fx": show_perfect_fx, "show_timing_detail": show_timing_detail, "show_track_particles": show_track_particles, "show_path_judgement": show_path_judgement,
+	var data := {"settings_version": 2, "path_wait_indicator": path_wait_indicator, "note_skin": note_skin, "show_perfect_fx": show_perfect_fx, "show_timing_detail": show_timing_detail, "show_track_particles": show_track_particles, "show_path_judgement": show_path_judgement,
 		"ring_smooth": ring_smooth, "path_mesh_3d": path_mesh_3d, "mute_hit_sfx": mute_hit_sfx, "hit_sfx_custom_head": hit_sfx_custom_head, "path_sfx_custom": path_sfx_custom, "ffmpeg": ffmpeg_path, "frame_cap": frame_cap, "video_encoder": video_encoder, "audio_buffer_ms": audio_buffer_ms, "audio_device": audio_device, "audio_backend": audio_backend, "playtest_offset_ms": playtest_offset_ms, "audio_latency_ms": audio_latency_ms, "music_volume": music_volume, "sfx_volume": sfx_volume, "hit_volume": hit_volume, "dynamic_offset": dynamic_offset, "reduce_motion": reduce_motion, "playtest_auto": playtest_auto, "playtest_mirror": playtest_mirror, "playback_scroll": playback_scroll, "background_brightness": background_brightness, "mouse_tilt": mouse_tilt, "startup_tabs": startup_tabs, "osu_favorites": osu_favorites, "last_bias_ms": last_bias_ms, "cursor_scale": cursor_scale, "flow_scale": flow_scale, "aa_2d_level": aa_2d_level, "msaa_3d_level": msaa_3d_level, "ring_pad_rect": ring_pad_rect, "angle_divisions": angle_divisions, "note_detail_fine": note_detail_fine, "note_glow": note_glow, "track_glow": track_glow, "path_style": path_style, "bpm_lock_ms": bpm_lock_ms, "cursor_trail": cursor_trail, "fx_budget": fx_budget, "ring_3d_scale": ring_3d_scale, "bar_lines": bar_lines, "quality_preset": quality_preset, "auto_quality_preset": auto_quality_preset, "auto_quality_measured": auto_quality_measured, "gpu_driver_warned": gpu_driver_warned, "renderer_mode": renderer_mode,
 		"hud_scale": hud_scale, "hud_combo_mode": hud_combo_mode, "hud_progress_style": hud_progress_style,
 		"hud_judge_position": hud_judge_position, "hud_judge_filter": hud_judge_filter, "hud_opacity": hud_opacity,

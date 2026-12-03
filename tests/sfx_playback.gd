@@ -273,6 +273,35 @@ func _run() -> void:
 	_check(editor._sfx_head_label != null and editor._sfx_slide_label != null, "settings audio page lists both sfx rows")
 	_check(editor._sfx_slide_label.text == "内置（slide）", "slide row shows the builtin label by default")
 	AudioServer.remove_bus_effect(bus, 0)
+	# 可选的 hold 循环 / MISS 音：素材不存在时完全 no-op，注入流后能起停。
+	var optional := HitSfx.new()
+	root.add_child(optional)
+	await create_timer(0.1).timeout
+	optional.set_hold_active(true)
+	_check(optional._hold_player == null, "missing hold loop stays a no-op")
+	var loop := _test_stream(0.12)
+	loop.loop_mode = AudioStreamWAV.LOOP_FORWARD
+	loop.loop_end = 0
+	optional._hold_stream = loop
+	optional._hold_player = AudioStreamPlayer.new()
+	optional._hold_player.bus = "Hit"
+	optional._hold_player.stream = loop
+	optional.add_child(optional._hold_player)
+	optional.set_hold_active(true)
+	_check(optional._hold_player.playing, "hold loop starts when a stream is present")
+	optional.set_hold_active(false)
+	await create_timer(0.4).timeout
+	_check(not optional._hold_player.playing, "hold loop fades out after the last release")
+	var miss := _test_stream(0.08)
+	optional._miss_stream = miss
+	optional._miss_player = AudioStreamPlayer.new()
+	optional._miss_player.bus = "Hit"
+	optional._miss_player.stream = miss
+	optional.add_child(optional._miss_player)
+	optional.play("miss")
+	_check(optional._miss_player.playing, "miss sound plays through its own voice")
+	optional._miss_player.stop()
+	optional.free()
 	playtest.free()
 	editor.free()
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(fixture))
@@ -301,6 +330,22 @@ func _capture_peak(capture: AudioEffectCapture) -> float:
 	for frame in capture.get_buffer(capture.get_frames_available()):
 		peak = maxf(peak, maxf(absf(frame.x), absf(frame.y)))
 	return peak
+
+
+## 生成短 WAV 流，给可选 hold/miss 路径做注入测试。
+func _test_stream(seconds: float) -> AudioStreamWAV:
+	var rate := 44100
+	var count := int(rate * seconds)
+	var data := PackedByteArray()
+	data.resize(count * 2)
+	for i in count:
+		data.encode_s16(i * 2, int(sin(TAU * 440.0 * float(i) / float(rate)) * 12000.0))
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = rate
+	wav.stereo = false
+	wav.data = data
+	return wav
 
 
 ## 生成一个 44.1k / 16 位单声道 wav，当作「用户自己选的音效」。
