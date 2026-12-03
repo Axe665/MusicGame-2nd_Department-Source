@@ -41,6 +41,9 @@ var _sfx_slide_label: Label = null
 var _quality_widgets: Dictionary = {}
 var _hud_widgets: Dictionary = {}
 
+## 失焦时音乐压低多少 dB。
+const FOCUS_DUCK_DB := -12.0
+
 ## 画质菜单：每项一行子菜单，行标题带当前值，子项打勾。只影响渲染，不碰判定。
 const QUALITY_OPTIONS := [
 	{"key": "preset", "label": "预设", "choices": [["极高（4× 抗锯齿）", 80], ["高（2× 抗锯齿）", 81], ["中", 82], ["低", 83], ["自动（按实测帧时间）", 84]]},
@@ -55,7 +58,7 @@ const QUALITY_OPTIONS := [
 	{"key": "path_style", "label": "Path 画法", "choices": [["履带（粗，默认）", 180], ["丝带（半透明）", 181]]},
 	{"key": "cursor_trail", "label": "光标拖尾", "choices": [["长", 67], ["短", 68], ["关", 69]]},
 	{"key": "fx_budget", "label": "命中特效", "choices": [["完整", 70], ["精简", 71], ["关", 72]]},
-	{"key": "ring_3d_scale", "label": "3D 环分辨率", "choices": [["高 0.85", 163], ["中 0.65", 164], ["低 0.5", 165]]},
+	{"key": "ring_3d_scale", "label": "3D 环分辨率", "choices": [["高 1.0", 163], ["中 0.65", 164], ["低 0.5", 165]]},
 	{"key": "bar_lines", "label": "小节线", "choices": [["开", 78], ["关", 79]]},
 	{"key": "background_brightness", "label": "背景明暗", "choices": [["关", 96], ["25%", 97], ["50%", 98], ["75%", 99], ["100%（默认）", 100]]},
 	{"key": "show_storyboard", "label": "故事板", "choices": [["开", 166], ["关", 167]]},
@@ -206,12 +209,9 @@ var _playtest_mouse: CheckBox = null
 var _playtest_perfect_fx: CheckBox = null
 var _playtest_timing_detail: CheckBox = null
 var _playtest_track_particles: CheckBox = null
+var _playtest_path_mesh_3d: CheckBox = null
 var _playtest_wait_indicator: OptionButton = null
 var _playtest_path_judgement: CheckBox = null
-var _playtest_wacca_press_rim: CheckBox = null
-var _playtest_wacca_hold_glow: CheckBox = null
-var _playtest_wacca_hit_fx: CheckBox = null
-var _playtest_wacca_intensity: SpinBox = null
 var _playtest_ring_smooth: CheckBox = null
 var _playtest_bias: Label = null
 ## 试玩设置底部的「从头开始玩」按钮（试玩中隐藏）。
@@ -285,6 +285,7 @@ func _ready() -> void:
 	_build_audio_popup()
 	_setup_updater()
 	call_deferred("_check_gpu_crash_loop")
+	call_deferred("_check_intel_driver")
 	call_deferred("_maybe_check_updates")
 	if _app != null:
 		_app.chart_changed.connect(_on_chart_changed)
@@ -369,6 +370,44 @@ func _relaunch_with_driver(driver: String) -> bool:
 		return false
 	get_tree().quit()
 	return true
+
+
+## 旧 Intel 驱动启动检查（Estella RendererFallback 的对应项）：主版本 < 31 时提示升级或切 GL。
+const INTEL_MIN_DRIVER_MAJOR := 31
+const INTEL_DRIVER_URL := "https://www.intel.com/content/www/us/en/support/detect.html"
+
+
+func _check_intel_driver() -> void:
+	if _app == null:
+		return
+	var adapter := RenderingServer.get_video_adapter_name().to_lower()
+	if not adapter.contains("intel"):
+		return
+	var info: PackedStringArray = OS.get_video_adapter_driver_info()
+	var version := String(info[1]) if info.size() > 1 else ""
+	if version.is_empty():
+		return
+	var major := int(version.get_slice(".", 0))
+	if major <= 0 or major >= INTEL_MIN_DRIVER_MAJOR:
+		return
+	if _app.gpu_driver_warned == version:
+		return
+	_app.gpu_driver_warned = version
+	_app.save_settings()
+	var dlg := ConfirmationDialog.new()
+	dlg.title = "Intel 显卡驱动"
+	dlg.dialog_text = "检测到 Intel 显卡驱动主版本 %d（低于 %d）。旧驱动在 Vulkan 下可能掉驱动或闪退。\n\n建议更新驱动，或改用 OpenGL 兼容模式。" % [major, INTEL_MIN_DRIVER_MAJOR]
+	dlg.ok_button_text = "打开驱动下载页"
+	dlg.cancel_button_text = "稍后"
+	dlg.add_button("改用 OpenGL 并重启", true, "gl")
+	dlg.confirmed.connect(func() -> void: OS.shell_open(INTEL_DRIVER_URL))
+	dlg.custom_action.connect(func(action: StringName) -> void:
+		if String(action) == "gl":
+			_app.renderer_mode = "opengl3"
+			_app.save_settings()
+			_relaunch_with_driver("opengl3"))
+	add_child(dlg)
+	dlg.popup_centered()
 
 
 func _check_gpu_crash_loop() -> void:
@@ -1526,6 +1565,13 @@ func _set_quality_index(key: String, index: int) -> void:
 	_app.quality_preset = "custom"
 
 
+## 把轨道光开关推给某个预览。
+func _apply_track_light(target: Preview3D) -> void:
+	if target == null or _app == null:
+		return
+	target.track_particles = _app.show_track_particles
+
+
 ## 把画质设置推给预览与视口。
 func _apply_visual_options() -> void:
 	if _app == null:
@@ -1537,12 +1583,9 @@ func _apply_visual_options() -> void:
 	_preview.note_glow = _app.note_glow
 	_preview.show_perfect_fx = _app.show_perfect_fx
 	_preview.track_glow = _app.track_glow
-	_preview.track_particles = _app.show_track_particles
-	_preview.wacca_press_rim = _app.wacca_press_rim
-	_preview.wacca_hold_glow = _app.wacca_hold_glow
-	_preview.wacca_hit_fx = _app.wacca_hit_fx
-	_preview.wacca_intensity = _app.wacca_intensity
+	_apply_track_light(_preview)
 	_preview.ring_smooth = _app.ring_smooth
+	_preview.path_mesh_3d = _app.path_mesh_3d
 	_preview._mesh_dirty = true
 	_preview.path_style = _app.path_style
 	_preview.cursor_trail_mode = _app.cursor_trail
@@ -1562,14 +1605,11 @@ func _apply_visual_options() -> void:
 		inner.note_glow = _app.note_glow
 		inner.show_perfect_fx = _app.show_perfect_fx
 		inner.track_glow = _app.track_glow
-		inner.track_particles = _app.show_track_particles
-		inner.wacca_press_rim = _app.wacca_press_rim
-		inner.wacca_hold_glow = _app.wacca_hold_glow
-		inner.wacca_hit_fx = _app.wacca_hit_fx
-		inner.wacca_intensity = _app.wacca_intensity
+		_apply_track_light(inner)
 		inner.ring_smooth = _app.ring_smooth
 		inner._mesh_dirty = true
 		inner.path_style = _app.path_style
+		inner.path_mesh_3d = _app.path_mesh_3d
 		inner.cursor_trail_mode = _app.cursor_trail
 		inner.fx_budget = _app.fx_budget
 		inner.bar_lines_visible = _app.bar_lines
@@ -1710,17 +1750,39 @@ func _add_submenu(parent: PopupMenu, title: String, items: Array) -> void:
 
 
 func _setup_audio_buses() -> void:
-	for bus_name in ["Music", "SFX"]:
+	for bus_name in ["Music", "SFX", "Hit", "MusicDuck"]:
 		if AudioServer.get_bus_index(bus_name) >= 0:
 			continue
 		AudioServer.add_bus()
 		var index := AudioServer.bus_count - 1
 		AudioServer.set_bus_name(index, bus_name)
 		AudioServer.set_bus_send(index, "Master")
+	# Music 经过 MusicDuck 再到 Master：失焦时只压这一条子总线，滑条读数不受影响。
+	var music := AudioServer.get_bus_index("Music")
+	var duck := AudioServer.get_bus_index("MusicDuck")
+	if music >= 0 and duck >= 0:
+		AudioServer.set_bus_send(music, "MusicDuck")
+		AudioServer.set_bus_volume_db(duck, 0.0)
 	# 总线由这里创建，所以保存的音量也在这里恢复（App 先于主场景初始化）。
 	if _app != null:
 		_set_bus_volume("Music", _app.music_volume)
 		_set_bus_volume("SFX", _app.sfx_volume)
+		_set_bus_volume("Hit", _app.hit_volume)
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_APPLICATION_FOCUS_OUT:
+		_set_focus_duck(true)
+	elif what == NOTIFICATION_APPLICATION_FOCUS_IN:
+		_set_focus_duck(false)
+
+
+## 失焦时压低音乐：-12dB，不碰用户滑条。
+func _set_focus_duck(on: bool) -> void:
+	var index := AudioServer.get_bus_index("MusicDuck")
+	if index < 0:
+		return
+	AudioServer.set_bus_volume_db(index, FOCUS_DUCK_DB if on else 0.0)
 
 
 func _set_bus_volume(bus_name: String, value: float) -> void:
@@ -1747,6 +1809,8 @@ func _store_volume(bus_name: String, value: float) -> void:
 		_app.music_volume = clampf(value, 0.0, 100.0)
 	elif bus_name == "SFX":
 		_app.sfx_volume = clampf(value, 0.0, 100.0)
+	elif bus_name == "Hit":
+		_app.hit_volume = clampf(value, 0.0, 100.0)
 	else:
 		return
 	_app.save_settings()
@@ -1783,6 +1847,7 @@ func _build_audio_popup() -> void:
 	box.add_child(sfx)
 	box.add_child(_volume_slider("音乐", "Music"))
 	box.add_child(_volume_slider("音效", "SFX"))
+	box.add_child(_volume_slider("打击音", "Hit"))
 	var more := Button.new()
 	more.text = "更多音频设置…"
 	more.add_theme_font_size_override("font_size", 11)
@@ -3644,18 +3709,12 @@ func _open_playtest_setup(from_start: bool) -> void:
 		_playtest_timing_detail.button_pressed = bool(_app.show_timing_detail)
 	if _playtest_track_particles != null:
 		_playtest_track_particles.button_pressed = bool(_app.show_track_particles)
+	if _playtest_path_mesh_3d != null:
+		_playtest_path_mesh_3d.button_pressed = bool(_app.path_mesh_3d)
 	if _playtest_wait_indicator != null:
 		_playtest_wait_indicator.select(maxi(0, App.PATH_WAIT_MODES.find(_app.path_wait_indicator)))
 	if _playtest_path_judgement != null:
 		_playtest_path_judgement.button_pressed = bool(_app.show_path_judgement)
-	if _playtest_wacca_press_rim != null:
-		_playtest_wacca_press_rim.button_pressed = bool(_app.wacca_press_rim)
-	if _playtest_wacca_hold_glow != null:
-		_playtest_wacca_hold_glow.button_pressed = bool(_app.wacca_hold_glow)
-	if _playtest_wacca_hit_fx != null:
-		_playtest_wacca_hit_fx.button_pressed = bool(_app.wacca_hit_fx)
-	if _playtest_wacca_intensity != null:
-		_playtest_wacca_intensity.value = _app.wacca_intensity * 100.0
 	if _playtest_ring_smooth != null:
 		_playtest_ring_smooth.button_pressed = bool(_app.ring_smooth)
 	if _playtest_latency != null:
@@ -3665,6 +3724,8 @@ func _open_playtest_setup(from_start: bool) -> void:
 	if _playtest_bias != null:
 		_playtest_bias.text = "上次平均偏差 %+.1fms" % float(_app.last_bias_ms)
 	_sync_volume_sliders()
+	# 试玩对话框可能刚从默认控件构建：画质/HUD 下拉在这里统一同步到已保存值。
+	_refresh_view_menu()
 	_playtest_dialog.popup_centered(Vector2i(520, 640))
 
 
@@ -4330,6 +4391,7 @@ func _build_playtest_dialog() -> void:
 	var audio := _playtest_tab(tabs, "音频")
 	audio.add_child(_volume_slider("音乐", "Music"))
 	audio.add_child(_volume_slider("音效", "SFX"))
+	audio.add_child(_volume_slider("打击音", "Hit"))
 	audio.add_child(HSeparator.new())
 	_build_audio_rows(audio, false)
 
@@ -4340,15 +4402,9 @@ func _build_playtest_dialog() -> void:
 	_playtest_track_particles.tooltip_text = "按下 / 命中光改用粒子层近似 WACCA key beam；悬停光不变。默认关闭"
 	experiment.add_child(_playtest_track_particles)
 
-	_playtest_section(experiment, "WACCA 光效（单项 A/B）")
-	_playtest_wacca_press_rim = _experimental_check(experiment, "环外白色描边",
-		"按下时判定环外侧 0.133 半径的白边，松手后跟点击光 0.25s 淡出。")
-	_playtest_wacca_hold_glow = _experimental_check(experiment, "Hold 橙色持续光",
-		"按住 hold 时叠一层橙色核心 + 外沿，并按 40/s 冒暖色火花。")
-	_playtest_wacca_hit_fx = _experimental_check(experiment, "命中飞楔 + 白环",
-		"命中时改画 WACCA 的 pop 扇区、向内飞的楔形、白环和火花，替换现有三带柔光。")
-	_playtest_wacca_intensity = _playtest_spin_row(experiment, "光效强度", 0.0, 100.0, 5.0, 45.0, "%")
-	_playtest_wacca_intensity.tooltip_text = "只缩放 WACCA 三项的 alpha、火花数量和大小；不改变白边宽度和命中光尺寸。默认 45%"
+	_playtest_section(experiment, "性能 / 判定")
+	_playtest_path_mesh_3d = _experimental_check(experiment, "Path 3D 面片",
+		"把 Path 的条带和履带纹做成环局部 3D 网格，只在形变/擦除时重建；默认开，关掉走现有 2D 路径。")
 	var exp_hint := Label.new()
 	exp_hint.text = "实验项只影响画面，不影响判定；改动会写入设置并随回放记录。"
 	exp_hint.add_theme_font_size_override("font_size", 11)
@@ -4460,14 +4516,8 @@ func _commit_playtest_settings() -> void:
 		_app.path_wait_indicator = App.PATH_WAIT_MODES[clampi(_playtest_wait_indicator.selected, 0, App.PATH_WAIT_MODES.size() - 1)]
 	if _playtest_path_judgement != null:
 		_app.show_path_judgement = _playtest_path_judgement.button_pressed
-	if _playtest_wacca_press_rim != null:
-		_app.wacca_press_rim = _playtest_wacca_press_rim.button_pressed
-	if _playtest_wacca_hold_glow != null:
-		_app.wacca_hold_glow = _playtest_wacca_hold_glow.button_pressed
-	if _playtest_wacca_hit_fx != null:
-		_app.wacca_hit_fx = _playtest_wacca_hit_fx.button_pressed
-	if _playtest_wacca_intensity != null:
-		_app.wacca_intensity = clampf(_playtest_wacca_intensity.value / 100.0, 0.0, 1.0)
+	if _playtest_path_mesh_3d != null:
+		_app.path_mesh_3d = _playtest_path_mesh_3d.button_pressed
 	if _playtest_ring_smooth != null:
 		_app.ring_smooth = _playtest_ring_smooth.button_pressed
 	if _playtest_mirror != null:
@@ -4479,12 +4529,9 @@ func _commit_playtest_settings() -> void:
 	_preview.cursor_scale = _app.cursor_scale
 	_preview.show_perfect_fx = _app.show_perfect_fx
 	_preview.track_glow = _app.track_glow
-	_preview.track_particles = _app.show_track_particles
-	_preview.wacca_press_rim = _app.wacca_press_rim
-	_preview.wacca_hold_glow = _app.wacca_hold_glow
-	_preview.wacca_hit_fx = _app.wacca_hit_fx
-	_preview.wacca_intensity = _app.wacca_intensity
+	_apply_track_light(_preview)
 	_preview.ring_smooth = _app.ring_smooth
+	_preview.path_mesh_3d = _app.path_mesh_3d
 	_preview._mesh_dirty = true
 	_preview.request_redraw()
 	# 试玩中从暂停菜单改设置：直接应用到正在跑的预览。
@@ -4495,13 +4542,10 @@ func _commit_playtest_settings() -> void:
 		_playtest._preview.cursor_scale = _app.cursor_scale
 		_playtest._preview.show_perfect_fx = _app.show_perfect_fx
 		_playtest._preview.track_glow = _app.track_glow
-		_playtest.track_particles = _app.show_track_particles
-		_playtest._preview.track_particles = _app.show_track_particles
-		_playtest._preview.wacca_press_rim = _app.wacca_press_rim
-		_playtest._preview.wacca_hold_glow = _app.wacca_hold_glow
-		_playtest._preview.wacca_hit_fx = _app.wacca_hit_fx
-		_playtest._preview.wacca_intensity = _app.wacca_intensity
+		_apply_track_light(_playtest._preview)
 		_playtest._preview.ring_smooth = _app.ring_smooth
+		_playtest._preview.path_mesh_3d = _app.path_mesh_3d
+		_playtest._fixed_judge_ms = NAN
 		_playtest._preview._mesh_dirty = true
 		_playtest._preview.set_path_judgement_visible(_app.show_path_judgement)
 		_playtest._preview.request_redraw()

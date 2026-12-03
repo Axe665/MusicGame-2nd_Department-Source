@@ -42,6 +42,12 @@ func _initialize() -> void:
 		"test_path_run_split",
 		"test_style_presets",
 		"test_hud_visible_persists",
+		"test_path_3d_settings_migration",
+		"test_track_light_persists",
+		"test_fixed_judgement_step",
+		"test_path_motion_queue_compaction",
+		"test_path_mesh_3d",
+		"test_hit_volume_migrates_from_sfx",
 		"test_position_judgement",
 		"test_press_assignment",
 		"test_press_space_priority",
@@ -275,10 +281,6 @@ func _initialize() -> void:
 		"test_track_lane_split",
 		"test_track_hover_hysteresis",
 		"test_track_particles",
-		"test_wacca_experimental_defaults",
-		"test_wacca_hold_state",
-		"test_wacca_hit_sparks",
-		"test_wacca_intensity_scale",
 		"test_ring_smooth_points",
 		"test_track_click_release",
 		"test_track_click_flash",
@@ -299,6 +301,8 @@ func _initialize() -> void:
 		"test_results_backdrop_blur",
 		"test_audio_clock",
 		"test_audio_clock_rate",
+		"test_miss_sfx_throttle",
+		"test_clock_probe_summary",
 		"test_calibration_offset",
 		"test_chart_offset_for_bias",
 		"test_audio_buffer_override",
@@ -1408,6 +1412,143 @@ func test_hud_visible_persists() -> bool:
 		file.close()
 	app.free()
 	reread.free()
+	return true
+
+
+## Path 3D 在第二轮 A/B 后默认开启；v1 设置里的 false 是一次性迁移，之后用户手动关掉要保留。
+func test_path_3d_settings_migration() -> bool:
+	var path := "user://settings.json"
+	var backup := FileAccess.get_file_as_string(path) if FileAccess.file_exists(path) else ""
+	var file := FileAccess.open(path, FileAccess.WRITE)
+	file.store_string(JSON.stringify({"settings_version": 1, "path_mesh_3d": false}))
+	file.close()
+	var script := load("res://charter/app.gd")
+	var app: Node = script.new()
+	app._load_settings()
+	ok(app.path_mesh_3d, "a v1 settings file is migrated to the 3D path")
+	app.path_mesh_3d = false
+	app.save_settings()
+	var reread: Node = script.new()
+	reread._load_settings()
+	ok(not reread.path_mesh_3d, "after the v2 migration a manual opt-out is respected")
+	if backup.is_empty():
+		DirAccess.remove_absolute(path)
+	else:
+		var restored := FileAccess.open(path, FileAccess.WRITE)
+		restored.store_string(backup)
+		restored.close()
+	app.free()
+	reread.free()
+	return true
+
+
+## 轨道光的实现/差异项也要写进 settings.json，重启后不能被旧布尔值覆盖。
+func test_track_light_persists() -> bool:
+	var path := "user://settings.json"
+	var backup := FileAccess.get_file_as_string(path) if FileAccess.file_exists(path) else ""
+	var script := load("res://charter/app.gd")
+	var app: Node = script.new()
+	app._load_settings()
+	app.show_track_particles = true
+	app.path_mesh_3d = true
+	app.hit_volume = 63.0
+	app.save_settings()
+	var reread: Node = script.new()
+	reread._load_settings()
+	ok(reread.show_track_particles, "the particle layer survives a settings round trip")
+	near(reread.hit_volume, 63.0, 0.0001, "the separate hit-sound volume survives a settings round trip")
+	ok(reread.path_mesh_3d, "the 3D path experiment survives a settings round trip")
+	if backup.is_empty():
+		DirAccess.remove_absolute(path)
+	else:
+		var file := FileAccess.open(path, FileAccess.WRITE)
+		file.store_string(backup)
+		file.close()
+	app.free()
+	reread.free()
+	return true
+
+
+## 判定永远按 16.667ms 步进：一帧内的多格逐个补，未跨格不重复判定。
+func test_fixed_judgement_step() -> bool:
+	var run := Playtest.new()
+	run.chart = DemoChart.make_demo()
+	run._preview = Preview3D.new()
+	run._init_states()
+	run._fixed_judge_ms = 0.0
+	run._judge_fixed_step(10.0)
+	near(run._fixed_judge_ms, 0.0, 0.0001, "a frame shorter than one step waits for the next step")
+	run._judge_fixed_step(20.0)
+	near(run._fixed_judge_ms, 1000.0 / 60.0, 0.001, "crossing the first step advances judgement once")
+	run._judge_fixed_step(40.0)
+	near(run._fixed_judge_ms, 2.0 * 1000.0 / 60.0, 0.001, "a long frame catches up every crossed step")
+	run._preview.free()
+	run.free()
+	return true
+
+
+## 路径采样从 Dictionary 改成并行 Packed 数组：顺序、断点、清空都要保持。
+func test_path_motion_queue_compaction() -> bool:
+	var run := Playtest.new()
+	run._queue_path_motion(Vector2(1.0, 2.0), 10.0)
+	run._queue_path_motion(Vector2(3.0, 4.0), 20.0)
+	eq(run._path_motion_points.size(), 2, "two samples are queued")
+	near(run._path_motion_times[1], 20.0, 0.001, "sample time is kept alongside the point")
+	eq(run._path_motion_breaks[0], 0, "the first sample is not a break")
+	eq(run._path_motion_breaks[1], 0, "a normal sample is not a break")
+	run._path_motion_clear()
+	eq(run._path_motion_points.size(), 0, "clearing drops points")
+	eq(run._path_motion_times.size(), 0, "clearing drops times")
+	eq(run._path_motion_breaks.size(), 0, "clearing drops breaks")
+	run.free()
+	return true
+
+
+## Path 3D 原型：网格按环边界投到设计空间，贴着环而不是缩在圆心。
+func test_path_mesh_3d() -> bool:
+	var chart := DemoChart.make_empty({"bpm": 120.0})
+	var preview := Preview3D.new()
+	var note := Note.new("path", 0.0, 0.0, 60.0)
+	note.end_beat = 1.0
+	note.space = "plane"
+	note.tail_angle = 120.0
+	note.generate_path_shape()
+	var mesh := preview._build_path_mesh_3d(chart, 0.0, note, note.duration(), Color.WHITE, false, true)
+	ok(mesh != null and mesh.get_surface_count() == 1, "a path builds one local mesh surface")
+	var arrays := mesh.surface_get_arrays(0) if mesh != null else []
+	if not arrays.is_empty():
+		var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+		ok(verts.size() > 0, "the local mesh has vertices")
+		var flat := true
+		var max_radius := 0.0
+		for v in verts:
+			if absf(v.z) > 0.0001:
+				flat = false
+			max_radius = maxf(max_radius, Vector2(v.x, v.y).length())
+		ok(flat, "path vertices stay on the ring plane")
+		ok(max_radius > 100.0, "path vertices use ring design units instead of unit-radius coordinates")
+	preview.free()
+	return true
+
+
+## 旧设置只有 SFX 音量：升级后 Hit 总线要沿用这个值，不能突然变 100。
+func test_hit_volume_migrates_from_sfx() -> bool:
+	var path := "user://settings.json"
+	var backup := FileAccess.get_file_as_string(path) if FileAccess.file_exists(path) else ""
+	var file := FileAccess.open(path, FileAccess.WRITE)
+	file.store_string(JSON.stringify({"sfx_volume": 35.0}))
+	file.close()
+	var script := load("res://charter/app.gd")
+	var app: Node = script.new()
+	app._load_settings()
+	near(app.hit_volume, 35.0, 0.0001, "an old settings file seeds the Hit bus from SFX volume")
+	if backup.is_empty():
+		DirAccess.remove_absolute(path)
+	else:
+		var restore := FileAccess.open(path, FileAccess.WRITE)
+		restore.store_string(backup)
+		restore.close()
+	app.free()
 	return true
 
 
@@ -7521,6 +7662,7 @@ func test_audio_clock() -> bool:
 	var clock := AudioClock.new()
 	clock.start(1000.0, 0)
 	near(clock.update(16000, false, 0.0, 0.0, 0.0, 0.0), 1016.0, 0.01, "wall clock advances without audio")
+	ok(not clock.has_drift, "the probe stays empty while the clock is not audio-anchored")
 	var before := clock.clock_ms
 	clock.update(32000, true, 9.0, 0.0, 0.0, 0.0)
 	ok(clock.clock_ms - before < 20.0, "a bad forward playback sample cannot teleport the clock")
@@ -7554,12 +7696,38 @@ func test_audio_clock() -> bool:
 	for i in 120:
 		now += 16000
 		drift.update(now, true, float(now) / 1000000.0 + 0.050, 0.0, 0.0, 0.0)
+	ok(drift.has_drift, "an anchored frame exposes drift")
+	near(drift.last_audio_ms - drift.last_wall_ms, drift.last_error_ms, 0.01,
+		"the probe fields stay consistent with each other")
 	ok(absf(drift.clock_ms - (float(now) / 1000.0 + 50.0)) < 3.0,
 		"the clock follows the audio stream once anchored")
 	var hitch := AudioClock.new()
 	hitch.start(0.0, 0)
 	var after_hitch := hitch.update(500000, true, 0.5, 0.0, 0.0, 0.0)
 	near(after_hitch, 500.0, 5.0, "a half-second hitch advances the clock instead of latching behind")
+	return true
+
+
+## MISS 音 5 秒节流：第一声立即响，窗口内不再响，满 5 秒再放行。
+func test_miss_sfx_throttle() -> bool:
+	ok(not Playtest.miss_sfx_ready(1000, 0), "a second miss inside 5s is throttled")
+	ok(not Playtest.miss_sfx_ready(4999, 0), "the 5s window is not inclusive early")
+	ok(Playtest.miss_sfx_ready(5000, 0), "a miss after 5s is allowed")
+	ok(Playtest.miss_sfx_ready(10100, 5000), "the window slides with the last miss")
+	return true
+
+
+## 结算页的音频钟摘要：有样本才显示，p95/max 取整局累计。
+func test_clock_probe_summary() -> bool:
+	var run := Playtest.new()
+	run._clock_all_err = PackedFloat32Array([1.0, 2.0, 3.0, 4.0])
+	run._clock_all_gap = PackedFloat32Array([16.0, 17.0, 18.0])
+	var text := run._clock_probe_summary()
+	ok(text.contains("p95 4.0ms"), "the summary reports the run p95")
+	ok(text.contains("max 4.0ms"), "the summary reports the run max")
+	run._clock_all_err.clear()
+	eq(run._clock_probe_summary(), "", "no samples means no extra results line")
+	run.free()
 	return true
 
 
@@ -7764,7 +7932,7 @@ func test_replay_dispatch() -> bool:
 	replay.add_offset(170.0, -12.0)
 	run._replay_events = replay.events
 	run._dispatch_replay(110.0)
-	eq(run._path_motion_samples.size(), 1, "replay applies move events")
+	eq(run._path_motion_points.size(), 1, "replay applies move events")
 	eq(run._key_presses.size(), 0, "replay waits for future events")
 	run._dispatch_replay(165.0)
 	eq(run._key_presses.size(), 1, "replay applies press events")
@@ -8015,97 +8183,18 @@ func test_track_particles() -> bool:
 
 
 ## WACCA 实验项：默认关，白边跟点击光淡出，判定档位颜色分开。
-func test_wacca_experimental_defaults() -> bool:
-	var preview := Preview3D.new()
-	ok(not preview.wacca_press_rim, "the press rim is off by default")
-	ok(not preview.wacca_hold_glow, "the hold glow is off by default")
-	ok(not preview.wacca_hit_fx, "the hit effect is off by default")
-	near(preview.wacca_intensity, 0.45, 0.0001, "the WACCA effects default to 45% intensity")
-	ok(preview.ring_smooth, "near-circle judgement rings are smoothed by default")
-	near(Preview3D.wacca_rim_alpha(true, 0.0), Preview3D.WACCA_RIM_ALPHA, 0.0001,
-		"a pressed sensor shows the full white rim")
-	near(Preview3D.wacca_rim_alpha(false, Preview3D.TRACK_CLICK_RELEASE_SEC * 0.5),
-		Preview3D.WACCA_RIM_ALPHA * 0.5, 0.0001, "the rim fades with the click light")
-	near(Preview3D.wacca_rim_alpha(false, Preview3D.TRACK_CLICK_RELEASE_SEC), 0.0, 0.0001,
-		"the rim is gone when the click light ends")
-	var perfect := Preview3D.wacca_tier_color("PERFECT")
-	var great := Preview3D.wacca_tier_color("GREAT")
-	var good := Preview3D.wacca_tier_color("GOOD")
-	ok(perfect != great and great != good and perfect != good, "judgement tiers use distinct colours")
-	preview.free()
-	return true
+
+
+## 轨道光实现：解析层和粒子层可以单选或叠加。
 
 
 ## Hold 橙光只覆盖正在按住的 hold：holding 进入、hit/miss/clear 退出。
-func test_wacca_hold_state() -> bool:
-	var chart := Chart.new()
-	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
-	chart.shapes["S0"] = BoundaryShape.circle("S0", 300.0, 48)
-	chart.default_shape_id = "S0"
-	var hold := Note.new("hold", 4.0, 90.0, 30.0)
-	hold.id = 7
-	hold.end_beat = 8.0
-	chart.notes.append(hold)
-	var preview := Preview3D.new()
-	preview.chart_override = chart
-	preview.set_note_state(7, "holding")
-	ok(preview._held_holds.has(7), "a holding note registers its arc")
-	preview.set_note_state(7, "hit")
-	ok(not preview._held_holds.has(7), "a finished hold stops glowing")
-	preview.set_note_state(7, "holding")
-	preview.clear_note_states()
-	ok(preview._held_holds.is_empty(), "clearing states drops every held arc")
-	preview.free()
-	return true
 
 
 ## WACCA 命中火花：PERFECT/GREAT/GOOD 数量不同，且有固定预算。
-func test_wacca_hit_sparks() -> bool:
-	var preview := Preview3D.new()
-	preview.track_glow = true
-	preview.fx_budget = "full"
-	preview.wacca_hit_fx = true
-	preview.wacca_intensity = 1.0
-	preview.add_track_hit(0.0, Color.WHITE, 30.0, "PERFECT")
-	eq(preview._track_hits.size(), 1, "the hit is recorded once")
-	eq(String(preview._track_hits[0]["tier"]), "PERFECT", "the judgement tier is kept for the pop ramp")
-	eq(preview._hit_sparks.size(), 24, "a PERFECT hit bursts 24 sparks")
-	var great := Preview3D.new()
-	great.wacca_hit_fx = true
-	great.wacca_intensity = 1.0
-	great._spawn_hit_sparks(0.0, 30.0, "GREAT")
-	eq(great._hit_sparks.size(), 6, "a GREAT hit bursts 6 sparks")
-	var good := Preview3D.new()
-	good.wacca_hit_fx = true
-	good.wacca_intensity = 1.0
-	good._spawn_hit_sparks(0.0, 30.0, "GOOD")
-	eq(good._hit_sparks.size(), 4, "a GOOD hit bursts 4 sparks")
-	for i in Preview3D.WACCA_HIT_SPARK_BUDGET + 40:
-		preview._spawn_hit_sparks(0.0, 30.0, "PERFECT")
-	eq(preview._hit_sparks.size(), Preview3D.WACCA_HIT_SPARK_BUDGET, "hit sparks keep a fixed budget")
-	preview.free()
-	great.free()
-	good.free()
-	return true
 
 
 ## 实验光效强度：默认 45%，0% 不出火花，100% 恢复 WACCA 数量。
-func test_wacca_intensity_scale() -> bool:
-	var preview := Preview3D.new()
-	preview.wacca_hit_fx = true
-	eq(preview._hit_sparks.size(), 0, "no sparks before an intensity-scaled hit")
-	preview.wacca_intensity = 0.0
-	preview._spawn_hit_sparks(0.0, 30.0, "PERFECT")
-	eq(preview._hit_sparks.size(), 0, "0% intensity suppresses hit sparks")
-	preview.wacca_intensity = 0.45
-	preview._spawn_hit_sparks(0.0, 30.0, "PERFECT")
-	eq(preview._hit_sparks.size(), 11, "45% intensity keeps roughly half the sparks")
-	preview._hit_sparks.clear()
-	preview.wacca_intensity = 1.0
-	preview._spawn_hit_sparks(0.0, 30.0, "PERFECT")
-	eq(preview._hit_sparks.size(), 24, "100% intensity restores the full burst")
-	preview.free()
-	return true
 
 
 ## 判定环平滑：32 段正圆投影到真圆；4 段菱形和关闭开关时保持原样。
@@ -8552,6 +8641,10 @@ func test_playfield_quality_settings() -> bool:
 	preview.apply_playfield_quality(app)
 	ok(preview._viewport_container.visible and preview._force_3d_frame, "reenabling 3D schedules a fresh frame")
 	eq(preview._subviewport.msaa_3d, Viewport.MSAA_4X, "AA changes apply without rebuilding the preview")
+	app.ring_3d_scale = "high"
+	preview.apply_playfield_quality(app)
+	near(preview._subviewport.scaling_3d_scale, 1.0, 0.001,
+		"the high ring scale is native so the 3D path stays sharp")
 	preview.free()
 	app.free()
 	return true

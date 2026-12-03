@@ -28,6 +28,12 @@ const MAX_CATCHUP_MS := 8.0
 var clock_ms := -INF
 ## 已经用真实播放位置锚定过。
 var anchored := false
+## 最近一帧的音频位置 / 墙钟推算值 / 两者的差（ms），给运行时探针用。
+## has_drift 只在锚定后、且这一帧拿到了真实播放位置时为 true。
+var has_drift := false
+var last_audio_ms := NAN
+var last_wall_ms := NAN
+var last_error_ms := 0.0
 var _last_usec := 0
 var _started := false
 var _latency := 0.0
@@ -44,6 +50,10 @@ func start(at_ms: float, now_usec: int) -> void:
 	_last_usec = now_usec
 	_started = true
 	anchored = false
+	has_drift = false
+	last_audio_ms = NAN
+	last_wall_ms = NAN
+	last_error_ms = 0.0
 	_latency = 0.0
 	latency_ms = 0.0
 	_latency_samples.clear()
@@ -69,6 +79,7 @@ func consume_anchor_jump() -> bool:
 ##   atempo 拉长/压缩过，流里 1 秒对应谱面 2 秒）。
 func update(now_usec: int, audio_playing: bool, playback_sec: float, chart_offset_ms: float,
 		latency_sec: float, mix_sec: float, rate: float = 1.0, stream_rate: float = 1.0) -> float:
+	has_drift = false
 	if not _started:
 		return 0.0
 	var speed := maxf(0.01, rate)
@@ -95,6 +106,10 @@ func update(now_usec: int, audio_playing: bool, playback_sec: float, chart_offse
 		return clock_ms
 	var wall := clock_ms + step
 	var error := audio_ms - wall
+	last_audio_ms = audio_ms
+	last_wall_ms = wall
+	last_error_ms = error
+	has_drift = true
 	# 按经过时间缩放：鼠标事件会一帧调用多次，固定步长会把时钟推快。
 	var scale := clampf(dt / 16.0, 0.0, 4.0)
 	if absf(error) > DEADBAND_MS and absf(error) <= MAX_CATCHUP_ERROR_MS:

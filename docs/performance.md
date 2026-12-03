@@ -64,9 +64,9 @@ Path 子项（dummy）：投影 0.19、条带 0.13、箭头/履带 0.32、头尾
 - 热路径贴图 getter 静态缓存：每次调用从约 8µs 降到接近 0，但每帧只有十几次，收益 <0.1ms。
 - 折返检测跳过 O(n²) 拥挤检查：压力谱的 Path 是 L 形，`total/bbox` 仍 >1.25，检测不触发；真实直 Path 会受益，但无法在本轮压力谱验证。
 
-### 真正的下一步
+### Path 3D（已落地）
 
-把 Path 从屏幕空间条带改成**环局部空间的 3D 面片**，让 GPU 做变换，只在环形状变化时更新顶点。这接近 Estella 的固定网格 + 实例变换，但我们的环边界会按关键帧形变、Path 还会被鼠标擦除，需要把“形变”和“擦除”也搬进网格/着色器，属于独立的大改，本轮没有动。
+把 Path 从屏幕空间条带改成**环局部空间的 3D 面片**，让 GPU 做变换，只在环形状变化时更新顶点。这接近 Estella 的固定网格 + 实例变换；我们的环边界会按关键帧形变、Path 还会被鼠标擦除，所以网格按 boundary key 重建。A/B 数据见文末「第三轮」。
 
 ## 音频对照：我们 vs Estella
 
@@ -95,13 +95,50 @@ Path 子项（dummy）：投影 0.19、条带 0.13、箭头/履带 0.32、头尾
 
 `Lily/crates/wacca-render/src/effects.rs` 里的 2D 光带是**没有特效数据时的 fallback**。真实街机是 Cascade 粒子 `vo_ftap000_00`（材质 `vMX_2_Tap_000`，半径 188，判定环处留缝，松手 0.17s 后和环白边一起直接消失，没有淡出）。
 
-我们的默认按下光对齐 fallback 的数值：线处最亮、向内到 0.45、按住 0.3、松手 0.25s 淡出、保持实际轨道宽、默认不加外白边。差异项现在都在试玩设置 →「实验」里逐项开放：
+我们的按下光现在对齐 fallback 的数值：线处最亮、向内到 0.45、按住 0.3、松手 0.25s 淡出、保持实际轨道宽、不加外白边。差异是刻意的（颜色、外白边、悬停态）。实验粒子层用程序化软光近似真实粒子，默认关。
 
-- 环外白色描边（`RIM_WIDTH 0.133`、`0.85`）
-- Hold 橙色持续光（`HOLD_GLOW`、`CORE_LEN 0.15`、40/s 火花）
-- 命中 pop / 白环 / 向内飞楔 / 火花（`POP_SECS 0.3`、`POP_LEN 0.55`、`SHOOT_SECS 0.12`、`SHOOT_DIST 0.75`、`SHOOT_LEN 0.35`、`SHOOT_ARC 0.6`、`SHOOT_TAPER 0.35`、`RIM_SECS 0.22`）
+## 2026-12 第二轮：Estella 的帧管线与音频（REA 复核）
 
-命中特效单独走加法混合的 `wacca` 覆盖层，压在音符上面；关掉时完全回到原来的三带柔光。三项共用一个「实验光效强度」（默认 45%），只缩 alpha、火花数量和大小。判定环另加了近圆显示平滑：32 段正圆在显示时画真圆，判定仍用原边界。
+对象仍是 `ESTELLA.dll`（sha256 `ffc1c909…`，.NET 8 / GodotSharp 4.7.2）。这一轮补看了 `FrameStabilityContainer`、`FrameStabilityPipeline`、`HighPerformanceSession`、`AudioService`、`BassAudioEngine`、`NoteRenderer` / `NoteVisualManager` 的元数据与 IL。
+
+### 帧管线
+
+- **固定逻辑步长**：`FrameStabilityContainer` 用 `SIXTY_FRAME_MS = 16.667` 推进逻辑，`MAX_CATCHUP_MS` 约束追帧；`updateClock` 的 IL 里能看到 200ms 追帧上限和 10ms 循环粒度。视觉时钟和判定时钟分开：`GameplayClockSource` 同时暴露 `VisualTime` / `JudgementTime` / `JudgementOffsetMs`。
+- **步骤节点化**：`FrameStabilityPipeline` 顺序执行 `FrameStableStepNode`；当前有 `ApplyInputSourceStep`、`ClearTransientInputStep`、`HoverRefreshStep`、`JudgementStep`、`ReplayCaptureStep`、`MultiplayerCaptureStep`。所有步骤共享同一个 tick context。
+- **GC 暂停**：`HighPerformanceSession.StartSession` 进入游戏时切 GC latency mode，并 `Collect` + 等待 finalizer；退出时恢复。对 C# 有意义，对 GDScript 没有直接对应项。
+- **渲染**：`NoteRenderer` 每种材质一个 MultiMesh，预分配缓冲按 16 → 翻倍增长，每帧只写可见实例；`NoteVisualManager` 按 1 秒分桶，保持有序 active list，热路径不排序。
+- **预热**：`GameplayPipelineWarmup` 把场景里的 `GeometryInstance3D` 复制成缩放到 0.0001 的载体，逐帧加入并 settle，提前触发材质/管线编译。我们已经有 `begin_shader_warmup()`，思路一致。
+
+这一轮落地的对应项：
+
+- `Preview3D._notes_in_range` 改成按 4 拍分桶 + 4 个可复用数组，砍掉每帧二分和新建数组。
+- 试玩固定按 16.667ms 步进调用 `_judge_all`，视觉和输入仍按渲染帧；一帧跨过多格时逐格补判。
+- 试玩设置 →「实验」加「Path 3D 面片」，默认开（v1 设置自动迁移）；每个采样点投到当前环边界的设计空间再建 `ArrayMesh`，白描边、黑边、色芯、履带纹和方向箭头都在网格里，缓存到 `MeshInstance3D`，相机和环变换交给 GPU。head/tail、进度球、等待环和选中点仍走 2D。
+- Path 3D 的 A/B 数据和回退开关见文末「第三轮」。
+
+### 音频
+
+- **分组**：Estella 有 `TrackGroup` / `SFXGroup` / `HitSoundGroup` 三条 BASS mixer group；`AudioService` 再叠 `UserMuted` / `PreloadMuted` / `FocusMultiplier` / `MusicDuck` 四个全局系数。
+- **持续音**：`AudioSystem` 用 `_holdCount` / `_riskCount` + generation 管 Hold / Risk；最后一声停止时 `SlideVolume(0, 0.25s)` 淡出，过期停止请求不会掐掉新声音。MISS 5 秒内只响一次。
+- **调度**：`SchedulePlaySFX` 把 SFX 排到音频线程的更新时间点，减少主线程抖动。
+- **设备**：`BassAudioEngine` 处理设备切换（含 WASAPI 独占）和 `deviceSweepAction`；`AudioService` 每帧检查设备 stamp。
+
+不用 BASS 能做到的：
+
+- 三条总线（`Music` / `SFX` / `Hit`）和总线级音量/效果：已经做了 `Hit`，`Music` 走 `MusicDuck` 再进 `Master`。
+- 设备热插拔轮询、失焦 duck：已经做了；失焦 -12dB，设备消失退回默认、回来切回。
+- Hold 持续音：Godot 可以用 `AudioStreamWAV.loop_mode` + 一个播放器 + `volume_db` 淡出，能做；仓库里的 `hold.wav` 是 0.24s 衰减音，不能直接循环，需要新素材。
+- MISS 5 秒节流：几行代码，但仓库没有 MISS 素材。
+- 总线 DSP：`AudioServer.add_bus_effect` 可以挂 Phaser / Distortion 等，但当前没有需求。
+- 音频设备热插拔、低延迟：已经用 `output_latency=3` + 可选 ALSA 后端；没有 WASAPI 独占。
+
+做不到或不该照搬的：
+
+- BASS 的 5ms 更新 / 10ms 设备缓冲 / mixer stream / callback 级同步；Godot 的 `play()` 只能在下一个 mix 周期起播，不能样本级预排。
+- `SchedulePlaySFX` 式的预排会改变“按键即响”的模型，和现有判定/回放冲突。
+- `SetPitch` 变调：我们用 ffmpeg `atempo` 预拉伸，保持音高，这是有意的差异。
+
+我们的 `AudioClock` 仍然是自研的音频锚定 + 延迟中位数冻结 + 4ms 死区 + 5% 漂移修正；这部分不比 BASS 的默认时钟差，不需要为了“像 Estella”换引擎。
 
 ## 度量注意
 
@@ -109,3 +146,30 @@ Path 子项（dummy）：投影 0.19、条带 0.13、箭头/履带 0.32、头尾
 - **headless 下没有 `_draw`**，只能测初始化帧；分层耗时必须用 `xvfb-run`。想排除软件光栅化、只看脚本/命令录制，用 `--rendering-driver dummy`。
 - CI 的 `perf` job 只比 `work_p50/p95` 的帧间隔，不跑 GPU；它不阻塞合并。
 - 本轮所有 path 微优化都是在 dummy 下 A/B 后回退的，没有把未验证的改动留在热路径里。
+
+## 2026-12 第三轮：剩余差异与落地
+
+这一轮把之前没覆盖的类型过了一遍（`LoadChartSystem`、`GameScenePreprocessor`、`ShaderPrerenderer`、`Settings`、`MousePollingDetector`、`BassAudioGroup`、`BassAudioEngine`），并用 `inspect_managed_members` 核对了成员和调用边。
+
+已经对齐、不用再抄：
+
+- 固定 60Hz 逻辑、音符 1 秒分桶 + 有序 active list、着色器预热、故事板异步解码 + LRU 纹理预算、背景模糊烘一次、渲染后端回退 + Intel 驱动检查、鼠标回报率检测、帧时 p50/p95 + 自动降画质。
+- 音频：per-kind 池、Hit 总线、MusicDuck/失焦 duck、设备热插拔、输出延迟/ALSA、atempo 保音高。实测 `AudioServer.get_output_device_list()` 135µs/次；Estella 把它放后台线程是因为 BASS 枚举更重，我们不需要。
+
+仍然搬不动：
+
+- BASS 的每组 mixer stream、音频线程命令队列、样本级 `SchedulePlaySFX`、文件回调流式解码、`SetPitch` 变频、单 sample 多 voice。Godot 没有等价接口。
+- Estella 的按帧预算生成音符节点 + 线程实例化 PackedScene：我们没有音符节点，开局一次性建 state 在典型谱面只有 1–2ms。
+- C# 的 GC latency mode 对 GDScript 没有对应项。
+
+第三轮落地：
+
+- **Path 3D 默认开**。`perf_harness` 新增 `--path3d=0|1`，在 RX 7600M XT / OpenGL3、2000 音符压力谱上 A/B：
+  - 静态环（`--keys=1`）：Path 段 1.05 → 0.76ms，frame p95 4.04 → 3.25ms。
+  - 形变环（`--keys=200`）：Path 段 1.37 → 0.81ms，frame p95 4.03 → 3.89ms。
+  - 视觉截图无明显退化；v1 设置一次性迁移为开，之后手动关掉会保留。
+- **音频钟探针**：`AudioClock` 暴露每帧 `last_audio_ms / last_wall_ms / last_error_ms`；试玩在 debug build 或 F3 debug overlay 下累计 p95/max，F3 打开时写 `user://logs/audio_clock_*.jsonl`，结算页多一行摘要。
+- **可选 hold 循环 / MISS 音**：`audio/sfx/hold_loop.ogg`、`audio/sfx/miss.ogg` 存在时启用；hold 用单播放器循环 + 0.25s 淡出，MISS 5s 节流。仓库没有素材，所以默认行为不变。
+- **路径采样紧凑化**：`_path_motion_samples` 从每事件一个 Dictionary 改成 `PackedVector2Array + PackedFloat64Array + PackedByteArray`，8kHz 鼠标下不再每帧分配上百个字典。
+
+度量注意：`perf_harness` 的 playtest 采样时间从固定 beat 400 改成按 `--notes` 取谱面中点，并修正了采样 lambda 不推进时间的问题（之前真实 GPU 上只画了 2 帧，数字不可信）。xvfb 的数字是软件光栅化，只能看相对趋势。
