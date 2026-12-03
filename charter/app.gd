@@ -111,7 +111,7 @@ var inspector_width: float = 310.0
 var preview_collapsed: bool = false
 ## PERFECT 特效：只有 PERFECT 命中才在判定环外侧亮光扇 + 碎屑。默认开。
 var show_perfect_fx: bool = true
-## 非 PERFECT 判定字下面的「早 / 晚 Xms」。默认关，避免判定字抖动。
+## 非 PERFECT 判定字下面的 FAST / LATE。默认关，避免判定字抖动。
 var show_timing_detail: bool = false
 ## 实验粒子轨道光：按下/命中光改由粒子层接管。默认关。
 var show_track_particles: bool = false
