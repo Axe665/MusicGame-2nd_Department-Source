@@ -820,7 +820,8 @@ func _load_settings() -> void:
 			audio_latency_ms = clampf(float(data.get("audio_latency_ms", audio_latency_ms)), 0.0, 250.0)
 			music_volume = clampf(float(data.get("music_volume", music_volume)), 0.0, 100.0)
 			sfx_volume = clampf(float(data.get("sfx_volume", sfx_volume)), 0.0, 100.0)
-			hit_volume = clampf(float(data.get("hit_volume", hit_volume)), 0.0, 100.0)
+			# 旧设置没有 Hit 总线：沿用当时的 SFX 音量，升级后打击音不会突然变响。
+			hit_volume = clampf(float(data.get("hit_volume", sfx_volume)), 0.0, 100.0)
 			dynamic_offset = bool(data.get("dynamic_offset", dynamic_offset))
 			reduce_motion = bool(data.get("reduce_motion", reduce_motion))
 			# 视图状态：方向 / 纵向拉伸 / HUD 开关以前只活在内存里，重启就回默认。

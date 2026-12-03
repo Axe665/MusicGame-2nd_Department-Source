@@ -44,6 +44,7 @@ func _initialize() -> void:
 		"test_hud_visible_persists",
 		"test_track_light_persists",
 		"test_path_mesh_3d",
+		"test_hit_volume_migrates_from_sfx",
 		"test_position_judgement",
 		"test_press_assignment",
 		"test_press_space_priority",
@@ -1476,6 +1477,27 @@ func test_path_mesh_3d() -> bool:
 				break
 		ok(flat, "path vertices stay on the ring plane")
 	preview.free()
+	return true
+
+
+## 旧设置只有 SFX 音量：升级后 Hit 总线要沿用这个值，不能突然变 100。
+func test_hit_volume_migrates_from_sfx() -> bool:
+	var path := "user://settings.json"
+	var backup := FileAccess.get_file_as_string(path) if FileAccess.file_exists(path) else ""
+	var file := FileAccess.open(path, FileAccess.WRITE)
+	file.store_string(JSON.stringify({"sfx_volume": 35.0}))
+	file.close()
+	var script := load("res://charter/app.gd")
+	var app: Node = script.new()
+	app._load_settings()
+	near(app.hit_volume, 35.0, 0.0001, "an old settings file seeds the Hit bus from SFX volume")
+	if backup.is_empty():
+		DirAccess.remove_absolute(path)
+	else:
+		var restore := FileAccess.open(path, FileAccess.WRITE)
+		restore.store_string(backup)
+		restore.close()
+	app.free()
 	return true
 
 
