@@ -208,6 +208,10 @@ var _playtest_timing_detail: CheckBox = null
 var _playtest_track_particles: CheckBox = null
 var _playtest_wait_indicator: OptionButton = null
 var _playtest_path_judgement: CheckBox = null
+var _playtest_wacca_white_beam: CheckBox = null
+var _playtest_wacca_press_rim: CheckBox = null
+var _playtest_wacca_hold_glow: CheckBox = null
+var _playtest_wacca_hit_fx: CheckBox = null
 var _playtest_bias: Label = null
 ## 试玩设置底部的「从头开始玩」按钮（试玩中隐藏）。
 var _playtest_start_button: Button = null
@@ -1532,6 +1536,11 @@ func _apply_visual_options() -> void:
 	_preview.note_glow = _app.note_glow
 	_preview.show_perfect_fx = _app.show_perfect_fx
 	_preview.track_glow = _app.track_glow
+	_preview.track_particles = _app.show_track_particles
+	_preview.wacca_white_beam = _app.wacca_white_beam
+	_preview.wacca_press_rim = _app.wacca_press_rim
+	_preview.wacca_hold_glow = _app.wacca_hold_glow
+	_preview.wacca_hit_fx = _app.wacca_hit_fx
 	_preview.path_style = _app.path_style
 	_preview.cursor_trail_mode = _app.cursor_trail
 	_preview.fx_budget = _app.fx_budget
@@ -1550,6 +1559,11 @@ func _apply_visual_options() -> void:
 		inner.note_glow = _app.note_glow
 		inner.show_perfect_fx = _app.show_perfect_fx
 		inner.track_glow = _app.track_glow
+		inner.track_particles = _app.show_track_particles
+		inner.wacca_white_beam = _app.wacca_white_beam
+		inner.wacca_press_rim = _app.wacca_press_rim
+		inner.wacca_hold_glow = _app.wacca_hold_glow
+		inner.wacca_hit_fx = _app.wacca_hit_fx
 		inner.path_style = _app.path_style
 		inner.cursor_trail_mode = _app.cursor_trail
 		inner.fx_budget = _app.fx_budget
@@ -3629,6 +3643,14 @@ func _open_playtest_setup(from_start: bool) -> void:
 		_playtest_wait_indicator.select(maxi(0, App.PATH_WAIT_MODES.find(_app.path_wait_indicator)))
 	if _playtest_path_judgement != null:
 		_playtest_path_judgement.button_pressed = bool(_app.show_path_judgement)
+	if _playtest_wacca_white_beam != null:
+		_playtest_wacca_white_beam.button_pressed = bool(_app.wacca_white_beam)
+	if _playtest_wacca_press_rim != null:
+		_playtest_wacca_press_rim.button_pressed = bool(_app.wacca_press_rim)
+	if _playtest_wacca_hold_glow != null:
+		_playtest_wacca_hold_glow.button_pressed = bool(_app.wacca_hold_glow)
+	if _playtest_wacca_hit_fx != null:
+		_playtest_wacca_hit_fx.button_pressed = bool(_app.wacca_hit_fx)
 	if _playtest_latency != null:
 		_playtest_latency.value = float(_app.audio_latency_ms)
 	if _playtest_mirror != null:
@@ -4305,6 +4327,16 @@ func _build_playtest_dialog() -> void:
 	_playtest_track_particles.text = "粒子光效（实验）"
 	_playtest_track_particles.tooltip_text = "按下 / 命中光改用粒子层近似 WACCA key beam；悬停光不变。默认关闭"
 	experiment.add_child(_playtest_track_particles)
+
+	_playtest_section(experiment, "WACCA 光效（单项 A/B）")
+	_playtest_wacca_white_beam = _experimental_check(experiment, "白色键束",
+		"按下光改成 WACCA fallback 的纯白；关掉时保留当前青色。")
+	_playtest_wacca_press_rim = _experimental_check(experiment, "环外白色描边",
+		"按下时判定环外侧 0.133 半径的白边，松手后跟点击光 0.25s 淡出。")
+	_playtest_wacca_hold_glow = _experimental_check(experiment, "Hold 橙色持续光",
+		"按住 hold 时叠一层橙色核心 + 外沿，并按 40/s 冒暖色火花。")
+	_playtest_wacca_hit_fx = _experimental_check(experiment, "命中飞楔 + 白环",
+		"命中时改画 WACCA 的 pop 扇区、向内飞的楔形、白环和火花，替换现有三带柔光。")
 	var exp_hint := Label.new()
 	exp_hint.text = "实验项只影响画面，不影响判定；改动会写入设置并随回放记录。"
 	exp_hint.add_theme_font_size_override("font_size", 11)
@@ -4329,6 +4361,14 @@ func _build_playtest_dialog() -> void:
 	)
 	# × 或 Esc 关闭时同样保留设置（只保存，不开始试玩）。
 	_playtest_dialog.canceled.connect(_commit_playtest_settings)
+
+
+func _experimental_check(parent: Control, text: String, tooltip: String) -> CheckBox:
+	var check := CheckBox.new()
+	check.text = text
+	check.tooltip_text = tooltip
+	parent.add_child(check)
+	return check
 
 
 func _playtest_tab(tabs: TabContainer, title: String) -> VBoxContainer:
@@ -4408,6 +4448,14 @@ func _commit_playtest_settings() -> void:
 		_app.path_wait_indicator = App.PATH_WAIT_MODES[clampi(_playtest_wait_indicator.selected, 0, App.PATH_WAIT_MODES.size() - 1)]
 	if _playtest_path_judgement != null:
 		_app.show_path_judgement = _playtest_path_judgement.button_pressed
+	if _playtest_wacca_white_beam != null:
+		_app.wacca_white_beam = _playtest_wacca_white_beam.button_pressed
+	if _playtest_wacca_press_rim != null:
+		_app.wacca_press_rim = _playtest_wacca_press_rim.button_pressed
+	if _playtest_wacca_hold_glow != null:
+		_app.wacca_hold_glow = _playtest_wacca_hold_glow.button_pressed
+	if _playtest_wacca_hit_fx != null:
+		_app.wacca_hit_fx = _playtest_wacca_hit_fx.button_pressed
 	if _playtest_mirror != null:
 		_app.playtest_mirror = ["off", "lr", "rot180"][clampi(_playtest_mirror.selected, 0, 2)]
 	_app.save_settings()
@@ -4418,6 +4466,10 @@ func _commit_playtest_settings() -> void:
 	_preview.show_perfect_fx = _app.show_perfect_fx
 	_preview.track_glow = _app.track_glow
 	_preview.track_particles = _app.show_track_particles
+	_preview.wacca_white_beam = _app.wacca_white_beam
+	_preview.wacca_press_rim = _app.wacca_press_rim
+	_preview.wacca_hold_glow = _app.wacca_hold_glow
+	_preview.wacca_hit_fx = _app.wacca_hit_fx
 	_preview.request_redraw()
 	# 试玩中从暂停菜单改设置：直接应用到正在跑的预览。
 	if _playtest != null:
@@ -4429,6 +4481,10 @@ func _commit_playtest_settings() -> void:
 		_playtest._preview.track_glow = _app.track_glow
 		_playtest.track_particles = _app.show_track_particles
 		_playtest._preview.track_particles = _app.show_track_particles
+		_playtest._preview.wacca_white_beam = _app.wacca_white_beam
+		_playtest._preview.wacca_press_rim = _app.wacca_press_rim
+		_playtest._preview.wacca_hold_glow = _app.wacca_hold_glow
+		_playtest._preview.wacca_hit_fx = _app.wacca_hit_fx
 		_playtest._preview.set_path_judgement_visible(_app.show_path_judgement)
 		_playtest._preview.request_redraw()
 	_app.appearance_changed.emit()
