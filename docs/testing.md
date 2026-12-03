@@ -128,6 +128,7 @@ xvfb-run -a godot --path . --rendering-driver dummy res://tests/perf_harness.tsc
 - 编辑器交互不会重建检查器的整页。中文 Label 进入场景树时要重新计算最小尺寸，单个标签约 17ms，整页要 0.2–2.3 秒。撤销、读取和选择音符只刷新数值，标签页结构不变时复用已经建好的页。
 - 状态栏和校验栏只在文字或颜色变化时才修改主题（`add_theme_color_override` 单次约 20ms）。
 - 检查器标签 20Hz 更新，事件轨 20Hz，最近点 96 个采样，字号预加载。
+- 轨道光的实现/差异开关、打击音音量、Path 3D 和固定 60Hz 判定都走 `settings.json` 往返；WACCA 三带白边、0.17s 直灭、Cascade 按下光和 ramp 颜色有纯函数断言。Path 3D 原型验证网格只有一个 surface、顶点都在环平面。
 
 **计算**
 
