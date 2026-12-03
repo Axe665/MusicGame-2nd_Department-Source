@@ -1455,6 +1455,7 @@ func _enter_replay(data: Replay) -> void:
 	_preview.wacca_hit_fx = bool(data.settings.get("wacca_hit_fx", false))
 	_preview.wacca_intensity = clampf(float(data.settings.get("wacca_intensity", 0.45)), 0.0, 1.0)
 	_preview.ring_smooth = bool(data.settings.get("ring_smooth", true))
+	_preview._mesh_dirty = true
 	if data.settings.has("mute_hit_sfx") and _sfx != null:
 		_sfx.set_muted(bool(data.settings["mute_hit_sfx"]))
 	elif data.settings.has("hit_sfx") and _sfx != null:
