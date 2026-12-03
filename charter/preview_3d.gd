@@ -5091,6 +5091,7 @@ func _sync_path_meshes_3d(chart: Chart, t: float, visible: Array[Note]) -> void:
 
 
 func _build_path_mesh_3d(note: Note, total: float) -> ArrayMesh:
+	# shortcut: 原型只搬条带 + 履带纹；head/tail、白色描边和选中点仍走 2D，完整替换时再补。
 	var count := clampi(int(total * 12.0), 28, 64)
 	var runs: Array[PackedVector2Array] = []
 	var run := PackedVector2Array()

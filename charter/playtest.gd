@@ -2067,6 +2067,7 @@ func _take_over_from_auto(source: String) -> void:
 func _judge_fixed_step(judge_ms: float) -> void:
 	if chart == null:
 		return
+	# shortcut: 只把判定调用切成 16.667ms；输入时间戳和 Path 采样仍按帧，完整固定步长要重做输入队列。
 	const STEP_MS := 1000.0 / 60.0
 	if is_nan(_fixed_judge_ms) or judge_ms < _fixed_judge_ms - 250.0:
 		_fixed_judge_ms = judge_ms - STEP_MS
