@@ -4604,7 +4604,8 @@ func _track_fill_tapered(canvas: Control, chart: Chart, t: float, angle_deg: flo
 func _spawn_hold_spark(angle: float, width: float) -> void:
 	if _track_sparks.size() >= TRACK_PARTICLE_BUDGET:
 		_track_sparks.pop_front()
-	var radius := 0.95 if wacca_hold_spark_wacca else _track_rng.randf_range(0.90, 1.0)
+	var radius := _track_rng.randf_range(0.95, 1.0) if wacca_hold_spark_wacca \
+		else _track_rng.randf_range(0.90, 1.0)
 	var drift := _track_rng.randf_range(0.3, 1.2) if wacca_hold_spark_wacca \
 		else _track_rng.randf_range(0.25, 0.55)
 	var size := _track_rng.randf_range(2.0, 4.0) if wacca_hold_spark_wacca \
