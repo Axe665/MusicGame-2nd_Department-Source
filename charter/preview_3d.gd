@@ -108,6 +108,16 @@ const TRACK_HIT_BUDGET := 8
 ## WACCA fallback 的环外白边与 Hold 持续光。实验项单独开关，默认关。
 const WACCA_RIM_WIDTH := 0.133
 const WACCA_RIM_ALPHA := 0.85
+## Lily effects.rs：白边是三条带，按下保持、松手 0.17s 后直接消失（没有淡出）。
+const WACCA_RIM_HOLD_SEC := 0.17
+const WACCA_RIM_BANDS := [
+	[1.0785, 1.1045, Color(0.98, 0.98, 0.98, 1.0)],
+	[1.1045, 1.1270, Color(0.502, 0.502, 0.502, 1.0)],
+	[1.1270, 1.1320, Color(1.0, 1.0, 1.0, 1.0)],
+]
+## Cascade 近似：每 6° 一条 lane，按下光在判定环前留一点缝。
+const WACCA_LANE_DEG := 6.0
+const WACCA_BEAM_GAP := 0.02
 const WACCA_HOLD_GLOW := Color(1.0, 0.65, 0.30, 0.6)
 const WACCA_HOLD_CORE_LEN := 0.15
 const WACCA_HOLD_SPARK_RATE := 40.0
@@ -346,6 +356,12 @@ var _video_job_token: int = 0
 var _last_cursor_emit: Vector2 = Vector2(-999, -999)
 var _cursor_cache_key: String = ""
 var _sorted_notes_cache: Array[Note] = []
+## 音符按拍分桶，避免每帧二分 + 新建数组（Estella 的 1 秒桶思路）。
+const NOTE_BUCKET_BEATS := 4.0
+var _note_buckets: Array = []
+var _note_bucket_version: int = -1
+var _notes_range_pool: Array = []
+var _notes_range_pool_index: int = 0
 class VisiblePath:
 	var parts: Array[Note] = []
 	var first_beat: float = INF
@@ -378,6 +394,13 @@ var _indexed_path_roots: Array[Note] = []
 var _path_index: Array[VisiblePath] = []
 var _path_prefix_end := PackedFloat64Array()
 var _path_strokes: Dictionary[Note, PathStroke] = {}
+## Path 3D 面片实验：环局部网格 + GPU 相机变换，替掉逐帧 2D 条带/履带。
+var path_mesh_3d: bool = false
+const PATH_MESH_POOL := 32
+var _path_mesh_nodes: Array[MeshInstance3D] = []
+var _path_mesh_materials: Array[StandardMaterial3D] = []
+var _path_mesh_cache: Dictionary = {}
+var _path_mesh_active: Dictionary = {}
 ## 箭头/履带纹的合批缓冲：每个 run 收集一次，提交后清空。
 var _chevron_quads: Array[PackedVector2Array] = []
 var _chevron_tints: PackedColorArray = PackedColorArray()
@@ -557,10 +580,20 @@ var note_glow: bool = true
 var track_glow: bool = true
 ## 实验粒子层：开启后按下/命中光改由粒子层接管，悬停仍走解析光带。默认关。
 var track_particles: bool = false
+## 轨道光实现：analytic / cascade / both；由 track_light_mode 派生。
+var track_light_mode: String = "analytic"
+var track_analytic: bool = true
 ## WACCA 实验光效：三项独立开关，默认全关；由试玩设置「实验」页写入。
 var wacca_press_rim: bool = false
 var wacca_hold_glow: bool = false
 var wacca_hit_fx: bool = false
+## 逐项对齐 Lily effects.rs 的差异开关。
+var wacca_rim_bands: bool = false
+var wacca_beam_flat: bool = false
+var wacca_pop_ramp: bool = false
+var wacca_shoot_color: bool = false
+var wacca_miss_no_fx: bool = false
+var wacca_hold_spark_wacca: bool = false
 ## 三项的统一强度：只缩放 alpha、火花数量和大小，不缩白边/命中光的尺寸。
 var wacca_intensity: float = 0.45
 ## 近圆谱面显示成真圆；判定仍用原边界。
@@ -612,6 +645,13 @@ var bar_lines_visible: bool = true
 var ring_3d_scale: String = "high"
 ## 0 = 关，1 = 2x，2 = 4x
 var msaa_3d_level: int = 1
+
+
+## 轨道光实现：解析光带 / 粒子层 / 两者叠加。
+func set_track_light_mode(mode: String) -> void:
+	track_light_mode = mode if mode in ["analytic", "cascade", "both"] else "analytic"
+	track_analytic = track_light_mode != "cascade"
+	track_particles = track_light_mode != "analytic"
 
 
 func set_quality_level(level: int) -> void:
@@ -4054,26 +4094,26 @@ func _draw_track_hover(canvas: Control, chart: Chart, t: float) -> void:
 			body, TRACK_HOVER_ALPHA * _track_hover_fade)
 	# 粒子层开启时，按下/命中光由 _draw_track_particles 接管；悬停光仍是上面的解析光带。
 	var beam_color := Color(0.82, 1.0, 0.96)
-	for light in _track_clicks:
-		var click_alpha := track_click_alpha(float(light.get("age", 0.0)),
-			float(light.get("release", 0.0)), bool(light.get("held", false)))
-		if click_alpha <= 0.001:
-			continue
-		_track_fill_soft_wedge(canvas, chart, t, center,
-			float(light.get("angle", 0.0)), float(light.get("width", TRACK_GLOW_SPAN)),
-			beam_color, click_alpha)
-		if wacca_press_rim:
-			_draw_press_rim(canvas, chart, t, light)
+	if track_analytic:
+		for light in _track_clicks:
+			var click_alpha := track_click_alpha(float(light.get("age", 0.0)),
+				float(light.get("release", 0.0)), bool(light.get("held", false)))
+			if click_alpha <= 0.001:
+				continue
+			_track_fill_soft_wedge(canvas, chart, t, center,
+				float(light.get("angle", 0.0)), float(light.get("width", TRACK_GLOW_SPAN)),
+				beam_color, click_alpha, wacca_beam_flat)
+			if wacca_press_rim:
+				_draw_press_rim(canvas, chart, t, light)
 	if wacca_hold_glow:
 		_draw_hold_glow(canvas, chart, t)
-		if not track_particles and not _track_sparks.is_empty():
+		if track_analytic and not track_particles and not _track_sparks.is_empty():
 			_draw_track_sparks(canvas, chart, t)
 	if track_particles:
 		_draw_track_particles(canvas, chart, t)
-		return
 	# 命中脉冲：只用轨道本体闪一下，判定环扇形仍由 _draw_track_hits 画。
 	# WACCA 命中特效开启时，轨道脉冲交给 fx 层的 pop / 飞楔，避免叠两层。
-	if not wacca_hit_fx:
+	if track_analytic and not track_particles and not wacca_hit_fx:
 		for light in _track_hits:
 			var age := float(light.get("age", 0.0))
 			var pulse_width := float(light.get("width", 0.0))
@@ -4085,6 +4125,13 @@ func _draw_track_hover(canvas: Control, chart: Chart, t: float) -> void:
 			var color: Color = light["color"]
 			_track_fill_soft_wedge(canvas, chart, t, center, float(light["angle"]), pulse_width,
 				color, pulse_alpha)
+
+
+## Cascade 近似：按住保持 0.30，松手 0.17s 后直接灭（没有 0.25s 淡出）。
+static func cascade_beam_alpha(held: bool, release: float) -> float:
+	if held or release < WACCA_RIM_HOLD_SEC:
+		return TRACK_PRESS_ALPHA
+	return 0.0
 
 
 ## 按下瞬间的点击光：30ms 到 30% 峰值并保持（WACCA key beam）；
@@ -4115,7 +4162,8 @@ static func track_pulse_envelope(age: float) -> float:
 ## 柔光带：只取判定环外侧一段，内缘和外缘都靠 alpha 过渡；角度两侧按余弦衰减。
 ## 遇到红区/缺口自动断开，不画任何硬边。
 func _track_fill_soft_wedge(canvas: Control, chart: Chart, t: float, center: Vector2,
-		angle_deg: float, span_deg: float, color: Color, alpha: float) -> void:
+		angle_deg: float, span_deg: float, color: Color, alpha: float, flat: bool = false,
+		outer_r: float = 1.005) -> void:
 	if alpha <= 0.001:
 		return
 	var half := deg_to_rad(clampf(span_deg, 1.0, 359.0) * 0.5)
@@ -4128,7 +4176,7 @@ func _track_fill_soft_wedge(canvas: Control, chart: Chart, t: float, center: Vec
 	for i in samples + 1:
 		var q := float(i) / float(samples) * 2.0 - 1.0
 		var data := _boundary_point(chart, fposmod(rad_to_deg(base + q * half), 360.0) / 360.0, t)
-		var p := project_design((data.point as Vector2) * 1.005) if not bool(data.get("gap", false)) else Vector2.INF
+		var p := project_design((data.point as Vector2) * outer_r) if not bool(data.get("gap", false)) else Vector2.INF
 		if not _valid_point(p):
 			_flush_track_band(canvas, outer, inner, outer_colors, inner_colors)
 			outer = PackedVector2Array()
@@ -4138,9 +4186,9 @@ func _track_fill_soft_wedge(canvas: Control, chart: Chart, t: float, center: Vec
 			continue
 		var envelope := pow(maxf(0.0, cos(q * PI * 0.5)), 1.5)
 		outer.append(p)
-		outer_colors.append(Color(color.r, color.g, color.b, alpha * envelope))
+		outer_colors.append(Color(color.r, color.g, color.b, alpha if flat else alpha * envelope))
 		inner.append(center + (p - center) * TRACK_GLOW_INNER)
-		inner_colors.append(Color(color.r, color.g, color.b, 0.0))
+		inner_colors.append(Color(color.r, color.g, color.b, alpha if flat else 0.0))
 	_flush_track_band(canvas, outer, inner, outer_colors, inner_colors)
 
 
@@ -4353,15 +4401,22 @@ func _draw_track_particles(canvas: Control, chart: Chart, t: float) -> void:
 	if not _valid_point(center):
 		return
 	for light in _track_clicks:
-		var alpha := track_click_alpha(float(light.get("age", 0.0)),
-			float(light.get("release", 0.0)), bool(light.get("held", false)))
+		var alpha := cascade_beam_alpha(bool(light.get("held", false)),
+			float(light.get("release", 0.0)))
 		if alpha <= 0.001:
 			continue
 		var body := Color(0.82, 1.0, 0.96)
 		var width := float(light.get("width", TRACK_GLOW_SPAN))
 		var angle := float(light.get("angle", 0.0))
-		_track_fill_soft_wedge(canvas, chart, t, center, angle, width * 1.12, body, alpha * 0.45)
-		_track_fill_soft_wedge(canvas, chart, t, center, angle, maxf(2.0, width * 0.55), body, alpha * 0.55)
+		# Cascade 近似：每 6° 一条 lane，逐 lane 铺按下光，判定环前留缝。
+		var lanes := maxi(1, roundi(width / WACCA_LANE_DEG))
+		var lane_span := width / float(lanes)
+		for i in lanes:
+			var lane_angle := angle - width * 0.5 + lane_span * (float(i) + 0.5)
+			_track_fill_soft_wedge(canvas, chart, t, center, lane_angle,
+				lane_span * 0.92, body, alpha * 0.45, false, 1.0 - WACCA_BEAM_GAP)
+			_track_fill_soft_wedge(canvas, chart, t, center, lane_angle,
+				lane_span * 0.55, body, alpha * 0.55, false, 1.0 - WACCA_BEAM_GAP)
 	if not wacca_hit_fx:
 		for light in _track_hits:
 			var age := float(light.get("age", 0.0))
@@ -4391,9 +4446,12 @@ func _draw_track_sparks(canvas: Control, chart: Chart, t: float) -> void:
 
 
 ## WACCA 环外白边：按住时固定 0.85，松手后跟点击光一起 0.25s 线性淡出。
-static func wacca_rim_alpha(held: bool, release: float) -> float:
+## 三带模式对齐 Lily：按住保持，松手 0.17s 后直接消失。
+static func wacca_rim_alpha(held: bool, release: float, bands: bool = false) -> float:
 	if held:
 		return WACCA_RIM_ALPHA
+	if bands:
+		return WACCA_RIM_ALPHA if release < WACCA_RIM_HOLD_SEC else 0.0
 	return WACCA_RIM_ALPHA * clampf(1.0 - release / TRACK_CLICK_RELEASE_SEC, 0.0, 1.0)
 
 
@@ -4408,9 +4466,49 @@ static func wacca_tier_color(tier: String) -> Color:
 			return Color(0.20, 0.85, 0.97)
 
 
+## Lily effects.rs 的四段 ramp：t = 0 取最亮的一端。
+static func wacca_ramp_color(tier: String, t: float) -> Color:
+	var stops: Array[Color] = [
+		Color(1.0, 0.675, 0.522, 1.0), Color(0.988, 0.463, 0.898, 1.0),
+		Color(0.914, 0.373, 0.988, 1.0), Color(0.855, 0.341, 0.949, 1.0),
+	]
+	if tier == "GREAT":
+		stops = [
+			Color(0.729, 1.0, 0.624, 1.0), Color(0.424, 0.925, 0.310, 1.0),
+			Color(0.047, 0.702, 0.141, 1.0), Color(0.0, 0.573, 0.255, 1.0),
+		]
+	elif tier != "PERFECT":
+		stops = [
+			Color(0.443, 0.929, 1.0, 1.0), Color(0.0, 0.820, 0.929, 1.0),
+			Color(0.0, 0.518, 0.706, 1.0), Color(0.0, 0.376, 0.573, 1.0),
+		]
+	var x := clampf(t, 0.0, 1.0) * 3.0
+	var i := mini(2, int(x))
+	return stops[i].lerp(stops[i + 1], x - float(i))
+
+
+## Lily 的飞楔颜色：紫 / 青 / 蓝，不跟 pop 同色。
+static func wacca_shoot_tint(tier: String) -> Color:
+	match tier:
+		"PERFECT":
+			return Color(0.80, 0.45, 1.0, 1.0)
+		"GREAT":
+			return Color(0.30, 0.95, 0.90, 0.7)
+		_:
+			return Color(0.30, 0.70, 1.0, 0.6)
+
+
 func _draw_press_rim(canvas: Control, chart: Chart, t: float, light: Dictionary) -> void:
-	var alpha := wacca_rim_alpha(bool(light.get("held", false)), float(light.get("release", 0.0))) * wacca_intensity
+	var alpha := wacca_rim_alpha(bool(light.get("held", false)), float(light.get("release", 0.0)),
+		wacca_rim_bands) * wacca_intensity
 	if alpha <= 0.001:
+		return
+	if wacca_rim_bands:
+		for band in WACCA_RIM_BANDS:
+			var tint: Color = band[2]
+			_track_fill_sector(canvas, chart, t, float(light.get("angle", 0.0)),
+				float(light.get("width", TRACK_GLOW_SPAN)), float(band[0]), float(band[1]),
+				tint, alpha * tint.a)
 		return
 	_track_fill_sector(canvas, chart, t, float(light.get("angle", 0.0)),
 		float(light.get("width", TRACK_GLOW_SPAN)), 1.0, 1.0 + WACCA_RIM_WIDTH,
@@ -4506,11 +4604,16 @@ func _track_fill_tapered(canvas: Control, chart: Chart, t: float, angle_deg: flo
 func _spawn_hold_spark(angle: float, width: float) -> void:
 	if _track_sparks.size() >= TRACK_PARTICLE_BUDGET:
 		_track_sparks.pop_front()
+	var radius := 0.95 if wacca_hold_spark_wacca else _track_rng.randf_range(0.90, 1.0)
+	var drift := _track_rng.randf_range(0.3, 1.2) if wacca_hold_spark_wacca \
+		else _track_rng.randf_range(0.25, 0.55)
+	var size := _track_rng.randf_range(2.0, 4.0) if wacca_hold_spark_wacca \
+		else _track_rng.randf_range(1.0, 2.4)
 	_track_sparks.append({
 		"angle": fposmod(angle + _track_rng.randf_range(-width * 0.5, width * 0.5), 360.0),
-		"radius": _track_rng.randf_range(0.90, 1.0),
-		"drift": _track_rng.randf_range(0.25, 0.55),
-		"size": _track_rng.randf_range(1.0, 2.4) * (0.6 + 0.4 * wacca_intensity),
+		"radius": radius,
+		"drift": drift,
+		"size": size * (0.6 + 0.4 * wacca_intensity),
 		"age": 0.0,
 		"life": _track_rng.randf_range(0.20, 0.40),
 		"color": Color(1.0, 0.80, 0.30, wacca_intensity),
@@ -4518,6 +4621,8 @@ func _spawn_hold_spark(angle: float, width: float) -> void:
 
 
 func _spawn_hit_sparks(angle: float, width: float, tier: String) -> void:
+	if wacca_miss_no_fx and tier == "MISS":
+		return
 	var count := 4
 	if tier == "PERFECT":
 		count = 24
@@ -4577,11 +4682,20 @@ func _draw_wacca_hits(canvas: Control, chart: Chart, t: float) -> void:
 		var angle := float(light.get("angle", 0.0))
 		var width := float(light.get("width", TRACK_HIT_SPAN))
 		var tier := String(light.get("tier", "PERFECT"))
+		if wacca_miss_no_fx and tier == "MISS":
+			continue
 		var color := wacca_tier_color(tier)
+		if wacca_pop_ramp:
+			var ramp := wacca_ramp_color(tier, clampf(age / WACCA_POP_SEC, 0.0, 1.0) * 0.4)
+			var mix := 0.35 + 0.65 * (1.0 - clampf(age / WACCA_POP_SEC, 0.0, 1.0)) * 0.5
+			color = ramp.lerp(Color(1, 1, 1), mix)
 		if age <= WACCA_POP_SEC:
 			var p := clampf(age / WACCA_POP_SEC, 0.0, 1.0)
+			var pop_len := WACCA_POP_LEN
+			if wacca_pop_ramp:
+				pop_len *= 0.8 + 0.2 * (1.0 - pow(1.0 - p, 3.0))
 			_track_fill_sector(canvas, chart, t, angle, width,
-				1.0 - WACCA_POP_LEN, 1.0, color, (1.0 - p) * wacca_intensity)
+				1.0 - pop_len, 1.0, color, (1.0 - p) * wacca_intensity)
 			_track_fill_sector(canvas, chart, t, angle, width,
 				1.0 - WACCA_POP_CORE, 1.0, Color(1, 1, 1), (1.0 - p) * (1.0 - p) * wacca_intensity)
 		if age <= WACCA_HIT_RIM_SEC:
@@ -4592,10 +4706,13 @@ func _draw_wacca_hits(canvas: Control, chart: Chart, t: float) -> void:
 			var s := clampf(age / WACCA_SHOOT_SEC, 0.0, 1.0)
 			var head := 1.0 - WACCA_SHOOT_DIST * (1.0 - pow(1.0 - s, 2.0))
 			var tail := minf(1.0, head + WACCA_SHOOT_LEN)
+			var shoot := wacca_shoot_tint(tier) if wacca_shoot_color else color
+			var shoot_alpha := shoot.a * (1.0 - s) * wacca_intensity if wacca_shoot_color \
+				else 0.80 * (1.0 - s) * wacca_intensity
 			# 末段 head 追上 tail，零宽多边形无法三角化；直接收掉。
 			if tail > head + 0.01:
 				_track_fill_tapered(canvas, chart, t, angle, width * WACCA_SHOOT_ARC,
-					tail, head, color, 0.80 * (1.0 - s) * wacca_intensity)
+					tail, head, shoot, shoot_alpha)
 	_draw_hit_sparks(canvas, chart, t)
 
 
@@ -4883,6 +5000,157 @@ func _visible_paths(chart: Chart, beat: float) -> Array[Note]:
 	return visible
 
 
+## Path 3D 面片实验：环局部网格只存一份，相机/环变换交给 GPU。
+func _ensure_path_mesh_pool() -> void:
+	if not _path_mesh_nodes.is_empty():
+		return
+	for i in PATH_MESH_POOL:
+		var node := MeshInstance3D.new()
+		node.name = "PathMesh3D%d" % i
+		node.visible = false
+		node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		var mat := StandardMaterial3D.new()
+		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		mat.vertex_color_use_as_albedo = true
+		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+		mat.no_depth_test = true
+		mat.render_priority = 3
+		mat.albedo_color = Color.WHITE
+		node.material_override = mat
+		_ring_root.add_child(node)
+		_path_mesh_nodes.append(node)
+		_path_mesh_materials.append(mat)
+
+
+func _hide_path_meshes_3d() -> void:
+	var any := false
+	for node in _path_mesh_nodes:
+		if node.visible:
+			any = true
+			node.visible = false
+	if any:
+		_force_3d_frame = true
+
+
+func _sync_path_meshes_3d(chart: Chart, t: float, visible: Array[Note]) -> void:
+	_ensure_path_mesh_pool()
+	if visible.is_empty():
+		_hide_path_meshes_3d()
+		return
+	var active_end := INF
+	for note in visible:
+		if t <= note.end_beat:
+			active_end = minf(active_end, note.end_beat)
+	var selected_note: Note = null
+	if _app != null and not _app.selected_notes.is_empty():
+		selected_note = _app.get_selected_note()
+	var slot := 0
+	for i in visible.size():
+		if slot >= _path_mesh_nodes.size():
+			break
+		var note: Note = visible[i]
+		var node := _path_mesh_nodes[slot]
+		var mat := _path_mesh_materials[slot]
+		var total := note.duration()
+		if total <= 0.001 or not note.show_trail:
+			node.visible = false
+			slot += 1
+			continue
+		var active: bool = t <= note.end_beat and note.end_beat <= active_end + 0.05
+		var tint: Color = _note_tint(note, Note.DEFAULT_PATH_COLOR)
+		var trail_tint: Color = note.resolved_trail_color(chart, Note.DEFAULT_PATH_COLOR)
+		if _overlap_any:
+			tint = tint.darkened(0.18 * float(i % 4))
+			trail_tint = trail_tint.darkened(0.18 * float(i % 4))
+		var dim: float = 1.0 if active else PATH_RELAY_DIM
+		if selected_note != null and selected_note.id == note.id:
+			dim = minf(1.0, dim + 0.15)
+		var group_mul := chart.group_alpha(note.group_id) / 255.0
+		var spawn_beat := _spawn_beat(chart, note.beat, note.group_id)
+		var fall_beat := _fall_beat(chart, note.beat, note.group_id)
+		var trail_fade := smoothstep(0.0, 1.0, chart.timing.ms_fraction(spawn_beat, fall_beat, t)) * group_mul
+		var end_fade := path_exit_alpha(t - note.end_beat, chart.timing.bpm_at(note.end_beat))
+		var alpha := dim * trail_fade * end_fade
+		if alpha <= 0.001:
+			node.visible = false
+			slot += 1
+			continue
+		var cache_key := "%d|%d|%d" % [chart.note_version, note.id, int(path_cut_versions.get(note.id, 0))]
+		var cache: Dictionary = _path_mesh_cache.get(slot, {})
+		if String(cache.get("key", "")) != cache_key or cache.get("note", null) != note:
+			var mesh := _build_path_mesh_3d(note, total)
+			node.mesh = mesh
+			_path_mesh_cache[slot] = {"note": note, "key": cache_key, "mesh": mesh}
+		node.visible = node.mesh != null
+		mat.albedo_color = Color(trail_tint.r, trail_tint.g, trail_tint.b, alpha)
+		slot += 1
+	for i in range(slot, _path_mesh_nodes.size()):
+		_path_mesh_nodes[i].visible = false
+	_force_3d_frame = true
+
+
+func _build_path_mesh_3d(note: Note, total: float) -> ArrayMesh:
+	var count := clampi(int(total * 12.0), 28, 64)
+	var runs: Array[PackedVector2Array] = []
+	var run := PackedVector2Array()
+	for i in count + 1:
+		var rel := total * float(i) / float(count)
+		if path_erased(note, rel):
+			if run.size() > 1:
+				runs.append(run)
+			run = PackedVector2Array()
+			continue
+		run.append(note.path_local_at(rel))
+	if run.size() > 1:
+		runs.append(run)
+	if runs.is_empty():
+		return null
+	var ns := _note_scale()
+	var band_px := 5.0 * PATH_SIZE_SCALE * ns * float(_skin()["band"])
+	var scale := maxf(1.0, _avg_radius_cache)
+	var half := band_px * 0.5 / scale
+	var spacing := maxf(10.0, band_px * 0.75) / scale
+	var tread := band_px * 0.42 / scale
+	var verts := PackedVector3Array()
+	var colors := PackedColorArray()
+	var indices := PackedInt32Array()
+	for piece in runs:
+		var strip := NoteBand.build_strip(piece, half)
+		var pts: PackedVector2Array = strip["points"]
+		var idx: PackedInt32Array = strip["indices"]
+		if pts.is_empty():
+			continue
+		var base := verts.size()
+		for p in pts:
+			verts.append(Vector3(p.x, p.y, 0.0))
+			colors.append(Color.WHITE)
+		for index in idx:
+			indices.append(base + index)
+		for sample in _chevron_samples(piece, spacing, spacing * 0.8):
+			var dir := sample.direction.normalized()
+			if dir.length_squared() < 0.1:
+				continue
+			var along := dir * tread
+			var across := Vector2(-dir.y, dir.x) * tread
+			var b := verts.size()
+			for p in [sample.point - along - across, sample.point + along - across,
+					sample.point + along + across, sample.point - along + across]:
+				verts.append(Vector3(p.x, p.y, 0.0))
+				colors.append(Color(0.04, 0.05, 0.08, 0.45))
+			indices.append_array(PackedInt32Array([b, b + 1, b + 2, b, b + 2, b + 3]))
+	if verts.is_empty():
+		return null
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_COLOR] = colors
+	arrays[Mesh.ARRAY_INDEX] = indices
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	return mesh
+
+
 func _draw_paths(canvas: Control, chart: Chart, t: float, _pre: float) -> void:
 	var visible: Array[Note] = _visible_paths(chart, t)
 	if visible != _overlap_paths:
@@ -4891,6 +5159,10 @@ func _draw_paths(canvas: Control, chart: Chart, t: float, _pre: float) -> void:
 		for note: Note in _path_strokes.keys():
 			if not visible.has(note):
 				_path_strokes.erase(note)
+	if path_mesh_3d:
+		_sync_path_meshes_3d(chart, t, visible)
+	else:
+		_hide_path_meshes_3d()
 	if visible.is_empty():
 		return
 	# 接力高亮：还没划完的星里，只有尾判定最早的那条（或几条同时到点）保持全亮。
@@ -5114,7 +5386,7 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 	var dense_paths := visible_count > 24
 	var future := Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.98 * trail_dim)
 	var passed := Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.14 * trail_dim)
-	if trail_fade > 0.001 and end_fade > 0.0:
+	if trail_fade > 0.001 and end_fade > 0.0 and not path_mesh_3d:
 		var count: int = clampi(int(total * 12.0), 28, 64) if visible_count >= 4 else clampi(int(total * 18.0), 40, 96)
 		var runs: Array[PackedVector2Array] = _path_stroke_runs(chart, note, t, projection_key, count)
 		var grid := _path_run_grid(note)
@@ -7928,24 +8200,46 @@ func _notes_around(chart: Chart, t: float, back: float = 0.0, ahead: float = 0.0
 
 
 func _notes_in_range(chart: Chart, from_beat: float, to_beat: float) -> Array[Note]:
-	if _sorted_notes_chart != chart or _sorted_notes_cache.size() != chart.notes.size():
-		_sorted_notes_chart = chart
-		_sorted_notes_cache = chart.notes.duplicate()
-		_sorted_notes_cache.sort_custom(func(a: Note, b: Note) -> bool: return a.beat < b.beat)
-	var low := 0
-	var high := _sorted_notes_cache.size()
-	while low < high:
-		var mid := (low + high) / 2
-		if _sorted_notes_cache[mid].beat < from_beat:
-			low = mid + 1
-		else:
-			high = mid
-	var result: Array[Note] = []
-	for i in range(low, _sorted_notes_cache.size()):
-		if _sorted_notes_cache[i].beat > to_beat:
-			break
-		result.append(_sorted_notes_cache[i])
+	_ensure_note_buckets(chart)
+	if _notes_range_pool.is_empty():
+		for i in 4:
+			var buf: Array[Note] = []
+			_notes_range_pool.append(buf)
+	var result: Array[Note] = _notes_range_pool[_notes_range_pool_index]
+	_notes_range_pool_index = (_notes_range_pool_index + 1) % _notes_range_pool.size()
+	result.clear()
+	if _note_buckets.is_empty():
+		return result
+	var first := maxi(0, int(floor(from_beat / NOTE_BUCKET_BEATS)))
+	var last := mini(_note_buckets.size() - 1, int(floor(to_beat / NOTE_BUCKET_BEATS)))
+	for bucket in range(first, last + 1):
+		for note: Note in _note_buckets[bucket]:
+			if note.beat < from_beat:
+				continue
+			if note.beat > to_beat:
+				break
+			result.append(note)
 	return result
+
+
+func _ensure_note_buckets(chart: Chart) -> void:
+	if _sorted_notes_chart == chart and _note_bucket_version == chart.note_version \
+			and _sorted_notes_cache.size() == chart.notes.size():
+		return
+	_sorted_notes_chart = chart
+	_note_bucket_version = chart.note_version
+	_sorted_notes_cache = chart.notes.duplicate()
+	_sorted_notes_cache.sort_custom(func(a: Note, b: Note) -> bool: return a.beat < b.beat)
+	_note_buckets.clear()
+	if _sorted_notes_cache.is_empty():
+		return
+	var max_beat := maxf(0.0, _sorted_notes_cache[-1].beat)
+	var count := maxi(1, int(max_beat / NOTE_BUCKET_BEATS) + 1)
+	for i in count:
+		_note_buckets.append([])
+	for note in _sorted_notes_cache:
+		var bucket := clampi(int(note.beat / NOTE_BUCKET_BEATS), 0, count - 1)
+		_note_buckets[bucket].append(note)
 
 
 func _note_scale() -> float:

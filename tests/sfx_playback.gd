@@ -27,7 +27,7 @@ func _run() -> void:
 	editor.set_process(false)
 	var capture := AudioEffectCapture.new()
 	capture.buffer_length = 0.5
-	var bus := AudioServer.get_bus_index("SFX")
+	var bus := AudioServer.get_bus_index("Hit")
 	AudioServer.add_bus_effect(bus, capture)
 	await create_timer(0.3).timeout
 	editor._sfx.play("path")
@@ -45,7 +45,7 @@ func _run() -> void:
 		var peak := 0.0
 		for frame in capture.get_buffer(capture.get_frames_available()):
 			peak = maxf(peak, maxf(absf(frame.x), absf(frame.y)))
-		_check(peak > 0.001, "%s produces audio on SFX bus" % kind)
+		_check(peak > 0.001, "%s produces audio on Hit bus" % kind)
 	# Both imported and native charts must retain crossed events after a slow frame.
 	var fixture := "user://sfx_maidata.txt"
 	var file := FileAccess.open(fixture, FileAccess.WRITE)
@@ -77,7 +77,7 @@ func _run() -> void:
 		var before: int = editor._sfx._index
 		editor._fire_editor_sfx(1.0)
 		_check(expected > 0 and editor._sfx._index - before == expected, "slow frame plays all crossed chart events")
-		_check(await _await_peak(capture) > 0.001, "editor chart events reach SFX bus")
+		_check(await _await_peak(capture) > 0.001, "editor chart events reach Hit bus")
 		before = editor._sfx._index
 		editor._fire_editor_sfx(1.0)
 		_check(editor._sfx._index == before, "same beat never duplicates sounds")

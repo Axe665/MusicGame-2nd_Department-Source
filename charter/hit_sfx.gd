@@ -56,10 +56,11 @@ var _last_slide_ms: int = -1000
 
 
 func _ready() -> void:
-	if AudioServer.get_bus_index("SFX") < 0:
+	# 打击音单独一条 Hit 总线：只压 hitsound 时不用连带压低其它 SFX。
+	if AudioServer.get_bus_index("Hit") < 0:
 		AudioServer.add_bus()
 		var index := AudioServer.bus_count - 1
-		AudioServer.set_bus_name(index, "SFX")
+		AudioServer.set_bus_name(index, "Hit")
 		AudioServer.set_bus_send(index, "Master")
 	for key in PATHS:
 		var stream: AudioStream = load(String(PATHS[key]))
@@ -68,7 +69,7 @@ func _ready() -> void:
 		var pool: Array[AudioStreamPlayer] = []
 		for i in POOL_SIZE:
 			var player := AudioStreamPlayer.new()
-			player.bus = "SFX"
+			player.bus = "Hit"
 			player.volume_db = VOLUME_DB
 			add_child(player)
 			pool.append(player)

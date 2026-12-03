@@ -334,7 +334,7 @@ func _test_playtest() -> void:
 	display.keycode = KEY_F10
 	display.pressed = true
 	run._input(display)
-	check(run._preview.show_path_judgement and run._path_judgement_toggle.button_pressed, "F10 enables regions and synchronizes the pause switch")
+	check(run._preview.show_path_judgement, "F10 enables regions")
 	var debug := run._preview.path_judgement_debug(note, 2.0)
 	var live: PathProgress = run._states[1]["path_tracker"]
 	check(debug["points"] == run._preview.path_judgement_points(live.points, 2.0), "visible regions use the exact live judgement coordinates")
@@ -342,8 +342,8 @@ func _test_playtest() -> void:
 	check(debug["mandatory"] == live.mandatory and int(debug["required"]) == live.required_index, "overlay marks the live mandatory and completion checkpoints")
 	check(int(debug["group_count"]) == live.group_count and int(debug["tolerance"]) == live.tolerance,
 		"overlay reads the live group count and skip tolerance")
-	run._path_judgement_toggle.button_pressed = false
-	check(not run._preview.show_path_judgement, "pause switch can disable judgement regions")
+	run._set_path_judgement_visible(false)
+	check(not run._preview.show_path_judgement, "the pause setting can disable judgement regions")
 	run._set_paused(true)
 	run._input(display)
 	check(run._preview.show_path_judgement, "F10 remains usable while paused")

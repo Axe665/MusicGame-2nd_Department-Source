@@ -42,6 +42,8 @@ func _initialize() -> void:
 		"test_path_run_split",
 		"test_style_presets",
 		"test_hud_visible_persists",
+		"test_track_light_persists",
+		"test_path_mesh_3d",
 		"test_position_judgement",
 		"test_press_assignment",
 		"test_press_space_priority",
@@ -276,6 +278,7 @@ func _initialize() -> void:
 		"test_track_hover_hysteresis",
 		"test_track_particles",
 		"test_wacca_experimental_defaults",
+		"test_track_light_modes",
 		"test_wacca_hold_state",
 		"test_wacca_hit_sparks",
 		"test_wacca_intensity_scale",
@@ -1408,6 +1411,71 @@ func test_hud_visible_persists() -> bool:
 		file.close()
 	app.free()
 	reread.free()
+	return true
+
+
+## 轨道光的实现/差异项也要写进 settings.json，重启后不能被旧布尔值覆盖。
+func test_track_light_persists() -> bool:
+	var path := "user://settings.json"
+	var backup := FileAccess.get_file_as_string(path) if FileAccess.file_exists(path) else ""
+	var script := load("res://charter/app.gd")
+	var app: Node = script.new()
+	app._load_settings()
+	app.track_light_mode = "both"
+	app.show_track_particles = true
+	app.wacca_rim_bands = true
+	app.wacca_beam_flat = true
+	app.wacca_pop_ramp = true
+	app.wacca_shoot_color = true
+	app.wacca_miss_no_fx = true
+	app.wacca_hold_spark_wacca = true
+	app.path_mesh_3d = true
+	app.fixed_judgement_step = true
+	app.hit_volume = 63.0
+	app.save_settings()
+	var reread: Node = script.new()
+	reread._load_settings()
+	eq(reread.track_light_mode, "both", "the track-light mode survives a settings round trip")
+	ok(reread.show_track_particles, "the legacy particle flag stays in sync")
+	ok(reread.wacca_rim_bands and reread.wacca_beam_flat and reread.wacca_pop_ramp,
+		"the Lily alignment switches survive a settings round trip")
+	ok(reread.wacca_shoot_color and reread.wacca_miss_no_fx and reread.wacca_hold_spark_wacca,
+		"the remaining experimental switches survive a settings round trip")
+	near(reread.hit_volume, 63.0, 0.0001, "the separate hit-sound volume survives a settings round trip")
+	ok(reread.path_mesh_3d and reread.fixed_judgement_step,
+		"the 3D path and fixed-step experiments survive a settings round trip")
+	if backup.is_empty():
+		DirAccess.remove_absolute(path)
+	else:
+		var file := FileAccess.open(path, FileAccess.WRITE)
+		file.store_string(backup)
+		file.close()
+	app.free()
+	reread.free()
+	return true
+
+
+## Path 3D 原型：环局部网格能生成，且不依赖屏幕坐标。
+func test_path_mesh_3d() -> bool:
+	var preview := Preview3D.new()
+	var note := Note.new("path", 0.0, 0.0, 60.0)
+	note.end_beat = 1.0
+	note.space = "plane"
+	note.tail_angle = 120.0
+	note.generate_path_shape()
+	var mesh := preview._build_path_mesh_3d(note, note.duration())
+	ok(mesh != null and mesh.get_surface_count() == 1, "a path builds one local mesh surface")
+	var arrays := mesh.surface_get_arrays(0) if mesh != null else []
+	if not arrays.is_empty():
+		var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+		ok(verts.size() > 0, "the local mesh has vertices")
+		var flat := true
+		for v in verts:
+			if absf(v.z) > 0.0001:
+				flat = false
+				break
+		ok(flat, "path vertices stay on the ring plane")
+	preview.free()
 	return true
 
 
@@ -8020,6 +8088,12 @@ func test_wacca_experimental_defaults() -> bool:
 	ok(not preview.wacca_press_rim, "the press rim is off by default")
 	ok(not preview.wacca_hold_glow, "the hold glow is off by default")
 	ok(not preview.wacca_hit_fx, "the hit effect is off by default")
+	eq(preview.track_light_mode, "analytic", "track light starts on the analytic display")
+	ok(preview.track_analytic and not preview.track_particles, "analytic mode owns the press light")
+	ok(not preview.wacca_rim_bands and not preview.wacca_beam_flat, "Lily alignment switches start off")
+	ok(not preview.wacca_pop_ramp and not preview.wacca_shoot_color, "pop ramp and shoot colours start off")
+	ok(not preview.wacca_miss_no_fx and not preview.wacca_hold_spark_wacca,
+		"MISS suppression and hold spark tuning start off")
 	near(preview.wacca_intensity, 0.45, 0.0001, "the WACCA effects default to 45% intensity")
 	ok(preview.ring_smooth, "near-circle judgement rings are smoothed by default")
 	near(Preview3D.wacca_rim_alpha(true, 0.0), Preview3D.WACCA_RIM_ALPHA, 0.0001,
@@ -8028,10 +8102,35 @@ func test_wacca_experimental_defaults() -> bool:
 		Preview3D.WACCA_RIM_ALPHA * 0.5, 0.0001, "the rim fades with the click light")
 	near(Preview3D.wacca_rim_alpha(false, Preview3D.TRACK_CLICK_RELEASE_SEC), 0.0, 0.0001,
 		"the rim is gone when the click light ends")
+	near(Preview3D.wacca_rim_alpha(false, Preview3D.WACCA_RIM_HOLD_SEC - 0.001, true),
+		Preview3D.WACCA_RIM_ALPHA, 0.0001, "the three-band rim holds until 0.17s")
+	near(Preview3D.wacca_rim_alpha(false, Preview3D.WACCA_RIM_HOLD_SEC, true), 0.0, 0.0001,
+		"the three-band rim disappears at 0.17s without a fade")
+	near(Preview3D.cascade_beam_alpha(true, 0.0), Preview3D.TRACK_PRESS_ALPHA, 0.0001,
+		"a held Cascade lane keeps the key beam")
+	near(Preview3D.cascade_beam_alpha(false, Preview3D.WACCA_RIM_HOLD_SEC), 0.0, 0.0001,
+		"a released Cascade lane drops the key beam at 0.17s")
 	var perfect := Preview3D.wacca_tier_color("PERFECT")
 	var great := Preview3D.wacca_tier_color("GREAT")
 	var good := Preview3D.wacca_tier_color("GOOD")
 	ok(perfect != great and great != good and perfect != good, "judgement tiers use distinct colours")
+	ok(Preview3D.wacca_ramp_color("PERFECT", 0.0) != Preview3D.wacca_ramp_color("PERFECT", 1.0),
+		"the pop ramp moves over the effect's life")
+	ok(Preview3D.wacca_shoot_tint("PERFECT") != Preview3D.wacca_shoot_tint("GREAT"),
+		"shoot wedges are coloured per judgement")
+	preview.free()
+	return true
+
+
+## 轨道光实现：解析层和粒子层可以单选或叠加。
+func test_track_light_modes() -> bool:
+	var preview := Preview3D.new()
+	preview.set_track_light_mode("cascade")
+	ok(preview.track_particles and not preview.track_analytic, "cascade mode only draws the particle layer")
+	preview.set_track_light_mode("both")
+	ok(preview.track_particles and preview.track_analytic, "both mode draws analytic and particle layers")
+	preview.set_track_light_mode("nonsense")
+	ok(preview.track_analytic and not preview.track_particles, "an unknown mode falls back to analytic")
 	preview.free()
 	return true
 

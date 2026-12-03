@@ -184,6 +184,9 @@ var bench_mode: bool = false
 var timing_detail: bool = false
 ## 实验粒子轨道光；默认关，回放沿用录制时的选择。
 var track_particles: bool = false
+## 固定 60Hz 判定步长（实验）：true 时按 16.667ms 步进消耗判定，而不是每帧一次。
+var fixed_judgement_step: bool = false
+var _fixed_judge_ms: float = NAN
 ## AUTO 自动演示合成按键和轨迹采样，共用命中、特效、音效和结算逻辑。
 var auto_play: bool = false
 var _auto_index: int = 0
@@ -377,13 +380,24 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String, p_level: f
 	_preview.note_skin = String(_app.note_skin if _app != null else "candy")
 	_preview.show_perfect_fx = bool(_app.show_perfect_fx if _app != null else true)
 	timing_detail = bool(_app.show_timing_detail if _app != null else false)
-	track_particles = bool(_app.show_track_particles if _app != null else false)
-	_preview.track_particles = track_particles
+	var light_mode := String(_app.track_light_mode if _app != null \
+		else ("cascade" if track_particles else "analytic"))
+	track_particles = light_mode != "analytic"
+	_preview.set_track_light_mode(light_mode)
 	_preview.wacca_press_rim = bool(_app.wacca_press_rim if _app != null else false)
 	_preview.wacca_hold_glow = bool(_app.wacca_hold_glow if _app != null else false)
 	_preview.wacca_hit_fx = bool(_app.wacca_hit_fx if _app != null else false)
+	_preview.wacca_rim_bands = bool(_app.wacca_rim_bands if _app != null else false)
+	_preview.wacca_beam_flat = bool(_app.wacca_beam_flat if _app != null else false)
+	_preview.wacca_pop_ramp = bool(_app.wacca_pop_ramp if _app != null else false)
+	_preview.wacca_shoot_color = bool(_app.wacca_shoot_color if _app != null else false)
+	_preview.wacca_miss_no_fx = bool(_app.wacca_miss_no_fx if _app != null else false)
+	_preview.wacca_hold_spark_wacca = bool(_app.wacca_hold_spark_wacca if _app != null else false)
 	_preview.wacca_intensity = clampf(float(_app.wacca_intensity if _app != null else 0.45), 0.0, 1.0)
 	_preview.ring_smooth = bool(_app.ring_smooth if _app != null else true)
+	_preview.path_mesh_3d = bool(_app.path_mesh_3d if _app != null else false)
+	fixed_judgement_step = bool(_app.fixed_judgement_step if _app != null else false)
+	_fixed_judge_ms = NAN
 	_preview.set_path_judgement_visible(bool(_app.show_path_judgement if _app != null else false))
 	_preview.cursor_scale = float(_app.cursor_scale if _app != null else 1.0)
 	_preview.hud_title = String(chart.metadata.get("title", "")) if chart != null else ""
@@ -957,6 +971,7 @@ func _finish_resume() -> void:
 	_preview.set_video_paused(false)
 	_preview.freeze_ring_3d(false)
 	_clock.resume(Time.get_ticks_usec())
+	_fixed_judge_ms = NAN
 	Input.set_mouse_mode(run_mouse_mode(replay_mode))
 
 
@@ -1332,7 +1347,10 @@ func _process(delta: float) -> void:
 		_auto_step(judge_ms, beat, delta)
 		_preview.mouse_screen = _auto_cursor
 		_preview._update_cursor()
-	_judge_all(judge_ms, beat)
+	if fixed_judgement_step:
+		_judge_fixed_step(judge_ms)
+	else:
+		_judge_all(judge_ms, beat)
 	_path_motion_samples.clear()
 	if bench_mode:
 		_bench_tick(judge_ms, beat)
@@ -1385,11 +1403,20 @@ func _start_recording() -> void:
 		"timing_detail": timing_detail,
 		"track_glow": _preview.track_glow,
 		"track_particles": track_particles,
+		"track_light_mode": _preview.track_light_mode,
 		"wacca_press_rim": _preview.wacca_press_rim,
 		"wacca_hold_glow": _preview.wacca_hold_glow,
 		"wacca_hit_fx": _preview.wacca_hit_fx,
+		"wacca_rim_bands": _preview.wacca_rim_bands,
+		"wacca_beam_flat": _preview.wacca_beam_flat,
+		"wacca_pop_ramp": _preview.wacca_pop_ramp,
+		"wacca_shoot_color": _preview.wacca_shoot_color,
+		"wacca_miss_no_fx": _preview.wacca_miss_no_fx,
+		"wacca_hold_spark_wacca": _preview.wacca_hold_spark_wacca,
 		"wacca_intensity": _preview.wacca_intensity,
 		"ring_smooth": _preview.ring_smooth,
+		"fixed_judgement_step": fixed_judgement_step,
+		"path_mesh_3d": _preview.path_mesh_3d,
 		# 回放沿用录制时的打击音设置，声音才对得上（老回放只有 hit_sfx 字符串）。
 		"mute_hit_sfx": bool(_app.mute_hit_sfx) if _app != null else false,
 		# 自定义「音符开头」音效同理：回放/导出要能听到录制时的那一份。
@@ -1449,12 +1476,24 @@ func _enter_replay(data: Replay) -> void:
 		_preview.track_glow = bool(data.settings["track_glow"])
 	if data.settings.has("track_particles"):
 		track_particles = bool(data.settings["track_particles"])
-	_preview.track_particles = track_particles
+	var light_mode := String(data.settings.get("track_light_mode",
+		"cascade" if track_particles else "analytic"))
+	_preview.set_track_light_mode(light_mode)
+	track_particles = light_mode != "analytic"
 	_preview.wacca_press_rim = bool(data.settings.get("wacca_press_rim", false))
 	_preview.wacca_hold_glow = bool(data.settings.get("wacca_hold_glow", false))
 	_preview.wacca_hit_fx = bool(data.settings.get("wacca_hit_fx", false))
+	_preview.wacca_rim_bands = bool(data.settings.get("wacca_rim_bands", false))
+	_preview.wacca_beam_flat = bool(data.settings.get("wacca_beam_flat", false))
+	_preview.wacca_pop_ramp = bool(data.settings.get("wacca_pop_ramp", false))
+	_preview.wacca_shoot_color = bool(data.settings.get("wacca_shoot_color", false))
+	_preview.wacca_miss_no_fx = bool(data.settings.get("wacca_miss_no_fx", false))
+	_preview.wacca_hold_spark_wacca = bool(data.settings.get("wacca_hold_spark_wacca", false))
 	_preview.wacca_intensity = clampf(float(data.settings.get("wacca_intensity", 0.45)), 0.0, 1.0)
 	_preview.ring_smooth = bool(data.settings.get("ring_smooth", true))
+	_preview.path_mesh_3d = bool(data.settings.get("path_mesh_3d", false))
+	fixed_judgement_step = bool(data.settings.get("fixed_judgement_step", false))
+	_fixed_judge_ms = NAN
 	_preview._mesh_dirty = true
 	if data.settings.has("mute_hit_sfx") and _sfx != null:
 		_sfx.set_muted(bool(data.settings["mute_hit_sfx"]))
@@ -1585,6 +1624,7 @@ func _seek_replay(fraction: float) -> void:
 	var beat_now := chart.timing.chart_ms_to_beat(target_ms)
 	_clock = AudioClock.new()
 	_clock.start(target_ms, Time.get_ticks_usec())
+	_fixed_judge_ms = NAN
 	_replay_ms = target_ms
 	_last_chart_ms = target_ms
 	_judge_ms_now = target_ms + _active_offset()
@@ -2020,6 +2060,30 @@ func _take_over_from_auto(source: String) -> void:
 		return
 	_toggle_auto()
 	_show_toast("%s输入已接管，AUTO 已关闭" % source)
+
+
+## 固定 60Hz 判定（Estella FrameStabilityContainer 的实验对应项）：
+## 把本帧跨过的 16.667ms 步长逐个喂给判定，而不是按帧采样。
+func _judge_fixed_step(judge_ms: float) -> void:
+	if chart == null:
+		return
+	const STEP_MS := 1000.0 / 60.0
+	if is_nan(_fixed_judge_ms) or judge_ms < _fixed_judge_ms - 250.0:
+		_fixed_judge_ms = judge_ms - STEP_MS
+	var steps := 0
+	while _fixed_judge_ms + STEP_MS <= judge_ms and steps < 8:
+		_fixed_judge_ms += STEP_MS
+		var step_ms := _fixed_judge_ms
+		_judge_ms_now = step_ms
+		var step_beat := chart.timing.chart_ms_to_beat(step_ms - _active_offset())
+		_judge_all(step_ms, step_beat)
+		steps += 1
+	if steps == 0:
+		# 本帧还没跨过一格：HUD/回放仍按当前时间走，判定等下一格。
+		_judge_ms_now = judge_ms
+		_preview.playing = true
+	else:
+		_judge_ms_now = judge_ms
 
 
 func _judge_all(ms: float, beat: float) -> void:

@@ -36,6 +36,8 @@ var audio_latency_ms: float = 0.0
 ## Music / SFX 总线音量（0–100），编辑器「音频」弹窗和试玩设置共用。
 var music_volume: float = 100.0
 var sfx_volume: float = 100.0
+## 打击音总线（Hit）音量，独立于 SFX，方便只压 hitsound。
+var hit_volume: float = 100.0
 ## 音符速度倍率：飞行时长 = Chart.NOTE_FALL_MS / flow_scale（和 BPM 无关）。
 var flow_scale: float = 1.0
 var ffmpeg_path: String = "ffmpeg"
@@ -55,6 +57,8 @@ var quality_preset: String = "high"
 var auto_quality_preset: String = "high"
 ## 「自动」档有没有被实测降过档；没降过才允许用先验值猜一次。
 var auto_quality_measured: bool = false
+## 已经提示过旧 Intel 驱动的版本号，避免每次启动都弹。
+var gpu_driver_warned: String = ""
 ## 渲染后端：auto / vulkan / opengl3。启动时由 main 读，切换后需要重启。
 var renderer_mode: String = "auto"
 ## 0 = 关，1 = 2×，2 = 4×（2D 层的 MSAA）。高画质用 2×，极高才上 4×。
@@ -68,6 +72,8 @@ var note_glow: bool = true
 ## 轨道光效：鼠标角度楔形底光 + 命中环扇形（只影响画面）。
 var track_glow: bool = true
 var path_style: String = Preview3D.PATH_STYLES[0]
+## Path 3D 面片实验：环局部网格替掉逐帧 2D 条带。默认关。
+var path_mesh_3d: bool = false
 ## 时间页：改 BPM 时让后面的音符/事件保持真实毫秒位置（而不是保持拍位）。
 var bpm_lock_ms: bool = false
 ## long / short / off
@@ -113,7 +119,9 @@ var preview_collapsed: bool = false
 var show_perfect_fx: bool = true
 ## 非 PERFECT 判定字下面的「早 / 晚 Xms」。默认关，避免判定字抖动。
 var show_timing_detail: bool = false
-## 实验粒子轨道光：按下/命中光改由粒子层接管。默认关。
+## 轨道光实现：analytic（解析光带）/ cascade（粒子层近似）/ both（叠加）。默认解析。
+var track_light_mode: String = "analytic"
+## 实验粒子轨道光：按下/命中光改由粒子层接管。由 track_light_mode 派生，保留给旧回放。
 var show_track_particles: bool = false
 ## 试玩时显示 Path 判定区域（F10 也能切）。默认关。
 var show_path_judgement: bool = false
@@ -121,10 +129,19 @@ var show_path_judgement: bool = false
 var wacca_press_rim: bool = false
 var wacca_hold_glow: bool = false
 var wacca_hit_fx: bool = false
+## 逐项对齐 Lily effects.rs 的差异（默认关，保持现有观感）。
+var wacca_rim_bands: bool = false
+var wacca_beam_flat: bool = false
+var wacca_pop_ramp: bool = false
+var wacca_shoot_color: bool = false
+var wacca_miss_no_fx: bool = false
+var wacca_hold_spark_wacca: bool = false
 ## WACCA 三项实验光效的统一强度（0–1），默认 45%。
 var wacca_intensity: float = 0.45
 ## 判定环显示平滑：近圆谱面画成真圆，判定仍走原边界。默认开。
 var ring_smooth: bool = true
+## 固定 60Hz 判定步长（实验，默认关；只影响试玩）。
+var fixed_judgement_step: bool = false
 ## 静音打击音：编辑器和试玩都只保留这一个开关。
 var mute_hit_sfx: bool = false
 ## 自定义「音符开头」音效（hit：tap / hold 头 / path 头）的 user:// 路径；空 = 内置音。
@@ -212,6 +229,9 @@ var _job_version: int = -1
 var _commands_since_autosave: int = 0
 var _autosave_timer: Timer
 var _settings_save_timer: Timer
+var _audio_device_timer: Timer
+## 保存的输出设备暂时不在列表里：退回默认，等它回来再切回去。
+var _audio_device_missing: bool = false
 
 ## ── 转谱窗口 ─────────────────────────────────────────────────────────────
 ## 导入（osu / 舞萌）不再覆盖当前谱面：另开一个窗口，窗口顶部能切难度。
@@ -241,6 +261,7 @@ var active_tab: int = -1
 func _ready() -> void:
 	_load_settings()
 	_apply_saved_audio_device()
+	_start_audio_device_watch()
 	_autosave_timer = Timer.new()
 	_autosave_timer.wait_time = 60.0
 	_autosave_timer.autostart = true
@@ -719,6 +740,7 @@ func _load_settings() -> void:
 			update_last_check_ms = int(data.get("update_last_check_ms", update_last_check_ms))
 			var style_mode := String(data.get("path_style", path_style))
 			path_style = style_mode if style_mode in Preview3D.PATH_STYLES else Preview3D.PATH_STYLES[0]
+			path_mesh_3d = bool(data.get("path_mesh_3d", path_mesh_3d))
 			bpm_lock_ms = bool(data.get("bpm_lock_ms", bpm_lock_ms))
 			var trail_mode := String(data.get("cursor_trail", cursor_trail))
 			cursor_trail = trail_mode if trail_mode in ["long", "short", "off"] else "long"
@@ -734,6 +756,7 @@ func _load_settings() -> void:
 			var auto_preset := String(data.get("auto_quality_preset", "high"))
 			auto_quality_preset = auto_preset if auto_preset in ["ultra", "high", "mid", "low"] else "high"
 			auto_quality_measured = bool(data.get("auto_quality_measured", false))
+			gpu_driver_warned = String(data.get("gpu_driver_warned", gpu_driver_warned))
 			hud_scale = int(data.get("hud_scale", hud_scale))
 			hud_scale = hud_scale if hud_scale in [80, 100, 120] else 100
 			var combo_mode := String(data.get("hud_combo_mode", hud_combo_mode))
@@ -759,13 +782,26 @@ func _load_settings() -> void:
 			preview_collapsed = bool(data.get("preview_collapsed", preview_collapsed))
 			show_perfect_fx = bool(data.get("show_perfect_fx", show_perfect_fx))
 			show_timing_detail = bool(data.get("show_timing_detail", show_timing_detail))
-			show_track_particles = bool(data.get("show_track_particles", show_track_particles))
+			var light_mode := String(data.get("track_light_mode", ""))
+			if light_mode in ["analytic", "cascade", "both"]:
+				track_light_mode = light_mode
+			else:
+				# 旧设置只有「粒子光效」布尔值：开 = cascade，关 = analytic。
+				track_light_mode = "cascade" if bool(data.get("show_track_particles", false)) else "analytic"
+			show_track_particles = track_light_mode in ["cascade", "both"]
 			show_path_judgement = bool(data.get("show_path_judgement", show_path_judgement))
 			wacca_press_rim = bool(data.get("wacca_press_rim", wacca_press_rim))
 			wacca_hold_glow = bool(data.get("wacca_hold_glow", wacca_hold_glow))
 			wacca_hit_fx = bool(data.get("wacca_hit_fx", wacca_hit_fx))
+			wacca_rim_bands = bool(data.get("wacca_rim_bands", wacca_rim_bands))
+			wacca_beam_flat = bool(data.get("wacca_beam_flat", wacca_beam_flat))
+			wacca_pop_ramp = bool(data.get("wacca_pop_ramp", wacca_pop_ramp))
+			wacca_shoot_color = bool(data.get("wacca_shoot_color", wacca_shoot_color))
+			wacca_miss_no_fx = bool(data.get("wacca_miss_no_fx", wacca_miss_no_fx))
+			wacca_hold_spark_wacca = bool(data.get("wacca_hold_spark_wacca", wacca_hold_spark_wacca))
 			wacca_intensity = clampf(float(data.get("wacca_intensity", wacca_intensity)), 0.0, 1.0)
 			ring_smooth = bool(data.get("ring_smooth", ring_smooth))
+			fixed_judgement_step = bool(data.get("fixed_judgement_step", fixed_judgement_step))
 			# 旧版的「命中光环」开关并进 PERFECT 特效：以前关掉的，升级后也不亮。
 			if not bool(data.get("hit_ring_light", true)):
 				show_perfect_fx = false
@@ -784,6 +820,7 @@ func _load_settings() -> void:
 			audio_latency_ms = clampf(float(data.get("audio_latency_ms", audio_latency_ms)), 0.0, 250.0)
 			music_volume = clampf(float(data.get("music_volume", music_volume)), 0.0, 100.0)
 			sfx_volume = clampf(float(data.get("sfx_volume", sfx_volume)), 0.0, 100.0)
+			hit_volume = clampf(float(data.get("hit_volume", hit_volume)), 0.0, 100.0)
 			dynamic_offset = bool(data.get("dynamic_offset", dynamic_offset))
 			reduce_motion = bool(data.get("reduce_motion", reduce_motion))
 			# 视图状态：方向 / 纵向拉伸 / HUD 开关以前只活在内存里，重启就回默认。
@@ -1011,7 +1048,33 @@ func apply_audio_device(name: String) -> void:
 func _apply_saved_audio_device() -> void:
 	if audio_device == "":
 		return
-	AudioServer.set_output_device(pick_audio_device(audio_device, AudioServer.get_output_device_list()))
+	var devices := AudioServer.get_output_device_list()
+	_audio_device_missing = not devices.has(audio_device)
+	AudioServer.set_output_device(pick_audio_device(audio_device, devices))
+
+
+## 设备热插拔：保存的设备消失时退回默认，回来时自动切回去。
+func _start_audio_device_watch() -> void:
+	_audio_device_timer = Timer.new()
+	_audio_device_timer.wait_time = 2.0
+	_audio_device_timer.autostart = true
+	_audio_device_timer.timeout.connect(_poll_audio_device)
+	add_child(_audio_device_timer)
+
+
+func _poll_audio_device() -> void:
+	if audio_device == "":
+		return
+	var devices := AudioServer.get_output_device_list()
+	if devices.has(audio_device):
+		if _audio_device_missing:
+			_audio_device_missing = false
+			AudioServer.set_output_device(audio_device)
+			notice.emit("音频输出已切回：%s" % audio_device, "info")
+	elif not _audio_device_missing:
+		_audio_device_missing = true
+		AudioServer.set_output_device("Default")
+		notice.emit("音频设备 %s 已断开，暂时使用系统默认" % audio_device, "warning")
 
 
 ## 时钟用的输出延迟。手动值优先；驱动报 0（ALSA）时用请求缓冲兜底，
@@ -1043,7 +1106,11 @@ func save_settings() -> void:
 	var data := {"settings_version": 1, "path_wait_indicator": path_wait_indicator, "note_skin": note_skin, "show_perfect_fx": show_perfect_fx, "show_timing_detail": show_timing_detail, "show_track_particles": show_track_particles, "show_path_judgement": show_path_judgement,
 		"wacca_press_rim": wacca_press_rim,
 		"wacca_hold_glow": wacca_hold_glow, "wacca_hit_fx": wacca_hit_fx,
-		"wacca_intensity": wacca_intensity, "ring_smooth": ring_smooth, "mute_hit_sfx": mute_hit_sfx, "hit_sfx_custom_head": hit_sfx_custom_head, "path_sfx_custom": path_sfx_custom, "ffmpeg": ffmpeg_path, "frame_cap": frame_cap, "video_encoder": video_encoder, "audio_buffer_ms": audio_buffer_ms, "audio_device": audio_device, "audio_backend": audio_backend, "playtest_offset_ms": playtest_offset_ms, "audio_latency_ms": audio_latency_ms, "music_volume": music_volume, "sfx_volume": sfx_volume, "dynamic_offset": dynamic_offset, "reduce_motion": reduce_motion, "playtest_auto": playtest_auto, "playtest_mirror": playtest_mirror, "playback_scroll": playback_scroll, "background_brightness": background_brightness, "mouse_tilt": mouse_tilt, "startup_tabs": startup_tabs, "osu_favorites": osu_favorites, "last_bias_ms": last_bias_ms, "cursor_scale": cursor_scale, "flow_scale": flow_scale, "aa_2d_level": aa_2d_level, "msaa_3d_level": msaa_3d_level, "ring_pad_rect": ring_pad_rect, "angle_divisions": angle_divisions, "note_detail_fine": note_detail_fine, "note_glow": note_glow, "track_glow": track_glow, "path_style": path_style, "bpm_lock_ms": bpm_lock_ms, "cursor_trail": cursor_trail, "fx_budget": fx_budget, "ring_3d_scale": ring_3d_scale, "bar_lines": bar_lines, "quality_preset": quality_preset, "auto_quality_preset": auto_quality_preset, "auto_quality_measured": auto_quality_measured, "renderer_mode": renderer_mode,
+		"wacca_rim_bands": wacca_rim_bands, "wacca_beam_flat": wacca_beam_flat,
+		"wacca_pop_ramp": wacca_pop_ramp, "wacca_shoot_color": wacca_shoot_color,
+		"wacca_miss_no_fx": wacca_miss_no_fx, "wacca_hold_spark_wacca": wacca_hold_spark_wacca,
+		"track_light_mode": track_light_mode,
+		"wacca_intensity": wacca_intensity, "ring_smooth": ring_smooth, "fixed_judgement_step": fixed_judgement_step, "path_mesh_3d": path_mesh_3d, "mute_hit_sfx": mute_hit_sfx, "hit_sfx_custom_head": hit_sfx_custom_head, "path_sfx_custom": path_sfx_custom, "ffmpeg": ffmpeg_path, "frame_cap": frame_cap, "video_encoder": video_encoder, "audio_buffer_ms": audio_buffer_ms, "audio_device": audio_device, "audio_backend": audio_backend, "playtest_offset_ms": playtest_offset_ms, "audio_latency_ms": audio_latency_ms, "music_volume": music_volume, "sfx_volume": sfx_volume, "hit_volume": hit_volume, "dynamic_offset": dynamic_offset, "reduce_motion": reduce_motion, "playtest_auto": playtest_auto, "playtest_mirror": playtest_mirror, "playback_scroll": playback_scroll, "background_brightness": background_brightness, "mouse_tilt": mouse_tilt, "startup_tabs": startup_tabs, "osu_favorites": osu_favorites, "last_bias_ms": last_bias_ms, "cursor_scale": cursor_scale, "flow_scale": flow_scale, "aa_2d_level": aa_2d_level, "msaa_3d_level": msaa_3d_level, "ring_pad_rect": ring_pad_rect, "angle_divisions": angle_divisions, "note_detail_fine": note_detail_fine, "note_glow": note_glow, "track_glow": track_glow, "path_style": path_style, "bpm_lock_ms": bpm_lock_ms, "cursor_trail": cursor_trail, "fx_budget": fx_budget, "ring_3d_scale": ring_3d_scale, "bar_lines": bar_lines, "quality_preset": quality_preset, "auto_quality_preset": auto_quality_preset, "auto_quality_measured": auto_quality_measured, "gpu_driver_warned": gpu_driver_warned, "renderer_mode": renderer_mode,
 		"hud_scale": hud_scale, "hud_combo_mode": hud_combo_mode, "hud_progress_style": hud_progress_style,
 		"hud_judge_position": hud_judge_position, "hud_judge_filter": hud_judge_filter, "hud_opacity": hud_opacity,
 		"hud_show_title": hud_show_title, "hud_show_difficulty": hud_show_difficulty,
