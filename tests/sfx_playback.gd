@@ -30,6 +30,11 @@ func _run() -> void:
 	var bus := AudioServer.get_bus_index("SFX")
 	AudioServer.add_bus_effect(bus, capture)
 	await create_timer(0.3).timeout
+	editor._sfx.play("path")
+	var path_player: AudioStreamPlayer = editor._sfx._last_player
+	for i in 8:
+		editor._sfx.play("don")
+	_check(path_player.playing, "tap sounds never steal a path voice")
 	for kind in HitSfx.PATHS:
 		for player in editor._sfx._players:
 			player.stop()
@@ -129,7 +134,7 @@ func _run() -> void:
 		capture.clear_buffer()
 		playtest._judge_path(note, 1000.0, 2.0, point)
 		_check(playtest._sfx._index == before + 1, "Path head hit triggers exactly one sound")
-		var player: AudioStreamPlayer = playtest._sfx._players[before % playtest._sfx._players.size()]
+		var player: AudioStreamPlayer = playtest._sfx._last_player
 		_check(player.stream == playtest._sfx._streams["don"], "Path head uses the tap sound")
 		_check(await _await_peak(capture) > 0.001, "Path head hit reaches SFX bus")
 		playtest._judge_path(note, 1010.0, 2.02, point)
@@ -286,9 +291,9 @@ func _await_peak(capture: AudioEffectCapture, timeout_sec := 1.0) -> float:
 	return 0.0
 
 
-## 池是轮转的，_index 会一直涨；不能用 _index - 1 直接当下标。
+## 池是轮转的，_index 会一直涨；_last_player 是这一次实际用的播放器。
 func _last_player(sfx: HitSfx) -> AudioStreamPlayer:
-	return sfx._players[(sfx._index - 1) % sfx._players.size()]
+	return sfx._last_player
 
 
 func _capture_peak(capture: AudioEffectCapture) -> float:

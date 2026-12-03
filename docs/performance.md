@@ -1,49 +1,112 @@
-# 性能对照：Estella / WACCA
+# 性能与音频对照：Estella / WACCA
 
-这份笔记记录 2026-12 对 Estella（同引擎的商业参考）和 WACCA（Lily 开源重实现）的对照结果，以及对我们自己热路径的实测。结论先行：**我们的试玩 CPU 没有一处 ≥0.5ms 的低风险改动可拿**；真正的差异在渲染架构，照搬不划算。
+这份笔记记录 2026-12 用 REA 对 Estella 出货程序集、`Decycle/Lily` 的 WACCA 重实现，以及我们自己的试玩热路径做的对照。结论先行：
 
-## Estella（已用 REA 验证出货文件）
+- **Path 绘制是唯一的 CPU 大头**（压力谱 2.3–2.6ms/场景帧），但拆开后没有一处 ≥0.5ms 的低风险改动能拿；本轮只提交了度量修复和音频池，没有硬塞微优化。
+- **Estella 的渲染优势来自 3D + MultiMesh + 固定网格**，我们的环边界会形变、Path 必须逐帧重建，照搬前提不成立。
+- **音频不需要 BASS**：我们的时钟和延迟处理已经不比它差；真正值得借鉴的是 per-sound 播放器池和持续音/节流这些播放层设计。
 
-对象：`Estella Demo/data_ESTELLA_windows_x86_64/ESTELLA.dll`，sha256 `ffc1c90925d41f7b6daa7093a6fc961101f6a95f44d8767411c442b6070f2d3a`，.NET 8，引擎 Godot 4.7.2（和我们同版本）。
+## Estella（REA 验证）
 
-- **音符渲染**：每种材质一个 `MultiMeshInstance3D`。`NoteRenderer` 持有预分配的 `float[]`，容量按 16 → 翻倍增长；每帧只写可见音符的 16 个 float，再用 `RenderingServer.MultimeshSetBuffer` 上传，`VisibleInstanceCount` 控制实例数。全场景约 8 个 draw call。
-- **可见性**：`NoteVisualManager` 把音符按 1 秒分桶（`NoteChunks`），`ScanRange` 只给当前时间窗内的桶算可见性；`ActiveNotesList` 在插入时保持有序，**不每帧排序**；热路径基本零分配。
-- **预热**：`GameplayPipelineWarmup` / `PrewarmProbe` 在进谱前把 MultiMesh 和管线跑一遍，避免第一颗音符的编译抖动。
+对象：`Estella Demo/data_ESTELLA_windows_x86_64/ESTELLA.dll`
 
-## 我们的试玩（10k 音符 / 200 关键帧压力谱）
+- sha256 `ffc1c90925d41f7b6daa7093a6fc961101f6a95f44d8767411c442b6070f2d3a`
+- MVID `96e5f147-b952-4670-bab0-e37b745a636e`，PE/CLI，.NET 8（`TargetFramework .NETCoreApp,Version=v8.0`）
+- 程序集引用：`GodotSharp 4.7.2.0`、`ppy.ManagedBass 2022.1216.0.0`、`ppy.ManagedBass.Wasapi 2022.1216.0.0`、`Sentry.Godot`
+- `AudioSystem`、`AudioClock`、`BassSamplePlayer`、`LoopableMusicSystem`、`NoteRenderer`、`ScanRange` 六个类型在出货程序集里都能按名字匹配到；BASS 是独立的 `ManagedBass` 程序集，不在 `ESTELLA.dll` 的 P/Invoke 表里。
 
-测量方式：`tests/perf_harness.tscn --scenario=playtest --notes=10000 --keys=200`，用 `xvfb-run` 跑（headless 不会真正调用 `_draw`）。分层耗时：
+### 渲染与帧管线
 
-| 层 | ms/场景帧 |
+- **音符**：每种材质一个 `MultiMeshInstance3D`。`NoteRenderer` 用预分配的 `float[]` 缓冲，容量按 16 → 翻倍增长；每帧只写可见音符的 16 个 float（transform + color/custom），`RenderingServer.MultimeshSetBuffer` 上传，`VisibleInstanceCount` 控制实例数。容量只在增长时改 `InstanceCount`，之后只改可见数。
+- **可见性**：`NoteVisualManager` 按 **1 秒**分桶（`NoteChunks`），`ScanRange`/`ScanRangeGroup` 只处理当前时间窗覆盖的桶；`ActiveNotesList` 在插入时保持有序，**不每帧排序**；热路径尽量零分配。
+- **预热**：`GameplayPipelineWarmup` 把场景里的 `GeometryInstance3D` 复制成缩放到 0.0001 的载体，每帧加 8 个、再 settle 2 帧，提前触发材质/管线编译；`PrewarmProbe` 负责探测。
+- **帧稳定管线**：`FrameStabilityPipeline` + `FrameStableStepNode` 把每帧步骤节点化，`FrameStablePipelineRunner` 顺序执行；`Pool` 提供对象池。
+
+### 音频
+
+- **引擎**：BASS（`ManagedBass`），不是 Godot 的 `AudioStreamPlayer`。初始化参数：`UpdatePeriod = 5ms`、`DeviceBufferLength = 10ms`、`PlaybackBufferLength = 100ms`。
+- **混音**：`BassAudioGroup` 用 `BassMix.CreateMixerStream` 做分组混音；设备切换（含 WASAPI）由 `BassAudioEngine` 处理。
+- **播放器池**：`EstellaAudio` 每个音效维护 `loadedSounds` / `playingSounds` 两列，`FillPool` 预建播放器；播完回到空闲列。同类音效不会和别的音效抢同一个通道。
+- **持续音**：Hold / Risk 用计数 + generation 管理；第一声起播，最后一声停止时 `SlideVolume(0, 0.25s)` 淡出，避免过期的停止请求把新声音掐掉。
+- **MISS 节流**：5 秒内第二次 MISS 不再播放。
+- **音乐**：`LoopableMusicSystem` 支持 intro + loop 两条流，跨场景用 8 秒内的 handoff snapshot 接上位置；淡入 0.75s、淡出 1.5s，用指数音量 ramp。
+- **时钟链**：`AudioClock`（BASS 播放位置）→ `DecouplingFramedClock` → `InterpolatingFramedClock`（drift recovery half-life 80）→ `OffsetCorrectionClock`（平台延迟）→ `OffsetCorrectionClock`（用户全局 offset）。变速走 `SetPitch`，会同时改变音高（BASS 重采样）。
+
+## 我们的试玩实测
+
+压力谱：`tests/perf_harness.tscn --scenario=playtest --notes=2000 --keys=1`。两种跑法：
+
+- `xvfb-run`：真实 `_draw` + 软件光栅化，`work_p95 ≈ 9ms`。
+- `--rendering-driver dummy`：`_draw` 仍执行，但不光栅化，只剩 GDScript/命令录制，`work_p95 ≈ 1.8ms`。用它看我们代码本身的开销。
+
+| 层（dummy） | ms/场景帧 |
 |---|---|
-| path | 2.8 |
-| notes | 0.74 |
-| hud | 0.40 |
-| hold | 0.32 |
-| track | 0.12 |
-| cursor | 0.05 |
+| path | 1.21 |
+| notes | 0.41 |
+| holds | 0.15 |
+| hud | 0.11 |
+| cursor | 0.02 |
 
-单条 Path 的 0.41ms 拆分：`_path_stroke_runs`（缓存命中）0.12、两条 `NoteBand` 条带 0.08、履带纹 0.05、箭头 0.04、星头/尾环/等待环约 0.11。也就是说 2.8ms 是**几条 Path 的几何录制**之和，不是某一处浪费。
+Path 子项（dummy）：投影 0.19、条带 0.13、箭头/履带 0.32、头尾装饰 0.45，其余约 0.12。xvfb 下同一场景 path 约 2.5ms，多出来的约 1ms 是软件光栅化/提交，不是脚本。
 
-## 差异与可借鉴性
+这说明：
 
-- **MultiMesh 不平移**：我们的音符和 Path 是 2D 条带，已经按贴图合批（1k / 10k 音符都是 120 个 2D draw call）。再上 MultiMesh 在 #202 失败过，实测也没有收益。
-- **扫描窗口已有等价物**：`_notes_in_range` 对按拍排序的数组二分，`_visible_paths` 用前缀表 + 二分；不需要 Estella 的 1 秒分桶。
-- **可借鉴但收益不够**：
-  - 每帧排序/分配：`_draw_notes`、`_draw_holds` 每帧 `sort_custom`，可以改成 Estella 式的有序活动列表；但 notes + holds 合计约 1ms，改动面大，收益远低于 0.5ms。
-  - 条带法线复用：同一条 Path 的黑边和色芯各跑一次 `NoteBand.build_strip`，共享法线/斜接可以省约 0.04ms/条；不够阈值。
-  - 采样数 96 → 64：能省约 0.1ms/条，但会牺牲长 Path 的圆滑度。
-  - 进试玩预热一帧：只影响第一帧，不是每帧成本。
-- **不值得做**：把 2D 条带改成 3D 实例网格；我们的环边界是可变形的，Path 几何必须逐帧重建，Estella 的“固定网格 + 实例变换”前提不成立。
+- 2.3–2.6ms 不是某一处浪费，而是**每条可见 Path 的完整重建**（投影、条带、箭头、头尾标记）之和。
+- 头尾装饰和箭头/履带是最大的两块；但它们都是逐帧绘制命令，单纯改段数/加缓存只能省零点几毫秒。
+
+### 试过但没有保留的改法
+
+本轮逐个试过、用 dummy 跑 A/B，全部没有达到 ≥0.5ms，已回退：
+
+- 箭头/履带采样按整条轨迹缓存：`_last_view_key` 在鼠标倾斜渐近阶段每帧都变，缓存每帧被清空，收益 0。
+- 条带法线复用、采样 96→64：单条省 0.04–0.1ms，低于阈值，且 64 采样会让长 Path 变方。
+- 圆环段数 64→24、头尾小装饰降段：单帧省不到 0.1ms。
+- 热路径贴图 getter 静态缓存：每次调用从约 8µs 降到接近 0，但每帧只有十几次，收益 <0.1ms。
+- 折返检测跳过 O(n²) 拥挤检查：压力谱的 Path 是 L 形，`total/bbox` 仍 >1.25，检测不触发；真实直 Path 会受益，但无法在本轮压力谱验证。
+
+### 真正的下一步
+
+把 Path 从屏幕空间条带改成**环局部空间的 3D 面片**，让 GPU 做变换，只在环形状变化时更新顶点。这接近 Estella 的固定网格 + 实例变换，但我们的环边界会按关键帧形变、Path 还会被鼠标擦除，需要把“形变”和“擦除”也搬进网格/着色器，属于独立的大改，本轮没有动。
+
+## 音频对照：我们 vs Estella
+
+| 项 | Estella | 我们 |
+|---|---|---|
+| 引擎 | BASS（ManagedBass） | Godot `AudioStreamPlayer` |
+| 分组 | BASS mixer + group | `Music` / `SFX` 两条 bus |
+| 单音池 | 每个音效独立 `FillPool` | 本轮已改成 per-kind 池（每种 4 个） |
+| 持续音 | Hold/Risk 计数 + generation + 0.25s slide | 没有持续音；只有收尾 `hold_end` |
+| MISS | 5s 内只响一次 | 没有 MISS 音效素材 |
+| 变速 | `SetPitch` 变调 | ffmpeg `atempo` 预拉伸，**不变调** |
+| 解码 | BASS 原生流式 | 后台线程整段解码 + ffmpeg 缓存 |
+| 时钟 | 播放位置 → 解耦 → 插值 → 平台/用户 offset | `AudioClock`：等出声后锚定、延迟窗口取中位数后冻结、4ms 死区 + 5% 漂移修正 |
+| 起播延迟 | 依赖 BASS 5ms 更新 / 10ms 设备缓冲 | 读数驱动延迟，起播不预测“下一次 mix” |
+
+已经落地的借鉴：**per-kind 音效池**。以前 10 个播放器全局轮转，长 Path 音可能顶掉正在响的 Tap；现在每种音效各自 4 个，`_last_player` 记录实际播放器，测试里“连打 8 次 Tap 不会掐掉 Path”会守住这个行为。
+
+没有落地的借鉴及原因：
+
+- **Hold 持续音**：仓库没有可循环素材；程序生成音色一般，先只做视觉（WACCA Hold 橙光）。
+- **MISS 节流**：我们还没有 MISS 音效素材；有素材后 5 秒节流是几行代码。
+- **原生流式解码**：Godot 没有等价的 `AudioStream` 流式接口，BASS 又明确不用；当前整段解码 + 线程 + 缓存对谱面编辑器足够。
+- **按音乐时间预排 SFX**：`SchedulePlaySFX` 能减少抖动，但会把“按键即响”改成“到点再响”，和现在的判定/回放模型冲突，暂不做。
 
 ## WACCA 轨道光
 
 `Lily/crates/wacca-render/src/effects.rs` 里的 2D 光带是**没有特效数据时的 fallback**。真实街机是 Cascade 粒子 `vo_ftap000_00`（材质 `vMX_2_Tap_000`，半径 188，判定环处留缝，松手 0.17s 后和环白边一起直接消失，没有淡出）。
 
-我们的按下光现在对齐 fallback 的数值：线处最亮、向内到 0.45、按住 0.3、松手 0.25s 淡出、保持实际轨道宽、不加外白边。差异是刻意的（颜色、外白边、悬停态）。实验粒子层用程序化软光近似真实粒子，默认关。
+我们的默认按下光对齐 fallback 的数值：线处最亮、向内到 0.45、按住 0.3、松手 0.25s 淡出、保持实际轨道宽、默认不加外白边。差异项现在都在试玩设置 →「实验」里逐项开放：
+
+- 白色键束（`BEAM_ALPHA 0.3`，白色）
+- 环外白色描边（`RIM_WIDTH 0.133`、`0.85`）
+- Hold 橙色持续光（`HOLD_GLOW`、`CORE_LEN 0.15`、40/s 火花）
+- 命中 pop / 白环 / 向内飞楔 / 火花（`POP_SECS 0.3`、`POP_LEN 0.55`、`SHOOT_SECS 0.12`、`SHOOT_DIST 0.75`、`SHOOT_LEN 0.35`、`SHOOT_ARC 0.6`、`SHOOT_TAPER 0.35`、`RIM_SECS 0.22`）
+
+命中特效单独走加法混合的 `wacca` 覆盖层，压在音符上面；关掉时完全回到原来的三带柔光。
 
 ## 度量注意
 
-- `PERF playtest.sections` 在 **headless** 下没有意义：没有渲染帧就不会调用 `_draw`，只能测到 3 次左右的初始化帧。要看分层耗时必须用 `xvfb-run`。
-- `_perf_frames` 会被 `_process` 里每 2 秒一次的调试打印清零，`summary()` 的分母会跟着变；不要把它的绝对值当基准。
+- `PERF playtest.sections` 以前会被 `_process` 里每 2 秒一次的调试打印清零，`summary()` 的分母不可靠。现在基准里设 `preview.perf_accumulate = true`，整段运行不清零；`bench_preview.summary()` 额外打印 `path_proj / path_strip / path_chev / path_head` 和帧数。
+- **headless 下没有 `_draw`**，只能测初始化帧；分层耗时必须用 `xvfb-run`。想排除软件光栅化、只看脚本/命令录制，用 `--rendering-driver dummy`。
 - CI 的 `perf` job 只比 `work_p50/p95` 的帧间隔，不跑 GPU；它不阻塞合并。
+- 本轮所有 path 微优化都是在 dummy 下 A/B 后回退的，没有把未验证的改动留在热路径里。

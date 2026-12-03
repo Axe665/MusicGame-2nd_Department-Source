@@ -58,7 +58,10 @@ func _draw_cursor(canvas: Control, chart: Chart, t: float) -> void:
 func summary() -> String:
 	# 走分层路径时 draw_overlay 不会被调用，帧数只能用 _perf_frames。
 	var f := float(maxi(1, _perf_frames)) * 1000.0
-	return "paths=%.2f holds=%.2f notes=%.2f hud=%.2f cursor=%.2f" % [
+	return "paths=%.2f holds=%.2f notes=%.2f hud=%.2f cursor=%.2f path_proj=%.2f path_strip=%.2f path_chev=%.2f path_head=%.2f frames=%d" % [
 		float(t_paths) / f, float(t_holds) / f,
 		float(t_notes) / f, float(t_hud) / f, float(t_cursor) / f,
+		float(_perf_path_proj_usec) / f, float(_perf_path_strip_usec) / f,
+		float(_perf_path_chevron_usec) / f, float(_perf_path_head_usec) / f,
+		_perf_frames,
 	]
