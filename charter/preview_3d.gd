@@ -557,11 +557,14 @@ var note_glow: bool = true
 var track_glow: bool = true
 ## 实验粒子层：开启后按下/命中光改由粒子层接管，悬停仍走解析光带。默认关。
 var track_particles: bool = false
-## WACCA 实验光效：四项独立开关，默认全关；由试玩设置「实验」页写入。
-var wacca_white_beam: bool = false
+## WACCA 实验光效：三项独立开关，默认全关；由试玩设置「实验」页写入。
 var wacca_press_rim: bool = false
 var wacca_hold_glow: bool = false
 var wacca_hit_fx: bool = false
+## 三项的统一强度：只缩放 alpha、火花数量和大小，不缩白边/命中光的尺寸。
+var wacca_intensity: float = 0.45
+## 近圆谱面显示成真圆；判定仍用原边界。
+var ring_smooth: bool = true
 ## 试玩里任意判定输入按住期间为 true；由 playtest 每帧写入。
 var track_pressed: bool = false:
 	set(value):
@@ -1378,8 +1381,58 @@ func _update_camera_fit(chart: Chart, zoom: float, ellipse: float, dolly: float 
 	_camera.look_at(Vector3.ZERO, Vector3.UP)
 
 
+## 判定环显示点：近圆谱面（32 段正圆等）投影到拟合圆上，厚环带不再露出多边形角。
+## 只影响显示；音符/判定仍走 _frame_for(...).sample_points() 的原边界。
+func _ring_display_points(chart: Chart, beat: float, count: int) -> Array[Dictionary]:
+	var points := _frame_for(chart, beat).sample_points(count)
+	if not ring_smooth or points.size() < 8:
+		return points
+	var center := Vector2.ZERO
+	var counted := 0
+	for item in points:
+		if bool(item.get("gap", false)):
+			return points
+		var p: Vector2 = item.point
+		if not _valid_point(p):
+			return points
+		center += p
+		counted += 1
+	if counted < 8:
+		return points
+	center /= float(counted)
+	var mean := 0.0
+	for item in points:
+		mean += (item.point as Vector2).distance_to(center)
+	mean /= float(counted)
+	if mean < 1.0:
+		return points
+	# 32 段正圆的半径起伏约 0.48%；超过 0.8% 视为手绘多边形，保持原样。
+	var previous_angle := NAN
+	var swept := 0.0
+	for item in points:
+		var p: Vector2 = item.point
+		var radius := p.distance_to(center)
+		if absf(radius - mean) / mean > 0.008:
+			return points
+		var angle := atan2(p.y - center.y, p.x - center.x)
+		if not is_nan(previous_angle):
+			swept += fposmod(angle - previous_angle, TAU)
+		previous_angle = angle
+	if absf(swept - TAU) > 0.35:
+		return points
+	var result: Array[Dictionary] = []
+	for i in count:
+		var angle := TAU * float(i) / float(count)
+		result.append({
+			"point": center + Vector2(cos(angle), sin(angle)) * mean,
+			"gap": false,
+			"segment": null,
+		})
+	return result
+
+
 func _update_ring_mesh(chart: Chart, beat: float) -> void:
-	var points := _frame_for(chart, beat).sample_points(192)
+	var points := _ring_display_points(chart, beat, 192)
 	_ring_mesh.mesh = _build_ribbon(points, _ring_line_width, _ring_material)
 	_glow_mesh.mesh = _build_ribbon(points, _ring_glow_width, _glow_material)
 	_shadow_mesh.mesh = _build_ribbon(points, 30.0, _shadow_material)
@@ -3950,7 +4003,7 @@ func _draw_flat_stage(canvas: Control, chart: Chart, t: float) -> void:
 
 
 func _draw_flat_ring(canvas: Control, chart: Chart, t: float) -> void:
-	var points := _frame_for(chart, t).sample_points(192)
+	var points := _ring_display_points(chart, t, 192)
 	var jline := jline_state(chart, t)
 	var main_color := Color(0.55, 0.60, 0.70, 0.95)
 	var glow_color := Color(0.37, 0.85, 0.81, 0.10)
@@ -4000,7 +4053,7 @@ func _draw_track_hover(canvas: Control, chart: Chart, t: float) -> void:
 			fposmod(_track_hover_span.x + width * 0.5, 360.0), width,
 			body, TRACK_HOVER_ALPHA * _track_hover_fade)
 	# 粒子层开启时，按下/命中光由 _draw_track_particles 接管；悬停光仍是上面的解析光带。
-	var beam_color := Color(1, 1, 1) if wacca_white_beam else Color(0.82, 1.0, 0.96)
+	var beam_color := Color(0.82, 1.0, 0.96)
 	for light in _track_clicks:
 		var click_alpha := track_click_alpha(float(light.get("age", 0.0)),
 			float(light.get("release", 0.0)), bool(light.get("held", false)))
@@ -4260,7 +4313,7 @@ func _update_track_particles(chart: Chart, delta: float) -> void:
 				_track_spark_carry -= 1.0
 				_spawn_track_spark(float(click["angle"]), float(click["width"]), Color(0.82, 1.0, 0.96))
 	if wacca_hold_glow and not _held_holds.is_empty():
-		_hold_spark_carry += WACCA_HOLD_SPARK_RATE * delta * float(_held_holds.size())
+		_hold_spark_carry += WACCA_HOLD_SPARK_RATE * wacca_intensity * delta * float(_held_holds.size())
 		var holds: Array = _held_holds.values()
 		var index := 0
 		while _hold_spark_carry >= 1.0:
@@ -4334,7 +4387,7 @@ func _draw_track_sparks(canvas: Control, chart: Chart, t: float) -> void:
 			continue
 		var fade := 1.0 - float(spark["age"]) / maxf(0.001, float(spark["life"]))
 		var c: Color = spark["color"]
-		canvas.draw_circle(p, float(spark["size"]), Color(c.r, c.g, c.b, fade * 0.85))
+		canvas.draw_circle(p, float(spark["size"]), Color(c.r, c.g, c.b, fade * 0.85 * c.a))
 
 
 ## WACCA 环外白边：按住时固定 0.85，松手后跟点击光一起 0.25s 线性淡出。
@@ -4356,7 +4409,7 @@ static func wacca_tier_color(tier: String) -> Color:
 
 
 func _draw_press_rim(canvas: Control, chart: Chart, t: float, light: Dictionary) -> void:
-	var alpha := wacca_rim_alpha(bool(light.get("held", false)), float(light.get("release", 0.0)))
+	var alpha := wacca_rim_alpha(bool(light.get("held", false)), float(light.get("release", 0.0))) * wacca_intensity
 	if alpha <= 0.001:
 		return
 	_track_fill_sector(canvas, chart, t, float(light.get("angle", 0.0)),
@@ -4366,12 +4419,15 @@ func _draw_press_rim(canvas: Control, chart: Chart, t: float, light: Dictionary)
 
 ## Hold 橙光：核心铺到 0.7，外圈一条橙白边；和按下白光叠加，颜色随判定不换。
 func _draw_hold_glow(canvas: Control, chart: Chart, t: float) -> void:
+	var alpha := WACCA_HOLD_GLOW.a * wacca_intensity
+	if alpha <= 0.001:
+		return
 	for note in _held_holds.values():
 		var width: float = (note as Note).arc_width()
 		_track_fill_sector(canvas, chart, t, note.angle, width,
-			1.0 - WACCA_HOLD_CORE_LEN * 2.0, 1.0, WACCA_HOLD_GLOW, WACCA_HOLD_GLOW.a)
+			1.0 - WACCA_HOLD_CORE_LEN * 2.0, 1.0, WACCA_HOLD_GLOW, alpha)
 		_track_fill_sector(canvas, chart, t, note.angle, width,
-			1.0, 1.0 + WACCA_RIM_WIDTH, WACCA_HOLD_GLOW, WACCA_HOLD_GLOW.a)
+			1.0, 1.0 + WACCA_RIM_WIDTH, WACCA_HOLD_GLOW, alpha)
 
 
 ## 等宽扇区：内/外半径都是环半径的比例，角度方向没有柔化，贴合 WACCA 的硬边。
@@ -4381,7 +4437,7 @@ func _track_fill_sector(canvas: Control, chart: Chart, t: float, angle_deg: floa
 		return
 	var half := deg_to_rad(clampf(span_deg, 1.0, 359.0) * 0.5)
 	var base := deg_to_rad(angle_deg)
-	var samples := maxi(8, int(span_deg / 4.0))
+	var samples := maxi(12, int(span_deg * 1.5))
 	var outer := PackedVector2Array()
 	var inner := PackedVector2Array()
 	var colors := PackedColorArray()
@@ -4418,7 +4474,7 @@ func _track_fill_tapered(canvas: Control, chart: Chart, t: float, angle_deg: flo
 	var half := deg_to_rad(clampf(span_deg, 1.0, 359.0) * 0.5)
 	var head_half := half * WACCA_SHOOT_TAPER
 	var base := deg_to_rad(angle_deg)
-	var samples := maxi(8, int(span_deg / 4.0))
+	var samples := maxi(12, int(span_deg * 1.5))
 	var tail := PackedVector2Array()
 	var head := PackedVector2Array()
 	var colors := PackedColorArray()
@@ -4454,10 +4510,10 @@ func _spawn_hold_spark(angle: float, width: float) -> void:
 		"angle": fposmod(angle + _track_rng.randf_range(-width * 0.5, width * 0.5), 360.0),
 		"radius": _track_rng.randf_range(0.90, 1.0),
 		"drift": _track_rng.randf_range(0.25, 0.55),
-		"size": _track_rng.randf_range(1.0, 2.4),
+		"size": _track_rng.randf_range(1.0, 2.4) * (0.6 + 0.4 * wacca_intensity),
 		"age": 0.0,
 		"life": _track_rng.randf_range(0.20, 0.40),
-		"color": Color(1.0, 0.80, 0.30),
+		"color": Color(1.0, 0.80, 0.30, wacca_intensity),
 	})
 
 
@@ -4467,6 +4523,9 @@ func _spawn_hit_sparks(angle: float, width: float, tier: String) -> void:
 		count = 24
 	elif tier == "GREAT":
 		count = 6
+	count = roundi(float(count) * wacca_intensity)
+	if count <= 0:
+		return
 	var colors: Array[Color] = [Color(1, 1, 1), Color(1, 0.95, 0.5), Color(1, 0.55, 0.85)]
 	if tier == "GREAT":
 		colors = [Color(0.6, 1.0, 0.95)]
@@ -4479,10 +4538,11 @@ func _spawn_hit_sparks(angle: float, width: float, tier: String) -> void:
 			"angle": fposmod(angle + _track_rng.randf_range(-width * 0.5, width * 0.5), 360.0),
 			"radius": _track_rng.randf_range(0.6, 1.0),
 			"drift": _track_rng.randf_range(0.3, 1.2),
-			"size": _track_rng.randf_range(1.2, 3.4),
+			"size": _track_rng.randf_range(1.2, 3.4) * (0.6 + 0.4 * wacca_intensity),
 			"age": 0.0,
 			"life": _track_rng.randf_range(0.2, 0.4),
 			"color": colors[i % colors.size()],
+			"alpha": wacca_intensity,
 		})
 
 
@@ -4505,11 +4565,13 @@ func _draw_hit_sparks(canvas: Control, chart: Chart, t: float) -> void:
 			continue
 		var fade := 1.0 - float(spark["age"]) / maxf(0.001, float(spark["life"]))
 		var c: Color = spark["color"]
-		canvas.draw_circle(p, float(spark["size"]), Color(c.r, c.g, c.b, fade))
+		canvas.draw_circle(p, float(spark["size"]), Color(c.r, c.g, c.b, fade * float(spark.get("alpha", 1.0))))
 
 
 ## WACCA 命中：pop 扇区 + 白环 + 向内飞的楔形 + 火花；替换默认三带柔光。
 func _draw_wacca_hits(canvas: Control, chart: Chart, t: float) -> void:
+	if wacca_intensity <= 0.001:
+		return
 	for light in _track_hits:
 		var age := float(light.get("age", 0.0))
 		var angle := float(light.get("angle", 0.0))
@@ -4519,13 +4581,13 @@ func _draw_wacca_hits(canvas: Control, chart: Chart, t: float) -> void:
 		if age <= WACCA_POP_SEC:
 			var p := clampf(age / WACCA_POP_SEC, 0.0, 1.0)
 			_track_fill_sector(canvas, chart, t, angle, width,
-				1.0 - WACCA_POP_LEN, 1.0, color, 1.0 - p)
+				1.0 - WACCA_POP_LEN, 1.0, color, (1.0 - p) * wacca_intensity)
 			_track_fill_sector(canvas, chart, t, angle, width,
-				1.0 - WACCA_POP_CORE, 1.0, Color(1, 1, 1), (1.0 - p) * (1.0 - p))
+				1.0 - WACCA_POP_CORE, 1.0, Color(1, 1, 1), (1.0 - p) * (1.0 - p) * wacca_intensity)
 		if age <= WACCA_HIT_RIM_SEC:
 			var r := clampf(age / WACCA_HIT_RIM_SEC, 0.0, 1.0)
 			_track_fill_sector(canvas, chart, t, angle, width,
-				1.0, 1.0 + WACCA_RIM_WIDTH, Color(1, 1, 1), 1.0 - r * r)
+				1.0, 1.0 + WACCA_RIM_WIDTH, Color(1, 1, 1), (1.0 - r * r) * wacca_intensity)
 		if age <= WACCA_SHOOT_SEC:
 			var s := clampf(age / WACCA_SHOOT_SEC, 0.0, 1.0)
 			var head := 1.0 - WACCA_SHOOT_DIST * (1.0 - pow(1.0 - s, 2.0))
@@ -4533,7 +4595,7 @@ func _draw_wacca_hits(canvas: Control, chart: Chart, t: float) -> void:
 			# 末段 head 追上 tail，零宽多边形无法三角化；直接收掉。
 			if tail > head + 0.01:
 				_track_fill_tapered(canvas, chart, t, angle, width * WACCA_SHOOT_ARC,
-					tail, head, color, 0.80 * (1.0 - s))
+					tail, head, color, 0.80 * (1.0 - s) * wacca_intensity)
 	_draw_hit_sparks(canvas, chart, t)
 
 

@@ -278,6 +278,8 @@ func _initialize() -> void:
 		"test_wacca_experimental_defaults",
 		"test_wacca_hold_state",
 		"test_wacca_hit_sparks",
+		"test_wacca_intensity_scale",
+		"test_ring_smooth_points",
 		"test_track_click_release",
 		"test_track_click_flash",
 		"test_track_pulse_envelope",
@@ -8015,10 +8017,11 @@ func test_track_particles() -> bool:
 ## WACCA 实验项：默认关，白边跟点击光淡出，判定档位颜色分开。
 func test_wacca_experimental_defaults() -> bool:
 	var preview := Preview3D.new()
-	ok(not preview.wacca_white_beam, "white key beam is off by default")
 	ok(not preview.wacca_press_rim, "the press rim is off by default")
 	ok(not preview.wacca_hold_glow, "the hold glow is off by default")
 	ok(not preview.wacca_hit_fx, "the hit effect is off by default")
+	near(preview.wacca_intensity, 0.45, 0.0001, "the WACCA effects default to 45% intensity")
+	ok(preview.ring_smooth, "near-circle judgement rings are smoothed by default")
 	near(Preview3D.wacca_rim_alpha(true, 0.0), Preview3D.WACCA_RIM_ALPHA, 0.0001,
 		"a pressed sensor shows the full white rim")
 	near(Preview3D.wacca_rim_alpha(false, Preview3D.TRACK_CLICK_RELEASE_SEC * 0.5),
@@ -8062,16 +8065,19 @@ func test_wacca_hit_sparks() -> bool:
 	preview.track_glow = true
 	preview.fx_budget = "full"
 	preview.wacca_hit_fx = true
+	preview.wacca_intensity = 1.0
 	preview.add_track_hit(0.0, Color.WHITE, 30.0, "PERFECT")
 	eq(preview._track_hits.size(), 1, "the hit is recorded once")
 	eq(String(preview._track_hits[0]["tier"]), "PERFECT", "the judgement tier is kept for the pop ramp")
 	eq(preview._hit_sparks.size(), 24, "a PERFECT hit bursts 24 sparks")
 	var great := Preview3D.new()
 	great.wacca_hit_fx = true
+	great.wacca_intensity = 1.0
 	great._spawn_hit_sparks(0.0, 30.0, "GREAT")
 	eq(great._hit_sparks.size(), 6, "a GREAT hit bursts 6 sparks")
 	var good := Preview3D.new()
 	good.wacca_hit_fx = true
+	good.wacca_intensity = 1.0
 	good._spawn_hit_sparks(0.0, 30.0, "GOOD")
 	eq(good._hit_sparks.size(), 4, "a GOOD hit bursts 4 sparks")
 	for i in Preview3D.WACCA_HIT_SPARK_BUDGET + 40:
@@ -8080,6 +8086,64 @@ func test_wacca_hit_sparks() -> bool:
 	preview.free()
 	great.free()
 	good.free()
+	return true
+
+
+## 实验光效强度：默认 45%，0% 不出火花，100% 恢复 WACCA 数量。
+func test_wacca_intensity_scale() -> bool:
+	var preview := Preview3D.new()
+	preview.wacca_hit_fx = true
+	eq(preview._hit_sparks.size(), 0, "no sparks before an intensity-scaled hit")
+	preview.wacca_intensity = 0.0
+	preview._spawn_hit_sparks(0.0, 30.0, "PERFECT")
+	eq(preview._hit_sparks.size(), 0, "0% intensity suppresses hit sparks")
+	preview.wacca_intensity = 0.45
+	preview._spawn_hit_sparks(0.0, 30.0, "PERFECT")
+	eq(preview._hit_sparks.size(), 11, "45% intensity keeps roughly half the sparks")
+	preview._hit_sparks.clear()
+	preview.wacca_intensity = 1.0
+	preview._spawn_hit_sparks(0.0, 30.0, "PERFECT")
+	eq(preview._hit_sparks.size(), 24, "100% intensity restores the full burst")
+	preview.free()
+	return true
+
+
+## 判定环平滑：32 段正圆投影到真圆；4 段菱形和关闭开关时保持原样。
+func test_ring_smooth_points() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	chart.shapes["S0"] = BoundaryShape.circle("S0", 300.0, 32)
+	chart.shapes["S1"] = BoundaryShape.circle("S1", 300.0, 4)
+	chart.default_shape_id = "S0"
+	var preview := Preview3D.new()
+	preview.chart_override = chart
+	preview.ring_smooth = true
+	var smooth := preview._ring_display_points(chart, 0.0, 192)
+	eq(smooth.size(), 192, "a smoothed ring keeps the requested sample count")
+	var center := Vector2.ZERO
+	for item in smooth:
+		center += item.point as Vector2
+	center /= float(smooth.size())
+	var min_radius := INF
+	var max_radius := 0.0
+	for item in smooth:
+		var radius := (item.point as Vector2).distance_to(center)
+		min_radius = minf(min_radius, radius)
+		max_radius = maxf(max_radius, radius)
+	ok((max_radius - min_radius) / max_radius < 0.001, "a 32-gon circle is displayed as a true circle")
+	chart.default_shape_id = "S1"
+	preview._boundary_frame_cache = null
+	var diamond := preview._ring_display_points(chart, 0.0, 192)
+	var diamond_min := INF
+	var diamond_max := 0.0
+	for item in diamond:
+		var radius := (item.point as Vector2).length()
+		diamond_min = minf(diamond_min, radius)
+		diamond_max = maxf(diamond_max, radius)
+	ok((diamond_max - diamond_min) / diamond_max > 0.05, "a hand-drawn polygon is not smoothed")
+	preview.ring_smooth = false
+	eq(preview._ring_display_points(chart, 0.0, 192).size(), 192, "the smoothing switch keeps the sample count")
+	preview.free()
 	return true
 
 

@@ -379,10 +379,11 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String, p_level: f
 	timing_detail = bool(_app.show_timing_detail if _app != null else false)
 	track_particles = bool(_app.show_track_particles if _app != null else false)
 	_preview.track_particles = track_particles
-	_preview.wacca_white_beam = bool(_app.wacca_white_beam if _app != null else false)
 	_preview.wacca_press_rim = bool(_app.wacca_press_rim if _app != null else false)
 	_preview.wacca_hold_glow = bool(_app.wacca_hold_glow if _app != null else false)
 	_preview.wacca_hit_fx = bool(_app.wacca_hit_fx if _app != null else false)
+	_preview.wacca_intensity = clampf(float(_app.wacca_intensity if _app != null else 0.45), 0.0, 1.0)
+	_preview.ring_smooth = bool(_app.ring_smooth if _app != null else true)
 	_preview.set_path_judgement_visible(bool(_app.show_path_judgement if _app != null else false))
 	_preview.cursor_scale = float(_app.cursor_scale if _app != null else 1.0)
 	_preview.hud_title = String(chart.metadata.get("title", "")) if chart != null else ""
@@ -1384,10 +1385,11 @@ func _start_recording() -> void:
 		"timing_detail": timing_detail,
 		"track_glow": _preview.track_glow,
 		"track_particles": track_particles,
-		"wacca_white_beam": _preview.wacca_white_beam,
 		"wacca_press_rim": _preview.wacca_press_rim,
 		"wacca_hold_glow": _preview.wacca_hold_glow,
 		"wacca_hit_fx": _preview.wacca_hit_fx,
+		"wacca_intensity": _preview.wacca_intensity,
+		"ring_smooth": _preview.ring_smooth,
 		# 回放沿用录制时的打击音设置，声音才对得上（老回放只有 hit_sfx 字符串）。
 		"mute_hit_sfx": bool(_app.mute_hit_sfx) if _app != null else false,
 		# 自定义「音符开头」音效同理：回放/导出要能听到录制时的那一份。
@@ -1448,10 +1450,11 @@ func _enter_replay(data: Replay) -> void:
 	if data.settings.has("track_particles"):
 		track_particles = bool(data.settings["track_particles"])
 	_preview.track_particles = track_particles
-	_preview.wacca_white_beam = bool(data.settings.get("wacca_white_beam", false))
 	_preview.wacca_press_rim = bool(data.settings.get("wacca_press_rim", false))
 	_preview.wacca_hold_glow = bool(data.settings.get("wacca_hold_glow", false))
 	_preview.wacca_hit_fx = bool(data.settings.get("wacca_hit_fx", false))
+	_preview.wacca_intensity = clampf(float(data.settings.get("wacca_intensity", 0.45)), 0.0, 1.0)
+	_preview.ring_smooth = bool(data.settings.get("ring_smooth", true))
 	if data.settings.has("mute_hit_sfx") and _sfx != null:
 		_sfx.set_muted(bool(data.settings["mute_hit_sfx"]))
 	elif data.settings.has("hit_sfx") and _sfx != null:
