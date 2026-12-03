@@ -4668,6 +4668,13 @@ func _sync_path_meshes_3d(chart: Chart, t: float, visible: Array[Note]) -> void:
 	var selected_note: Note = null
 	if _app != null and not _app.selected_notes.is_empty():
 		selected_note = _app.get_selected_note()
+	var dense := visible.size() > 24
+	var multi := visible.size() > 1
+	var view_parts := _last_view_key.split("|")
+	var zoom_key := "%s|%s" % [
+		view_parts[3] if view_parts.size() > 3 else "",
+		view_parts[4] if view_parts.size() > 4 else "",
+	]
 	var slot := 0
 	for i in visible.size():
 		if slot >= _path_mesh_nodes.size():
@@ -4681,10 +4688,8 @@ func _sync_path_meshes_3d(chart: Chart, t: float, visible: Array[Note]) -> void:
 			slot += 1
 			continue
 		var active: bool = t <= note.end_beat and note.end_beat <= active_end + 0.05
-		var tint: Color = _note_tint(note, Note.DEFAULT_PATH_COLOR)
 		var trail_tint: Color = note.resolved_trail_color(chart, Note.DEFAULT_PATH_COLOR)
 		if _overlap_any:
-			tint = tint.darkened(0.18 * float(i % 4))
 			trail_tint = trail_tint.darkened(0.18 * float(i % 4))
 		var dim: float = 1.0 if active else PATH_RELAY_DIM
 		if selected_note != null and selected_note.id == note.id:
@@ -4699,23 +4704,35 @@ func _sync_path_meshes_3d(chart: Chart, t: float, visible: Array[Note]) -> void:
 			node.visible = false
 			slot += 1
 			continue
-		var cache_key := "%d|%d|%d" % [chart.note_version, note.id, int(path_cut_versions.get(note.id, 0))]
+		var cache_key := "%d|%d|%d|%s|%d|%d|%s|%d|%d|%d|%s" % [
+			chart.note_version, note.id, int(path_cut_versions.get(note.id, 0)),
+			_mesh_key(chart, t), int(dense), int(multi), trail_tint.to_html(true),
+			int(round(dim * 100.0)), int(playtest_mode), String(path_style).hash(), zoom_key,
+		]
 		var cache: Dictionary = _path_mesh_cache.get(slot, {})
 		if String(cache.get("key", "")) != cache_key or cache.get("note", null) != note:
-			var mesh := _build_path_mesh_3d(note, total)
+			var mesh := _build_path_mesh_3d(chart, t, note, total, trail_tint, dense, multi)
 			node.mesh = mesh
 			_path_mesh_cache[slot] = {"note": note, "key": cache_key, "mesh": mesh}
 		node.visible = node.mesh != null
-		mat.albedo_color = Color(trail_tint.r, trail_tint.g, trail_tint.b, alpha)
+		mat.albedo_color = Color(1, 1, 1, alpha)
 		slot += 1
 	for i in range(slot, _path_mesh_nodes.size()):
 		_path_mesh_nodes[i].visible = false
 	_force_3d_frame = true
 
 
-func _build_path_mesh_3d(note: Note, total: float) -> ArrayMesh:
-	# shortcut: 原型只搬条带 + 履带纹；head/tail、白色描边和选中点仍走 2D，完整替换时再补。
-	var count := clampi(int(total * 12.0), 28, 64)
+## 环平面设计单位里建 Path 网格：每个采样点都投到当前环边界上，
+## 相机/倾斜/缩放仍交给 _ring_root，形变时按 boundary key 重建。
+func _build_path_mesh_3d(chart: Chart, t: float, note: Note, total: float,
+		trail_tint: Color, dense: bool, multi: bool) -> ArrayMesh:
+	var count := clampi(int(total * 12.0), 28, 64) if dense else clampi(int(total * 18.0), 40, 96)
+	var design_radius := _path_design_radius(chart, t)
+	var center := project_design(Vector2.ZERO)
+	var px_per_unit := center.distance_to(project_design(Vector2(design_radius, 0.0))) / design_radius
+	if not is_finite(px_per_unit) or px_per_unit <= 0.0001:
+		px_per_unit = 0.5
+	var unit_per_px := 1.0 / px_per_unit
 	var runs: Array[PackedVector2Array] = []
 	var run := PackedVector2Array()
 	for i in count + 1:
@@ -4725,44 +4742,68 @@ func _build_path_mesh_3d(note: Note, total: float) -> ArrayMesh:
 				runs.append(run)
 			run = PackedVector2Array()
 			continue
-		run.append(note.path_local_at(rel))
+		var local := note.path_local_at(rel)
+		if local.length() <= 0.0001:
+			if run.size() > 1:
+				runs.append(run)
+			run = PackedVector2Array()
+			continue
+		var u := fposmod(atan2(local.y, local.x), TAU) / TAU
+		var data := _boundary_point(chart, u, t)
+		if bool(data.get("gap", false)):
+			if run.size() > 1:
+				runs.append(run)
+			run = PackedVector2Array()
+			continue
+		run.append((data.point as Vector2) * local.length())
 	if run.size() > 1:
 		runs.append(run)
 	if runs.is_empty():
 		return null
 	var ns := _note_scale()
 	var band_px := 5.0 * PATH_SIZE_SCALE * ns * float(_skin()["band"])
-	var scale := maxf(1.0, _avg_radius_cache)
-	var half := band_px * 0.5 / scale
-	var spacing := maxf(10.0, band_px * 0.75) / scale
-	var tread := band_px * 0.42 / scale
+	var halo_w := (band_px * 1.7 + 8.0) * unit_per_px
+	var edge_w := (band_px * 1.7 + 4.0) * unit_per_px
+	var core_w := band_px * 1.7 * unit_per_px
+	var tread_px := band_px * 1.7 * 0.42
+	var tread_spacing := maxf(10.0, band_px * 1.7 * 0.75) * unit_per_px
+	var chevron_size := 12.0 * ns * PATH_SIZE_SCALE * unit_per_px
+	var chevron_spacing := maxf(36.0, 12.0 * ns * PATH_SIZE_SCALE * 2.3) * unit_per_px
+	if path_style == "tread":
+		chevron_spacing *= 2.2
+	var edge_color := Color(0.02, 0.03, 0.05, 0.55)
+	var core_color := Color(trail_tint.r, trail_tint.g, trail_tint.b, 0.95)
+	var halo_color := Color(1, 1, 1, 0.34)
+	var tread_color := Color(0.04, 0.05, 0.08, 0.45)
+	var future := Color(trail_tint.r, trail_tint.g, trail_tint.b, 0.98)
+	var passed := Color(trail_tint.r, trail_tint.g, trail_tint.b, 0.14)
+	var wait := clampf(note.wait_beat, 0.0, maxf(0.0, total - 0.001))
+	var q := clampf((t - note.beat - wait) / maxf(0.001, total - wait), 0.0, 1.0)
+	var progress := 1.0 - pow(1.0 - q, maxf(0.05, note.path_speed))
 	var verts := PackedVector3Array()
 	var colors := PackedColorArray()
 	var indices := PackedInt32Array()
 	for piece in runs:
-		var strip := NoteBand.build_strip(piece, half)
-		var pts: PackedVector2Array = strip["points"]
-		var idx: PackedInt32Array = strip["indices"]
-		if pts.is_empty():
-			continue
-		var base := verts.size()
-		for p in pts:
-			verts.append(Vector3(p.x, p.y, 0.0))
-			colors.append(Color.WHITE)
-		for index in idx:
-			indices.append(base + index)
-		for sample in _chevron_samples(piece, spacing, spacing * 0.8):
-			var dir := sample.direction.normalized()
-			if dir.length_squared() < 0.1:
+		if multi:
+			_path_mesh_add_strip(verts, colors, indices, piece, halo_w, halo_color)
+		_path_mesh_add_strip(verts, colors, indices, piece, edge_w, edge_color)
+		if path_style == "ribbon":
+			_path_mesh_add_strip(verts, colors, indices, piece, band_px * 1.55 * unit_per_px,
+				Color(trail_tint.r, trail_tint.g, trail_tint.b, 0.40))
+			_path_mesh_add_strip(verts, colors, indices, piece, band_px * 0.42 * unit_per_px, core_color)
+		else:
+			_path_mesh_add_strip(verts, colors, indices, piece, core_w, core_color)
+			if dense:
 				continue
-			var along := dir * tread
-			var across := Vector2(-dir.y, dir.x) * tread
-			var b := verts.size()
-			for p in [sample.point - along - across, sample.point + along - across,
-					sample.point + along + across, sample.point - along + across]:
-				verts.append(Vector3(p.x, p.y, 0.0))
-				colors.append(Color(0.04, 0.05, 0.08, 0.45))
-			indices.append_array(PackedInt32Array([b, b + 1, b + 2, b, b + 2, b + 3]))
+			for sample in _chevron_samples(piece, tread_spacing, tread_spacing * 0.8):
+				_path_mesh_add_arrow(verts, colors, indices, sample.point, sample.direction,
+					tread_px * unit_per_px, tread_color)
+		if dense:
+			continue
+		for sample in _chevron_samples(piece, chevron_spacing, chevron_size * 1.6):
+			var color := future if playtest_mode or sample.fraction >= progress else passed
+			_path_mesh_add_arrow(verts, colors, indices, sample.point, sample.direction,
+				chevron_size, color)
 	if verts.is_empty():
 		return null
 	var arrays := []
@@ -4773,6 +4814,53 @@ func _build_path_mesh_3d(note: Note, total: float) -> ArrayMesh:
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 	return mesh
+
+
+func _path_design_radius(chart: Chart, t: float) -> float:
+	var total := 0.0
+	var count := 0
+	for i in 16:
+		var data := _boundary_point(chart, float(i) / 16.0, t)
+		if bool(data.get("gap", false)):
+			continue
+		total += (data.point as Vector2).length()
+		count += 1
+	return maxf(1.0, total / float(maxi(1, count)))
+
+
+func _path_mesh_add_strip(verts: PackedVector3Array, colors: PackedColorArray,
+		indices: PackedInt32Array, points: PackedVector2Array, width: float, color: Color) -> void:
+	if points.size() < 2 or width <= 0.0:
+		return
+	var strip := NoteBand.build_strip(points, width * 0.5)
+	var pts: PackedVector2Array = strip["points"]
+	var idx: PackedInt32Array = strip["indices"]
+	var base := verts.size()
+	for p in pts:
+		verts.append(Vector3(p.x, p.y, 0.0))
+		colors.append(color)
+	for index in idx:
+		indices.append(base + index)
+
+
+func _path_mesh_add_arrow(verts: PackedVector3Array, colors: PackedColorArray,
+		indices: PackedInt32Array, point: Vector2, direction: Vector2, size: float, color: Color) -> void:
+	var dir := direction.normalized()
+	if dir.length_squared() < 0.1 or size <= 0.0:
+		return
+	var normal := Vector2(-dir.y, dir.x)
+	var tip := point + dir * size
+	var back := point - dir * size * 0.55
+	var thickness := size * 0.3
+	for side: float in [-1.0, 1.0]:
+		var end := back + normal * size * 0.7 * side
+		var along := (end - tip).normalized()
+		var across := Vector2(-along.y, along.x) * thickness
+		var base := verts.size()
+		for p in [tip + across, tip - across, end - across, end + across]:
+			verts.append(Vector3(p.x, p.y, 0.0))
+			colors.append(color)
+		indices.append_array(PackedInt32Array([base, base + 1, base + 2, base, base + 2, base + 3]))
 
 
 func _draw_paths(canvas: Control, chart: Chart, t: float, _pre: float) -> void:

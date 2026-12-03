@@ -1456,26 +1456,29 @@ func test_fixed_judgement_step() -> bool:
 	return true
 
 
-## Path 3D 原型：环局部网格能生成，且不依赖屏幕坐标。
+## Path 3D 原型：网格按环边界投到设计空间，贴着环而不是缩在圆心。
 func test_path_mesh_3d() -> bool:
+	var chart := DemoChart.make_empty({"bpm": 120.0})
 	var preview := Preview3D.new()
 	var note := Note.new("path", 0.0, 0.0, 60.0)
 	note.end_beat = 1.0
 	note.space = "plane"
 	note.tail_angle = 120.0
 	note.generate_path_shape()
-	var mesh := preview._build_path_mesh_3d(note, note.duration())
+	var mesh := preview._build_path_mesh_3d(chart, 0.0, note, note.duration(), Color.WHITE, false, true)
 	ok(mesh != null and mesh.get_surface_count() == 1, "a path builds one local mesh surface")
 	var arrays := mesh.surface_get_arrays(0) if mesh != null else []
 	if not arrays.is_empty():
 		var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
 		ok(verts.size() > 0, "the local mesh has vertices")
 		var flat := true
+		var max_radius := 0.0
 		for v in verts:
 			if absf(v.z) > 0.0001:
 				flat = false
-				break
+			max_radius = maxf(max_radius, Vector2(v.x, v.y).length())
 		ok(flat, "path vertices stay on the ring plane")
+		ok(max_radius > 100.0, "path vertices use ring design units instead of unit-radius coordinates")
 	preview.free()
 	return true
 
