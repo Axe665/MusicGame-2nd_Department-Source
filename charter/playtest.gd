@@ -180,7 +180,7 @@ var _auto_origin_ms: float = 0.0
 var _offset_dirty: bool = false
 ## 自动基准模式：不进音频、按谱面自动出判定，用于无人值守测帧率。
 var bench_mode: bool = false
-## 判定字下面是否写「早 / 晚 Xms」；默认关，回放沿用录制时的选择。
+## 判定字下面是否写 FAST / LATE；默认关，回放沿用录制时的选择。
 var timing_detail: bool = false
 ## 实验粒子轨道光；默认关，回放沿用录制时的选择。
 var track_particles: bool = false
@@ -3279,11 +3279,11 @@ static func tail_tier(error_ms: float, dwell_ms := 0.0) -> String:
 
 
 ## 命中登记：BAD 只扣准确率，不计命中也不断连。
-## 判定字下面那行：早了还是晚了、差多少毫秒。
+## 判定字下面那行：只分早了还是晚了，不报具体毫秒。
 func _timing_detail(error_ms: float, tier: String) -> String:
 	if not timing_detail or tier == "PERFECT":
 		return ""
-	return ("早 %.0fms" if error_ms < 0.0 else "晚 %.0fms") % absf(error_ms)
+	return "FAST" if error_ms < 0.0 else "LATE"
 
 
 func _register_hit(tier: String) -> void:
@@ -3386,18 +3386,20 @@ func _register_press(key: int, point: Vector2 = Vector2.INF) -> void:
 	_last_press_ms[key] = stamp
 	_release_ms.erase(key)
 	if not repeated:
+		var angle := _preview.screen_angle_deg(at)
 		_key_presses.append({
 			"time": stamp,
 			"lo": span.x,
 			"hi": span.y,
 			"mouse": at,
-			"angle": _preview.screen_angle_deg(at),
+			"angle": angle,
 			"u": _preview.cursor_u,
 			"valid": _preview.cursor_valid,
 			"key": key,
 		})
+		_preview.pulse_track_press(angle)
 		if _recording and _record != null:
-			_record.add_press(stamp, span.x, span.y, key, _unit_point(at), _preview.screen_angle_deg(at),
+			_record.add_press(stamp, span.x, span.y, key, _unit_point(at), angle,
 				_preview.cursor_u, _preview.cursor_valid)
 	_keys_held[key] = true
 

@@ -92,6 +92,8 @@ godot --headless --path . res://tests/perf_harness.tscn -- \
   --baseline=res://tests/perf_baseline.json
 ```
 
+`--scenario=playtest_swipe` 单独测快速划动：按住 + 粒子全开、每帧约 12°，额外输出 `track` 层耗时。
+
 `tests/` 下还有这些工具：
 
 | 文件 | 用途 |

@@ -272,11 +272,8 @@ func _initialize() -> void:
 		"test_path_exit_fade",
 		"test_hud_accuracy_radius_limit",
 		"test_track_glow_angle",
-		"test_track_lane_split",
-		"test_track_hover_hysteresis",
 		"test_track_particles",
-		"test_track_click_release",
-		"test_track_click_flash",
+		"test_track_press_pulse",
 		"test_track_pulse_envelope",
 		"test_track_hit_pulse_width",
 		"test_path_head_ball_scale",
@@ -7020,13 +7017,13 @@ func test_seek_miss_clears_presses() -> bool:
 	return true
 
 
-## 「早 / 晚 Xms」默认不显示；打开后只给非 PERFECT 判定加这一行。
+## FAST / LATE 默认不显示；打开后只给非 PERFECT 判定加这一行。
 func test_timing_detail_toggle() -> bool:
 	var playtest := Playtest.new()
 	eq(playtest._timing_detail(-38.0, "GREAT"), "", "the early/late line is off by default")
 	playtest.timing_detail = true
-	eq(playtest._timing_detail(-38.0, "GREAT"), "早 38ms", "an early hit shows its offset")
-	eq(playtest._timing_detail(42.0, "GOOD"), "晚 42ms", "a late hit shows its offset")
+	eq(playtest._timing_detail(-38.0, "GREAT"), "FAST", "an early hit only says FAST")
+	eq(playtest._timing_detail(42.0, "GOOD"), "LATE", "a late hit only says LATE")
 	eq(playtest._timing_detail(0.0, "PERFECT"), "", "PERFECT never gets an offset line")
 	playtest.free()
 	return true
@@ -7922,73 +7919,29 @@ func test_track_glow_angle() -> bool:
 	return true
 
 
-## 智能分轨：音符真实弧宽优先；空档按角度等分；相邻轨道合并，跨 0° 也正确。
-func test_track_lane_split() -> bool:
-	var chart := Chart.new()
-	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
-	chart.shapes["S0"] = BoundaryShape.circle("S0", 300.0, 48)
-	chart.default_shape_id = "S0"
-	var wide := Note.new("tap", 4.0, 0.0, 90.0)
-	wide.id = 1
-	chart.notes.append(wide)
+## 连续跟随：每次输入只锚定当下角度闪一下，后续移动不改这簇光；
+## 不再按轨道吸附，也没有点击光/松开衰减那套状态。
+func test_track_press_pulse() -> bool:
 	var preview := Preview3D.new()
-	preview.chart_override = chart
-	var lane := preview.track_lane_span(chart, 4.0, 0.0)
-	near(lane.x, 337.5, 0.001, "a 90-degree tap becomes a 45-degree lane")
-	near(lane.y, 45.0, 0.001, "the lane uses the note's real arc width")
-	var gap := preview.track_lane_span(chart, 4.0, 90.0)
-	near(gap.x, 90.0, 0.001, "an empty angle falls back to the editor division")
-	near(gap.y, 30.0, 0.001, "the fallback is 360 / angle_divisions")
-	var close := Note.new("tap", 4.0, 38.0, 60.0)
-	close.id = 2
-	chart.notes.append(close)
-	var merged := preview.track_lane_span(chart, 4.0, 0.0)
-	near(merged.x, 337.5, 0.001, "a lane crossing 0 degrees stays normalized")
-	near(merged.y, 75.5, 0.001, "a sub-2-degree gap merges into one wide lane")
-	chart.notes.clear()
-	for i in 12:
-		var dense := Note.new("tap", 4.0, float(i) * 30.0, 60.0)
-		dense.id = 10 + i
-		chart.notes.append(dense)
-	ok(preview.track_lane_span(chart, 4.0, 0.0).y <= Preview3D.TRACK_LANE_MAX_MERGE_DEG + 0.001,
-		"a full ring of adjacent lanes never lights the whole disk")
-	preview.free()
-	return true
-
-
-## 悬停换轨：光带内保持，离开 3° 且 120ms 后缓动到新轨道，不再整格跳变。
-func test_track_hover_hysteresis() -> bool:
-	var chart := Chart.new()
-	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
-	chart.shapes["S0"] = BoundaryShape.circle("S0", 300.0, 48)
-	chart.default_shape_id = "S0"
-	var note := Note.new("tap", 4.0, 0.0, 30.0)
-	note.id = 1
-	chart.notes.append(note)
-	var preview := Preview3D.new()
-	preview.chart_override = chart
-	preview._update_track_hover_span(chart, 4.0, 0.0, 0.016)
-	near(preview._track_hover_span.x, 352.5, 0.001, "hover starts on the note's real lane")
-	near(preview._track_hover_span.y, 15.0, 0.001, "the real lane width is kept")
-	# 10° 只超出 2.5°，仍在 3° 的逃逸边距内：不换。
-	for i in 6:
-		preview._update_track_hover_span(chart, 4.0, 10.0, 0.016)
-	near(preview._track_hover_span.x, 352.5, 0.001, "a 2.5-degree overshoot keeps the current lane")
-	# 15° 超出 7.5°：先离开 120ms，再缓动 100ms。
-	for i in 6:
-		preview._update_track_hover_span(chart, 4.0, 15.0, 0.016)
-	near(preview._track_hover_span.x, 352.5, 0.001, "the lane is held before re-snapping")
-	for i in 12:
-		preview._update_track_hover_span(chart, 4.0, 15.0, 0.016)
-	near(preview._track_hover_span.x, 0.0, 0.001, "the span eases to the new division")
-	near(preview._track_hover_span.y, 30.0, 0.001, "the eased span reaches the new width")
-	# 跨 0° 的包含判断。
-	ok(Preview3D.track_span_contains(Vector2(352.5, 15.0), 5.0), "a wrapped span contains 5 degrees")
-	ok(Preview3D.track_span_contains(Vector2(352.5, 15.0), 355.0), "a wrapped span contains 355 degrees")
-	ok(not Preview3D.track_span_contains(Vector2(352.5, 15.0), 350.0), "350 degrees is before the span")
-	ok(not Preview3D.track_span_contains(Vector2(352.5, 15.0), 20.0), "the same span ends at 20 degrees")
-	near(Preview3D.ease_track_span(Vector2(352.5, 15.0), Vector2(0.0, 30.0), 0.5).x, 356.25, 0.001,
-		"easing across 0 degrees takes the short way")
+	preview._track_last_angle = 42.0
+	preview.pulse_track_press(NAN)
+	eq(preview._track_press_flashes.size(), 1, "a press without an angle uses the last cursor angle")
+	near(float(preview._track_press_flashes[0]["angle"]), 42.0, 0.001,
+		"the flash anchors at the press angle")
+	preview.pulse_track_press(200.0)
+	preview._track_last_angle = 10.0
+	near(float(preview._track_press_flashes[1]["angle"]), 200.0, 0.001,
+		"moving the cursor later does not drag the press flash")
+	for i in 20:
+		preview.pulse_track_press(float(i) * 18.0)
+	eq(preview._track_press_flashes.size(), 12, "only the last twelve press flashes are kept")
+	preview.track_particles = false
+	preview.pulse_track_press(0.0)
+	eq(preview._track_sparks.size(), 0, "the press flash does not spawn sparks while particles are off")
+	preview.track_particles = true
+	preview.pulse_track_press(0.0)
+	eq(preview._track_sparks.size(), Preview3D.TRACK_PARTICLE_BURST,
+		"every press spawns its own spark burst when particles are on")
 	preview.free()
 	return true
 
@@ -8006,33 +7959,6 @@ func test_track_particles() -> bool:
 	ok(float(spark["radius"]) > 0.05 and float(spark["life"]) > 0.0,
 		"a spark starts above the inner edge with a lifetime")
 	preview.free()
-	return true
-
-
-## 点击光松开后 150ms ease-out 衰减；按下瞬间仍是 1。
-func test_track_click_release() -> bool:
-	near(Preview3D.track_click_release(0.0), 1.0, 0.0001, "a fresh release starts at full click light")
-	ok(Preview3D.track_click_release(Preview3D.TRACK_CLICK_RELEASE_SEC * 0.5) < 1.0,
-		"the click light fades after release")
-	near(Preview3D.track_click_release(Preview3D.TRACK_CLICK_RELEASE_SEC), 0.0, 0.0001,
-		"the click light is gone after the release time")
-	near(Preview3D.track_click_release(1.0), 0.0, 0.0001, "release never overshoots")
-	return true
-
-
-## 按下点击光：30ms 到峰值 20%，150ms 落回 10% 按住底光，松开后归零。
-func test_track_click_flash() -> bool:
-	near(Preview3D.track_click_alpha(0.0, 0.0, true), 0.0, 0.0001, "the click light starts dark")
-	var rising := Preview3D.track_click_alpha(Preview3D.TRACK_CLICK_ATTACK_SEC * 0.5, 0.0, true)
-	ok(rising > 0.0 and rising < Preview3D.TRACK_CLICK_ALPHA, "the click light attacks")
-	near(Preview3D.track_click_alpha(Preview3D.TRACK_CLICK_ATTACK_SEC, 0.0, true),
-		Preview3D.TRACK_CLICK_ALPHA, 0.0001, "it reaches the 30% WACCA peak")
-	near(Preview3D.track_click_alpha(Preview3D.TRACK_CLICK_ATTACK_SEC + Preview3D.TRACK_CLICK_SETTLE_SEC, 0.0, true),
-		Preview3D.TRACK_PRESS_ALPHA, 0.0001, "a held press keeps the 30% beam")
-	near(Preview3D.track_click_alpha(Preview3D.TRACK_CLICK_ATTACK_SEC + Preview3D.TRACK_CLICK_SETTLE_SEC,
-		Preview3D.TRACK_CLICK_RELEASE_SEC, false), 0.0, 0.0001, "a release fades to zero")
-	near(Preview3D.track_click_alpha(0.2, 0.0, false), Preview3D.TRACK_PRESS_ALPHA, 0.0001,
-		"a released hold settles to the base before fading")
 	return true
 
 

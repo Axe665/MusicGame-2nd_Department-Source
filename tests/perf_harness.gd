@@ -102,7 +102,7 @@ func _scenario_list() -> Array[String]:
 		if text.begins_with("--scenario="):
 			requested = text.split("=", true, 1)[1]
 	if requested == "all":
-		return ["editor_idle", "ring_idle", "ring_scrub", "ring_playback", "ring_all_zoom", "ring_key_drag", "playtest"]
+		return ["editor_idle", "ring_idle", "ring_scrub", "ring_playback", "ring_all_zoom", "ring_key_drag", "playtest", "playtest_swipe"]
 	var result: Array[String] = []
 	for name in requested.split(",", false):
 		result.append(name)
@@ -165,6 +165,8 @@ func _run(scenario: String) -> void:
 			await _with_ring("key_drag")
 		"playtest":
 			await _with_playtest()
+		"playtest_swipe":
+			await _with_playtest_swipe()
 		_:
 			print("PERF_SKIP unknown scenario %s" % scenario)
 
@@ -297,6 +299,43 @@ func _with_playtest() -> void:
 	print("PERF playtest.overlay_ms=%.2f" % overlay_ms)
 	print("PERF playtest.overlay_draws=%d" % int(preview.draw_count))
 	print("PERF playtest.sections %s" % preview.summary())
+	preview.queue_free()
+	await _frames(4)
+
+
+## 快速划动：每帧约 12°（≈720°/s），按住 + 粒子全开，量轨道层重建和粒子更新的成本。
+func _with_playtest_swipe() -> void:
+	var chart := _chart()
+	var preview: Preview3D = load("res://tests/bench_preview.gd").new()
+	add_child(preview)
+	preview.position = Vector2.ZERO
+	preview.size = Vector2(1280, 720)
+	preview.chart_override = chart
+	preview.follow_app = false
+	preview.playtest_mode = true
+	preview.show_hud = true
+	preview.show_notes = true
+	preview.track_glow = true
+	preview.track_particles = true
+	preview.custom_cursor_visible = true
+	preview.mouse_inside = true
+	preview.mouse_screen = Vector2(640, 360)
+	preview.track_pressed = true
+	preview.time_beat = 400.0
+	await _frames(_warmup)
+	var beat := 400.0
+	var center := Vector2(640, 360)
+	await _sample("playtest_swipe", func(index: int) -> void:
+		beat += 1.0 / 60.0
+		preview.time_beat = beat
+		var angle := deg_to_rad(float(index) * 12.0)
+		preview.mouse_screen = center + Vector2(cos(angle), sin(angle) * 0.82) * 300.0)
+	var draws := maxi(1, int(preview.draw_count))
+	var overlay_ms := float(preview.total_us) / float(draws) / 1000.0
+	_metrics["playtest_swipe.overlay_ms"] = overlay_ms
+	print("PERF playtest_swipe.overlay_ms=%.2f" % overlay_ms)
+	print("PERF playtest_swipe.overlay_draws=%d" % int(preview.draw_count))
+	print("PERF playtest_swipe.sections %s" % preview.summary())
 	preview.queue_free()
 	await _frames(4)
 

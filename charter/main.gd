@@ -4216,8 +4216,8 @@ func _build_playtest_dialog() -> void:
 	_playtest_perfect_fx.tooltip_text = "关闭后 PERFECT 命中不再出爆点、环外光扇和碎屑，只留判定字；默认开启"
 	box.add_child(_playtest_perfect_fx)
 	_playtest_timing_detail = CheckBox.new()
-	_playtest_timing_detail.text = "显示 早 / 晚 偏差"
-	_playtest_timing_detail.tooltip_text = "非 PERFECT 判定字下面显示「早 / 晚 Xms」；默认关闭"
+	_playtest_timing_detail.text = "显示 FAST / LATE 偏差"
+	_playtest_timing_detail.tooltip_text = "非 PERFECT 判定字下面只显示 FAST / LATE，不显示毫秒；默认关闭"
 	box.add_child(_playtest_timing_detail)
 	_playtest_track_particles = CheckBox.new()
 	_playtest_track_particles.text = "粒子光效（实验）"
