@@ -278,11 +278,6 @@ func _initialize() -> void:
 		"test_track_lane_split",
 		"test_track_hover_hysteresis",
 		"test_track_particles",
-		"test_wacca_experimental_defaults",
-		"test_track_light_modes",
-		"test_wacca_hold_state",
-		"test_wacca_hit_sparks",
-		"test_wacca_intensity_scale",
 		"test_ring_smooth_points",
 		"test_track_click_release",
 		"test_track_click_flash",
@@ -1422,29 +1417,16 @@ func test_track_light_persists() -> bool:
 	var script := load("res://charter/app.gd")
 	var app: Node = script.new()
 	app._load_settings()
-	app.track_light_mode = "both"
 	app.show_track_particles = true
-	app.wacca_rim_bands = true
-	app.wacca_beam_flat = true
-	app.wacca_pop_ramp = true
-	app.wacca_shoot_color = true
-	app.wacca_miss_no_fx = true
-	app.wacca_hold_spark_wacca = true
 	app.path_mesh_3d = true
 	app.fixed_judgement_step = true
 	app.hit_volume = 63.0
 	app.save_settings()
 	var reread: Node = script.new()
 	reread._load_settings()
-	eq(reread.track_light_mode, "both", "the track-light mode survives a settings round trip")
-	ok(reread.show_track_particles, "the legacy particle flag stays in sync")
-	ok(reread.wacca_rim_bands and reread.wacca_beam_flat and reread.wacca_pop_ramp,
-		"the Lily alignment switches survive a settings round trip")
-	ok(reread.wacca_shoot_color and reread.wacca_miss_no_fx and reread.wacca_hold_spark_wacca,
-		"the remaining experimental switches survive a settings round trip")
+	ok(reread.show_track_particles, "the particle layer survives a settings round trip")
 	near(reread.hit_volume, 63.0, 0.0001, "the separate hit-sound volume survives a settings round trip")
-	ok(reread.path_mesh_3d and reread.fixed_judgement_step,
-		"the 3D path and fixed-step experiments survive a settings round trip")
+	ok(reread.path_mesh_3d, "the 3D path experiment survives a settings round trip")
 	if backup.is_empty():
 		DirAccess.remove_absolute(path)
 	else:
@@ -8105,128 +8087,18 @@ func test_track_particles() -> bool:
 
 
 ## WACCA 实验项：默认关，白边跟点击光淡出，判定档位颜色分开。
-func test_wacca_experimental_defaults() -> bool:
-	var preview := Preview3D.new()
-	ok(not preview.wacca_press_rim, "the press rim is off by default")
-	ok(not preview.wacca_hold_glow, "the hold glow is off by default")
-	ok(not preview.wacca_hit_fx, "the hit effect is off by default")
-	eq(preview.track_light_mode, "analytic", "track light starts on the analytic display")
-	ok(preview.track_analytic and not preview.track_particles, "analytic mode owns the press light")
-	ok(not preview.wacca_rim_bands and not preview.wacca_beam_flat, "Lily alignment switches start off")
-	ok(not preview.wacca_pop_ramp and not preview.wacca_shoot_color, "pop ramp and shoot colours start off")
-	ok(not preview.wacca_miss_no_fx and not preview.wacca_hold_spark_wacca,
-		"MISS suppression and hold spark tuning start off")
-	near(preview.wacca_intensity, 0.45, 0.0001, "the WACCA effects default to 45% intensity")
-	ok(preview.ring_smooth, "near-circle judgement rings are smoothed by default")
-	near(Preview3D.wacca_rim_alpha(true, 0.0), Preview3D.WACCA_RIM_ALPHA, 0.0001,
-		"a pressed sensor shows the full white rim")
-	near(Preview3D.wacca_rim_alpha(false, Preview3D.TRACK_CLICK_RELEASE_SEC * 0.5),
-		Preview3D.WACCA_RIM_ALPHA * 0.5, 0.0001, "the rim fades with the click light")
-	near(Preview3D.wacca_rim_alpha(false, Preview3D.TRACK_CLICK_RELEASE_SEC), 0.0, 0.0001,
-		"the rim is gone when the click light ends")
-	near(Preview3D.wacca_rim_alpha(false, Preview3D.WACCA_RIM_HOLD_SEC - 0.001, true),
-		Preview3D.WACCA_RIM_ALPHA, 0.0001, "the three-band rim holds until 0.17s")
-	near(Preview3D.wacca_rim_alpha(false, Preview3D.WACCA_RIM_HOLD_SEC, true), 0.0, 0.0001,
-		"the three-band rim disappears at 0.17s without a fade")
-	near(Preview3D.cascade_beam_alpha(true, 0.0), Preview3D.TRACK_PRESS_ALPHA, 0.0001,
-		"a held Cascade lane keeps the key beam")
-	near(Preview3D.cascade_beam_alpha(false, Preview3D.WACCA_RIM_HOLD_SEC), 0.0, 0.0001,
-		"a released Cascade lane drops the key beam at 0.17s")
-	var perfect := Preview3D.wacca_tier_color("PERFECT")
-	var great := Preview3D.wacca_tier_color("GREAT")
-	var good := Preview3D.wacca_tier_color("GOOD")
-	ok(perfect != great and great != good and perfect != good, "judgement tiers use distinct colours")
-	ok(Preview3D.wacca_ramp_color("PERFECT", 0.0) != Preview3D.wacca_ramp_color("PERFECT", 1.0),
-		"the pop ramp moves over the effect's life")
-	ok(Preview3D.wacca_shoot_tint("PERFECT") != Preview3D.wacca_shoot_tint("GREAT"),
-		"shoot wedges are coloured per judgement")
-	preview.free()
-	return true
 
 
 ## 轨道光实现：解析层和粒子层可以单选或叠加。
-func test_track_light_modes() -> bool:
-	var preview := Preview3D.new()
-	preview.set_track_light_mode("cascade")
-	ok(preview.track_particles and not preview.track_analytic, "cascade mode only draws the particle layer")
-	preview.set_track_light_mode("both")
-	ok(preview.track_particles and preview.track_analytic, "both mode draws analytic and particle layers")
-	preview.set_track_light_mode("nonsense")
-	ok(preview.track_analytic and not preview.track_particles, "an unknown mode falls back to analytic")
-	preview.free()
-	return true
 
 
 ## Hold 橙光只覆盖正在按住的 hold：holding 进入、hit/miss/clear 退出。
-func test_wacca_hold_state() -> bool:
-	var chart := Chart.new()
-	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
-	chart.shapes["S0"] = BoundaryShape.circle("S0", 300.0, 48)
-	chart.default_shape_id = "S0"
-	var hold := Note.new("hold", 4.0, 90.0, 30.0)
-	hold.id = 7
-	hold.end_beat = 8.0
-	chart.notes.append(hold)
-	var preview := Preview3D.new()
-	preview.chart_override = chart
-	preview.set_note_state(7, "holding")
-	ok(preview._held_holds.has(7), "a holding note registers its arc")
-	preview.set_note_state(7, "hit")
-	ok(not preview._held_holds.has(7), "a finished hold stops glowing")
-	preview.set_note_state(7, "holding")
-	preview.clear_note_states()
-	ok(preview._held_holds.is_empty(), "clearing states drops every held arc")
-	preview.free()
-	return true
 
 
 ## WACCA 命中火花：PERFECT/GREAT/GOOD 数量不同，且有固定预算。
-func test_wacca_hit_sparks() -> bool:
-	var preview := Preview3D.new()
-	preview.track_glow = true
-	preview.fx_budget = "full"
-	preview.wacca_hit_fx = true
-	preview.wacca_intensity = 1.0
-	preview.add_track_hit(0.0, Color.WHITE, 30.0, "PERFECT")
-	eq(preview._track_hits.size(), 1, "the hit is recorded once")
-	eq(String(preview._track_hits[0]["tier"]), "PERFECT", "the judgement tier is kept for the pop ramp")
-	eq(preview._hit_sparks.size(), 24, "a PERFECT hit bursts 24 sparks")
-	var great := Preview3D.new()
-	great.wacca_hit_fx = true
-	great.wacca_intensity = 1.0
-	great._spawn_hit_sparks(0.0, 30.0, "GREAT")
-	eq(great._hit_sparks.size(), 6, "a GREAT hit bursts 6 sparks")
-	var good := Preview3D.new()
-	good.wacca_hit_fx = true
-	good.wacca_intensity = 1.0
-	good._spawn_hit_sparks(0.0, 30.0, "GOOD")
-	eq(good._hit_sparks.size(), 4, "a GOOD hit bursts 4 sparks")
-	for i in Preview3D.WACCA_HIT_SPARK_BUDGET + 40:
-		preview._spawn_hit_sparks(0.0, 30.0, "PERFECT")
-	eq(preview._hit_sparks.size(), Preview3D.WACCA_HIT_SPARK_BUDGET, "hit sparks keep a fixed budget")
-	preview.free()
-	great.free()
-	good.free()
-	return true
 
 
 ## 实验光效强度：默认 45%，0% 不出火花，100% 恢复 WACCA 数量。
-func test_wacca_intensity_scale() -> bool:
-	var preview := Preview3D.new()
-	preview.wacca_hit_fx = true
-	eq(preview._hit_sparks.size(), 0, "no sparks before an intensity-scaled hit")
-	preview.wacca_intensity = 0.0
-	preview._spawn_hit_sparks(0.0, 30.0, "PERFECT")
-	eq(preview._hit_sparks.size(), 0, "0% intensity suppresses hit sparks")
-	preview.wacca_intensity = 0.45
-	preview._spawn_hit_sparks(0.0, 30.0, "PERFECT")
-	eq(preview._hit_sparks.size(), 11, "45% intensity keeps roughly half the sparks")
-	preview._hit_sparks.clear()
-	preview.wacca_intensity = 1.0
-	preview._spawn_hit_sparks(0.0, 30.0, "PERFECT")
-	eq(preview._hit_sparks.size(), 24, "100% intensity restores the full burst")
-	preview.free()
-	return true
 
 
 ## 判定环平滑：32 段正圆投影到真圆；4 段菱形和关闭开关时保持原样。

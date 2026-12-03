@@ -208,21 +208,11 @@ var _playtest_auto: CheckBox = null
 var _playtest_mouse: CheckBox = null
 var _playtest_perfect_fx: CheckBox = null
 var _playtest_timing_detail: CheckBox = null
-var _playtest_track_light_mode: OptionButton = null
-var _playtest_wacca_rim_bands: CheckBox = null
-var _playtest_wacca_beam_flat: CheckBox = null
-var _playtest_wacca_pop_ramp: CheckBox = null
-var _playtest_wacca_shoot_color: CheckBox = null
-var _playtest_wacca_miss_no_fx: CheckBox = null
-var _playtest_wacca_hold_spark_wacca: CheckBox = null
+var _playtest_track_particles: CheckBox = null
 var _playtest_fixed_judge: CheckBox = null
 var _playtest_path_mesh_3d: CheckBox = null
 var _playtest_wait_indicator: OptionButton = null
 var _playtest_path_judgement: CheckBox = null
-var _playtest_wacca_press_rim: CheckBox = null
-var _playtest_wacca_hold_glow: CheckBox = null
-var _playtest_wacca_hit_fx: CheckBox = null
-var _playtest_wacca_intensity: SpinBox = null
 var _playtest_ring_smooth: CheckBox = null
 var _playtest_bias: Label = null
 ## 试玩设置底部的「从头开始玩」按钮（试玩中隐藏）。
@@ -1576,21 +1566,11 @@ func _set_quality_index(key: String, index: int) -> void:
 	_app.quality_preset = "custom"
 
 
-## 把轨道光的实现/差异项一次性推给某个预览。
+## 把轨道光开关推给某个预览。
 func _apply_track_light(target: Preview3D) -> void:
 	if target == null or _app == null:
 		return
-	target.set_track_light_mode(_app.track_light_mode)
-	target.wacca_press_rim = _app.wacca_press_rim
-	target.wacca_hold_glow = _app.wacca_hold_glow
-	target.wacca_hit_fx = _app.wacca_hit_fx
-	target.wacca_intensity = _app.wacca_intensity
-	target.wacca_rim_bands = _app.wacca_rim_bands
-	target.wacca_beam_flat = _app.wacca_beam_flat
-	target.wacca_pop_ramp = _app.wacca_pop_ramp
-	target.wacca_shoot_color = _app.wacca_shoot_color
-	target.wacca_miss_no_fx = _app.wacca_miss_no_fx
-	target.wacca_hold_spark_wacca = _app.wacca_hold_spark_wacca
+	target.track_particles = _app.show_track_particles
 
 
 ## 把画质设置推给预览与视口。
@@ -3728,21 +3708,8 @@ func _open_playtest_setup(from_start: bool) -> void:
 		_playtest_perfect_fx.button_pressed = bool(_app.show_perfect_fx)
 	if _playtest_timing_detail != null:
 		_playtest_timing_detail.button_pressed = bool(_app.show_timing_detail)
-	if _playtest_track_light_mode != null:
-		var light_modes := ["analytic", "cascade", "both"]
-		_playtest_track_light_mode.select(maxi(0, light_modes.find(_app.track_light_mode)))
-	if _playtest_wacca_rim_bands != null:
-		_playtest_wacca_rim_bands.button_pressed = bool(_app.wacca_rim_bands)
-	if _playtest_wacca_beam_flat != null:
-		_playtest_wacca_beam_flat.button_pressed = bool(_app.wacca_beam_flat)
-	if _playtest_wacca_pop_ramp != null:
-		_playtest_wacca_pop_ramp.button_pressed = bool(_app.wacca_pop_ramp)
-	if _playtest_wacca_shoot_color != null:
-		_playtest_wacca_shoot_color.button_pressed = bool(_app.wacca_shoot_color)
-	if _playtest_wacca_miss_no_fx != null:
-		_playtest_wacca_miss_no_fx.button_pressed = bool(_app.wacca_miss_no_fx)
-	if _playtest_wacca_hold_spark_wacca != null:
-		_playtest_wacca_hold_spark_wacca.button_pressed = bool(_app.wacca_hold_spark_wacca)
+	if _playtest_track_particles != null:
+		_playtest_track_particles.button_pressed = bool(_app.show_track_particles)
 	if _playtest_fixed_judge != null:
 		_playtest_fixed_judge.button_pressed = bool(_app.fixed_judgement_step)
 	if _playtest_path_mesh_3d != null:
@@ -3751,14 +3718,6 @@ func _open_playtest_setup(from_start: bool) -> void:
 		_playtest_wait_indicator.select(maxi(0, App.PATH_WAIT_MODES.find(_app.path_wait_indicator)))
 	if _playtest_path_judgement != null:
 		_playtest_path_judgement.button_pressed = bool(_app.show_path_judgement)
-	if _playtest_wacca_press_rim != null:
-		_playtest_wacca_press_rim.button_pressed = bool(_app.wacca_press_rim)
-	if _playtest_wacca_hold_glow != null:
-		_playtest_wacca_hold_glow.button_pressed = bool(_app.wacca_hold_glow)
-	if _playtest_wacca_hit_fx != null:
-		_playtest_wacca_hit_fx.button_pressed = bool(_app.wacca_hit_fx)
-	if _playtest_wacca_intensity != null:
-		_playtest_wacca_intensity.value = _app.wacca_intensity * 100.0
 	if _playtest_ring_smooth != null:
 		_playtest_ring_smooth.button_pressed = bool(_app.ring_smooth)
 	if _playtest_latency != null:
@@ -4441,42 +4400,10 @@ func _build_playtest_dialog() -> void:
 
 	var experiment := _playtest_tab(tabs, "实验")
 	_playtest_section(experiment, "轨道光")
-	var light_row := HBoxContainer.new()
-	light_row.add_theme_constant_override("separation", 6)
-	var light_label := Label.new()
-	light_label.text = "实现"
-	light_label.custom_minimum_size = Vector2(64, 0)
-	UITheme.style_mono(light_label, 12, UITheme.MUTED)
-	light_row.add_child(light_label)
-	_playtest_track_light_mode = OptionButton.new()
-	for label in ["解析光带（Lily fallback）", "粒子层（Cascade 近似）", "两者叠加"]:
-		_playtest_track_light_mode.add_item(label)
-	_playtest_track_light_mode.tooltip_text = "解析光带 = 现有柔光带；粒子层 = 每 6° lane、判定环留缝、松手 0.17s 直灭；叠加 = 两套同时画。"
-	_playtest_track_light_mode.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	light_row.add_child(_playtest_track_light_mode)
-	experiment.add_child(light_row)
-
-	_playtest_section(experiment, "WACCA 光效（单项 A/B）")
-	_playtest_wacca_press_rim = _experimental_check(experiment, "环外白色描边",
-		"按下时判定环外侧 0.133 半径的白边，松手后跟点击光 0.25s 淡出。")
-	_playtest_wacca_rim_bands = _experimental_check(experiment, "三带白边 + 0.17s 直灭",
-		"Lily effects.rs：白/灰/白三条带，离环 7.8% 起，松手 0.17s 后直接消失。需同时开「环外白色描边」。")
-	_playtest_wacca_beam_flat = _experimental_check(experiment, "按下光平铺",
-		"Lily 无 GuideLane 贴图时的 fallback：整条 0.30 等 alpha；关掉则保持现在的线亮内暗梯度。")
-	_playtest_wacca_hold_glow = _experimental_check(experiment, "Hold 橙色持续光",
-		"按住 hold 时叠一层橙色核心 + 外沿，并按 40/s 冒暖色火花。")
-	_playtest_wacca_hold_spark_wacca = _experimental_check(experiment, "Hold 火花参数对齐",
-		"Lily：起点 0.95、向内速度 0.3–1.2、尺寸随半径；关掉用现有参数。")
-	_playtest_wacca_hit_fx = _experimental_check(experiment, "命中飞楔 + 白环",
-		"命中时改画 WACCA 的 pop 扇区、向内飞的楔形、白环和火花，替换现有三带柔光。")
-	_playtest_wacca_pop_ramp = _experimental_check(experiment, "pop 色带 + 白混 + 长度增长",
-		"Lily：四段 ramp、POP_WHITE 0.35、长度 0.8→1.0 增长；关掉用固定判定色和固定 0.55 长度。")
-	_playtest_wacca_shoot_color = _experimental_check(experiment, "飞楔按判定分色",
-		"Lily：PERFECT 紫、GREAT 青、其余蓝；关掉跟 pop 同色。")
-	_playtest_wacca_miss_no_fx = _experimental_check(experiment, "MISS 不画 pop",
-		"Lily fallback 的 MISS 不显示命中特效；关掉仍按现有逻辑画。")
-	_playtest_wacca_intensity = _playtest_spin_row(experiment, "光效强度", 0.0, 100.0, 5.0, 45.0, "%")
-	_playtest_wacca_intensity.tooltip_text = "只缩放 WACCA 三项的 alpha、火花数量和大小；不改变白边宽度和命中光尺寸。默认 45%"
+	_playtest_track_particles = CheckBox.new()
+	_playtest_track_particles.text = "粒子光效（实验）"
+	_playtest_track_particles.tooltip_text = "按下 / 命中光改用粒子层近似 WACCA key beam；悬停光不变。默认关闭"
+	experiment.add_child(_playtest_track_particles)
 
 	_playtest_section(experiment, "性能 / 判定")
 	_playtest_fixed_judge = _experimental_check(experiment, "固定 60Hz 判定步长",
@@ -4588,38 +4515,16 @@ func _commit_playtest_settings() -> void:
 		_app.show_perfect_fx = _playtest_perfect_fx.button_pressed
 	if _playtest_timing_detail != null:
 		_app.show_timing_detail = _playtest_timing_detail.button_pressed
-	if _playtest_track_light_mode != null:
-		var modes := ["analytic", "cascade", "both"]
-		_app.track_light_mode = modes[clampi(_playtest_track_light_mode.selected, 0, 2)]
-		_app.show_track_particles = _app.track_light_mode != "analytic"
+	if _playtest_track_particles != null:
+		_app.show_track_particles = _playtest_track_particles.button_pressed
 	if _playtest_wait_indicator != null:
 		_app.path_wait_indicator = App.PATH_WAIT_MODES[clampi(_playtest_wait_indicator.selected, 0, App.PATH_WAIT_MODES.size() - 1)]
 	if _playtest_path_judgement != null:
 		_app.show_path_judgement = _playtest_path_judgement.button_pressed
-	if _playtest_wacca_press_rim != null:
-		_app.wacca_press_rim = _playtest_wacca_press_rim.button_pressed
-	if _playtest_wacca_rim_bands != null:
-		_app.wacca_rim_bands = _playtest_wacca_rim_bands.button_pressed
-	if _playtest_wacca_beam_flat != null:
-		_app.wacca_beam_flat = _playtest_wacca_beam_flat.button_pressed
-	if _playtest_wacca_pop_ramp != null:
-		_app.wacca_pop_ramp = _playtest_wacca_pop_ramp.button_pressed
-	if _playtest_wacca_shoot_color != null:
-		_app.wacca_shoot_color = _playtest_wacca_shoot_color.button_pressed
-	if _playtest_wacca_miss_no_fx != null:
-		_app.wacca_miss_no_fx = _playtest_wacca_miss_no_fx.button_pressed
-	if _playtest_wacca_hold_spark_wacca != null:
-		_app.wacca_hold_spark_wacca = _playtest_wacca_hold_spark_wacca.button_pressed
 	if _playtest_fixed_judge != null:
 		_app.fixed_judgement_step = _playtest_fixed_judge.button_pressed
 	if _playtest_path_mesh_3d != null:
 		_app.path_mesh_3d = _playtest_path_mesh_3d.button_pressed
-	if _playtest_wacca_hold_glow != null:
-		_app.wacca_hold_glow = _playtest_wacca_hold_glow.button_pressed
-	if _playtest_wacca_hit_fx != null:
-		_app.wacca_hit_fx = _playtest_wacca_hit_fx.button_pressed
-	if _playtest_wacca_intensity != null:
-		_app.wacca_intensity = clampf(_playtest_wacca_intensity.value / 100.0, 0.0, 1.0)
 	if _playtest_ring_smooth != null:
 		_app.ring_smooth = _playtest_ring_smooth.button_pressed
 	if _playtest_mirror != null:
