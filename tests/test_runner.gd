@@ -6814,6 +6814,12 @@ func test_update_version_and_paths() -> bool:
 		"a result without an asset url never downloads")
 	ok(Updater.wants_download({"ok": true, "newer": true, "asset_url": "https://x/a.zip"}),
 		"a newer result with an asset url downloads")
+	# 代理：Godot 的 HTTPRequest 不读环境变量，更新器自己解析。
+	eq(Updater.parse_proxy("http://127.0.0.1:7897"), ["127.0.0.1", 7897], "解析 HTTP 代理")
+	eq(Updater.parse_proxy("127.0.0.1:8080"), ["127.0.0.1", 8080], "没有 scheme 也能解析")
+	eq(Updater.parse_proxy("http://user:pass@proxy.local:3128"), ["proxy.local", 3128], "剥掉代理账号")
+	eq(Updater.parse_proxy("socks://127.0.0.1:7897"), [], "SOCKS 代理不支持")
+	eq(Updater.parse_proxy(""), [], "空代理直接忽略")
 	return true
 
 

@@ -32,6 +32,7 @@
   `SHA256SUMS` 的格式是每行 `<sha256>  <文件名>`。
 - zip 会被剥掉公共的顶层目录再写到 `user://update/staged/`，路径里出现 `..`、绝对路径、盘符一律跳过。
 - 解压失败或校验失败都不会动安装目录，旧版本照常可用。
+- Godot 的 `HTTPRequest` 不自动读系统代理；更新器会读 `HTTPS_PROXY` / `HTTP_PROXY`（也接受项目设置 `network/http_proxy/host` 和 `port`）。没套代理时直连 GitHub 可能只有几十 KB/s，看起来像进度卡住。SOCKS 代理和需要账号密码的代理不支持。
 
 ## 替换与重启
 
