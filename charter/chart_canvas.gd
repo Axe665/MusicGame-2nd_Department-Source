@@ -5,13 +5,10 @@ signal hover_changed(u: float, beat: float)
 signal notice(message: String, level: String)
 signal group_note_hint(group_id: int, screen_pos: Vector2)
 
-const LEFT_MARGIN := 92.0
+const LEFT_MARGIN := 58.0
 const TOP_MARGIN := 24.0
 const BOTTOM_MARGIN := 12.0
 const RIGHT_MARGIN := 58.0
-## 左侧波形的宽度与到绘图区的间距。太窄（<40）时峰值只有几像素，看起来就是一条线。
-const WAVE_WIDTH := 52.0
-const WAVE_GAP := 10.0
 ## 波形解码失败后的重试冷却：ffmpeg 可能还没就绪，或文件正被别的进程占用。
 const WAVE_RETRY_MS := 15000
 const NOTE_TOOLS := ["tap", "hold", "path", "seek", "anchor", "bell"]
@@ -79,8 +76,6 @@ var _wave_job: WaveformJob = null
 var _wave_pending_path: String = ""
 ## > 0 表示上一次解码失败，到这个时刻之后再试同一条路径。
 var _wave_retry_at: int = -1
-var _wave_right: PackedVector2Array = PackedVector2Array()
-var _wave_left: PackedVector2Array = PackedVector2Array()
 var _last_playhead_redraw: int = 0
 var _overlay: Control
 var _sorted_notes: Array[Note] = []
@@ -687,12 +682,6 @@ func _draw() -> void:
 	_draw_legend(plot)
 
 
-## 波形条固定在左边距里；clamp 防止画布变窄或常量改动时被左边缘裁掉。
-func _wave_strip_rect(plot: Rect2) -> Rect2:
-	var x := maxf(2.0, plot.position.x - WAVE_WIDTH - WAVE_GAP)
-	return Rect2(x, plot.position.y, maxf(0.0, minf(WAVE_WIDTH, plot.position.x - x)), plot.size.y)
-
-
 ## 可见拍区间内的波形包络（0..1，每行一个值）。
 ## 一行对应一段音频，取这段里峰值的最大值：缩到全曲时短促的鼓点也不会被抽掉。
 func _wave_envelope(chart: Chart, top_beat: float, bottom_beat: float, rows: int) -> PackedFloat32Array:
@@ -703,66 +692,66 @@ func _wave_envelope(chart: Chart, top_beat: float, bottom_beat: float, rows: int
 	timing.sort_points()
 	var bucket_ms := float(AudioPCM.PEAK_BUCKET_MS)
 	var last := _waveform_peaks.size() - 1
+	# 音频首尾之外没有采样：不封顶的话尾部会把最后一桶的峰值拉成一条长线。
+	# 流长度可能比峰值长（AudioPCM 只解前 10 分钟），所以以实际峰值为准。
+	var duration_ms := minf(_waveform_duration * 1000.0 if _waveform_duration > 0.0 else INF,
+		float(_waveform_peaks.size()) * bucket_ms)
 	var ms := timing.beat_to_ms_sorted(top_beat) - chart.offset_ms
 	for row in range(1, rows + 1):
 		var beat := lerpf(top_beat, bottom_beat, float(row) / float(rows))
 		var next_ms := timing.beat_to_ms_sorted(beat) - chart.offset_ms
-		var from := clampi(int(ms / bucket_ms), 0, last)
-		var to := clampi(int(next_ms / bucket_ms), from, last)
 		var peak := 0.0
-		for i in range(from, to + 1):
-			peak = maxf(peak, _waveform_peaks[i])
+		if ms >= 0.0 and ms < duration_ms:
+			var from := clampi(int(ms / bucket_ms), 0, last)
+			var to := clampi(int(next_ms / bucket_ms), from, last)
+			if from == to and from < last:
+				# 一行比一桶还窄：在相邻两桶间插值，边缘才不是一级级台阶。
+				var frac := clampf(ms / bucket_ms - float(from), 0.0, 1.0)
+				peak = lerpf(_waveform_peaks[from], _waveform_peaks[from + 1], frac)
+			else:
+				for i in range(from, to + 1):
+					peak = maxf(peak, _waveform_peaks[i])
 		out.append(peak)
 		ms = next_ms
 	return out
 
 
+## 波形横线的半幅（绘图区中线到左右尖端的距离）。
+## 绘图区窄到放不下时返回 <= 0，调用方就不画。
+static func wave_half_width(plot: Rect2) -> float:
+	return plot.size.x * 0.5 - 8.0
+
+
+## 网格内的音频振幅：每个可见时间行画一条以绘图区中线为轴的横线。
+## 画在网格之前，网格线、区域和音符都压在它上面。
 func _draw_waveform(plot: Rect2) -> void:
-	if _app == null or _app.chart == null:
+	if _app == null or _app.chart == null or _waveform_peaks.is_empty():
 		return
-	var strip := _wave_strip_rect(plot)
-	draw_rect(strip, Color("#0A0C11"))
-	draw_line(Vector2(strip.end.x, strip.position.y), Vector2(strip.end.x, strip.end.y), Color(1, 1, 1, 0.08), 1.0)
-	if _waveform_peaks.is_empty() or _waveform_duration <= 0.0:
-		draw_line(Vector2(strip.position.x, strip.get_center().y), Vector2(strip.end.x, strip.get_center().y), Color(1, 1, 1, 0.10), 1.0)
-		draw_string(UITheme.mono_font(), Vector2(strip.position.x, plot.position.y + 12), "WAVE", HORIZONTAL_ALIGNMENT_CENTER, strip.size.x, 9, Color(1, 1, 1, 0.22))
+	var half := wave_half_width(plot)
+	if half <= 0.0:
 		return
 	var chart: Chart = _app.chart
-	var center_x := strip.position.x + strip.size.x * 0.5
-	var half := strip.size.x * 0.5 - 3.0
-	# 按可见的拍区间采样，而不是整曲固定几段：4 分钟的歌只取 512 个采样点时，
-	# 两小节窗口里只剩几个点，画出来就是一块实心方块。
-	var top_beat := minf(_y_to_beat(strip.position.y), _y_to_beat(strip.end.y))
-	var bottom_beat := maxf(_y_to_beat(strip.position.y), _y_to_beat(strip.end.y))
-	var rows := maxi(1, int(strip.size.y * 0.5))
+	var center_x := plot.get_center().x
+	var top_beat := minf(_y_to_beat(plot.position.y), _y_to_beat(plot.end.y))
+	var bottom_beat := maxf(_y_to_beat(plot.position.y), _y_to_beat(plot.end.y))
+	# 一行一像素：再稀就是一条条横杠，填不出包络。
+	var rows := maxi(1, int(plot.size.y))
 	var envelope := _wave_envelope(chart, top_beat, bottom_beat, rows)
-	_wave_right = PackedVector2Array()
-	_wave_left = PackedVector2Array()
-	var peaks_vis := PackedFloat32Array()
+	var lines := PackedVector2Array()
+	lines.resize(envelope.size() * 2)
+	var count := 0
 	for i in envelope.size():
-		var y := _beat_to_y(lerpf(top_beat, bottom_beat, float(i + 1) / float(rows)))
-		if y < strip.position.y or y > strip.end.y:
+		var span := envelope[i] * half
+		if span < 0.5:
 			continue
-		var peak := envelope[i]
-		_wave_right.append(Vector2(center_x + peak * half, y))
-		_wave_left.append(Vector2(center_x - peak * half, y))
-		peaks_vis.append(peak)
-	var cyan := UITheme.CYAN
-	if _wave_right.size() > 1:
-		# 填充用逐行横线一次提交，不用 draw_colored_polygon：静音段峰值全 0 时
-		# 多边形会退化成零面积，Godot 三角化失败并刷屏报错。
-		var fill := PackedVector2Array()
-		for i in _wave_right.size():
-			var peak := peaks_vis[i]
-			if peak * half < 0.5:
-				continue
-			fill.append(Vector2(center_x - peak * half, _wave_right[i].y))
-			fill.append(Vector2(center_x + peak * half, _wave_right[i].y))
-		if not fill.is_empty():
-			draw_multiline(fill, Color(cyan.r, cyan.g, cyan.b, 0.20), 1.0)
-		draw_polyline(_wave_right, Color(cyan.r, cyan.g, cyan.b, 0.70), 1.0, true)
-		draw_polyline(_wave_left, Color(cyan.r, cyan.g, cyan.b, 0.70), 1.0, true)
-	draw_line(Vector2(center_x, strip.position.y), Vector2(center_x, strip.end.y), Color(1, 1, 1, 0.10), 1.0)
+		var y := _beat_to_y(lerpf(top_beat, bottom_beat, float(i + 1) / float(rows)))
+		lines[count] = Vector2(center_x - span, y)
+		lines[count + 1] = Vector2(center_x + span, y)
+		count += 2
+	if count == 0:
+		return
+	lines.resize(count)
+	draw_multiline(lines, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.14), 1.0)
 
 
 ## 全谱 4/4 时的拍线粗细：小节线 2.5、四分线 2.0；其余谱面维持 1.5 / 1.0。
@@ -807,9 +796,7 @@ func _draw_grid(plot: Rect2) -> void:
 			draw_line(Vector2(x, plot.position.y), Vector2(x, plot.end.y), color, 1.0)
 		if major:
 			var label := "%d°" % (i * 30)
-			# 最左边那个标签原本压在波形条上，跟着波形条右缘走。
-			var label_x := maxf(x - 12.0, _wave_strip_rect(plot).end.x + 4.0)
-			draw_string(font, Vector2(label_x, plot.position.y - 7), label, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.52))
+			draw_string(font, Vector2(x - 12, plot.position.y - 7), label, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.52))
 	# 全谱 4/4 时：四条四分线一起加粗，每拍中点（小节八分位）画红线。
 	var emphasize := is_uniform_four_four(chart.timing)
 	var uniform_bpb := chart.timing.uniform_beats_per_bar()

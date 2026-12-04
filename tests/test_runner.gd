@@ -5849,7 +5849,7 @@ func test_canvas_waveform_apply() -> bool:
 	canvas._apply_waveform_peaks(PackedFloat32Array())
 	eq(canvas._waveform_peaks.size(), 0, "empty peaks clear the waveform")
 	near(canvas._waveform_duration, 31.5, 0.001, "empty peaks keep the duration")
-	# 可见区间的包络：每行一个值、都在 0..1，峰值比行数少也不越界。
+	# 可见区间的包络：每行一个值；音频首尾之外是静音，不会把最后一桶拉成长线。
 	var chart := Chart.new()
 	canvas._waveform_peaks = PackedFloat32Array([0.0, 0.5, 1.0])
 	canvas._waveform_duration = 0.06
@@ -5859,15 +5859,30 @@ func test_canvas_waveform_apply() -> bool:
 	for value in envelope:
 		maximum = maxf(maximum, value)
 	near(maximum, 1.0, 0.0001, "envelope keeps the loudest bucket")
+	eq(envelope[399], 0.0, "no waveform past the audio end")
+	# 不同可见拍区间拿到不同的包络：波形跟着滚动/缩放走，不是整曲固定一张图。
+	var big := PackedFloat32Array()
+	big.resize(150)
+	for i in 150:
+		big[i] = 0.9 if i < 25 else 0.2
+	canvas._waveform_peaks = big
+	canvas._waveform_duration = 3.0
+	var head := canvas._wave_envelope(chart, 0.0, 1.0, 8)
+	var later := canvas._wave_envelope(chart, 3.0, 4.0, 8)
+	ok(head[7] > 0.5 and later[7] < 0.5, "envelope follows the visible beat window")
+	chart.offset_ms = 1000.0
+	eq(canvas._wave_envelope(chart, 0.0, 8.0, 400)[0], 0.0, "no waveform before the audio start")
+	chart.offset_ms = 0.0
 	# 空峰值 / 零行数不发散。
 	canvas._waveform_peaks = PackedFloat32Array()
 	eq(canvas._wave_envelope(chart, 0.0, 8.0, 400).size(), 0, "no peaks means no envelope")
 	canvas._waveform_peaks = PackedFloat32Array([0.5])
 	eq(canvas._wave_envelope(chart, 3.0, 3.0, 0).size(), 0, "zero rows means no envelope")
-	# 窄画布上波形条也不能跑到画布外面被裁掉。
-	canvas.size = Vector2(120.0, 400.0)
-	var strip := canvas._wave_strip_rect(canvas._plot_rect())
-	ok(strip.position.x >= 0.0 and strip.end.x <= canvas.size.x, "waveform strip stays inside a narrow canvas")
+	# 横线以绘图区中线为轴；绘图区太窄时不画。
+	canvas.size = Vector2(1600.0, 700.0)
+	var plot := canvas._plot_rect()
+	near(ChartCanvas.wave_half_width(plot), plot.size.x * 0.5 - 8.0, 0.001, "waveform spans the plot around its center")
+	ok(ChartCanvas.wave_half_width(Rect2(58.0, 24.0, 10.0, 400.0)) <= 0.0, "collapsed plot draws no waveform")
 	canvas.free()
 	return true
 
