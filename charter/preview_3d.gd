@@ -1957,9 +1957,8 @@ func _gui_input(event: InputEvent) -> void:
 				_update_red_drag(event.position)
 			elif _drawing_path:
 				_append_path_point(event.position)
-		if not _drawing_path:
-			# 画 Path 时不需要光标吸附；省下来的 3.7ms 直接进帧预算。
-			_update_cursor()
+		# 光标吸附（nearest_u，48 次采样）每帧由 _process 统一算一次；
+		# 1000Hz 鼠标别按事件算，拖红区仍需即时 cursor_u（已在上面分支算过）。
 		_cursor_layer.queue_redraw()
 		if _drag_vertex >= 0 or _drag_visual >= 0 or _drag_note != null or _drawing_red:
 			_redraw_all()

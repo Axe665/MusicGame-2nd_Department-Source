@@ -196,6 +196,8 @@ var _auto_key_phase: int = 0
 ## One bounded batch is shared by all active paths; consuming one never steals
 ## a real movement from another path that overlaps it.
 var _path_motion_samples: Array[Dictionary] = []
+## 高频鼠标帧内合并：最后一条样本还是“本帧实时移动”时，下一条直接覆盖它。
+var _live_motion_pending := false
 ## Diagnostic capture for the current input investigation; F9 toggles capture.
 var path_input_logging := false
 var _path_input_log: FileAccess
@@ -1166,6 +1168,7 @@ func _init_states() -> void:
 	_auto_cursor = Vector2.ZERO
 	_auto_hold_keys.clear()
 	_path_motion_samples.clear()
+	_live_motion_pending = false
 	# 扫键串：连续 Bell（≤45ms、角度在动）共用整条链的提前量。一次扫过去时
 	# 先经过的铃能提前锁上，到各自判定线再结算，不会因为“扫得太快”漏掉后半段。
 	var previous_bell: Note = null
@@ -1501,6 +1504,7 @@ func _process(delta: float) -> void:
 		_preview._update_cursor()
 	_judge_all(judge_ms, beat)
 	_path_motion_samples.clear()
+	_live_motion_pending = false
 	if bench_mode:
 		_bench_tick(judge_ms, beat)
 		_bench_mouse(beat)
@@ -1582,6 +1586,7 @@ func _enter_replay(data: Replay) -> void:
 	_key_presses.clear()
 	_seek_presses.clear()
 	_path_motion_samples.clear()
+	_live_motion_pending = false
 	_seek_scroll_dir = -1
 	_seek_scroll = 0.0
 	_seek_scroll_ms = -INF
@@ -1733,6 +1738,7 @@ func _seek_replay(fraction: float) -> void:
 		_apply_replay_input(judge_ms)
 		_judge_all(judge_ms, chart.timing.chart_ms_to_beat(_replay_ms))
 		_path_motion_samples.clear()
+		_live_motion_pending = false
 		_prune_input_queues(judge_ms)
 	_sim_silent = false
 	# 先重锚时钟，再刷新 HUD/画面：_update_hud_state() 会经过 _chart_ms()，
@@ -2646,6 +2652,7 @@ func _feed_path_sample(state: Dictionary, tracker: PathProgress, point: Vector2,
 func _reset_path_motion() -> void:
 	_write_path_input_log({"kind": "motion_reset", "paused": _paused, "auto": auto_play})
 	_path_motion_samples.clear()
+	_live_motion_pending = false
 	for state in _states.values():
 		var tracker: PathProgress = state.get("path_tracker")
 		if tracker != null:
@@ -2653,11 +2660,25 @@ func _reset_path_motion() -> void:
 
 
 func _queue_path_motion(point: Vector2, ms: float) -> void:
+	_live_motion_pending = false
 	var discontinuity := _path_motion_samples.size() >= PATH_INPUT_CAPACITY
 	if discontinuity:
 		# Bound stalled-frame memory without joining across discarded movements.
 		_path_motion_samples.clear()
 	_path_motion_samples.append({"point": point, "time": ms, "break": discontinuity})
+
+
+## 实时鼠标的帧内合并：1000Hz 鼠标一帧能来十几个 motion，判定只需要最后一个
+## 位置（Estella 同样只保留帧内最后的采样）。按键/滚轮/回放仍走 _queue_path_motion，
+## 顺序和位置都不动。
+func _queue_live_motion(point: Vector2, ms: float) -> void:
+	if _live_motion_pending and not _path_motion_samples.is_empty():
+		var last: Dictionary = _path_motion_samples[-1]
+		last["point"] = point
+		last["time"] = ms
+		return
+	_queue_path_motion(point, ms)
+	_live_motion_pending = true
 
 
 func _open_path_input_log() -> void:
@@ -3632,7 +3653,7 @@ func _input(event: InputEvent) -> void:
 		if _running and not _paused and not _finished and not auto_play and not replay_mode:
 			var point: Vector2 = _preview.get_global_transform_with_canvas().affine_inverse() * event.position
 			var move_ms := _chart_ms() + _active_offset()
-			_queue_path_motion(point, move_ms)
+			_queue_live_motion(point, move_ms)
 			if _recording and _record != null:
 				_record.add_move(move_ms, _unit_point(point))
 		return

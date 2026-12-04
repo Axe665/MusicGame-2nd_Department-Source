@@ -29,6 +29,7 @@ func _run() -> void:
 	if app != null:
 		app.playtest_offset_ms = 0.0
 	await _test_playtest()
+	await _test_input_coalescing()
 	await _test_tap_like_path()
 	await _test_bell_judgement()
 	await _test_bell_chain()
@@ -503,6 +504,66 @@ func _test_playtest() -> void:
 	check(not run.path_input_logging, "F9 disables diagnostic capture")
 	run._input(toggle)
 	check(run.path_input_logging and run._path_input_log != null, "F9 can restart diagnostic capture during play")
+	run.queue_free()
+	await process_frame
+
+
+## 高频鼠标：同一帧的 motion 只保留最后一个位置；按键事件不被合并、顺序不变。
+func _test_input_coalescing() -> void:
+	var chart := _chart()
+	var run := Playtest.new()
+	run.path_input_logging = false
+	root.add_child(run)
+	await process_frame
+	_reset(run, chart)
+	var to_screen := run._preview.get_global_transform_with_canvas()
+	var wanted := Vector2(420, 260)
+	for i in 100:
+		var motion := InputEventMouseMotion.new()
+		motion.position = to_screen * (wanted + Vector2(float(i), 0.0))
+		run._input(motion)
+	check(run._path_motion_samples.size() == 1,
+		"100 same-frame motions collapse to one path sample (got %d)" % run._path_motion_samples.size())
+	var merged: Vector2 = run._path_motion_samples[0]["point"]
+	var last := wanted + Vector2(99, 0)
+	check(merged.distance_to(last) < 0.01, "coalescing keeps the last position")
+
+	# 中间夹按键：按键样本用它自己的位置，后面的移动不能覆盖它。
+	run._path_motion_samples.clear()
+	run._live_motion_pending = false
+	var app := root.get_node_or_null("App")
+	var mouse_keys_before := bool(app.mouse_keys) if app != null else true
+	if app != null:
+		app.mouse_keys = true
+	var before := Vector2(200, 180)
+	var press_at := Vector2(260, 210)
+	var after := Vector2(320, 240)
+	for p in [before, before + Vector2(4, 0)]:
+		var move := InputEventMouseMotion.new()
+		move.position = to_screen * p
+		run._input(move)
+	var click := InputEventMouseButton.new()
+	click.button_index = MOUSE_BUTTON_LEFT
+	click.pressed = true
+	click.position = to_screen * press_at
+	run._input(click)
+	var tail_move := InputEventMouseMotion.new()
+	tail_move.position = to_screen * after
+	run._input(tail_move)
+	check(run._path_motion_samples.size() == 3,
+		"a press splits the merged motion (got %d)" % run._path_motion_samples.size())
+	check((run._path_motion_samples[0]["point"] as Vector2).distance_to(before + Vector2(4, 0)) < 0.01,
+		"motion before the press keeps its last position")
+	check((run._path_motion_samples[1]["point"] as Vector2).distance_to(press_at) < 0.01,
+		"the press sample keeps the click position")
+	check((run._path_motion_samples[2]["point"] as Vector2).distance_to(after) < 0.01,
+		"motion after the press is not merged backwards")
+	var presses: Array = run._key_presses
+	check(not presses.is_empty() and (presses[-1]["mouse"] as Vector2).distance_to(press_at) < 0.01,
+		"press judgement uses the click-time position")
+	check(merged.is_equal_approx(last), "merged final path position matches the raw event stream")
+	if app != null:
+		app.mouse_keys = mouse_keys_before
 	run.queue_free()
 	await process_frame
 
