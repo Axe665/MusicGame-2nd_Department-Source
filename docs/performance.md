@@ -30,7 +30,7 @@
 
 ## 差异与可借鉴性
 
-- **MultiMesh 不平移**：我们的音符和 Path 是 2D 条带，已经按贴图合批（1k / 10k 音符都是 120 个 2D draw call）。再上 MultiMesh 在 #202 失败过，实测也没有收益。
+- **MultiMesh 不平移**：我们的音符和 Path 是 2D 条带，已经按贴图合批（1k / 10k 音符都是 120 个 2D draw call）。再上 MultiMesh 在 #202 失败过，实测也没有收益。4096 实例微基准里，逐实例写入 0.402ms，整缓冲构建 + `set_buffer` 0.493ms，GDScript 反而慢约 23%。
 - **扫描窗口已有等价物**：`_notes_in_range` 对按拍排序的数组二分，`_visible_paths` 用前缀表 + 二分；不需要 Estella 的 1 秒分桶。
 - **可借鉴但收益不够**：
   - 排序缓存：`_notes_in_range` 已按 `chart._note_stamp()` 失效；拖动音符时无法复用整谱排序，改成线性窗口扫描（10k 谱 4 次窗口约 5.3ms），松手后重建。notes + holds 合计约 0.8ms，继续改收益有限。
