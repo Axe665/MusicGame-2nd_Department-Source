@@ -1435,6 +1435,8 @@ func _start_hit_player(from_sec: float, autoplay: bool = true) -> void:
 	_sfx.set_external_playback(true)
 	_sfx_pre_scheduled = auto_play and not replay_mode and not offline_mode \
 		and is_equal_approx(playback_rate, _audio_stream_rate)
+	if _sfx_pre_scheduled and _sfx_events.is_empty():
+		_build_sfx_events()
 	if _hit_player != null:
 		_hit_player.stop()
 		remove_child(_hit_player)
@@ -2142,6 +2144,15 @@ func _inside_red(point: Vector2, beat: float) -> bool:
 
 func _toggle_auto() -> void:
 	auto_play = not auto_play
+	# AUTO 预排跟随开关；中途打开时从当前时间重建事件表，关闭时立刻恢复即时出声。
+	if auto_play and not replay_mode and not offline_mode \
+			and is_equal_approx(playback_rate, _audio_stream_rate) and _hit_player != null:
+		_build_sfx_events()
+		var now_ms := _last_chart_ms if is_finite(_last_chart_ms) else _timeline_start_ms
+		_set_sfx_anchor(now_ms, sfx_sec_for(_sfx_anchor_ms, _sfx_anchor_sec, now_ms, _audio_stream_rate))
+		_sfx_pre_scheduled = true
+	else:
+		_sfx_pre_scheduled = false
 	# 和设置里的勾选保持一致：现在 F8 关掉后，下一次试玩不会又自动打开。
 	if _app != null:
 		_app.playtest_auto = auto_play
