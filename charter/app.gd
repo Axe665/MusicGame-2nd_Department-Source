@@ -1872,7 +1872,9 @@ func _is_set_file(path: String) -> bool:
 	var file := FileAccess.open(path, FileAccess.READ)
 	if file == null:
 		return false
-	var head := file.get_as_text()
+	# 只读头部：单谱可能有几十 MB，打开前在主线程整读会抵消后台解析。
+	# shortcut: 4KB 探测；套组把 format 写在最前，若以后允许前置大字段再改。
+	var head := file.get_buffer(4096).get_string_from_utf8()
 	file.close()
 	return head.contains("\"tamaki3-set\"")
 

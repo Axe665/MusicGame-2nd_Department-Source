@@ -2965,9 +2965,9 @@ func _can_async_open(path: String) -> bool:
 
 
 func _begin_async_open(path: String) -> void:
-	if _load_task != null:
-		return
-	_load_task = AsyncChartLoad.new()
+	if _load_task == null:
+		_load_task = AsyncChartLoad.new()
+	# 连续打开时由 AsyncChartLoad 记下最后一张，旧结果按 token 丢弃。
 	_load_task.begin(path)
 	_load_show_at_msec = Time.get_ticks_msec() + 120
 	if _load_label != null:
