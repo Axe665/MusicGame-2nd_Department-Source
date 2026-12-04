@@ -311,6 +311,46 @@ func _run() -> void:
 	playtest._play_hit("anchor")
 	_check(playtest._sfx._index == before_pre + 1, "AUTO anchor still uses the immediate path")
 	playtest._sfx_pre_scheduled = false
+	# 回放：press 不带 kind，不能提前排程；命中真正发生时才按当前音频时间排。
+	playtest._sfx_events.clear()
+	playtest._sfx_event_cursor = 0
+	playtest._sfx_anchor_ms = 0.0
+	playtest._sfx_anchor_sec = 0.0
+	playtest._sfx_pump_cooldown = 0
+	playtest.replay_mode = true
+	playtest._sfx_pre_scheduled = true
+	var replay_immediate: int = playtest._sfx._index
+	var replay_last := -INF
+	playtest._last_chart_ms = 500.0
+	playtest._play_hit("don", 1.0)
+	playtest._last_chart_ms = 750.0
+	playtest._play_hit("tail", 1.0)
+	_check(playtest._sfx._index == replay_immediate, "replay hits queue instead of playing immediately")
+	_check(playtest._sfx_events.size() == 2, "replay queues exactly the hits that happened")
+	for event in playtest._sfx_events:
+		_check(float(event["ms"]) >= replay_last, "replay sfx events are queued in chart-time order")
+		replay_last = float(event["ms"])
+	var replay_at := -INF
+	for event in playtest._sfx_events:
+		var at := Playtest.sfx_sec_for(0.0, 0.0, float(event["ms"]), 1.0)
+		_check(at >= replay_at, "replay pre-scheduled at_sec is monotonic")
+		replay_at = at
+	# seek：回放重建判定状态时清空在途事件，锚点重排游标。
+	playtest._init_states()
+	_check(playtest._sfx_events.is_empty() and playtest._sfx_event_cursor == 0,
+		"replay seek clears queued sfx and cursor")
+	playtest._sfx_events = [{"ms": 100.0, "kind": "don", "pitch": 1.0},
+		{"ms": 2000.0, "kind": "bell", "pitch": 1.0}]
+	playtest._set_sfx_anchor(1500.0, 1.5)
+	_check(playtest._sfx_event_cursor == 1, "replay seek rebases the sfx cursor")
+	playtest.replay_mode = false
+	playtest._sfx_pre_scheduled = false
+	# MISS 不进预排表（回放和试玩共用 _judge_tap）；这里复用 ev_chart 的状态。
+	playtest._sfx_events.clear()
+	var miss_before: int = playtest._sfx_events.size()
+	playtest._judge_tap(ev_tap, 100000.0, 1.0)
+	_check(playtest._miss_count == 1 and playtest._sfx_events.size() == miss_before,
+		"a MISS never queues a hit sound")
 
 	if ClassDB.class_exists("TamakiHitStream"):
 		var native_sfx := HitSfx.new()
@@ -388,6 +428,67 @@ func _run() -> void:
 			playtest._hit_player = null
 			playtest._sfx.set_external_playback(false)
 			auto_player.free()
+		# 编辑器播放：按 1 秒窗口预排，同拍不重复；seek 清游标并清掉旧预排。
+		editor._sfx.set_native_enabled(true)
+		if await editor._sfx.ensure_native_ready():
+			app.set_chart(ev_chart, "", false)
+			editor._build_sfx_events()
+			editor._sfx_event_index = 0
+			editor._sfx_last_beat = -INF
+			editor._playing = true
+			editor._seeking = false
+			editor._audio.stream = editor._sfx._streams["don"]
+			editor._audio.play(0.0)
+			_check(editor._audio.playing, "editor audio is running for preschedule")
+			var beat_now := 1.0
+			var horizon_ms: float = ev_chart.timing.beat_to_chart_ms(beat_now) + editor.SFX_PREROLL_MS
+			var expected_index := 0
+			for event in editor._sfx_events:
+				if float(event["beat"]) <= beat_now + 0.0001 \
+						or ev_chart.timing.beat_to_chart_ms(float(event["beat"])) <= horizon_ms:
+					expected_index += 1
+			editor._fire_editor_sfx(beat_now)
+			_check(editor._sfx_event_index == expected_index and expected_index > editor._first_sfx_event(beat_now),
+				"editor playback preschedules events up to 1s ahead")
+			_check(editor._sfx._native_player != null and editor._sfx._native_player.playing,
+				"editor preschedule drives the native player")
+			var after_pre: int = editor._sfx_event_index
+			editor._fire_editor_sfx(beat_now)
+			_check(editor._sfx_event_index == after_pre, "editor preschedule never duplicates a beat")
+			var last_at := -INF
+			for event in editor._sfx_events:
+				var event_at: float = editor.editor_sfx_sec(float(event["beat"]), ev_chart.timing, ev_chart.offset_ms)
+				_check(event_at >= last_at, "editor prescheduled at_sec is monotonic")
+				last_at = event_at
+			var resets_before: int = editor._sfx.native_resets
+			editor._rebase_playback(4.0)
+			_check(editor._sfx_event_index == editor._first_sfx_event(4.0),
+				"editor seek clears the prescheduled cursor")
+			_check(editor._sfx.native_resets > resets_before, "editor seek re-anchors the native layer")
+			editor._audio.stop()
+			editor._playing = false
+			# seek 必须清共享 sched 环：旧位置排进去的事件不能在新位置响。
+			capture.clear_buffer()
+			editor._sfx.seek_native(0.0)
+			editor._sfx.play_at("don", 0.3)
+			var stale_before: int = editor._sfx.native_resets
+			editor._sfx.seek_native(0.0)
+			_check(editor._sfx.native_resets > stale_before, "editor seek counts a native reset")
+			capture.clear_buffer()
+			var dbg_peak := 0.0
+			var dbg_at := 0.0
+			for __i in 8:
+				await create_timer(0.05).timeout
+				var __pk := _capture_peak(capture)
+				if __pk > dbg_peak:
+					dbg_peak = __pk
+					dbg_at = 0.05 * float(__i + 1)
+			print("DBG stale max peak=%.5f at=%.2f reset_at_calls=%d" % [dbg_peak, dbg_at, editor._sfx.native_resets])
+			_check(dbg_peak < 0.001, "editor seek drops stale pre-scheduled hits")
+			editor._sfx.stop_native()
+			editor._sfx.set_native_enabled(false)
+		else:
+			_check(true, "editor native layer unavailable; preschedule skipped")
 	else:
 		_check(true, "native hit layer unavailable; fallback path only")
 	AudioServer.remove_bus_effect(bus, 0)

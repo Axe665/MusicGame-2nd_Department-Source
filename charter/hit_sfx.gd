@@ -34,6 +34,8 @@ var _pool_index: Dictionary = {}
 var _index: int = 0
 ## 最近一次真正触发播放的播放器（测试和诊断用）。
 var last_player: AudioStreamPlayer = null
+## 预排层的 seek/stop 次数（测试和诊断用）。
+var native_resets: int = 0
 ## 静音打击音：true 时 play()/play_tick() 直接不发声（编辑器和试玩一致）。
 var muted: bool = false
 ## 自定义开头音效（user:// 路径）。空 = 用内置 don/path；加载失败也退回内置。
@@ -209,6 +211,31 @@ func set_external_playback(value: bool) -> void:
 func reset_native(sec: float) -> void:
 	if _native_stream != null:
 		_native_stream.call("reset_at", sec)
+
+
+## 预排需要内部原生播放器：试玩用外部播放器（自己起播/seek），不能再动它。
+func can_schedule() -> bool:
+	return _native_enabled and _native_ready and _native_stream != null and not _native_external
+
+
+## 编辑器 transport：让原生层跟着音乐一起起播/跳转。预排的 at_sec 是绝对流时间，
+## 两边的 playhead 必须对齐，否则音效会整体提前或延后。清空旧预排由 seek 完成。
+func seek_native(sec: float) -> bool:
+	if not can_schedule():
+		return false
+	native_resets += 1
+	# _start() 只清声部、不清共享 sched/now 环；先 reset_at 把旧预排丢掉，
+	# 否则 seek/循环到新位置后，旧事件还会按旧目标时间响。
+	_native_stream.call("reset_at", maxf(0.0, sec))
+	_ensure_native_player()
+	_native_player.play(maxf(0.0, sec))
+	return true
+
+
+func stop_native() -> void:
+	if _native_player != null:
+		_native_player.stop()
+	native_resets += 1
 
 
 func _ensure_native_player() -> void:
