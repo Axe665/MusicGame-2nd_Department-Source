@@ -293,7 +293,9 @@ func _run() -> void:
 	var ev_anchor := Note.new("anchor", 5.0, 270.0, 60.0)
 	ev_anchor.id = 4
 	ev_chart.notes.append_array([ev_tap, ev_path, ev_bell, ev_anchor])
+	playtest.auto_play = true
 	playtest.setup(ev_chart, 0.0, "")
+	playtest.auto_play = false
 	var ev_kinds: Array[String] = []
 	var ev_last := -INF
 	for event in playtest._sfx_events:

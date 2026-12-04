@@ -1179,7 +1179,11 @@ func _init_states() -> void:
 		previous_bell = note
 	for region in chart.regions:
 		_red_states[region.id] = {"time": 0.0, "broken": false, "last_ms": -INF}
-	_build_sfx_events()
+	if auto_play and not replay_mode and not offline_mode:
+		_build_sfx_events()
+	else:
+		_sfx_events.clear()
+		_sfx_event_cursor = 0
 
 
 ## AUTO 预排表：只放“时间已知”的打击音，anchor 仍由判定即时播。
