@@ -84,6 +84,48 @@ godot --headless --path . res://tests/replay_integration.tscn      # 回放集�
 
 各类音效的总线输出；舞萌导入谱和自制谱在编辑器和试玩中的触发；卡帧后补发、跳转后不补播；试玩静音切换。不验证扬声器或耳机的实际输出。
 
+## 音频延迟与时钟基线（手工）
+
+CI 没有真实声卡，也没有 loopback，所以音频的**端到端**延迟、抖动和音画偏移不能作为合并门禁；CI 只跑 `AudioEffectCapture` 的相对对齐和单元测试。完整方案见 [音频后端重做方案](audio-backend.md#5-测量方案)。
+
+`AudioEffectCapture` 抓的是设备之前的混音缓冲（`tests/sfx_playback.gd:29-32`），不能证明扬声器/耳机听到的时间。它适合验证：
+
+- BGM 与打击音的相对偏移（帧）；
+- 统一混音后是否还有 underrun；
+- seek 后旧预排是否残留。
+
+端到端延迟必须用 loopback/录音测：
+
+```bash
+# Linux 数字 loopback（录应用输出到的 sink）
+pactl list short sinks
+parec --device=<sink>.monitor --format=float32le --rate=48000 --channels=2 \
+  --raw > /tmp/opencode/audio_loopback.raw
+
+# 物理 loopback（输出接输入，最接近真实听到的时间）
+arecord -D hw:<card>,<device> -f FLOAT_LE -r 48000 -c 2 -t wav \
+  /tmp/opencode/audio_physical.wav
+```
+
+Windows 用物理 loopback 或 VB-Cable/Stereo Mix + `ffmpeg -f dshow`；WASAPI 独占模式下多数软件 loopback 会失效，必须用物理线。
+
+每次改音频后端、驱动、缓冲或设备后，在 PR 里追加一行基线：
+
+| 日期 | OS/内核 | 音频服务器/后端 | 设备 | buffer ms | mix rate | 版本/commit | 中位延迟 | P95 | 抖动 | 漂移 ppm | BGM-hit 偏移 | 设备切换 gap | 导出 A/V 偏移 |
+|---|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2026-12-05 | Linux 6.x / PipeWire 1.x | PulseAudio 兼容 | 内置 | 3 | 48000 | `docs/audio-backend-1205` | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 |
+
+初始回归阈值（先松后紧）：
+
+- 中位延迟比基线 +3ms，或 P95 +5ms；
+- 10 分钟漂移 > 10ppm；
+- BGM-hit 相对偏移 > 1ms（48 帧）或随时间单调增大；
+- 10 分钟内 underrun > 0；
+- 设备切换 gap > 200ms，或切换后偏移 > 5ms；
+- 导出音画偏移 > 1 帧。
+
+不要用 `AudioServer.get_output_latency()` 或单次测量当基线：驱动报告值在 PipeWire 上实测有 29–58ms 抖动（`docs/limitations.md:29`），旧文档里的 12/39/13.6ms 是设置/报告值，不是录音测出的端到端值。
+
 ## 性能基准
 
 CI 的 `perf` job 是性能回退门禁，只锁定稳定的指标：拖动的 CPU 中位数、覆盖层单次绘制时间、节点数和内存。没有 GPU 的 runner 上毫秒数有 ±50% 的抖动，所以基线容差设为 2×。这个 job 目前设为 `continue-on-error`，不阻塞合并。
