@@ -45,7 +45,7 @@ sfx.play("don")
 ```
 
 试玩中由 `Playtest` 创建独立的 SFX 播放器（音乐仍在 Music 总线），两者同帧 `play()`；
-编辑器/无扩展/headless 自动回退到原来的 `AudioStreamPlayer` 池。
+编辑器也会启用原生层。无扩展、headless、或命令行加 `-- --no-native-hitmix` 时回退到原来的 `AudioStreamPlayer` 池。
 
 ## 已知边界
 
@@ -53,7 +53,7 @@ sfx.play("don")
   原生层保证的是“事件进入 `_mix` 后按采样帧落点”，不是消除驱动/块延迟。
 - 预排的 `push_hit_at(sample, at_sec, ...)` 是采样精确的，适合 AUTO/回放/编辑器预览。
 - `AudioStreamPlayback._mix()` 不得分配或加锁；这里用固定数组、SPSC 环和不可变 Bank。
-- `push_hit`/`cut_sample` 只能从主线程调用（单生产者 SPSC）；`push_hit_at` 的目标时间按 `AudioServer` mix rate 计算。
+- `push_hit`/`cut_sample` 只能从主线程调用（单生产者 SPSC）；`push_hit_at` 的目标时间按 `AudioServer` mix rate 计算，且必须按时间递增顺序提交（乱序事件会等前一个事件之后才处理）。
 - 打击音层固定按原速混音，`AudioStreamPlayer.pitch_scale` 不参与；倍速由音乐流自身的 atempo/pitch 处理。
 - Linux 二进制在 Ubuntu 22.04 构建，要求 glibc ≥ 2.34（Ubuntu 22.04 起）；更老的发行版需要在对应容器里重新编译。
 - 每次 Godot 升级 minor 版本都要重新编译扩展。

@@ -7563,8 +7563,10 @@ func test_audio_clock_reset_latency() -> bool:
 	clock.start(1000.0, 0)
 	for i in 20:
 		clock.update(16000 * (i + 1), true, 1.0 + float(i) * 0.01, 0.0, 0.05, 0.0)
-	near(clock.latency_ms, 50.0, 0.01, "latency is frozen after the sampling window")
+	ok(clock._latency_frozen, "latency window freezes after 250ms")
+	near(clock.latency_ms, 50.0, 0.01, "frozen latency uses the median")
 	clock.reset_latency()
+	ok(not clock._latency_frozen, "reset_latency reopens the sampling window")
 	clock.update(400000, true, 2.0, 0.0, 0.012, 0.0)
 	near(clock.latency_ms, 12.0, 0.01, "reset_latency accepts the new device latency")
 	return true

@@ -191,6 +191,8 @@ var _live_change_pending: bool = false
 var _ring_live_pending: bool = false
 ## 环工作区打开时，被盖住的检查器不用跟着重建。
 var ring_editor_open: bool = false
+## 拖音符时 preview 不重建 1 万音符排序缓存，改用线性窗口扫描；松手后一次重建。
+var note_drag_active: bool = false
 var _validation_pending: bool = false
 var _validation_timer: float = 0.0
 var _validated_chart: Chart
@@ -1171,6 +1173,7 @@ func _store_custom_sfx(source: String, prefix: String = "") -> String:
 
 func set_chart(new_chart: Chart, path: String = "", mark_dirty: bool = false) -> void:
 	_live_change_pending = false
+	note_drag_active = false
 	# 打开别的谱面（不是难度组内部切换）时，旧的难度组作废。
 	if not _switching_difficulty:
 		set_path = ""

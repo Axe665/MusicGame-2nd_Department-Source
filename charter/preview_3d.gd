@@ -2065,6 +2065,8 @@ func _on_left_press(event: InputEventMouseButton) -> void:
 			var cursor_deg := screen_angle_deg(event.position)
 			if note != null and not note.lock and not is_nan(cursor_deg):
 				_drag_note = note
+				if _app != null:
+					_app.note_drag_active = true
 				_drag_note_angle = note.angle
 				_drag_note_tail = note.tail_angle
 				_drag_note_cursor = cursor_deg
@@ -2094,6 +2096,8 @@ func _on_left_release(_event: InputEventMouseButton) -> void:
 	if _drag_note != null:
 		_snap_drag_note_group()
 		_drag_note = null
+		if _app != null:
+			_app.note_drag_active = false
 		_drag_group.clear()
 		_drag_group_starts.clear()
 		if _app != null:
@@ -7459,6 +7463,15 @@ func _notes_around(chart: Chart, t: float, back: float = 0.0, ahead: float = 0.0
 func _notes_in_range(chart: Chart, from_beat: float, to_beat: float) -> Array[Note]:
 	var stamp := chart._note_stamp()
 	if _sorted_notes_chart != chart or _sorted_notes_stamp != stamp:
+		# 拖音符时 note_version 每帧都变；在 1 万音符上重建排序会 20ms+。
+		# 拖动期间用原始数组线性筛窗口，松手后下一帧再一次性重建。
+		if _app != null and _app.note_drag_active:
+			var scanned: Array[Note] = []
+			for note in chart.notes:
+				if note.beat >= from_beat and note.beat <= to_beat:
+					scanned.append(note)
+			scanned.sort_custom(func(a: Note, b: Note) -> bool: return a.beat < b.beat)
+			return scanned
 		_sorted_notes_chart = chart
 		_sorted_notes_stamp = stamp
 		_sorted_notes_cache = chart.notes.duplicate()

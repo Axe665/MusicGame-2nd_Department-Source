@@ -1655,11 +1655,17 @@ func _seek_replay(fraction: float) -> void:
 
 ## 快进后把音频也挪到同一位置，否则画面对了、声音还在原地。
 func _seek_audio_to(ms: float) -> void:
-	if not _audio_available or _audio == null or _paused:
+	if not _audio_available or _audio == null:
 		return
 	var from_sec := maxf(0.0, (ms - float(chart.offset_ms)) / 1000.0 / maxf(0.01, _audio_stream_rate))
 	if _sfx != null:
 		_sfx.reset_native(from_sec)
+	if _paused:
+		# 暂停中快进：不要在暂停时重新 play，只把流位置挪过去，恢复时从新位置继续。
+		_audio.seek(from_sec)
+		if _hit_player != null:
+			_hit_player.seek(from_sec)
+		return
 	_audio.play(from_sec)
 	if _hit_player != null:
 		_hit_player.play(from_sec)

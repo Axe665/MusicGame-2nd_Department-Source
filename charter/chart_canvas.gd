@@ -1518,6 +1518,8 @@ func _gui_input(event: InputEvent) -> void:
 			var end_beat := _snap_beat_to_subdivision(_y_to_beat(event.position.y), _snap_bypass(event))
 			_pending_hold.end_beat = maxf(_pending_hold.beat, end_beat)
 			_app.touch_chart()
+		if _drag_mode in ["note", "width", "hold_end", "path_tail", "path_head", "region_body", "region_width"] and _app != null:
+			_app.note_drag_active = true
 		if _drag_mode == "note":
 			_drag_notes_update(event.position, event)
 		elif _drag_mode == "width":
@@ -1891,6 +1893,7 @@ func _on_left_release(event: InputEventMouseButton) -> void:
 		_snap_dragged_region(_snap_bypass(event))
 	if _drag_mode in ["note", "width", "limit", "hold_end", "path_tail", "path_head", "region_body", "region_width"]:
 		_app.finish_edit()
+	_app.note_drag_active = false
 	if _drag_mode == "marquee":
 		_finish_marquee()
 		_marquee = Rect2()
@@ -2205,6 +2208,8 @@ func _note_positions(note: Note) -> Array[Dictionary]:
 
 func _begin_note_drag(screen: Vector2) -> void:
 	_drag_mode = "note"
+	if _app != null:
+		_app.note_drag_active = true
 	_drag_start = screen
 	_drag_start_beat = _y_to_beat(screen.y)
 	_drag_start_u = _x_to_u(screen.x)
@@ -2872,6 +2877,7 @@ func _cancel_pending() -> void:
 		if _drag_mode == "marquee":
 			_marquee = Rect2()
 		_drag_mode = ""
+		_app.note_drag_active = false
 		_app.finish_edit()
 	queue_redraw()
 	if _overlay != null:

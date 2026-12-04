@@ -83,7 +83,7 @@ BPM 检测、FLAC 转码、变速不变调和视频封装都走同一个入口 `
 
 编辑器播放和 F5 试玩共用 `charter/hit_sfx.gd` 里的 `HitSfx` 音效池：每种音色独立 4 路播放器（`PLAYERS_PER_KIND`），加轻微的随机音高；密集连打时开头音不会抢掉还在响的尾音。音效文件都在 `audio/sfx/`。
 
-试玩还会优先加载 `addons/tamaki_hitmix` 的原生打击音层（GDExtension，不依赖 BASS）：采样在后台解成 48k 单声道 PCM，`_mix()` 按采样帧混音，每音色 4 声部、全局 32 声部；原生层缺失、headless 或用户强制回退时仍走上面的播放器池。构建方法与边界见 `addons/tamaki_hitmix/README.md`。
+试玩还会优先加载 `addons/tamaki_hitmix` 的原生打击音层（GDExtension，不依赖 BASS）：采样在后台解成 48k 单声道 PCM，`_mix()` 按采样帧混音，每音色 4 声部、全局 32 声部；原生层缺失、headless，或命令行加 `-- --no-native-hitmix` 时仍走上面的播放器池。构建方法与边界见 `addons/tamaki_hitmix/README.md`。
 
 | 文件 | 用途 |
 |---|---|
