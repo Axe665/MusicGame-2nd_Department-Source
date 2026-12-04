@@ -129,7 +129,7 @@ func _run() -> void:
 		capture.clear_buffer()
 		playtest._judge_path(note, 1000.0, 2.0, point)
 		_check(playtest._sfx._index == before + 1, "Path head hit triggers exactly one sound")
-		var player: AudioStreamPlayer = playtest._sfx._players[before % playtest._sfx._players.size()]
+		var player: AudioStreamPlayer = playtest._sfx.last_player
 		_check(player.stream == playtest._sfx._streams["don"], "Path head uses the tap sound")
 		_check(await _await_peak(capture) > 0.001, "Path head hit reaches SFX bus")
 		playtest._judge_path(note, 1010.0, 2.02, point)
@@ -242,6 +242,10 @@ func _run() -> void:
 	await create_timer(0.02).timeout
 	editor._sfx.play("tail")
 	_check(tail_a.playing, "path tails are not cut by the next tail")
+	# 分池后开头音不能抢走仍在响的尾音播放器。
+	editor._sfx.play("don")
+	_check(_last_player(editor._sfx) != tail_a, "tap head does not steal the playing tail player")
+	_check(editor._sfx._pools.size() == HitSfx.PATHS.size(), "every sfx kind has its own player pool")
 	# Path 启动音同样截停：连续起划只留最后一声，同一帧的多个起划保留叠加。
 	for player in editor._sfx._players:
 		player.stop()
@@ -288,7 +292,7 @@ func _await_peak(capture: AudioEffectCapture, timeout_sec := 1.0) -> float:
 
 ## 池是轮转的，_index 会一直涨；不能用 _index - 1 直接当下标。
 func _last_player(sfx: HitSfx) -> AudioStreamPlayer:
-	return sfx._players[(sfx._index - 1) % sfx._players.size()]
+	return sfx.last_player
 
 
 func _capture_peak(capture: AudioEffectCapture) -> float:

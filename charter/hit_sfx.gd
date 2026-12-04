@@ -21,12 +21,19 @@ const HEAD_KINDS := ["don", "path"]
 ## 开头音效与 Path 启动音的「截停」：新的同类提示音直接停掉上一声（Majdata 的 restart 行为）。
 ## 同一帧内的合键（间隔 ≤ 这个毫秒数）不互相截断，否则双押等同时按下的音符只响一个。
 const HIT_CUT_GRACE_MS := 8
+## 每种音色独立一组播放器：Estella 的 EstellaAudio 按采样池 4 个、osu 按 Sample 池，
+## 共享轮转会让密集段的开头音抢掉还在响的尾音。
+const PLAYERS_PER_KIND := 4
 
 var _streams: Dictionary = {}
 var _tick_stream: AudioStreamWAV = null
 var _tick_player: AudioStreamPlayer = null
 var _players: Array[AudioStreamPlayer] = []
+var _pools: Dictionary = {}
+var _pool_index: Dictionary = {}
 var _index: int = 0
+## 最近一次真正触发播放的播放器（测试和诊断用）。
+var last_player: AudioStreamPlayer = null
 ## 静音打击音：true 时 play()/play_tick() 直接不发声（编辑器和试玩一致）。
 var muted: bool = false
 ## 自定义开头音效（user:// 路径）。空 = 用内置 don/path；加载失败也退回内置。
@@ -57,12 +64,22 @@ func _ready() -> void:
 		var stream: AudioStream = load(String(PATHS[key]))
 		if stream != null:
 			_streams[key] = stream
-	for i in 10:
-		var player := AudioStreamPlayer.new()
-		player.bus = "SFX"
-		player.volume_db = VOLUME_DB
-		add_child(player)
-		_players.append(player)
+		var pool: Array[AudioStreamPlayer] = []
+		for i in PLAYERS_PER_KIND:
+			var player := _new_player()
+			# 采样在池里预先绑定，命中时不用再切 stream（切流会重启同一播放器）。
+			player.stream = stream
+			pool.append(player)
+			_players.append(player)
+		_pools[key] = pool
+
+
+func _new_player() -> AudioStreamPlayer:
+	var player := AudioStreamPlayer.new()
+	player.bus = "SFX"
+	player.volume_db = VOLUME_DB
+	add_child(player)
+	return player
 
 
 func set_muted(value: bool) -> void:
@@ -172,9 +189,12 @@ func play(kind: String, pitch: float = 1.0, db_offset: float = 0.0) -> void:
 	var custom := kind in HEAD_KINDS and _custom_head != null
 	var custom_slide := kind == "slide" and _custom_slide != null
 	var stream: AudioStream = _custom_head if custom else (_custom_slide if custom_slide else _streams.get(kind))
-	if stream == null or _players.is_empty():
+	var pool: Array = _pools.get(kind, [])
+	if stream == null or pool.is_empty():
 		return
-	var player := _players[_index % _players.size()]
+	var cursor := int(_pool_index.get(kind, 0))
+	_pool_index[kind] = cursor + 1
+	var player: AudioStreamPlayer = pool[cursor % pool.size()]
 	_index += 1
 	# 「截停」：开头音效和 Path 启动音各自成组，上一声还在响就直接停掉，连打不会叠成一片。
 	# 同帧合键（间隔 ≤ HIT_CUT_GRACE_MS）保留叠加，双押不会只响一个。
@@ -184,12 +204,14 @@ func play(kind: String, pitch: float = 1.0, db_offset: float = 0.0) -> void:
 	elif kind == "slide":
 		_last_slide_ms = _cut_previous(player, _last_slide_player, _last_slide_ms)
 		_last_slide_player = player
-	player.stream = stream
+	if player.stream != stream:
+		player.stream = stream
 	# 自定义开头音效统一用一个音量基准，避免 don/path 两档不同音量把同一采样拆成两种响度；
 	# Path 启动音只有 slide 一种 kind，仍用它的 0dB 基准，换采样不改变提示音的响度。
 	var base_db: float = VOLUME_DB if custom else float(KIND_DB.get(kind, VOLUME_DB))
 	player.volume_db = base_db + db_offset
 	player.pitch_scale = pitch
+	last_player = player
 	player.play()
 
 
