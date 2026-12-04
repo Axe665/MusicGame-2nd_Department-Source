@@ -6,9 +6,10 @@
 
 对象：`Estella Demo/data_ESTELLA_windows_x86_64/ESTELLA.dll`，sha256 `ffc1c90925d41f7b6daa7093a6fc961101f6a95f44d8767411c442b6070f2d3a`，.NET 8，引擎 Godot 4.7.2（和我们同版本）。
 
-- **音符渲染**：每种材质一个 `MultiMeshInstance3D`。`NoteRenderer` 持有预分配的 `float[]`，容量按 16 → 翻倍增长；每帧只写可见音符的 16 个 float，再用 `RenderingServer.MultimeshSetBuffer` 上传，`VisibleInstanceCount` 控制实例数。全场景约 8 个 draw call。
-- **可见性**：`NoteVisualManager` 把音符按 1 秒分桶（`NoteChunks`），`ScanRange` 只给当前时间窗内的桶算可见性；`ActiveNotesList` 在插入时保持有序，**不每帧排序**；热路径基本零分配。
-- **预热**：`GameplayPipelineWarmup` / `PrewarmProbe` 在进谱前把 MultiMesh 和管线跑一遍，避免第一颗音符的编译抖动。
+- **音符渲染**：每种材质一个 `MultiMeshInstance3D`。`NoteRenderer` 持有预分配的 `float[]`，容量按 16 → 翻倍增长；每帧把整个 `Capacity * stride` 缓冲用 `RenderingServer.MultimeshSetBuffer` 提交一次（**没有 dirty 检查**，未用槽位也照传），`VisibleInstanceCount` 只在数量变化时写。draw call 等于音符场景里的网格层数，与音符数无关。
+- **可见性**：`NoteVisualManager` 把音符按 1 秒分桶（`NoteChunks`），`ScanRange` 只给当前时间窗内的桶算可见性；`ActiveNotesList` 在插入时二分保持有序，**不每帧排序**；热路径复用 `List`/`HashSet`，基本零分配。
+- **生成与预热**：`LoadChartSystem` 每帧最多花 3ms 生成音符，并用 `SpawnScanWindowNow` 先铺当前窗口；`GameplayPipelineWarmup` / `PrewarmProbe` 在进谱前把 MultiMesh 和管线跑一遍；`GameScenePreprocessor` 还在 `Task.Run` 里预实例化游戏场景，主线程只做粒子缓冲重同步。
+- **质量档**：0–4 档的 3D 缩放为 1.0/0.8/0.72/0.62/0.55（forward_plus 非 Apple 时用 FSR1）；≥3 关音符阴影、环境粒子降到 50%；=4 再降到 25%、关辉光并丢 HDR2D；≥3 的 Screenlight 改单环。
 
 ## 我们的试玩（10k 音符 / 200 关键帧压力谱）
 
@@ -16,11 +17,11 @@
 
 | 层 | ms/场景帧 |
 |---|---|
-| path | 1.71 |
-| notes | 0.57 |
-| hud | 0.19 |
-| hold | 0.23 |
-| track | 1.98 |
+| path | 0.59 |
+| notes | 0.38 |
+| hud | 0.08 |
+| hold | 0.14 |
+| track | 1.83 |
 | cursor | 0.00 |
 
 单条 Path 的 0.41ms 拆分是旧测量：`_path_stroke_runs`（缓存命中）0.12、两条 `NoteBand` 条带 0.08、履带纹 0.05、箭头 0.04、星头/尾环/等待环约 0.11。路径仍是几何录制成本，不是某一处浪费。
@@ -32,6 +33,7 @@
 - **可借鉴但收益不够**：
   - 排序缓存：`_notes_in_range` 已按 `chart._note_stamp()` 失效；拖动音符时无法复用整谱排序，改成线性窗口扫描（10k 谱 4 次窗口约 5.3ms），松手后重建。notes + holds 合计约 0.8ms，继续改收益有限。
   - 条带法线复用：同一条 Path 的黑边和色芯各跑一次 `NoteBand.build_strip`，共享法线/斜接可以省约 0.04ms/条；不够阈值。
+  - 轨道光每条光带原来要建 outer/inner/两个颜色数组再拼一次；现在只建一个多边形（外缘正向 + 内缘反向），火花索引也写进预分配数组。顶点顺序不变，逐像素对比一致；`playtest_fx` 的 track 层从 1.86ms 降到 1.83ms（40 帧 A/B，约 2%）。
   - 采样数 96 → 64：能省约 0.1ms/条，但会牺牲长 Path 的圆滑度。
   - 进试玩预热一帧：只影响第一帧，不是每帧成本。
 - **不值得做**：把 2D 条带改成 3D 实例网格；我们的环边界是可变形的，Path 几何必须逐帧重建，Estella 的“固定网格 + 实例变换”前提不成立。
@@ -68,10 +70,10 @@ headless 只能量 CPU（引擎地板约 6.9ms）：
 | 改前（旧基线） | 12.50ms | 13.83ms | 14.99ms | 1.44ms | 1.46ms | 1.96ms |
 | 改后（旧基线） | 10.05ms | 11.37ms | 11.87ms | 0.96ms | 1.10ms | 1.39ms |
 
-这组是 2026-11 的历史测量，引擎版本/场景已变；当前 HEAD 的 `playtest_fx` 是 **p50 6.91ms / p95 7.87ms**，不要和上表直接相减。
+这组是 2026-11 的历史测量，引擎版本/场景已变；当前 HEAD 的 `playtest_fx` 是 **p50 6.91ms / p95 7.38–7.52ms**（40 帧，headless，含引擎地板），不要和上表直接相减。
 
 ## 度量注意
 
 - `PERF playtest.sections` 在 headless 下仍有意义：`_draw` 会录制绘制命令，只是不做 GPU 光栅化；`draw_calls_2d` 才是 0。要看真实 GPU/绘制调用必须用 `xvfb-run` 或真机。
-- `_perf_frames` 会被 `_process` 里每 2 秒一次的调试打印清零，`summary()` 的分母会跟着变；不要把它的绝对值当基准。
+- `bench_preview` 现在按引擎帧（`bench_frames`）做分母，并在采样前 `reset_bench()` 清掉 warmup；之前用 `_perf_frames`，它每 2 秒会被调试打印清零，慢场景会变成累计值。
 - CI 的 `perf` job 只比 `work_p50/p95` 的帧间隔，不跑 GPU；它不阻塞合并。

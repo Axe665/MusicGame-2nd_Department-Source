@@ -281,6 +281,7 @@ func _with_playtest() -> void:
 		probe.preview = preview
 		probe.size = Vector2(1280, 720)
 		add_child(probe)
+	preview.reset_bench()
 	await _sample("playtest", func(_index: int) -> void:
 		beat += 1.0 / 60.0
 		preview.time_beat = beat
@@ -327,6 +328,7 @@ func _with_playtest_swipe() -> void:
 	await _frames(_warmup)
 	var beat := 400.0
 	var center := Vector2(640, 360)
+	preview.reset_bench()
 	await _sample("playtest_swipe", func(index: int) -> void:
 		beat += 1.0 / 60.0
 		preview.time_beat = beat
@@ -366,6 +368,7 @@ func _with_playtest_fx() -> void:
 	await _frames(_warmup)
 	var beat := 400.0
 	var center := Vector2(640, 360)
+	preview.reset_bench()
 	await _sample("playtest_fx", func(index: int) -> void:
 		beat += 1.0 / 60.0
 		preview.time_beat = beat

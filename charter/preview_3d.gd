@@ -4016,40 +4016,34 @@ func _track_fill_soft_wedge(canvas: Control, chart: Chart, t: float, center: Vec
 	var half := deg_to_rad(clampf(span_deg, 1.0, 359.0) * 0.5)
 	var base := deg_to_rad(angle_deg)
 	var samples := maxi(14, int(span_deg / 3.0))
-	var outer := PackedVector2Array()
-	var inner := PackedVector2Array()
-	var outer_colors := PackedColorArray()
-	var inner_colors := PackedColorArray()
+	var points := PackedVector2Array()
+	var colors := PackedColorArray()
 	for i in samples + 1:
 		var q := float(i) / float(samples) * 2.0 - 1.0
 		var ring := _fx_ring_point(chart, rad_to_deg(base + q * half), t)
 		var p := project_design(ring * 1.005) if ring != Vector2.INF else Vector2.INF
 		if not _valid_point(p):
-			_flush_track_band(canvas, outer, inner, outer_colors, inner_colors)
-			outer = PackedVector2Array()
-			inner = PackedVector2Array()
-			outer_colors = PackedColorArray()
-			inner_colors = PackedColorArray()
+			_flush_track_polygon(canvas, center, points, colors)
+			points.clear()
+			colors.clear()
 			continue
 		var envelope := pow(maxf(0.0, cos(q * PI * 0.5)), 1.5)
-		outer.append(p)
-		outer_colors.append(Color(color.r, color.g, color.b, alpha * envelope))
-		inner.append(center + (p - center) * TRACK_GLOW_INNER)
-		inner_colors.append(Color(color.r, color.g, color.b, 0.0))
-	_flush_track_band(canvas, outer, inner, outer_colors, inner_colors)
+		points.append(p)
+		colors.append(Color(color.r, color.g, color.b, alpha * envelope))
+	_flush_track_polygon(canvas, center, points, colors)
 
 
-func _flush_track_band(canvas: Control, outer: PackedVector2Array, inner: PackedVector2Array,
-		outer_colors: PackedColorArray, inner_colors: PackedColorArray) -> void:
-	if outer.size() < 2:
+## 当前实现只建一个多边形（外缘正向 + 内缘反向），不再为每条光带另建
+## inner/color 数组再拼一次；顶点顺序与原来的 draw_polygon 完全一致。
+func _flush_track_polygon(canvas: Control, center: Vector2,
+		points: PackedVector2Array, colors: PackedColorArray) -> void:
+	var count := points.size()
+	if count < 2:
 		return
-	var points := PackedVector2Array()
-	var colors := PackedColorArray()
-	points.append_array(outer)
-	colors.append_array(outer_colors)
-	for i in range(inner.size() - 1, -1, -1):
-		points.append(inner[i])
-		colors.append(inner_colors[i])
+	for i in range(count - 1, -1, -1):
+		var c := colors[i]
+		points.append(center + (points[i] - center) * TRACK_GLOW_INNER)
+		colors.append(Color(c.r, c.g, c.b, 0.0))
 	canvas.draw_polygon(points, colors)
 
 
@@ -4125,9 +4119,15 @@ func _spawn_track_spark(angle: float, width: float, color: Color) -> void:
 func _draw_track_sparks(canvas: Control, chart: Chart, t: float) -> void:
 	if _track_sparks.is_empty():
 		return
+	var count := _track_sparks.size()
 	var verts := PackedVector2Array()
 	var colors := PackedColorArray()
 	var indices := PackedInt32Array()
+	verts.resize(count * 8)
+	colors.resize(count * 8)
+	indices.resize(count * 18)
+	var v := 0
+	var idx := 0
 	for spark in _track_sparks:
 		var design := _fx_ring_point(chart, float(spark["angle"]), t)
 		if design == Vector2.INF:
@@ -4139,17 +4139,23 @@ func _draw_track_sparks(canvas: Control, chart: Chart, t: float) -> void:
 		var c: Color = spark["color"]
 		var tint := Color(c.r, c.g, c.b, fade * 0.85)
 		var r := float(spark["size"])
-		var base := verts.size()
+		var base := v
 		for corner in SPARK_OCTAGON:
-			verts.append(p + corner * r)
-			colors.append(tint)
-		# 八边形 = 6 个三角形，和相邻火花一起只提交一次。
-		indices.append_array(PackedInt32Array([
-			base, base + 1, base + 2, base, base + 2, base + 3, base, base + 3, base + 4,
-			base, base + 4, base + 5, base, base + 5, base + 6, base, base + 6, base + 7,
-		]))
-	if verts.is_empty():
+			verts[v] = p + corner * r
+			colors[v] = tint
+			v += 1
+		# 八边形 = 6 个三角形；索引直接写进预分配数组，避免每个火花新建一个 PackedInt32Array。
+		for k in 6:
+			indices[idx] = base
+			indices[idx + 1] = base + k + 1
+			indices[idx + 2] = base + k + 2
+			idx += 3
+	if v == 0:
 		return
+	if v < verts.size():
+		verts.resize(v)
+		colors.resize(v)
+		indices.resize(idx)
 	RenderingServer.canvas_item_add_triangle_array(canvas.get_canvas_item(), indices, verts, colors)
 
 
