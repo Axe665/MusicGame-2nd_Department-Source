@@ -200,6 +200,9 @@ func _initialize() -> void:
 		"test_json_roundtrip",
 		"test_async_chart_load_supersedes",
 		"test_async_chart_load_round_trip",
+		"test_async_open_project_set_package",
+		"test_async_open_keeps_latest",
+		"test_async_open_error_reports",
 		"test_async_open_failure_keeps_chart",
 		"test_chart_project_format",
 		"test_project_group_path_round_trip",
@@ -4817,6 +4820,122 @@ func test_async_chart_load_round_trip() -> bool:
 	else:
 		ok(false, "后台与同步都应有谱面结果")
 	_remove_test_tree(ProjectSettings.globalize_path(dir))
+	return true
+
+
+## 工程集 / 套组 / 包的后台解析结果要和同步路径一致。
+func test_async_open_project_set_package() -> bool:
+	var root := "user://async_open_kinds"
+	_remove_test_tree(ProjectSettings.globalize_path(root))
+	var chart_a := DemoChart.make_empty({"title": "工程 A", "bpm": 120.0})
+	var chart_b := DemoChart.make_empty({"title": "工程 B", "bpm": 180.0})
+	var entries: Array = [
+		{"name": "Normal", "stars": 3.0, "chart": chart_a},
+		{"name": "Hard", "stars": 7.0, "chart": chart_b},
+	]
+	var project_dir := root.path_join("project")
+	eq(ChartIO.save_project(entries, project_dir, "工程标题"), OK, "写工程集 fixture")
+	eq(AsyncChartLoad.kind_for(project_dir), AsyncChartLoad.KIND_PROJECT, "工程集识别为后台任务")
+	var sync_project := ChartIO.load_project(project_dir)
+	var project_task := AsyncChartLoad.new()
+	project_task.begin(project_dir)
+	eq(_wait_async_load(project_task, 5000), 1, "工程集后台解析成功")
+	eq((project_task.data.get("entries", []) as Array).size(), 2, "工程集难度数一致")
+	eq(String(project_task.data.get("title", "")), String(sync_project.get("title", "")), "工程集标题一致")
+	if project_task.data.get("entries", []).size() == 2:
+		eq(ChartIO.to_json(project_task.data["entries"][1]["chart"]),
+			ChartIO.to_json(sync_project["entries"][1]["chart"]), "工程集谱面与同步一致")
+
+	var set_path := root.path_join("song.set.json")
+	eq(ChartIO.save_set(set_path, entries, "套组标题"), OK, "写套组 fixture")
+	eq(AsyncChartLoad.kind_for(set_path), AsyncChartLoad.KIND_SET, "套组识别为后台任务")
+	var sync_set := ChartIO.load_set(set_path)
+	var set_task := AsyncChartLoad.new()
+	set_task.begin(set_path)
+	eq(_wait_async_load(set_task, 5000), 1, "套组后台解析成功")
+	eq((set_task.data.get("entries", []) as Array).size(), 2, "套组难度数一致")
+	if set_task.data.get("entries", []).size() == 2:
+		eq(ChartIO.to_json(set_task.data["entries"][0]["chart"]),
+			ChartIO.to_json(sync_set["entries"][0]["chart"]), "套组谱面与同步一致")
+
+	# 仓库自带的示例谱是三文件文件夹（chart.json + 音频 + 曲绘）。
+	var three_dir := "res://charts/夜に駆ける（示例）"
+	eq(AsyncChartLoad.kind_for(three_dir), AsyncChartLoad.KIND_THREE, "三文件谱识别为后台任务")
+	var sync_three := ChartIO.load_three_file(three_dir)
+	var three_task := AsyncChartLoad.new()
+	three_task.begin(three_dir)
+	eq(_wait_async_load(three_task, 5000), 1, "三文件谱后台解析成功")
+	if three_task.chart != null and sync_three != null:
+		eq(ChartIO.to_json(three_task.chart), ChartIO.to_json(sync_three), "三文件谱与同步一致")
+	else:
+		ok(false, "三文件谱后台与同步都应有结果")
+
+	var pack_path := root.path_join("song.lbp")
+	eq(LBPIO.export_package(chart_a, pack_path, entries, 0), OK, "写包 fixture")
+	eq(AsyncChartLoad.kind_for(pack_path), AsyncChartLoad.KIND_LBP, "包识别为后台任务")
+	var pack_task := AsyncChartLoad.new()
+	pack_task.begin(pack_path)
+	eq(_wait_async_load(pack_task, 5000), 1, "包后台解析成功")
+	eq((pack_task.data.get("entries", []) as Array).size(), 2, "包难度数一致")
+	LBPIO.unpack_package(pack_path, String(pack_task.data.get("base", "")), pack_task.data.get("files", []))
+	var sync_pack := LBPIO.read_package(pack_path)
+	if pack_task.data.get("entries", []).size() == 2 and (sync_pack.get("entries", []) as Array).size() == 2:
+		eq((pack_task.data["entries"][1]["chart"] as Chart).notes.size(),
+			(sync_pack["entries"][1]["chart"] as Chart).notes.size(), "包谱面音符数一致")
+		eq((pack_task.data["entries"][0]["chart"] as Chart).audio_path,
+			(sync_pack["entries"][0]["chart"] as Chart).audio_path, "包素材路径一致")
+	for base in [String(pack_task.data.get("base", "")), String(sync_pack.get("base", ""))]:
+		if not base.is_empty():
+			_remove_test_tree(ProjectSettings.globalize_path(base))
+	_remove_test_tree(ProjectSettings.globalize_path(root))
+	return true
+
+
+## 连续打开两个工程集：只应用最后一次，旧任务结果丢弃。
+func test_async_open_keeps_latest() -> bool:
+	var root := "user://async_open_latest"
+	_remove_test_tree(ProjectSettings.globalize_path(root))
+	var dir_a := root.path_join("a")
+	var dir_b := root.path_join("b")
+	eq(ChartIO.save_project([{"name": "Normal", "chart": DemoChart.make_empty({"title": "旧工程", "bpm": 120.0})}], dir_a), OK, "写旧工程")
+	eq(ChartIO.save_project([{"name": "Normal", "chart": DemoChart.make_empty({"title": "新工程", "bpm": 180.0})}], dir_b), OK, "写新工程")
+	var task := AsyncChartLoad.new()
+	task.begin(dir_a)
+	task.begin(dir_b)
+	eq(_wait_async_load(task, 5000), 1, "连续打开后最后一次解析成功")
+	eq(task.path, dir_b, "结果路径是最后一次")
+	var got: Array = task.data.get("entries", [])
+	if got.size() == 1:
+		eq(String((got[0]["chart"] as Chart).metadata.get("title", "")), "新工程", "旧工程结果不覆盖新工程")
+	else:
+		ok(false, "新工程应有且只有一个难度")
+	_remove_test_tree(ProjectSettings.globalize_path(root))
+	return true
+
+
+## 解析失败要把错误带回主线程，不能崩。
+func test_async_open_error_reports() -> bool:
+	var root := "user://async_open_error"
+	_remove_test_tree(ProjectSettings.globalize_path(root))
+	var set_path := root.path_join("empty.set.json")
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(root))
+	var file := FileAccess.open(set_path, FileAccess.WRITE)
+	file.store_string('{"format":"tamaki3-set","difficulties":[]}')
+	file.close()
+	var task := AsyncChartLoad.new()
+	task.begin(set_path)
+	eq(_wait_async_load(task, 5000), 2, "空套组后台解析失败")
+	ok(task.error.contains("难度"), "失败原因回到主线程：%s" % task.error)
+	ok(task.chart == null, "失败没有谱面")
+
+	var pack_path := root.path_join("broken.lbp")
+	file = FileAccess.open(pack_path, FileAccess.WRITE)
+	file.store_buffer(PackedByteArray([0x50, 0x4B]))
+	file.close()
+	task.begin(pack_path)
+	eq(_wait_async_load(task, 5000), 2, "损坏包后台解析失败")
+	ok(not task.error.is_empty(), "损坏包的失败原因不为空")
+	_remove_test_tree(ProjectSettings.globalize_path(root))
 	return true
 
 
