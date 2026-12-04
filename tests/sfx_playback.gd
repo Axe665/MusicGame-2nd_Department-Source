@@ -311,6 +311,46 @@ func _run() -> void:
 	playtest._play_hit("anchor")
 	_check(playtest._sfx._index == before_pre + 1, "AUTO anchor still uses the immediate path")
 	playtest._sfx_pre_scheduled = false
+	# 回放：press 不带 kind，不能提前排程；命中真正发生时才按当前音频时间排。
+	playtest._sfx_events.clear()
+	playtest._sfx_event_cursor = 0
+	playtest._sfx_anchor_ms = 0.0
+	playtest._sfx_anchor_sec = 0.0
+	playtest._sfx_pump_cooldown = 0
+	playtest.replay_mode = true
+	playtest._sfx_pre_scheduled = true
+	var replay_immediate: int = playtest._sfx._index
+	var replay_last := -INF
+	playtest._last_chart_ms = 500.0
+	playtest._play_hit("don", 1.0)
+	playtest._last_chart_ms = 750.0
+	playtest._play_hit("tail", 1.0)
+	_check(playtest._sfx._index == replay_immediate, "replay hits queue instead of playing immediately")
+	_check(playtest._sfx_events.size() == 2, "replay queues exactly the hits that happened")
+	for event in playtest._sfx_events:
+		_check(float(event["ms"]) >= replay_last, "replay sfx events are queued in chart-time order")
+		replay_last = float(event["ms"])
+	var replay_at := -INF
+	for event in playtest._sfx_events:
+		var at := Playtest.sfx_sec_for(0.0, 0.0, float(event["ms"]), 1.0)
+		_check(at >= replay_at, "replay pre-scheduled at_sec is monotonic")
+		replay_at = at
+	# seek：回放重建判定状态时清空在途事件，锚点重排游标。
+	playtest._init_states()
+	_check(playtest._sfx_events.is_empty() and playtest._sfx_event_cursor == 0,
+		"replay seek clears queued sfx and cursor")
+	playtest._sfx_events = [{"ms": 100.0, "kind": "don", "pitch": 1.0},
+		{"ms": 2000.0, "kind": "bell", "pitch": 1.0}]
+	playtest._set_sfx_anchor(1500.0, 1.5)
+	_check(playtest._sfx_event_cursor == 1, "replay seek rebases the sfx cursor")
+	playtest.replay_mode = false
+	playtest._sfx_pre_scheduled = false
+	# MISS 不进预排表（回放和试玩共用 _judge_tap）；这里复用 ev_chart 的状态。
+	playtest._sfx_events.clear()
+	var miss_before: int = playtest._sfx_events.size()
+	playtest._judge_tap(ev_tap, 100000.0, 1.0)
+	_check(playtest._miss_count == 1 and playtest._sfx_events.size() == miss_before,
+		"a MISS never queues a hit sound")
 
 	if ClassDB.class_exists("TamakiHitStream"):
 		var native_sfx := HitSfx.new()
@@ -362,6 +402,51 @@ func _run() -> void:
 		_check(onsets.size() >= 2 and absi(onsets[1] - onsets[0] - 2400) <= 2,
 			"native layer schedules hits on exact sample frames (onsets=%s)" % str(onsets))
 		native_player.free()
+		# 每音色 6 声部：6 个同采样同时命中必须全部出声，峰值明显高于 4 路。
+		# 0.4s 同相位 tone、幅度 0.6、每路 0.1 gain → 4 路 ≈ 0.24，6 路 ≈ 0.36。
+		var tone = ClassDB.instantiate("TamakiHitStream")
+		tone.call("set_length", 10.0)
+		tone.call("set_sample", 0, _write_tone_pcm(0.4, 0.6), 48000)
+		var tone_player := AudioStreamPlayer.new()
+		tone_player.bus = "SFX"
+		tone_player.stream = tone
+		root.add_child(tone_player)
+		await process_frame
+		tone_player.play()
+		var four_peak := await _chord_peak(tone, tone_player, capture, 4)
+		var six_peak := await _chord_peak(tone, tone_player, capture, 6)
+		print("native chord peak: 4 voices=%.3f, 6 voices=%.3f" % [four_peak, six_peak])
+		_check(six_peak > 0.30, "native layer mixes 6 voices of one sample (peak=%.3f)" % six_peak)
+		_check(six_peak > four_peak * 1.2, "6 voices are clearly louder than 4 (4=%.3f, 6=%.3f)" % [four_peak, six_peak])
+		# 换采样不能把旧 bank 留在停用声部里：停掉播放后连换 20 次，只该剩当前这一个 bank。
+		tone_player.stop()
+		await create_timer(0.05).timeout
+		var banks_before: int = tone.call("get_live_bank_count")
+		for i in 20:
+			tone.call("set_sample", 0, _write_tone_pcm(0.02, 0.3), 48000)
+		var banks_after: int = tone.call("get_live_bank_count")
+		_check(banks_after - banks_before <= 2, "hot-swapping samples releases old banks (delta=%d)" % (banks_after - banks_before))
+		# 在响的声部要替旧 bank 续命，采样播完后必须放掉（不能等下一次换采样才清）。
+		var voice_stream = ClassDB.instantiate("TamakiHitStream")
+		voice_stream.call("set_length", 10.0)
+		voice_stream.call("set_sample", 0, _write_tone_pcm(0.4, 0.6), 48000)
+		var voice_player := AudioStreamPlayer.new()
+		voice_player.bus = "SFX"
+		voice_player.stream = voice_stream
+		root.add_child(voice_player)
+		await process_frame
+		voice_player.play(0.0)
+		var bank_base: int = voice_stream.call("get_live_bank_count")
+		voice_stream.call("push_hit_at", 0, 0.1, 1.0, 0.1)
+		await create_timer(0.2).timeout
+		for i in 20:
+			voice_stream.call("set_sample", 0, _write_tone_pcm(0.02, 0.3), 48000)
+		var bank_during: int = voice_stream.call("get_live_bank_count")
+		await create_timer(0.6).timeout
+		var bank_end: int = voice_stream.call("get_live_bank_count")
+		_check(bank_during - bank_base >= 1, "a sounding voice keeps its old bank alive across a swap (delta=%d)" % (bank_during - bank_base))
+		_check(bank_end - bank_base == 0, "finished voices release their bank (delta=%d)" % (bank_end - bank_base))
+		voice_player.free()
 		# AUTO 预排走公共 play_at/_pump_sfx：0.5s 的目标必须在原生层响一次。
 		playtest._sfx.set_native_enabled(true)
 		if await playtest._sfx.ensure_native_ready():
@@ -388,6 +473,61 @@ func _run() -> void:
 			playtest._hit_player = null
 			playtest._sfx.set_external_playback(false)
 			auto_player.free()
+		# 编辑器播放：按 1 秒窗口预排，同拍不重复；seek 清游标并清掉旧预排。
+		editor._sfx.set_native_enabled(true)
+		if await editor._sfx.ensure_native_ready():
+			app.set_chart(ev_chart, "", false)
+			editor._build_sfx_events()
+			editor._sfx_event_index = 0
+			editor._sfx_last_beat = -INF
+			editor._playing = true
+			editor._seeking = false
+			editor._audio.stream = editor._sfx._streams["don"]
+			editor._audio.play(0.0)
+			_check(editor._audio.playing, "editor audio is running for preschedule")
+			var beat_now := 1.0
+			var horizon_ms: float = ev_chart.timing.beat_to_chart_ms(beat_now) + editor.SFX_PREROLL_MS
+			var expected_index := 0
+			for event in editor._sfx_events:
+				if float(event["beat"]) <= beat_now + 0.0001 \
+						or ev_chart.timing.beat_to_chart_ms(float(event["beat"])) <= horizon_ms:
+					expected_index += 1
+			editor._fire_editor_sfx(beat_now)
+			_check(editor._sfx_event_index == expected_index and expected_index > editor._first_sfx_event(beat_now),
+				"editor playback preschedules events up to 1s ahead")
+			_check(editor._sfx._native_player != null and editor._sfx._native_player.playing,
+				"editor preschedule drives the native player")
+			var after_pre: int = editor._sfx_event_index
+			editor._fire_editor_sfx(beat_now)
+			_check(editor._sfx_event_index == after_pre, "editor preschedule never duplicates a beat")
+			var last_at := -INF
+			for event in editor._sfx_events:
+				var event_at: float = editor.editor_sfx_sec(float(event["beat"]), ev_chart.timing, ev_chart.offset_ms)
+				_check(event_at >= last_at, "editor prescheduled at_sec is monotonic")
+				last_at = event_at
+			var resets_before: int = editor._sfx.native_resets
+			editor._rebase_playback(4.0)
+			_check(editor._sfx_event_index == editor._first_sfx_event(4.0),
+				"editor seek clears the prescheduled cursor")
+			_check(editor._sfx.native_resets > resets_before, "editor seek re-anchors the native layer")
+			editor._audio.stop()
+			editor._playing = false
+			# seek 必须清共享 sched 环：新位置拉起后，旧位置排进去的未来事件不能响。
+			editor._sfx.seek_native(0.0)
+			await create_timer(0.05).timeout
+			editor._sfx.play_at("don", 0.5)
+			var stale_before: int = editor._sfx.native_resets
+			editor._sfx.seek_native(0.0)
+			_check(editor._sfx.native_resets > stale_before, "editor seek counts a native reset")
+			# 先等 reset 在音频线程落地，再清 capture；0.5s 的旧事件若没被清掉会在下面响。
+			await create_timer(0.1).timeout
+			capture.clear_buffer()
+			await create_timer(0.6).timeout
+			_check(_capture_peak(capture) < 0.001, "editor seek drops stale pre-scheduled hits")
+			editor._sfx.stop_native()
+			editor._sfx.set_native_enabled(false)
+		else:
+			_check(true, "editor native layer unavailable; preschedule skipped")
 	else:
 		_check(true, "native hit layer unavailable; fallback path only")
 	AudioServer.remove_bus_effect(bus, 0)
@@ -429,6 +569,28 @@ func _write_test_pcm() -> PackedByteArray:
 	for i in frames:
 		var t := float(i) / float(rate)
 		var sample := sin(TAU * 1000.0 * t) * exp(-t * 200.0) * 0.6
+		data.encode_s16(i * 2, int(clampf(sample, -1.0, 1.0) * 32767.0))
+	return data
+
+
+## 同一采样同时砸 voices 声（每路 0.1 gain），返回这段的峰值。
+func _chord_peak(stream, player: AudioStreamPlayer, capture: AudioEffectCapture, voices: int) -> float:
+	capture.clear_buffer()
+	var at := maxf(0.2, player.get_playback_position() + 0.05)
+	for i in voices:
+		stream.call("push_hit_at", 0, at, 1.0, 0.1)
+	await create_timer(0.5).timeout
+	return _capture_peak(capture)
+
+
+## 固定幅度、同相位的正弦音：多声部同时命中时峰值就是各路 gain 之和。
+func _write_tone_pcm(seconds: float, amp: float) -> PackedByteArray:
+	var rate := 48000
+	var frames := int(rate * seconds)
+	var data := PackedByteArray()
+	data.resize(frames * 2)
+	for i in frames:
+		var sample := sin(TAU * 440.0 * float(i) / float(rate)) * amp
 		data.encode_s16(i * 2, int(clampf(sample, -1.0, 1.0) * 32767.0))
 	return data
 

@@ -225,6 +225,11 @@ var _validation_popup_key: String = ""
 const VALIDATION_POPUP_WIDTH := 360.0
 const VALIDATION_POPUP_GAP := 8.0
 const VALIDATION_POPUP_LIFETIME := 5.0
+## 编辑器播放：提前 1 秒把未来事件交给原生层；单帧上限防止超密谱卡住主线程。
+const SFX_PREROLL_MS := 1000.0
+const SFX_PREROLL_MAX := 600
+## seek 后 reset_at 要等一个 mix block 才生效；这两帧先走即时，别把刚排的事件清掉。
+var _sfx_seek_grace: int = 0
 ## 所有音量滑条（编辑器音频弹窗 + 设置 + 试玩设置），打开面板时统一同步。
 var _volume_sliders: Array = []
 
@@ -2064,8 +2069,7 @@ func _on_chart_changed() -> void:
 			_rail_snap_check.set_pressed_no_signal(_app.rail_snap)
 	_build_sfx_events()
 	if _playing and _app != null:
-		_sfx_event_index = _first_sfx_event(_app.playhead_beat)
-		_sfx_last_beat = _app.playhead_beat - 0.001
+		_reanchor_editor_sfx(_app.playhead_beat)
 	_update_transport()
 	_update_status()
 
@@ -2183,8 +2187,12 @@ func _rebase_playback(beat: float) -> void:
 			# 否则 play() 立刻 finished，播放会被误停。
 			if from_sec < _audio.stream.get_length():
 				_audio.play(from_sec)
+				# 原生层和音乐一起跳，预排的 at_sec 才有共同的 playhead。
+				if _audio.playing:
+					_sfx.seek_native(from_sec)
 			else:
 				_audio.stop()
+				_sfx.stop_native()
 	_app.set_playhead(beat)
 
 
@@ -2215,6 +2223,8 @@ func _stop_play() -> void:
 	_loop_enabled = false
 	if _audio != null:
 		_audio.stop()
+	if _sfx != null:
+		_sfx.stop_native()
 	_playing = false
 	if _preview != null:
 		_preview.playing = false
@@ -2295,17 +2305,60 @@ func _fire_editor_sfx(beat: float) -> void:
 	# Forward progress can span many beats after a slow frame. Explicit seeks
 	# already reset the event index in _rebase_playback; do not drop crossed hits.
 	if beat < _sfx_last_beat - 0.001:
-		_sfx_event_index = _first_sfx_event(beat)
-		_sfx_last_beat = beat
+		_reanchor_editor_sfx(beat)
 		return
+	var prescheduled := _editor_pre_scheduled() and _sfx_seek_grace <= 0
+	if _sfx_seek_grace > 0:
+		_sfx_seek_grace -= 1
+	var timing: TimingMap = _app.chart.timing
+	var offset_ms: float = _app.chart.offset_ms
+	var horizon_ms := INF
+	if prescheduled:
+		horizon_ms = timing.beat_to_chart_ms(beat) + SFX_PREROLL_MS
+	var pushed := 0
 	while _sfx_event_index < _sfx_events.size():
 		var event: Dictionary = _sfx_events[_sfx_event_index]
-		if float(event["beat"]) > beat + 0.0001:
-			break
-		if _sfx_enabled:
-			_sfx.play(String(event["kind"]), float(event.get("pitch", 1.0)) * randf_range(0.99, 1.01))
+		var event_beat := float(event["beat"])
+		if event_beat > beat + 0.0001:
+			# Future events are only handed over while the native layer is usable;
+			# otherwise wait until the playhead actually crosses them.
+			if not prescheduled or timing.beat_to_chart_ms(event_beat) > horizon_ms:
+				break
+			if pushed >= SFX_PREROLL_MAX:
+				break
 		_sfx_event_index += 1
+		if not _sfx_enabled:
+			continue
+		var kind := String(event["kind"])
+		var pitch := float(event.get("pitch", 1.0)) * randf_range(0.99, 1.01)
+		if prescheduled:
+			if _sfx.play_at(kind, editor_sfx_sec(event_beat, timing, offset_ms), pitch):
+				pushed += 1
+				continue
+		_sfx.play(kind, pitch)
 	_sfx_last_beat = beat
+
+
+## 编辑器预排的 at_sec：事件拍号 → 音乐流秒。事件按 beat 升序，这个值必须单调不降。
+static func editor_sfx_sec(beat: float, timing: TimingMap, offset_ms: float) -> float:
+	return maxf(0.0, (timing.beat_to_chart_ms(beat) - offset_ms) / 1000.0)
+
+
+## 预排前提：音乐在放、原速、原生层就绪。拖进度条时原生层还没对准，先走即时。
+func _editor_pre_scheduled() -> bool:
+	return _playing and not _seeking and _audio != null and _audio.stream != null \
+		and _audio.playing and is_equal_approx(_audio.pitch_scale, 1.0) and _sfx.can_schedule()
+
+
+## 跳转/循环/换谱：清掉还没响的预排，把原生层对到新的音乐位置。
+func _reanchor_editor_sfx(beat: float) -> void:
+	_sfx_event_index = _first_sfx_event(beat)
+	_sfx_last_beat = beat - 0.001
+	if not _editor_pre_scheduled():
+		return
+	var ms: float = _app.chart.timing.beat_to_chart_ms(beat)
+	if _sfx.seek_native(maxf(0.0, (ms - _app.chart.offset_ms) / 1000.0)):
+		_sfx_seek_grace = 2
 
 
 ## 静止档：前台静置 3s 降到 60fps（操作手感不变，少烧 90% CPU），
@@ -2965,9 +3018,9 @@ func _can_async_open(path: String) -> bool:
 
 
 func _begin_async_open(path: String) -> void:
-	if _load_task != null:
-		return
-	_load_task = AsyncChartLoad.new()
+	if _load_task == null:
+		_load_task = AsyncChartLoad.new()
+	# 连续打开时由 AsyncChartLoad 记下最后一张，旧结果按 token 丢弃。
 	_load_task.begin(path)
 	_load_show_at_msec = Time.get_ticks_msec() + 120
 	if _load_label != null:

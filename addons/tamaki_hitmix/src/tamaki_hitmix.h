@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace godot {
@@ -28,6 +29,15 @@ struct Bank {
 	Sample samples[MAX_SAMPLES];
 };
 
+// 只为泄漏回归测试：活着的 Bank 数量（换采样后旧 bank 必须在最后一个引用释放时消失）。
+inline std::atomic<int> live_banks{ 0 };
+struct BankDeleter {
+	void operator()(Bank *p_bank) const {
+		live_banks.fetch_sub(1, std::memory_order_relaxed);
+		delete p_bank;
+	}
+};
+
 struct Voice {
 	bool active = false;
 	int sample_id = -1;
@@ -35,7 +45,8 @@ struct Voice {
 	double pos = 0.0;
 	double step = 1.0;
 	float gain = 1.0f;
-	Bank *bank = nullptr;
+	// 声部自己持有一份 bank 引用：热换采样后旧 bank 仍随声部存活，最后一个引用释放时自动回收。
+	std::shared_ptr<const Bank> bank;
 };
 
 struct Event {
@@ -47,9 +58,9 @@ struct Event {
 };
 
 struct Layer {
-	std::shared_ptr<Bank> bank_owner;
-	std::atomic<Bank *> bank_raw{ nullptr };
-	std::vector<std::shared_ptr<Bank>> retired_banks;
+	// 只在每个 mix block 开始拷一次引用、主线程换 bank 时写一次；拷贝/赋值都在锁内，锁外做整 bank 拷贝。
+	std::mutex bank_mutex;
+	std::shared_ptr<const Bank> bank;
 	std::atomic<uint32_t> now_head{ 0 };
 	std::atomic<uint32_t> now_tail{ 0 };
 	Event now[128];
@@ -71,6 +82,7 @@ class TamakiHitPlayback : public AudioStreamPlayback {
 	std::atomic<int64_t> pending_seek{ -1 };
 	std::atomic<bool> active{ false };
 	std::atomic<bool> stop_requested{ false };
+	std::atomic<bool> drop_voices{ false };
 	uint32_t seen_generation = 1;
 	hitmix::Voice voices[hitmix::MAX_VOICES];
 
@@ -84,6 +96,7 @@ public:
 	double _get_playback_position() const override;
 	void _seek(double p_position) override;
 	int32_t _mix(AudioFrame *p_buffer, float p_rate_scale, int32_t p_frames) override;
+	void drop_voices_now();
 
 	void set_layer(hitmix::Layer *p_layer, float p_mix_rate, double p_length);
 };
@@ -106,6 +119,7 @@ public:
 	Ref<AudioStreamPlayback> _instantiate_playback() const override;
 
 	int get_layer_id() const;
+	int get_live_bank_count() const;
 	void set_length(double p_seconds);
 	void set_sample(int p_sample_id, const PackedByteArray &p_pcm, int p_rate);
 	void cut_sample(int p_sample_id);

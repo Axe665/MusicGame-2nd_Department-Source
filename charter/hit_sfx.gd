@@ -22,8 +22,8 @@ const HEAD_KINDS := ["don", "path"]
 ## 同一帧内的合键（间隔 ≤ 这个毫秒数）不互相截断，否则双押等同时按下的音符只响一个。
 const HIT_CUT_GRACE_MS := 8
 ## 每种音色独立一组播放器：Estella 的 EstellaAudio 按采样池 4 个、osu 按 Sample 池，
-## 共享轮转会让密集段的开头音抢掉还在响的尾音。
-const PLAYERS_PER_KIND := 4
+## 共享轮转会让密集段的开头音抢掉还在响的尾音。原生层同音色可叠 6 声部，回退池保持一致。
+const PLAYERS_PER_KIND := 6
 
 var _streams: Dictionary = {}
 var _tick_stream: AudioStreamWAV = null
@@ -34,6 +34,8 @@ var _pool_index: Dictionary = {}
 var _index: int = 0
 ## 最近一次真正触发播放的播放器（测试和诊断用）。
 var last_player: AudioStreamPlayer = null
+## 预排层的 seek/stop 次数（测试和诊断用）。
+var native_resets: int = 0
 ## 静音打击音：true 时 play()/play_tick() 直接不发声（编辑器和试玩一致）。
 var muted: bool = false
 ## 自定义开头音效（user:// 路径）。空 = 用内置 don/path；加载失败也退回内置。
@@ -209,6 +211,32 @@ func set_external_playback(value: bool) -> void:
 func reset_native(sec: float) -> void:
 	if _native_stream != null:
 		_native_stream.call("reset_at", sec)
+
+
+## 预排需要内部原生播放器：试玩用外部播放器（自己起播/seek），不能再动它。
+func can_schedule() -> bool:
+	return _native_enabled and _native_ready and _native_stream != null and not _native_external
+
+
+## 编辑器 transport：让原生层跟着音乐一起起播/跳转。预排的 at_sec 是绝对流时间，
+## 两边的 playhead 必须对齐，否则音效会整体提前或延后。清空旧预排由 seek 完成。
+func seek_native(sec: float) -> bool:
+	if not can_schedule():
+		return false
+	native_resets += 1
+	# 先停旧 playback，避免它在新位置消费/保留旧 sched；再 reset 清环并重设 playhead。
+	if _native_player != null:
+		_native_player.stop()
+	_native_stream.call("reset_at", maxf(0.0, sec))
+	_ensure_native_player()
+	_native_player.play(maxf(0.0, sec))
+	return true
+
+
+func stop_native() -> void:
+	if _native_player != null:
+		_native_player.stop()
+	native_resets += 1
 
 
 func _ensure_native_player() -> void:

@@ -110,6 +110,8 @@ var _finished: bool = false
 var _audio_available: bool = false
 var _start_chart_ms: float = 0.0
 var _last_chart_ms: float = -INF
+## 画面时间：只喂预览/HUD，判定仍用 _chart_ms()。长卡顿后逐帧追赶。
+var _visual_ms: float = 0.0
 var _clock := AudioClock.new()
 ## 本局倍速（setup 时从 next_playback_rate 取，跑起来后不再变）。
 var playback_rate: float = 1.0
@@ -384,6 +386,7 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String, p_level: f
 	print("[playtest] start beat=%.2f timeline=%.2f auto=%s notes=%d from=%d" % [
 		start_beat, _timeline_start_beat, str(auto_play), _ordered_notes.size(), _judge_from])
 	_last_chart_ms = -INF
+	_visual_ms = _timeline_start_ms
 	_preview.chart_override = chart
 	_preview.reset_path_cuts()
 	_preview.follow_app = false
@@ -918,6 +921,9 @@ func _set_paused(value: bool) -> void:
 	if _finished:
 		return
 	_paused = value
+	# 暂停/恢复不带着追赶差距走：画面直接停在音频当前时刻。
+	if value and is_finite(_last_chart_ms):
+		_visual_ms = _last_chart_ms
 	if not replay_mode:
 		# 回放里清空队列会丢掉「已分派、还没被判定消费」的按键，判定就漂了。
 		_key_presses.clear()
@@ -1372,6 +1378,7 @@ func _start_audio() -> void:
 	var bench_audio := bench_mode and "--bench-audio" in OS.get_cmdline_user_args()
 	# 回放从录制起点开始，不加预读：否则音频会比判定早一大截。
 	_start_chart_ms = _replay_start_ms if replay_mode else chart.timing.beat_to_chart_ms(_timeline_start_beat)
+	_visual_ms = _start_chart_ms
 	# 重开/重进时先停掉旧播放器，避免音频叠加。
 	if _audio != null:
 		_audio.stop()
@@ -1433,9 +1440,11 @@ func _start_hit_player(from_sec: float, autoplay: bool = true) -> void:
 		_sfx.set_external_playback(false)
 		return
 	_sfx.set_external_playback(true)
-	_sfx_pre_scheduled = auto_play and not replay_mode and not offline_mode \
+	# AUTO 的整张预排表已知；回放的 press 不带 kind，不能提前知道哪颗会命中，
+	# 只能在实际命中时按当前音频时间排程（见 _queue_replay_sfx）。
+	_sfx_pre_scheduled = (auto_play or replay_mode) and not offline_mode \
 		and is_equal_approx(playback_rate, _audio_stream_rate)
-	if _sfx_pre_scheduled and _sfx_events.is_empty():
+	if _sfx_pre_scheduled and not replay_mode and _sfx_events.is_empty():
 		_build_sfx_events()
 	if _hit_player != null:
 		_hit_player.stop()
@@ -1478,9 +1487,12 @@ func _process(delta: float) -> void:
 		_pump_sfx(chart_ms)
 	var judge_ms := chart_ms + _active_offset()
 	_judge_ms_now = judge_ms
+	# 判定/输入用真实音频时钟；画面只追它，卡顿时单帧最多走一帧。
+	_visual_ms = chart_ms if offline_mode else VisualClock.advance(_visual_ms, chart_ms)
 	var beat := chart.timing.chart_ms_to_beat(chart_ms)
+	var visual_beat := chart.timing.chart_ms_to_beat(_visual_ms)
 	_preview.playing = true
-	_preview.prepare_playtest_frame(beat, delta)
+	_preview.prepare_playtest_frame(visual_beat, delta)
 	if replay_mode:
 		_apply_replay_input(judge_ms)
 	elif auto_play:
@@ -1734,6 +1746,7 @@ func _seek_replay(fraction: float) -> void:
 	_judge_ms_now = target_ms + _active_offset()
 	# 暂停中拖动时 _process 不跑，这里手动把画面刷新到目标时刻。
 	_preview.playing = true
+	_visual_ms = target_ms
 	_preview.time_beat = beat_now
 	_preview.prepare_playtest_frame(beat_now, 0.0)
 	_update_hud_state()
@@ -1741,6 +1754,7 @@ func _seek_replay(fraction: float) -> void:
 	# HUD 刷新可能经过 _chart_ms() 把时钟往前带 0.1–0.3ms；落点要以目标为准。
 	_replay_ms = target_ms
 	_last_chart_ms = target_ms
+	_visual_ms = target_ms
 	_judge_ms_now = target_ms + _active_offset()
 	_seek_audio_to(target_ms)
 	if target >= _replay_total_ms - 1.0:
@@ -1777,9 +1791,21 @@ func _play_hit(kind: String, pitch: float = 1.0) -> void:
 	if _sim_silent:
 		return
 	# AUTO 的 don/bell/slide/tail 已经在 _pump_sfx 里按谱面时间预排，避免二次出声。
+	# 回放不知道下一刻会打中哪颗，只能在命中发生时才排到当前音频时间。
 	if _sfx_pre_scheduled and kind in SFX_PRE_KINDS:
+		if replay_mode:
+			_queue_replay_sfx(kind, pitch)
 		return
 	_sfx.play(kind, pitch)
+
+
+## 回放的 press 只带按键/坐标，不带 kind，无法提前映射成音符命中；所以这里
+## 在命中真正发生时把音效排到当前音频时间。复用 AUTO 的锚点、1 秒窗口和游标，
+## 但这是“当前音频时间”的排程，不是对原始 press 的采样级还原。
+func _queue_replay_sfx(kind: String, pitch: float) -> void:
+	var ms := _chart_ms()
+	_sfx_events.append({"ms": ms, "kind": kind, "pitch": pitch})
+	_pump_sfx(ms)
 
 
 ## 回放时用录制里的 offset，不去改用户设置。
@@ -3292,7 +3318,7 @@ func _update_hud_state() -> void:
 	_preview.hud_max_combo = _max_combo
 	_preview.hud_tiers = _tier_counts.duplicate()
 	_preview.hud_auto = auto_play
-	_preview.hud_ms = _chart_ms()
+	_preview.hud_ms = _visual_ms
 	_preview.hud_total_ms = chart.timing.beat_to_chart_ms(chart.duration_beats())
 
 
