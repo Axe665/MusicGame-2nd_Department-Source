@@ -274,10 +274,9 @@ var _cursor_layer: Control
 ## 分层 overlay：每层一个 CanvasItem，只有内容变化的层才 queue_redraw。
 ## 顺序就是绘制顺序（下 → 上），和 draw_overlay() 的历史顺序一致。
 const OVERLAY_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes", "fx", "hud_live", "hud_static"]
-## 所有场景层（含 FX）：只有整层强制重画时用；每帧路径见 OVERLAY_DRAWN_LAYERS。
+## 时间/镜头/几何变化时，这些层都要重画（含 FX 与 HUD：游戏内元素同帧）。
 const OVERLAY_SCENE_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes", "fx"]
-## 每帧重画的场景层（FX 单独判断：没有粒子时整层不重画）。
-const OVERLAY_DRAWN_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes"]
+
 ## HUD 拆两层只为绘制顺序（连击要压在轨迹下面），和场景层同帧重画。
 ## 早先按 16.7ms/50ms 门限限频：60Hz 屏上 16.7ms 门限会隔帧通过，HUD 实际只有 30Hz；
 ## 信息列 20Hz 更是和画面明显脱节，所以门限整个去掉。
@@ -1222,12 +1221,9 @@ func _process(_delta: float) -> void:
 	var fx_live := not _pulses.is_empty() or not _note_pops.is_empty() \
 		or not _ring_lights.is_empty() or not _track_hits.is_empty()
 	if scene_dirty:
-		_invalidate_layers(OVERLAY_DRAWN_LAYERS)
-		# FX 层大多数帧没有任何粒子：场景层重画时不再顺带把它一起重画。
-		if fx_live:
-			_invalidate_layers(["fx"])
-		# HUD 两层拆开：环进度按 1/4096 量化，信息列跟着判定/设置走。
-		_invalidate_hud_if_changed(chart, t)
+		_invalidate_layers(OVERLAY_SCENE_LAYERS)
+		# HUD 跟场景同帧重画：游戏内元素必须保持一致的刷新节奏。
+		_invalidate_hud()
 		_perf_frames += 1
 		if chart != null:
 			var bars_t := Time.get_ticks_usec()
@@ -3082,52 +3078,7 @@ func _redraw_all() -> void:
 
 ## HUD 两层跟主画面同帧重画。queue_redraw 每帧只合并一次，所以判定再密也只是一帧一次。
 func _invalidate_hud() -> void:
-	_hud_live_key = ""
-	_hud_static_key = ""
 	_invalidate_layers(["hud_live", "hud_static"])
-
-
-## HUD 只在输入真的变了才重画。场景层每帧都在动，但进度环和信息列不是：
-## 进度按 1/4096 量化（进度圆周长约 1250px，一步 0.3px，看不出台阶），
-## 准度/曲名/评级只在判定或设置变化时更新。少画一层就少一次 canvas 提交。
-var _hud_live_key: String = ""
-var _hud_static_key: String = ""
-
-
-func _invalidate_hud_if_changed(chart: Chart, t: float) -> void:
-	if not show_hud:
-		# 关掉 HUD 时还要重画一次，把上一层留下的画面擦掉。
-		if _hud_live_key != "off":
-			_hud_live_key = "off"
-			_hud_static_key = "off"
-			_invalidate_layers(["hud_live", "hud_static"])
-		return
-	var progress := 0.0
-	if chart != null:
-		progress = clampf(t / maxf(1.0, chart.duration_beats()), 0.0, 1.0)
-	var last_error := hud_errors[-1] if not hud_errors.is_empty() else 0.0
-	# 进度环（hud_live）也画编辑器的评级和误差条，所以判定相关的东西进同一段键。
-	var shared := "%s|%d|%s|%s|%s|%s|%s|%s|%s|%s|%d" % [playtest_mode,
-		chart.get_instance_id() if chart != null else 0, size,
-		hud_options.get("opacity", 100), hud_options.get("scale", 100), hud_accuracy,
-		hud_rating, hud_errors.size(), last_error, hud_auto, roundi(progress * 4096.0)]
-	if shared != _hud_live_key:
-		_hud_live_key = shared
-		_invalidate_layers(["hud_live"])
-	# 只有真的画出来的东西才进键：进度百分比/用时是可选项，关掉时别让它们每帧失效。
-	var optional := ""
-	if bool(hud_options.get("show_percent", false)):
-		optional += "|%d" % roundi(progress * 100.0)
-	if bool(hud_options.get("show_time", false)):
-		optional += "|%.0f/%.0f" % [hud_ms, hud_total_ms]
-	var stat := "%s|%s|%s|%s|%s%s|%s" % [shared, hud_title, hud_difficulty,
-		hud_errors.size(), hud_options, optional, _video != null and _video.visible]
-	if show_debug:
-		# 调试叠层画的是帧率/毫秒数，每帧都在变，不能进缓存。
-		stat = "%s|%d" % [stat, Time.get_ticks_msec()]
-	if stat != _hud_static_key:
-		_hud_static_key = stat
-		_invalidate_layers(["hud_static"])
 
 
 func _invalidate_layers(layers: Array) -> void:
