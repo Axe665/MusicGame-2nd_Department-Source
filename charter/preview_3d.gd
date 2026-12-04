@@ -276,6 +276,8 @@ var _cursor_layer: Control
 const OVERLAY_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes", "fx", "hud_live", "hud_static"]
 ## 时间/镜头/几何变化时，这些层都要重画。
 const OVERLAY_SCENE_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes", "fx"]
+## 每帧重画的场景层（FX 单独判断：没有粒子时整层不重画）。
+const OVERLAY_DRAWN_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes"]
 ## HUD 拆两层只为绘制顺序（连击要压在轨迹下面），和场景层同帧重画。
 ## 早先按 16.7ms/50ms 门限限频：60Hz 屏上 16.7ms 门限会隔帧通过，HUD 实际只有 30Hz；
 ## 信息列 20Hz 更是和画面明显脱节，所以门限整个去掉。
@@ -1217,16 +1219,21 @@ func _process(_delta: float) -> void:
 	# 分层后：时间/镜头变化重画所有场景层；只有特效在动时只重画特效层。
 	var scene_dirty := _playhead_redraw_pending or time_changed or view_changed or flat_dirty
 	_playhead_redraw_pending = false
+	var fx_live := not _pulses.is_empty() or not _note_pops.is_empty() \
+		or not _ring_lights.is_empty() or not _track_hits.is_empty()
 	if scene_dirty:
-		_invalidate_layers(OVERLAY_SCENE_LAYERS)
-		# HUD 拆两层：环进度 60Hz 就够，信息列本来就只有 20Hz 的新值。
-		_invalidate_hud()
+		_invalidate_layers(OVERLAY_DRAWN_LAYERS)
+		# FX 层大多数帧没有任何粒子：场景层重画时不再顺带把它一起重画。
+		if fx_live:
+			_invalidate_layers(["fx"])
+		# HUD 两层拆开：环进度按 1/4096 量化，信息列跟着判定/设置走。
+		_invalidate_hud_if_changed(chart, t)
 		_perf_frames += 1
 		if chart != null:
 			var bars_t := Time.get_ticks_usec()
-			_update_bar_multimesh(chart, t)
+			_update_bar_multimesh(chart, t, mesh_key)
 			_perf_sections[6] += Time.get_ticks_usec() - bars_t
-	elif not _pulses.is_empty() or not _note_pops.is_empty() or not _ring_lights.is_empty() or not _track_hits.is_empty():
+	elif fx_live:
 		_invalidate_layers(["fx"])
 		_perf_frames += 1
 	if show_storyboard and _storyboard != null and (time_changed or _sb_queued_ms < -1.0e8):
@@ -3075,7 +3082,51 @@ func _redraw_all() -> void:
 
 ## HUD 两层跟主画面同帧重画。queue_redraw 每帧只合并一次，所以判定再密也只是一帧一次。
 func _invalidate_hud() -> void:
+	_hud_live_key = ""
+	_hud_static_key = ""
 	_invalidate_layers(["hud_live", "hud_static"])
+
+
+## HUD 只在输入真的变了才重画。场景层每帧都在动，但进度环和信息列不是：
+## 进度按 1/4096 量化（进度圆周长约 1250px，一步 0.3px，看不出台阶），
+## 准度/曲名/评级只在判定或设置变化时更新。少画一层就少一次 canvas 提交。
+var _hud_live_key: String = ""
+var _hud_static_key: String = ""
+
+
+func _invalidate_hud_if_changed(chart: Chart, t: float) -> void:
+	if not show_hud:
+		# 关掉 HUD 时还要重画一次，把上一层留下的画面擦掉。
+		if _hud_live_key != "off":
+			_hud_live_key = "off"
+			_hud_static_key = "off"
+			_invalidate_layers(["hud_live", "hud_static"])
+		return
+	var progress := 0.0
+	if chart != null:
+		progress = clampf(t / maxf(1.0, chart.duration_beats()), 0.0, 1.0)
+	var last_error := hud_errors[-1] if not hud_errors.is_empty() else 0.0
+	# 进度环（hud_live）也画编辑器的评级和误差条，所以判定相关的东西进同一段键。
+	var shared := "%s|%s|%s|%s|%s|%s|%s|%s|%s|%d" % [playtest_mode, size,
+		hud_options.get("opacity", 100), hud_options.get("scale", 100), hud_accuracy,
+		hud_rating, hud_errors.size(), last_error, hud_auto, roundi(progress * 4096.0)]
+	if shared != _hud_live_key:
+		_hud_live_key = shared
+		_invalidate_layers(["hud_live"])
+	# 只有真的画出来的东西才进键：进度百分比/用时是可选项，关掉时别让它们每帧失效。
+	var optional := ""
+	if bool(hud_options.get("show_percent", false)):
+		optional += "|%d" % roundi(progress * 100.0)
+	if bool(hud_options.get("show_time", false)):
+		optional += "|%.0f/%.0f" % [hud_ms, hud_total_ms]
+	var stat := "%s|%s|%s|%s|%s%s|%s" % [shared, hud_title, hud_difficulty,
+		hud_errors.size(), hud_options, optional, _video != null and _video.visible]
+	if show_debug:
+		# 调试叠层画的是帧率/毫秒数，每帧都在变，不能进缓存。
+		stat = "%s|%d" % [stat, Time.get_ticks_msec()]
+	if stat != _hud_static_key:
+		_hud_static_key = stat
+		_invalidate_layers(["hud_static"])
 
 
 func _invalidate_layers(layers: Array) -> void:
@@ -3280,7 +3331,13 @@ func _draw_bar_lines(canvas: Control, chart: Chart, beat: float, _pre: float) ->
 
 ## 小节线实例化：一帧的所有线段写进同一个 MultiMesh，只提交一次。
 ## 逐段四边形 + 着色器做 1.2px 抗锯齿，替代每条线一根 AA polyline。
-func _update_bar_multimesh(chart: Chart, beat: float) -> void:
+var _bar_boundary := PackedVector2Array()
+var _bar_gaps := PackedByteArray()
+var _bar_boundary_key: String = ""
+var _bar_boundary_chart: Chart = null
+
+
+func _update_bar_multimesh(chart: Chart, beat: float, shape_key: String) -> void:
 	if _bars_multi == null:
 		return
 	if not bar_lines_visible:
@@ -3291,14 +3348,25 @@ func _update_bar_multimesh(chart: Chart, beat: float) -> void:
 	if bars.is_empty():
 		_bars_multi.visible_instance_count = 0
 		return
-	var frame := _frame_for(chart, beat)
-	var boundary: Array[Dictionary] = []
-	# 144 段：段越短，实例化直线的接缝台阶越小。
-	for i in 144:
-		boundary.append(frame.point_at(float(i) / 144.0))
-	# 复用首点，避免 u=1 取到相邻段时在接缝处冒出一根小刺。
-	boundary.append(boundary[0])
-	var need := bars.size() * (boundary.size() - 1)
+	# 环的形状只在形变/镜头变化时变；不变的帧直接复用设计坐标采样，
+	# 省掉每帧 144 次 point_at（每次都分配一个 Dictionary）。
+	if _bar_boundary_key != shape_key or _bar_boundary_chart != chart:
+		_bar_boundary_key = shape_key
+		_bar_boundary_chart = chart
+		var frame := _frame_for(chart, beat)
+		_bar_boundary.resize(145)
+		_bar_gaps.resize(145)
+		# 144 段：段越短，实例化直线的接缝台阶越小。
+		for i in 144:
+			var sample := frame.point_at(float(i) / 144.0)
+			_bar_boundary[i] = sample["point"]
+			_bar_gaps[i] = 1 if bool(sample.get("gap", false)) else 0
+		# 复用首点，避免 u=1 取到相邻段时在接缝处冒出一根小刺。
+		_bar_boundary[144] = _bar_boundary[0]
+		_bar_gaps[144] = _bar_gaps[0]
+	var boundary := _bar_boundary
+	var gaps := _bar_gaps
+	var need := bars.size() * 144
 	if _bars_capacity < need:
 		_bars_capacity = maxi(need, maxi(256, _bars_capacity * 2))
 		_bars_multi.instance_count = _bars_capacity
@@ -3311,9 +3379,9 @@ func _update_bar_multimesh(chart: Chart, beat: float) -> void:
 		# 纯白在深色背景上太抢眼，压一层浅灰；和判定环的冷白区分开。
 		var color := Color(0.82, 0.85, 0.89, alpha)
 		var previous := Vector2(INF, INF)
-		for item in boundary:
-			var point := project_design((item["point"] as Vector2) * progress)
-			if bool(item.get("gap", false)) or not _valid_point(point):
+		for i in 145:
+			var point := project_design(boundary[i] * progress)
+			if gaps[i] != 0 or not _valid_point(point):
 				previous = Vector2(INF, INF)
 				continue
 			if _valid_point(previous):

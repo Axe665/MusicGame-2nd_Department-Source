@@ -58,6 +58,7 @@ func _initialize() -> void:
 		"test_path_paste_chain",
 		"test_path_chain_judgement",
 		"test_ribbon_arrays",
+		"test_hud_redraw_key",
 		"test_path_preview_visibility",
 		"test_path_stroke_cache",
 		"test_path_erase_overlap",
@@ -1361,6 +1362,30 @@ func test_ribbon_arrays() -> bool:
 	eq(surface.mesh.get_surface_count(), 1, "the surface is reused instead of rebuilt")
 	eq(surface.mesh.surface_get_array_len(0), 36, "the vertex count is unchanged")
 	eq(surface.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX], first, "in-place refresh keeps the same surface")
+	return true
+
+
+## HUD 只在输入变化时重画：键不变就不能再 queue_redraw 整层。
+func test_hud_redraw_key() -> bool:
+	var chart := ChartIO.load_chart("res://charts/夜に駆ける（示例）/chart.json")
+	if chart == null:
+		return false
+	var preview := PathStrokeProbe.new()
+	preview._invalidate_hud_if_changed(chart, 1.0)
+	var live := preview._hud_live_key
+	var stat := preview._hud_static_key
+	ok(not live.is_empty() and not stat.is_empty(), "the hud key is built from the hud inputs")
+	preview._invalidate_hud_if_changed(chart, 1.0)
+	eq(preview._hud_live_key, live, "an unchanged frame keeps the same hud key")
+	eq(preview._hud_static_key, stat, "the static column keeps its key too")
+	preview.hud_accuracy = 99.5
+	preview._invalidate_hud_if_changed(chart, 1.0)
+	ok(preview._hud_live_key != live, "a new accuracy invalidates the hud")
+	# 进度按 1/4096 量化：远小于一格的移动不该让进度环重画。
+	var steady := preview._hud_live_key
+	preview._invalidate_hud_if_changed(chart, 1.0 + chart.duration_beats() / 65536.0)
+	eq(preview._hud_live_key, steady, "sub-step progress keeps the key")
+	preview.free()
 	return true
 
 
