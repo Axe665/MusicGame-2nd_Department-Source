@@ -137,3 +137,4 @@ BPM 检测、FLAC 转码、变速不变调和视频封装都走同一个入口 `
 - Linux 的「音频后端」可以选 PulseAudio（PipeWire 兼容层）或 ALSA，同样写进 `override.cfg`，重启生效。Windows / macOS 不需要这一项。
 - 驱动不报延迟时（ALSA 会报 0），试玩时钟按请求缓冲补偿，避免音符比声音早到。
 - 判定偏移和输出延迟的校准见 [试玩与判定](playtest.md#偏移与校准)。
+- 现有 BGM/打击音双播放器、双时钟的问题与重做方案见 [音频后端重做方案](audio-backend.md)。

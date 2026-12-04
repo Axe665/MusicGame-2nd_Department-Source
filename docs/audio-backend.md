@@ -1,0 +1,575 @@
+# 音频后端重做方案
+
+> 状态：设计 + 测量方案，不改变现有播放路径。本文所有“现状”判断都带 `file:line`；候选库的结论按本仓库的平台与需求打分，不是通用评测。
+>
+> 目标不是“换一个更高级的音频库”，而是让 **BGM 和打击音在同一个混音回调里、用同一个采样计数器** 前进；设备层是否替换是后话。
+
+## 0. 结论摘要
+
+- 现状的核心问题不是 Godot 的 `AudioStreamPlayer` 音质，而是 **BGM 和打击音是两个独立播放器、两个播放头、三套时钟**：试玩用 `AudioClock`，编辑器用逐帧 `playback_position + mix - latency`，校准对话框又一套（`charter/main.gd:2395-2397`、`charter/calibration_dialog.gd:157-161`）。同帧 `play()` 只保证块边界接近，不保证采样对齐（`charter/playtest.gd:1429-1430`）。
+- 首选路线：**保留 Godot 的设备层，先把 BGM 解码和打击音混音合并进同一个 `AudioStreamPlayback._mix()`**；用 `miniaudio` 只做解码（`MA_NO_DEVICE_IO`，不碰设备），OGG Vorbis 用 `stb_vorbis`。这样不引入新设备线程、不改变 Godot 的设备选择/导出流程，却拿到唯一的采样计数。
+- 备选路线：如果测量证明设备层本身是瓶颈（Windows 独占、设备热插拔、PipeWire 之外的延迟），再把 `ma_device` 接到同一个 `AudioMixer::mix()` 后面；这是第 5 阶段，不是第一步。
+- 不建议 SoLoud：它的稳定版停在 2020 年，且没有采样级“在指定帧起播”的调度语义；SDL3 音频的设备层很好，但解码要额外带 SDL_mixer，接入成本高于先合并混音。
+- 第一步（1–2 天，独立 PR）：在 `addons/tamaki_hitmix` 暴露精确的 `playhead` 帧数，加一个 `--audio-debug` 日志对比 BGM 与打击音的帧差；不改声音、不改时钟。验证通过后再动解码。
+
+## 1. 现状图
+
+### 1.1 数据流与线程边界
+
+```text
+主线程 (GDScript)                          AudioServer 音频线程                     设备/驱动
+──────────────────────────────────────────────────────────────────────────────────────────────
+Playtest._audio.play(lead_sec)  ──►  AudioStreamPlaybackWAV/OGG::mix()  ──► Music bus ─┐
+Playtest._hit_player.play(...)  ──►  TamakiHitPlayback::_mix()           ──► SFX bus   ─┼─► Master ─► 驱动
+Editor._audio.play()            ──►  （同上，两个独立播放器）                              ┘
+                                                                                          
+AudioClock.update()  ◄── get_playback_position() + get_time_since_last_mix() - latency
+Editor._process()    ◄── 同一公式，但每帧直接算，不取中位数、不冻结
+CalibrationDialog    ◄── 同一公式，第三种写法
+
+BGA: VideoStreamPlayer（自己的解码线程/播放位置） ◄── beat 来自上面的音频时钟
+导出: Master 静音 + ffmpeg 读源文件 + 单独的 _render_sfx()（不经过游戏混音）
+```
+
+### 1.2 逐项事实
+
+**BGM**
+
+- 试玩创建 `AudioStreamPlayer`，走 `Music` 总线，`pitch_scale = playback_rate / stream_rate`，`play(lead_sec)`（`charter/playtest.gd:1405-1418`）。
+- 编辑器另建一个 `AudioStreamPlayer`，同样走 `Music`（`charter/main.gd:1817-1822`）。
+- 音频格式：WAV/OGG/MP3 由 Godot 原生解码，FLAC 等经 ffmpeg 转 OGG（`core/chart_io.gd:1734-1756`）；超过 64MB 的 WAV 播放前转 OGG（`core/media_io.gd:236-268`）。
+
+**打击音**
+
+- 原生层是自定义 `AudioStream`/`AudioStreamPlayback`，在 `_mix()` 里按采样帧混音（`addons/tamaki_hitmix/src/tamaki_hitmix.cpp:98-283`）。
+- 试玩给它单独建一个 `AudioStreamPlayer`，走 `SFX` 总线（`charter/playtest.gd:1453-1461`）；编辑器也给它单独一个播放器（`charter/hit_sfx.gd:242-250`）。
+- 声部：每采样 6 声部、全局 32，满则顶最老（`addons/tamaki_hitmix/src/tamaki_hitmix.cpp:203-207`）；`push_hit_at` 的目标帧按 `AudioServer.get_mix_rate()` 换算（`addons/tamaki_hitmix/src/tamaki_hitmix.cpp:359-366`）。
+- `_mix()` 结束时把 `playhead` 推进 `p_frames`（`addons/tamaki_hitmix/src/tamaki_hitmix.cpp:281`）；这个计数在头文件里已存在（`addons/tamaki_hitmix/src/tamaki_hitmix.h:81`），但只以秒的形式暴露：`_get_playback_position()` 返回 `playhead / mix_rate`（`addons/tamaki_hitmix/src/tamaki_hitmix.cpp:90-92`）。
+- 原生层忽略 `p_rate_scale`，固定原速（`addons/tamaki_hitmix/src/tamaki_hitmix.cpp:109`）；倍速由音乐流自己处理（`addons/tamaki_hitmix/README.md:67`）。
+- 原生层不可用时回退到每种音色 6 个 `AudioStreamPlayer` 的池（`charter/hit_sfx.gd:24-26`、`charter/hit_sfx.gd:72-89`、`charter/hit_sfx.gd:428-451`）；这条路径没有采样级预排。
+
+**时钟**
+
+- 试玩用 `AudioClock`：等 `playback > 0` 后锚定，驱动延迟在 250ms 窗口取中位数后冻结，4ms 死区做漂移修正（`core/audio_clock.gd:14-26`、`core/audio_clock.gd:78-136`）。
+- 试玩每帧传入 `get_playback_position()`、`AudioServer.get_time_since_last_mix()`、`_effective_latency()`（`charter/playtest.gd:1937-1948`）。
+- 编辑器每帧直接算 `(playback_position + time_since_last_mix - output_latency) * 1000 + offset`，没有中位数冻结（`charter/main.gd:2395-2397`）。
+- 校准对话框同样直接算（`charter/calibration_dialog.gd:157-161`）。
+- 设备切换时只有试玩调用 `_clock.reset_latency()`（`charter/playtest.gd:335-338`）；编辑器和校准没有对应处理。
+
+**设备**
+
+- `App` 每 1.5 秒轮询一次设备列表；丢失时切到 `Default`，恢复时切回保存的设备，并发出 `audio_device_changed`（`charter/app.gd:1005-1048`、`charter/app.gd:1051-1058`）。
+- 延迟兜底：手动值 > 驱动报告 > 请求缓冲（`charter/app.gd:1067-1078`）。
+- 项目只设了 `output_latency=3`、`mix_rate=48000`（`project.godot:24-26`）；仓库里没有 bus layout，也没有 Master 限幅器。原生层只对自己的 buffer 做硬 clamp（`addons/tamaki_hitmix/src/tamaki_hitmix.cpp:275-279`），BGM 与打击音在 Master 相加后仍可能削顶。
+
+**导出**
+
+- 导出时把 Master 总线静音（`core/video_export.gd:221-223`），用离线 `Playtest` 逐帧推进（`core/video_export.gd:234-241`）。
+- 打击音不经过游戏混音：`_play_hit()` 只把事件记到 `sfx_capture`（`charter/playtest.gd:1784-1790`），导出器再用 `_render_sfx()` 单独合成一条 44.1k 单声道 WAV（`core/video_export.gd:398-405`）。
+- BGM 直接用源文件/转码缓存，由 ffmpeg 和视频封装（`core/video_export.gd:299-303`、`core/video_export.gd:351-363`、`core/video_export.gd:366-395`）。
+- 因此“游戏里听到的混音”和“导出文件里的混音”是两套实现，导出无法验证游戏混音。
+
+**BGA**
+
+- `VideoStreamPlayer` 由 `beat` 驱动，`speed_scale = playback_rate`；播放中位置差超过 0.20 秒才 seek，暂停时单独暂停（`charter/preview_3d.gd:1629-1676`）。
+- 视频目标时间是 `chart_ms - offset + video_offset`（`charter/preview_3d.gd:1664`），这里的 `chart_ms` 来自上面的音频时钟；视频解码/显示自己的延迟没有补偿。
+
+### 1.3 不一致点
+
+| 编号 | 不一致 | 后果 | 证据 |
+|---|---|---|---|
+| I1 | BGM 与打击音是两个播放器、两个 `playhead` | 同帧 `play()` 只保证块边界接近；起播顺序、设备重启、seek 都可能让两者相差一个 block | `charter/playtest.gd:1429-1430`、`addons/tamaki_hitmix/src/tamaki_hitmix.cpp:281`、`addons/tamaki_hitmix/src/tamaki_hitmix.cpp:90-92` |
+| I2 | 三套时钟写法 | 试玩有中位数冻结，编辑器/校准没有；同一首歌在不同界面听到的判定时刻可能不同 | `core/audio_clock.gd:78-136`、`charter/main.gd:2395-2397`、`charter/calibration_dialog.gd:157-161` |
+| I3 | 设备切换只重置试玩时钟 | 编辑器不重新采样延迟；设备重启后 BGM/打击音两个播放头可能不同步 | `charter/app.gd:1026-1048`、`charter/playtest.gd:335-338` |
+| I4 | 打击音目标帧按 `AudioServer` mix rate 换算，BGM 位置是流时间 | 倍速/`stream_rate`/重采样时，两者的时间域不是同一个；靠 `_sfx_anchor` 人工换算 | `addons/tamaki_hitmix/src/tamaki_hitmix.cpp:359-366`、`charter/playtest.gd:1228-1259` |
+| I5 | 原生层忽略 `p_rate_scale` | 倍速回退到 `pitch_scale` 时，打击音仍是原速；预排锚点与实际播放头可能偏 | `addons/tamaki_hitmix/src/tamaki_hitmix.cpp:109`、`addons/tamaki_hitmix/README.md:67` |
+| I6 | BGA 有独立解码时钟，只在 0.2s 误差时 seek | 音画在缓冲变化/设备切换后可能短暂错位；视频显示延迟未补偿 | `charter/preview_3d.gd:1659-1676` |
+| I7 | 导出是另一套混音 | 导出无法证明游戏内 BGM+打击音对齐；Master 静音是全局副作用 | `core/video_export.gd:221-223`、`core/video_export.gd:398-405` |
+| I8 | 有三条打击音路径：原生、播放器池、离线合成 | 三条路径的时序/音量/截停语义不完全一致，回归面大 | `charter/hit_sfx.gd:409-451`、`charter/playtest.gd:1784-1799`、`core/video_export.gd:398-405` |
+| I9 | 没有统一的 Master 限幅 | 原生层只 clamp 自己的 buffer，BGM+SFX 在 Master 相加可能削顶 | `addons/tamaki_hitmix/src/tamaki_hitmix.cpp:275-279`、`project.godot:24-26` |
+
+## 2. 目标架构
+
+### 2.1 原则
+
+1. **一个混音回调**：BGM 解码后的 PCM 和打击音声部在同一个 `mix(float* out, frames)` 里相加。第 3 阶段这个回调是 `AudioStreamPlayback._mix()`；第 5 阶段如果换设备，同一个函数挂到 `ma_device` 的 data callback 上。
+2. **一个采样计数器**：`mix_frames` 只由混音回调递增，BGM、打击音、时钟、BGA、导出全部读它。不再用 `AudioStreamPlayer.get_playback_position()` 作为主时钟。
+3. **延迟是常量，不是时钟**：驱动延迟只在起播/设备切换时测一次，用来把 `mix_ms` 换算成 `heard_ms`；不再每帧追着 `get_output_latency()` 的噪声跑。
+4. **回调里不分配、不阻塞、不做文件 IO**：解码在独立线程填 ring；主线程只 push 事件和读 atomic。
+5. **平台缺失就回退**：原生扩展只有 Linux/Windows x86_64（`addons/tamaki_hitmix/tamaki_hitmix.gdextension:7-12`）；macOS/Android/Web/headless 继续走现有 Godot 路径。
+
+### 2.2 组件图
+
+```text
+GDScript (主线程)                  AudioMixer (C++, 音频线程)                 设备
+────────────────────────────────────────────────────────────────────────────────
+AudioEngine.play_music(path) ──►  MusicDecoder 线程 ──► SPSC ring (f32 stereo)
+AudioEngine.push_hit_at(...) ──►  hit event ring ──►  voice mix ──┐
+AudioEngine.seek(ms)        ──►  seek generation ──►  reset voices │
+                                                                  ├─► gain/limiter ─► out
+AudioEngine.get_frames()   ◄──  mix_frames (atomic)               │
+AudioEngine.get_heard_ms() ◄──  mix_frames - latency_frames       │
+                                                                  │
+BGA: beat 来自 get_heard_ms() ──► VideoStreamPlayer.stream_position
+导出: AudioEngine.render_offline() ──► 同一 mix()，不打开设备
+```
+
+### 2.3 唯一主时钟
+
+```text
+mix_ms    = base_chart_ms + (mix_frames / mix_rate) * 1000
+heard_ms  = mix_ms - latency_ms
+now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix_rate) * 1000
+```
+
+- `mix_frames` 由回调在块末 `fetch_add(frames)`，精确到采样帧；长曲不丢精度。
+- `elapsed` 在宿主模式下用 `AudioServer.get_time_since_last_mix()`；自己开设备时用回调时间戳。只用于把 60fps 的 UI 插值平滑，不参与判定基准。
+- `latency_ms` 在起播时取一次（复用 `App.effective_latency_sec()`，`charter/app.gd:1067-1078`），设备切换后重新取一次。取错只会造成固定偏移，不会漂移。
+- 判定/输入使用 `heard_ms`；打击音预排使用 `mix_frames` 的目标帧。两者相差一个固定延迟，正好是“听到”和“混出”的差。
+- seek 时 `base_chart_ms = target_ms`、`mix_frames = 0`、清空事件环和声部；用 `generation` 让回调在块边界应用，避免半块状态。
+
+### 2.4 解码与缓冲
+
+- 新增 `MusicDecoder` 线程：`ma_decoder` 输出 `f32 stereo @ mix_rate`，填 0.5–1 秒的 SPSC ring；回调只读 ring。
+- 解码格式：
+  - WAV / FLAC / MP3：miniaudio 内置（`ma_decoder`）。
+  - OGG Vorbis：miniaudio 的 `extras/stb_vorbis.c` 自定义后端，或先用 `stb_vorbis` 解码再送 ring。
+  - M4A/AAC/OPUS/WebM：沿用现有 `MediaIO.prepare_audio()` 转 OGG（`core/media_io.gd:259-282`），再由 Vorbis 解码。
+- 大于 64MB 的 WAV 不再强制转 OGG：流式解码只保留 ring 和 decoder 状态；现有 64MB 逻辑（`core/media_io.gd:236-268`）作为回退保留。
+- 解码线程按 `seek_generation` 处理 seek；seek 后清 ring，回调看到新 generation 就丢弃旧数据。
+- 起播前预填至少 50ms ring，再让 `mix_frames` 开始走；避免第一块是静音但时钟已经前进。
+
+### 2.5 总线与限幅
+
+- 引擎内部三档增益：`music`、`sfx`（含打击音）、`hit`（可选，用于“打击音”复选框）。GDScript 的 `HitSfx.KIND_DB` 仍按事件传入线性增益，不搬进 C++。
+- 现有 `Music`/`SFX` 总线滑杆在统一引擎启用时改为调用 `AudioEngine.set_bus_gain()`；回退路径仍走 `AudioServer`（`charter/main.gd:1697-1723`）。
+- Master 总线加 `AudioEffectHardLimiter`（ceiling 约 −0.3 dB），作为 BGM+打击音的最终保护；引擎内部保留当前 soft clamp 作为最后一道（`addons/tamaki_hitmix/src/tamaki_hitmix.cpp:275-279`），但不要自己做 lookahead limiter。HardLimiter 本身可能有固定 lookahead，实测后计入 `latency_ms`，不要假设为 0。
+- 如果统一流放在 `Master`，Godot 的 `Music`/`SFX` 总线滑杆不再自动生效；这是第 4 阶段必须一起改 UI 的原因。
+
+### 2.6 设备热插拔
+
+- 第 1–4 阶段：继续用 `App` 的 1.5 秒轮询和 `AudioServer.set_output_device()`（`charter/app.gd:1005-1048`）。
+- 设备变化时：
+  1. 冻结时间轴，记下 `last_heard_ms`；
+  2. `device_generation++`，清空解码 ring 和未消费事件；
+  3. 等回调恢复并稳定 2 个 block，重新测一次 `latency_ms`；
+  4. 用 `last_heard_ms` 重新锚定 `base_chart_ms`，`mix_frames = 0`；
+  5. 如果 `AudioServer` 把播放器重置了，重新 `play_music` 到 `last_heard_ms`，而不是相信旧播放头。
+- 试玩可以在切换时短暂暂停（显示“音频设备切换”），编辑器可以退回墙钟；不要静默继续跑两个不同步的时钟。
+- 第 5 阶段换 `ma_device` 时，用 `notificationCallback` 的 started/stopped/rerouted 事件替代轮询；仍然走同一套 re-anchor。
+
+### 2.7 导出
+
+- 目标：导出不再用 `Master` 静音 + `_render_sfx()` + ffmpeg 源文件，而是 **同一个 `AudioMixer` 的离线渲染**。
+- `AudioEngine.render_offline(start_ms, end_ms, out_wav)`：
+  - 不打开设备，不依赖 AudioServer；
+  - BGM 解码器 seek 到 `(start_ms - offset)/1000`；
+  - 打击音事件按谱面时间喂入同一个调度器；
+  - 每个视频帧渲染 `round((k+1) * rate / fps) - round(k * rate / fps)` 帧，样本累加器保证不漂移；
+  - 写 float32/s16 WAV，再交给 ffmpeg 和视频封装。
+- 这样导出和游戏内是同一套混音、同一套截停/音量规则；同一份回放导出两次应得到字节相同的 WAV（可测试）。
+- 第 3 阶段之前保留旧导出路径；用 `audio_export=legacy|engine` 开关回退。
+
+### 2.8 BGA
+
+- `preview_3d._update_video()` 已经用 `beat` 计算目标秒数（`charter/preview_3d.gd:1664`）；时钟统一后不需要改公式，只需要：
+  - `seconds = (heard_ms - offset + video_offset) / 1000`（与现在 `chart_ms` 一致）；
+  - `speed_scale = playback_rate`（已有，`charter/preview_3d.gd:1659-1660`）；
+  - 播放中 seek 阈值从 0.20s 降到 0.08–0.10s，减少可见漂移；编辑器保持 0.20–0.25s，避免频繁 seek；
+  - 暂停/恢复仍走 `set_video_paused`（`charter/preview_3d.gd:1629-1633`），恢复时强制 seek 一次。
+- 视频显示延迟是另一条链路：先用 0 补偿，等第 5 阶段的 loopback/拍手测试测出常量后再加 `VIDEO_LATENCY_MS`，不要拍脑袋。
+
+### 2.9 回退与平台
+
+- 新引擎只在扩展存在、非 headless、且设置开关打开时启用；否则完整走现有 `AudioStreamPlayer` + `AudioClock` 路径。
+- 设置项建议：`audio_engine = "legacy" | "unified"`，默认 `legacy`，Linux/Windows 稳定后再改默认。
+- 命令行 `-- --no-native-hitmix` 已有；再加 `-- --audio-engine=legacy` 便于 A/B。
+- macOS/Android/Web 没有原生库（`addons/tamaki_hitmix/tamaki_hitmix.gdextension:7-12`），继续用现有路径；不要把统一引擎做成硬依赖。
+
+## 3. 候选对比
+
+评分 1–5，5 最好；“接入成本”5 = 最省事。权重按本仓库需求：单时钟 20%、许可 10%、解码 15%、延迟 15%、设备 15%、接入成本 15%、维护 10%。
+
+| 方案 | 单时钟 | 许可 | 解码 | 延迟 | 设备/热插拔 | 接入成本 | 维护 | 加权 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A. Godot 设备 + 自研统一 `_mix()` + miniaudio 仅解码 | 5 | 5 | 4 | 3 | 3 | 4 | 4 | **4.00** |
+| B. 完整 miniaudio（device + decoder） | 5 | 5 | 4 | 5 | 5 | 2 | 5 | **4.40** |
+| C. SDL3 audio（+ 自研解码/SDL_mixer） | 5 | 5 | 2 | 4 | 5 | 2 | 5 | **3.95** |
+| D. SoLoud | 4 | 5 | 4 | 3 | 2 | 2 | 2 | **3.15** |
+| E. 不合并，只修现有双播放器时钟 | 1 | 5 | 5 | 3 | 3 | 5 | 4 | **3.50** |
+
+> B 的分数最高，但它是“终态”，不是“第一步”：设备线程、热插拔、平台后端、独占模式都要一次做完，首步风险远高于 A。A 是风险调整后的首选；B 是测量不达标时的备选。
+
+### 3.1 A：Godot 设备 + 自研统一混音 + miniaudio 仅解码（首选）
+
+- 许可：Godot MIT；miniaudio 公有领域或 MIT-0（<https://miniaud.io/>）；stb_vorbis 公有领域/MIT。
+- 解码：miniaudio 内置 WAV/MP3/FLAC；OGG Vorbis 通过 `extras/stb_vorbis.c`（miniaudio 文档明确 Vorbis 不是内置，需要单独 include）；M4A/AAC/OPUS 继续走现有 ffmpeg 转 OGG。
+- 延迟：与现在同一个 Godot/PipeWire/ALSA/WASAPI 路径；不会比现在更差，也不会凭空变好。现有数字：`output_latency=10` 约 39ms、`=3` 约 12ms、PipeWire 下限约 13.6ms（`docs/media-and-audio.md:133`）。
+- 设备：Godot 现有轮询/切换；没有独占模式。够用就先不换。
+- 成本：只需在扩展里加 decoder + ring + 统一 `mix()`；不改 Godot 的 device/bus 生命周期。`MA_NO_DEVICE_IO` 可以完全关掉设备后端，不链接 ALSA/Pulse。
+- 维护：Godot 和 miniaudio 都活跃；升级 Godot minor 本来就要重编扩展（`addons/tamaki_hitmix/README.md:69`）。
+
+### 3.2 B：完整 miniaudio（备选/终态）
+
+- 许可、解码同上；设备后端覆盖 WASAPI（shared/exclusive）、ALSA、PulseAudio、JACK、CoreAudio、AAudio 等；有 `ma_device` 通知回调（started/stopped/rerouted）。
+- 延迟：Windows 独占和 ALSA 直连可能明显低于 Godot；PipeWire 仍受服务端下限约束。必须用第 5 节的 loopback 证明，不要按理论值承诺。
+- 成本：设备枚举/持久化、热插拔、格式协商、错误恢复、与现有 `App` 设置/UI 对接；如果同时保留 Godot 路径，还要两套测试。建议只在 A 的测量不达标时启用。
+- 风险：设备线程与 Godot 的音频线程二选一；切换期间时钟必须冻结/重锚；Windows 独占会让其他应用没声音，不能默认开。
+
+### 3.3 C：SDL3 audio（第二备选）
+
+- 许可：zlib（SDL3 和 SDL_mixer 3）。
+- 设备：SDL3 的“逻辑设备”很好，默认设备变化会自动迁移，热插拔事件完整；这是它相对 miniaudio 的最大优势。
+- 解码：SDL3 audio 本身只有 `SDL_LoadWAV`，没有通用解码；要额外带 SDL_mixer 3（zlib，要求 SDL ≥ 3.4）。SDL_mixer 3 的混音器与我们“采样级预排 + 6/32 声部”语义不一致，仍然要自己写混音。
+- 成本：引入 SDL 运行时/静态库、初始化/事件循环、Android/Web 打包差异；对只有 Linux/Windows 原生库的现状来说，收益主要是热插拔，不值得先做。
+- 结论：如果将来 miniaudio 的设备层在 Windows 上出问题，SDL3 是备选；不是现在的首选。
+
+### 3.4 D：SoLoud（不建议）
+
+- 许可：ZLib/LibPNG；解码 WAV/OGG/MP3/FLAC（stb_vorbis、dr_mp3、dr_flac）。
+- 问题：稳定版下载停在 `soloud_20200207`，开发仓库更新慢；它是“引擎”，有自己的线程、voice、bus、filter，但没有与 `push_hit_at` 等价的、以采样帧为目标的预排接口。AUTO/编辑器预排需要采样级落点，接进来仍要自己写调度，等于多背一个引擎。
+- 设备热插拔/默认设备迁移也不如 SDL3/miniaudio 完整。
+- 结论：不选。
+
+## 4. 迁移步骤
+
+| 阶段 | 目标 | 开关 | 行为变化 | 测试 | 回退 |
+|---|---|---|---|---|---|
+| 0 | 建立基线 | 无 | 无 | loopback/录音，记录第 5 节数字 | 不需要 |
+| 1 | 暴露精确采样计数 | `--audio-debug` | 只多日志 | `tests/sfx_playback.gd` + 帧差日志 | 删 getter/日志 |
+| 2 | BGM 解码进扩展 | `audio_decoder=engine` | BGM 仍单独播放，但由我们的 decoder 喂 | 时长/seek/格式 A/B | 切回 `godot` |
+| 3 | 统一混音 | `audio_engine=unified` | 一个播放器混 BGM+打击音 | 采样对齐、32 声部、seek | 切回 `legacy` |
+| 4 | 时钟/总线/设备/导出/BGA | 默认 Linux/Windows | 判定、音量、导出、BGA 全走新时钟 | 全套 + 导出确定性 | 分项开关 |
+| 5 | 可选换设备 | `audio_device=miniaudio` | 只有测量不达标才开 | loopback/热插拔/独占 | 切回 `godot` |
+
+### 阶段 0：先测量，不改代码
+
+- 用第 5 节的方法测当前版本的端到端延迟、抖动、BGM/打击音相对偏移、设备切换、导出音画偏移。
+- 现有文档里的 12/39/13.6ms 是驱动报告/设置值，不是录音测出的端到端值（`docs/media-and-audio.md:133`）；新基线必须自己录。
+- 记录到 `docs/testing.md` 的“音频延迟与时钟基线”表（见 5.6）。
+
+### 阶段 1：暴露 `_mix()` 的采样计数（第一步）
+
+具体改动：
+
+1. `addons/tamaki_hitmix/src/tamaki_hitmix.h`
+   - 在 `TamakiHitPlayback` 增加 `int64_t get_playhead_frames() const;`。
+2. `addons/tamaki_hitmix/src/tamaki_hitmix.cpp`
+   - `_bind_methods()` 绑定 `get_playhead_frames`（现有 `_get_playback_position` 只返回秒，见 `addons/tamaki_hitmix/src/tamaki_hitmix.cpp:90-92`）；
+   - 实现返回 `playhead.load(std::memory_order_relaxed)`。
+3. `tests/sfx_playback.gd`
+   - 在现有原生层测试里，播放后读两次 `get_playhead_frames()`，间隔 50ms，断言差值约 2400 帧 @48k（参考现有 2400±2 的测试，`tests/sfx_playback.gd:371-403`）。
+4. `charter/playtest.gd`
+   - 仅在 `--audio-debug` 下，每 0.5 秒记录：
+     - `bgm_frames = round(_audio.get_playback_position() * mix_rate)`
+     - `hit_frames = _hit_player.get_stream_playback().get_playhead_frames()`（`AudioStreamPlayer.get_stream_playback()` 能拿到当前 playback；为空时跳过）
+     - `Δ = bgm_frames - hit_frames`
+     - `_clock.clock_ms`、`AudioServer.get_output_latency()`、`get_time_since_last_mix()`
+   - 写 `user://audio_debug.csv`，不改变任何播放/判定逻辑。
+
+验证：
+
+- `godot --headless --path . --script res://tests/sfx_playback.gd` 通过；headless 下 dummy 音频可能不推进，帧数断言要像现有测试一样等到真的出帧（`tests/sfx_playback.gd:541-549`）。
+- 真实窗口跑 60 秒 AUTO 谱：`Δ` 在起播后应稳定在 0 或一个 block 内；如果 `Δ` 单调漂移，说明两个播放头确实不同步，阶段 3 有明确收益。
+- 切换一次输出设备，观察 `Δ` 是否跳变；这是阶段 4 的设备测试输入。
+
+回退：只增 getter 和调试日志；关掉 `--audio-debug` 即恢复。没有声音/判定变化。
+
+**第一步建议就到这里，不要顺手改时钟。** 先把“差多少”测出来，再决定统一混音的验收阈值。
+
+### 阶段 2：BGM 解码进扩展
+
+- 在 `addons/tamaki_hitmix` 增加 `MusicDecoder`：
+  - `#define MA_NO_DEVICE_IO`，只编译 `ma_decoder`；OGG 加 `stb_vorbis`；
+  - 解码线程填 SPSC ring，输出 `f32 stereo @ AudioServer.get_mix_rate()`；
+  - 暴露 `load(path)`、`seek(sec)`、`get_length()`、`get_position_frames()`、`is_ready()`。
+- 新增 `TamakiMusicStream`（或先并入 `TamakiHitStream` 的资源对象），但仍然用独立的 `AudioStreamPlayer` 播放；这一步只替换 BGM 解码，不合并打击音。
+- 保留 Godot 解码路径作为 `audio_decoder=godot`；默认先不切换。
+- 格式策略：
+  - WAV/FLAC/MP3 直接 `ma_decoder`；
+  - OGG 走 stb_vorbis；
+  - M4A/AAC/OPUS/WebM 先 `MediaIO.prepare_audio()` 转 OGG（`core/media_io.gd:259-282`）；
+  - >64MB WAV 直接流式解码，不再强制转 OGG；保留旧逻辑作回退（`core/media_io.gd:236-268`）。
+- 测试：
+  - 每种格式加载成功，`get_length()` 与 Godot `AudioStream.get_length()`/ffprobe 差 < 1ms；
+  - seek 到 0/25/50/75/100%，解码 0.5s，和 Godot 解码路径做互相关，偏移 < 1ms；
+  - 连续播放 10 分钟，`position_frames / mix_rate` 与墙钟漂移 < 10ppm；
+  - Vorbis 时长/seek 单独列用例（miniaudio 的 `ma_decoder_get_length_in_pcm_frames()` 对 Vorbis 返回 0，必须用 stb_vorbis/外部时长，见风险 R1）。
+- 回退：`audio_decoder=godot` 立即回到现有 `AudioStreamPlayer`。
+
+### 阶段 3：统一混音（核心）
+
+- 把 `TamakiHitPlayback` 的 voice/event/ring 逻辑抽成 `AudioMixer`（纯 C++，不依赖 Godot 音频对象），由 `TamakiAudioPlayback::_mix()` 调用：
+  - `AudioMixer::set_music_source(MusicDecoder*)`；
+  - `AudioMixer::push_hit / push_hit_at / cut / reset`；
+  - `AudioMixer::mix(float* interleaved_or_AudioFrame*, frames)`；
+  - `AudioMixer::get_mix_frames()`。
+- 试玩/编辑器只保留 **一个** `AudioStreamPlayer`（走 `Master` 或新建 `Game` 总线），不再有 `_hit_player`；`HitSfx` 的 `play/play_at` 改成调用 mixer。
+- 删除 `_start_hit_player()`（`charter/playtest.gd:1431-1461`）和 `HitSfx._ensure_native_player()`（`charter/hit_sfx.gd:242-250`）在统一模式下的使用；回退模式保留。
+- 预排映射：
+  - `push_hit_at` 的 `at_sec` 直接是 `timeline` 秒（从本段起点算），不再乘 `AudioServer.get_mix_rate()` 后与另一个播放头比较（替换 `addons/tamaki_hitmix/src/tamaki_hitmix.cpp:359-366`）；
+  - `_pump_sfx` 仍按 1 秒窗口推送，但目标改为 `engine_frames_for_chart_ms()`；
+  - seek 时 `reset` 同时清 BGM decoder ring、hit sched、voices。
+- 测试（关键）：
+  - 生成一条测试 BGM，在已知采样帧放一个 click；同一帧 `push_hit_at` 一个短音；用 `AudioEffectCapture` 抓 Master，断言两个 onset 相差 0 帧（允许 1 帧舍入）。
+  - 6 声部同采样、32 声部满、cut、seek 后旧预排不响；复用现有 `tests/sfx_playback.gd:355-515` 的断言，改成统一流。
+  - 2x `stream_rate` 下预排仍落在同一谱面时刻；`p_rate_scale` 只作用于 BGM 解码，hit voice 保持原速，和现有“打击音固定原速”的语义一致（`addons/tamaki_hitmix/README.md:67`）。
+  - 倍速回退（`playback_rate != _audio_stream_rate`）时现有代码关闭预排（`charter/playtest.gd:1445-1446`）；统一引擎要么沿用“命中即时入队”，要么把 `rate` 一并传给 mixer，不能只让 BGM 变速。
+- 回退：`audio_engine=legacy` 恢复两个播放器。
+
+### 阶段 4：时钟、总线、设备、导出、BGA
+
+- `core/audio_clock.gd` 改成薄封装：读 `AudioEngine.get_mix_frames()` / `get_heard_ms()`；保留 `clock_ms` 单调和 seek 对齐，但删除 250ms 中位数冻结逻辑（它原本是为了对抗驱动噪声；单计数器不需要）。
+- `charter/main.gd:2395-2397` 和 `charter/calibration_dialog.gd:157-161` 改用同一个封装，消灭 I2。
+- `_setup_audio_buses()`（`charter/main.gd:1697-1706`）加 Master `AudioEffectHardLimiter`；`_set_bus_volume()` 在统一模式下调用引擎增益，回退模式走 `AudioServer`。
+- 设备切换：接 `audio_device_changed`，按 2.6 冻结/重锚；编辑器也接，不再只有试玩（当前 `charter/playtest.gd:335-338`）。
+- 导出：`core/video_export.gd` 改用 `AudioEngine.render_offline()`；删除或保留 `_render_sfx()` 作为回退（`core/video_export.gd:398-405`）；不再全局静音 Master（`core/video_export.gd:221-223`）。
+- BGA：按 2.8 调整 seek 阈值；时钟统一后 `beat` 自动来自 `heard_ms`。
+- 测试：
+  - `tests/test_runner.gd` 的 `test_audio_clock*`（`tests/test_runner.gd:309-317`）改成 fake engine frames；
+  - `tests/replay_integration.tscn` 回放/导出；
+  - 导出同一回放两次，WAV 字节一致；ffprobe 时长与预期差 < 1 帧；
+  - 设备切换/暂停恢复/seek 的端到端脚本（第 5 节）。
+- 回退：`audio_clock=legacy`、`audio_export=legacy`、`audio_engine=legacy` 三项独立。
+
+### 阶段 5：可选，换设备层
+
+- 只有阶段 0/4 的测量显示 Godot 设备层不达标（例如 Windows 需要独占、热插拔恢复 > 500ms、PipeWire 之外延迟仍高）才做。
+- 在 `AudioMixer` 外面加 `AudioDevice` 接口，实现 `GodotDevice`（现在的 `_mix`）和 `MiniaudioDevice`（`ma_device` data callback 调同一个 `mix()`）。
+- 用 `ma_device` 的通知回调做 started/stopped/rerouted；设备枚举/持久化接到 `App` 的设置。
+- 不要默认开独占；独占只作为用户选项，并在失败时自动回 shared。
+- 回退：`audio_device=godot`。
+
+## 5. 测量方案
+
+### 5.1 三种测量，别混用
+
+| 方法 | 测什么 | 不测什么 |
+|---|---|---|
+| `AudioEffectCapture` 抓 Master | 混音内部对齐、underrun、BGM/打击音相对偏移 | 设备/DAC/驱动延迟；headless dummy 驱动下数值不可当硬件结论 |
+| 虚拟 sink monitor / WASAPI loopback 录音 | 应用输出到系统混音的数字端到端延迟 | DAC/ADC/扬声器 |
+| 物理 loopback 线 / 麦克风录音 | 真正的端到端（含 DAC/ADC/扬声器） | 精确到 sub-ms（受麦克风/环境限制） |
+
+现有 `tests/sfx_playback.gd` 用的是 `AudioEffectCapture`（`tests/sfx_playback.gd:29-32`），它只能证明“到了总线”，不能证明“到了扬声器”；`docs/testing.md:85` 也明确写了“不验证扬声器或耳机的实际输出”。
+
+### 5.2 测试信号
+
+- 用一条已知 BGM：在 0.5s、1.0s、1.5s… 放短 click（或直接用 `audio/demo_click.wav`），同时在这些时刻 `push_hit_at` 一个短音。
+- 起播后丢弃前 2 秒，避免设备预热/ring 预填。
+- 记录 30–60 个事件；每个事件有“计划帧”和“录音 onset 帧”。
+
+### 5.3 Linux
+
+数字 loopback（推荐先做）：
+
+```bash
+# 查看当前 sink；应用输出到哪个 sink，就录它的 monitor
+pactl list short sinks
+
+# PulseAudio/PipeWire 兼容层
+parec --device=<sink_name>.monitor --format=float32le --rate=48000 --channels=2 \
+  --raw > /tmp/opencode/audio_loopback.raw
+
+# 或者 PipeWire 原生
+pw-record --target <sink_name> --format f32 --rate 48000 --channels 2 \
+  /tmp/opencode/audio_loopback.wav
+```
+
+物理 loopback：
+
+```bash
+# 输出接输入；用实际声卡设备名
+arecord -D hw:<card>,<device> -f FLOAT_LE -r 48000 -c 2 -t wav \
+  /tmp/opencode/audio_physical.wav
+```
+
+### 5.4 Windows
+
+- 首选物理 loopback（3.5mm 输出到输入）或 USB 声卡 loopback，最接近真实端到端。
+- 数字 loopback 可用 VB-Cable / “立体声混音”（Stereo Mix）：
+  ```bat
+  ffmpeg -f dshow -i audio="CABLE Output (VB-Audio Virtual Cable)" -ac 2 -ar 48000 ^
+    -y C:\temp\audio_loopback.wav
+  ```
+- WASAPI 独占模式下很多 loopback 方案会失效；独占测试用物理 loopback，并记录“其他应用是否被静音”。
+- 注意：`get_output_latency()` 在 Windows/PipeWire 上本身有 29–58ms 抖动（`docs/limitations.md:29`），不要把它当基准真值。
+
+### 5.5 分析
+
+对录音做 onset 检测或与参考 click 做互相关：
+
+```python
+import numpy as np
+
+rate = 48000
+x = np.fromfile("/tmp/opencode/audio_loopback.raw", dtype=np.float32).reshape(-1, 2)
+mono = x.mean(axis=1)
+# 简单 onset：超过峰值 10% 的第一个样本；正式测量建议用互相关
+peak = np.max(np.abs(mono))
+idx = np.where(np.abs(mono) > peak * 0.1)[0]
+# 按事件窗口切分，算每个 onset 与计划帧的差
+```
+
+正式记录建议用互相关，抗噪声更好：
+
+```python
+# ref 是计划 click 的参考波形；对每个窗口做 np.correlate，取最大峰位置
+# latency = (onset_sample - planned_sample) / rate * 1000
+```
+
+每次至少记录：
+
+- `median`、`P95`、`P99` 端到端延迟（ms）；
+- 去趋势后的 `jitter`（ms，标准差/P95）；
+- 10 分钟线性回归的 `drift`（ppm）；
+- `BGM-hit offset`（帧，来自 `AudioEffectCapture`，不是录音）；
+- `underruns/min`；
+- seek 到 10 个位置的 `seek_error_ms`；
+- 设备切换的 `gap_ms` 和切换后 `offset_ms`；
+- 导出视频的 `audio_video_offset_ms`（用 ffprobe + click 检测）。
+
+### 5.6 基线记录表（写进 `docs/testing.md`）
+
+建议新增一节“音频延迟与时钟基线（手工）”，每次改音频后端/驱动/缓冲后追加一行：
+
+| 日期 | OS/内核 | 音频服务器/后端 | 设备 | buffer ms | mix rate | 版本/commit | 中位延迟 | P95 | 抖动 | 漂移 ppm | BGM-hit 偏移 | 设备切换 gap | 导出 A/V 偏移 |
+|---|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2026-12-05 | Linux 6.x / PipeWire 1.x | PulseAudio 兼容 | 内置 | 3 | 48000 | `docs/audio-backend-1205` | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 |
+
+初始回归阈值建议（先松后紧）：
+
+- 中位延迟比基线 +3ms 或 P95 +5ms 视为回退；
+- 10 分钟漂移 > 10ppm；
+- BGM-hit 相对偏移 > 1ms（48 帧）或随时间单调增大；
+- 10 分钟内 underrun > 0；
+- 设备切换 gap > 200ms 或切换后偏移 > 5ms；
+- 导出 A/V 偏移 > 1 帧。
+
+这些是**手工**基线，CI 没有真实声卡，不能作为合并门禁；CI 只跑 `AudioEffectCapture` 的相对对齐和单元测试。
+
+### 5.7 不要相信的数字
+
+- `AudioServer.get_output_latency()`：驱动报告值，PipeWire 上 29–58ms 抖动（`docs/limitations.md:29`）；只用于起播固定补偿。
+- `get_time_since_last_mix()`：可能为负（`core/audio_clock.gd:6-7` 的注释）；只用于 UI 插值，不用于判定锚定。
+- `AudioEffectCapture`：抓的是设备之前的混音缓冲；headless 下是 dummy 驱动，不能证明扬声器延迟（`tests/sfx_playback.gd:29-32`、`docs/testing.md:85`）。
+- 单次测量：至少 30 个事件，报中位数/P95，不报“某一次 8ms”。
+
+## 6. 风险清单
+
+| 编号 | 风险 | 影响 | 缓解/测试 |
+|---|---|---|---|
+| R1 | Vorbis 时长：miniaudio 的 `ma_decoder_get_length_in_pcm_frames()` 对 Vorbis 返回 0 | 进度条/结束判定/导出长度错 | 用 stb_vorbis 的 `stream_length_in_samples` 或 Godot `AudioStreamOggVorbis.get_length()`/ffprobe 取时长；阶段 2 单测 |
+| R2 | Vorbis seek 精度：stb_vorbis seek 可能不精确 | seek 后 BGM 与打击音偏几毫秒 | 测 10 个位置；超过 5ms 就预滚解码或改用 libvorbisfile；保留 Godot 路径回退 |
+| R3 | 重采样质量：miniaudio 默认线性重采样可能不如 Godot 的 cubic | 44.1k 音乐听感/高频差异 | 44.1k→48k AB 盲听 + 频谱/互相关；必要时用 ffmpeg `aresample` 预处理或换高质量重采样 |
+| R4 | MP3 gapless/encoder delay | 时长和 seek 有几十 ms 偏差 | 用 dr_mp3 的 gapless 元数据；和 Godot 播放位置对比；测试首尾 |
+| R5 | 大 WAV 内存 | 旧逻辑转 OGG 是为了避免 110MB 常驻（`core/media_io.gd:236-238`） | 流式 decoder + ring；测 10 分钟 48k 立体声的 RSS；保留 64MB 回退 |
+| R6 | 设备切换/拔出：AudioServer 可能重置播放器或停音频线程 | 时钟停走/两个播放头分叉/ALSA 退出 | 冻结+重锚；设备 generation；试玩短暂暂停；测 unplug/replug（`docs/media-and-audio.md:136`） |
+| R7 | 导出静音：全局 Master mute 是副作用 | 导出失败/取消后可能残留静音 | 新路径用离线渲染，不碰 Master；旧路径确保所有返回路径恢复；测取消/失败 |
+| R8 | 导出确定性：墙钟/设备状态混入 | 同一回放导出两次不一致 | 离线帧驱动 + 样本累加器；WAV 哈希对比 |
+| R9 | BGA：视频解码/显示延迟、0.2s seek 阈值 | 音画可见错位，倍速下更明显 | 统一时钟；阈值 80–100ms；0.5/1/1.5/2x 测试；必要时加固定 `VIDEO_LATENCY_MS` |
+| R10 | `AudioEffectCapture` 失效/不可用 | 测试误判为通过 | 只用于相对对齐；硬件延迟用 loopback；headless 跳过并标注 |
+| R11 | Windows 独占模式 | 其他应用静音、格式不支持、切换失败 | 默认 shared；独占作为选项；失败自动回 shared；物理 loopback 测 |
+| R12 | GDExtension ABI/升级 | Godot minor 升级后扩展加载失败 | 现有规则：每次升级重编（`addons/tamaki_hitmix/README.md:69`）；CI 固定 4.7.2 |
+| R13 | 平台覆盖 | macOS/Android/Web 无原生库 | 保留 Godot 回退；不要在无扩展平台启用统一引擎 |
+| R14 | 音频线程安全 | 解码 ring 溢出、bank 换引用、seek 竞态 | SPSC + atomic generation；回调不分配/不加长锁；压力测试（32 声部+连续 seek） |
+| R15 | 采样率/声道变化 | 用户改 mix rate 或设备只支持 44.1k | 引擎按 `AudioServer.get_mix_rate()` 重建；设备切换时重新协商；测 44.1/48k |
+| R16 | 音量/总线 UI 不再生效 | 滑杆失效或音量跳变 | 统一模式把 `_set_bus_volume` 接到引擎；Master HardLimiter；A/B 测试 |
+| R17 | `finished`/循环/结尾 | 统一流没有 `AudioStreamPlayer.finished` 语义 | 引擎发 `music_finished`；测歌曲结束、循环、导出结尾 |
+| R18 | 预排乱序/seek 残留 | 旧事件在新位置响 | `push_hit_at` 保持单调；seek 清 ring/voices/sched；复用现有 seek 测试（`tests/sfx_playback.gd:508-515`） |
+
+## 7. 不建议做的事
+
+- **不要只搬 BGM、不搬打击音。** 那样仍然是两个播放头；核心问题没解决，还多了一套解码。
+- **不要继续依赖“同帧 `play()` + `get_time_since_last_mix`”做采样对齐。** 它只到 block 边界（`charter/playtest.gd:1429-1430`、`addons/tamaki_hitmix/README.md:62-63`）。
+- **不要先换设备层。** 设备层不解决 BGM/打击音相对漂移；先合并混音，设备留到测量不达标时。
+- **不要在音频回调里调用 `mix_audio()`。** 它返回 `PackedVector2Array`，会分配；`_mix()` 里不能分配。
+- **不要用 lookahead limiter 做游戏内保护。** 会额外增加延迟；用 Master 的 `AudioEffectHardLimiter` 或块末 soft clip。
+- **不要把 `get_output_latency()` 当每帧真值。** 它本身抖动 29–58ms（`docs/limitations.md:29`）；起播取一次就够。
+- **不要用 `AudioEffectCapture` 作为端到端延迟的唯一证据。** 它抓的是设备前缓冲（`tests/sfx_playback.gd:29-32`）。
+- **不要解码到 11kHz 再拉回 48kHz。** `AudioPCM.load_mono()` 是给 BPM/波形分析用的（`core/audio_pcm.gd:4-14`），不是播放路径。
+- **不要在音频线程做文件 IO 或 `ma_decoder_read`。** 用独立解码线程 + ring。
+- **不要让统一引擎成为硬依赖。** macOS/Android/Web/headless 继续走现有路径（`addons/tamaki_hitmix/tamaki_hitmix.gdextension:7-12`）。
+- **不要用 SoLoud 的 voice 调度代替采样级预排。** 它没有“指定帧起播”的语义。
+- **不要把导出继续建立在另一套混音上。** 否则导出永远无法验证游戏内 BGM+打击音对齐（`core/video_export.gd:398-405`）。
+- **不要在没有 feature flag 的情况下改 `AudioClock`。** 试玩/编辑器/校准三处都要能独立回退。
+
+## 8. 附录
+
+### 8.1 为什么不提交 `addons/audio_poc/` 骨架
+
+本仓库的 `.gdextension` 会参与 Godot 的导入/启动加载；在 `addons/audio_poc/` 放一个未编译的 `.gdextension`，在没有对应 dylib 的机器上导入/启动时报错。单独放一个不接入项目的 POC 又验证不了 `_mix()` 的真实线程/缓冲行为。因此本次只提交设计与测量方案；下面给出最小 POC 的构建方式，下一步单独在 `/tmp` 或独立分支验证。
+
+最小 POC（不提交）：
+
+```cpp
+// poc.cpp — 只验证 ma_device 回调和采样计数，不接 Godot
+#define MINIAUDIO_IMPLEMENTATION
+#include "miniaudio.h"
+#include <atomic>
+#include <cstdio>
+
+static std::atomic<unsigned long long> g_frames{0};
+
+static void data_cb(ma_device* dev, void* out, const void* in, ma_uint32 n) {
+    (void)dev; (void)in;
+    float* dst = (float*)out;
+    for (ma_uint32 i = 0; i < n * 2; ++i) dst[i] = 0.0f;
+    unsigned long long total = g_frames.fetch_add(n) + n;
+    if (total % 48000 < n) std::printf("frames=%llu\n", total);
+}
+
+int main() {
+    ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
+    cfg.playback.format = ma_format_f32;
+    cfg.playback.channels = 2;
+    cfg.sampleRate = 48000;
+    cfg.periodSizeInMilliseconds = 3;
+    cfg.dataCallback = data_cb;
+    ma_device dev;
+    if (ma_device_init(nullptr, &cfg, &dev) != MA_SUCCESS) return 1;
+    ma_device_start(&dev);
+    std::getchar();
+    ma_device_uninit(&dev);
+    return 0;
+}
+```
+
+单独构建（Linux/macOS；Windows 用 MSVC 同样的源文件）：
+
+```bash
+# 取 miniaudio 单头文件（不提交到仓库）
+curl -L -o miniaudio.h https://raw.githubusercontent.com/mackron/miniaudio/master/miniaudio.h
+c++ -std=c++17 -O2 poc.cpp -o audio_poc -lpthread -ldl -lm
+./audio_poc
+```
+
+如果要接 Godot，应该等阶段 2/3 的 `MusicDecoder`/`AudioMixer` 结构稳定后再加，不要让 POC 成为第二个音频线程。
+
+### 8.2 目标 API 草图
+
+```gdscript
+# 统一引擎（GDExtension 单例 / autoload）
+AudioEngine.play_music(path: String, start_sec: float, rate: float) -> bool
+AudioEngine.stop_music() -> void
+AudioEngine.seek(chart_ms: float) -> void
+AudioEngine.set_sample(id: int, pcm: PackedByteArray, rate: int) -> void
+AudioEngine.push_hit(id: int, pitch: float, gain: float) -> void
+AudioEngine.push_hit_at(id: int, at_sec: float, pitch: float, gain: float) -> void
+AudioEngine.cut_sample(id: int) -> void
+AudioEngine.set_bus_gain(bus: int, linear: float) -> void
+AudioEngine.get_mix_frames() -> int          # 唯一采样计数
+AudioEngine.get_heard_ms() -> float          # mix - latency，给判定/BGA
+AudioEngine.get_output_latency_frames() -> int
+AudioEngine.get_underruns() -> int
+AudioEngine.set_offline(value: bool) -> void
+AudioEngine.render_offline(start_ms: float, end_ms: float, path: String) -> bool
+```
+
+### 8.3 参考
+
+- 自定义 AudioStream（Godot 4.7）：<https://docs.godotengine.org/en/stable/engine_details/engine_api/custom_audiostreams.html>
+- `AudioStreamPlayback`：<https://docs.godotengine.org/en/stable/classes/class_audiostreamplayback.html>
+- miniaudio：<https://miniaud.io/>（许可、解码格式、device 通知）；Vorbis 需额外 `extras/stb_vorbis.c`
+- SDL3 audio：<https://wiki.libsdl.org/SDL3/CategoryAudio>；SDL_mixer 3：<https://github.com/libsdl-org/SDL_mixer>
+- SoLoud：<https://solhsa.com/soloud/>（ZLib/LibPNG；稳定版 2020）
+- 现有延迟/时钟记录：`docs/media-and-audio.md:131-139`、`docs/limitations.md:27-31`
