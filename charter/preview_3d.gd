@@ -347,6 +347,16 @@ class PathStroke:
 	var run_starts: Array[int] = []
 	## 切口被精确补到 run 头时的真实弧长；-1 表示没有头部切口。
 	var head_distance := -1.0
+	## 逐帧重画时几何不变：条带三角网格（按 run/宽度）和箭头/履带纹采样点缓存。
+	## 只有重新投影或裁切（runs 重建）时才作废。
+	var bands: Array = []
+	var chevrons: Array = []
+	var treads: Array = []
+
+	func clear_geometry() -> void:
+		bands.clear()
+		chevrons.clear()
+		treads.clear()
 
 
 class PathChevron:
@@ -4716,7 +4726,35 @@ func _path_stroke_runs(chart: Chart, note: Note, beat: float, projection_key: St
 		stroke.runs = split_path_runs(stroke.points, stroke.erased, stroke.run_starts)
 		_trim_run_head_to_cut(stroke, note, count)
 		stroke.count = count
+		stroke.clear_geometry()
 	return stroke.runs
+
+
+## 条带三角网格按 run + 宽度缓存：build_strip 每帧要为黑边和色芯各遍历一遍顶点，
+## 宽度只在视口缩放/皮肤变化时才变，几何只在重新投影/裁切时才变。
+static func _path_band(stroke: PathStroke, run: int, piece: PackedVector2Array, width: float) -> Dictionary:
+	while stroke.bands.size() <= run:
+		stroke.bands.append({})
+	var by_width: Dictionary = stroke.bands[run]
+	if by_width.has(width):
+		return by_width[width]
+	var strip := NoteBand.build_strip(piece, width * 0.5)
+	by_width[width] = strip
+	return strip
+
+
+## 箭头/履带纹的采样点（弓形避让是 O(n²)，每帧重算是显性开销）。
+static func _path_chevron_samples(stroke: PathStroke, run: int, piece: PackedVector2Array,
+		spacing: float, min_gap: float, offset: float, total: float) -> Array[PathChevron]:
+	while stroke.chevrons.size() <= run:
+		stroke.chevrons.append({})
+	var entry: Dictionary = stroke.chevrons[run]
+	if not entry.is_empty() and float(entry["spacing"]) == spacing and float(entry["gap"]) == min_gap \
+			and float(entry["offset"]) == offset and float(entry["total"]) == total:
+		return entry["samples"]
+	var samples := _chevron_samples(piece, spacing, min_gap, offset, total)
+	stroke.chevrons[run] = {"spacing": spacing, "gap": min_gap, "offset": offset, "total": total, "samples": samples}
+	return samples
 
 
 ## 每个可见 run 在整条轨迹上的绝对弧长起点 + 整条轨迹弧长（箭头按固定弧长排布用）。
@@ -4765,6 +4803,7 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 	if trail_fade > 0.001 and end_fade > 0.0:
 		var count: int = clampi(int(total * 12.0), 28, 64) if visible_count >= 4 else clampi(int(total * 18.0), 40, 96)
 		var runs: Array[PackedVector2Array] = _path_stroke_runs(chart, note, t, projection_key, count)
+		var stroke: PathStroke = _path_strokes.get(note)
 		var grid := _path_run_grid(note)
 		var run_offsets: Array[float] = grid[0]
 		var stroke_total: float = float(grid[1])
@@ -4781,20 +4820,23 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 			if visible_count > 1:
 				canvas.draw_polyline(piece, Color(1, 1, 1, 0.34 * trail_dim), band_width * 1.7 + 8.0, false)
 			# 轨迹本体：黑边横截面贴图 + 染色色芯，和环上音符共用同一套条带画法。
-			NoteBand.draw(canvas, piece, band_width * 1.7 + 4.0,
-				NoteSkin.path_edge(band_width * 1.7 + 4.0), Color(1, 1, 1, trail_dim))
+			# 条带三角网格按宽度缓存：只有重新投影/裁切后才重建（见 _path_stroke_runs）。
+			var edge_width := band_width * 1.7 + 4.0
+			NoteBand.draw_strip(canvas, _path_band(stroke, i, piece, edge_width),
+				NoteSkin.path_edge(edge_width), Color(1, 1, 1, trail_dim))
 			if path_style == "ribbon":
 				# B 半透明丝带：宽而透的身体 + 一道亮边（Arcaea 式）。
-				NoteBand.draw(canvas, piece, band_width * 1.55, NoteSkin.band_core(),
+				NoteBand.draw_strip(canvas, _path_band(stroke, i, piece, band_width * 1.55), NoteSkin.band_core(),
 					Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.40 * trail_dim))
-				NoteBand.draw(canvas, piece, band_width * 0.42, NoteSkin.band_core(),
+				NoteBand.draw_strip(canvas, _path_band(stroke, i, piece, band_width * 0.42), NoteSkin.band_core(),
 					Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim))
 			else:
 				# A 粗 chevron 履带：实心带 + 内部箭头纹，方向一眼可读。
-				NoteBand.draw(canvas, piece, band_width * 1.7, NoteSkin.band_core(),
+				NoteBand.draw_strip(canvas, _path_band(stroke, i, piece, band_width * 1.7), NoteSkin.band_core(),
 					Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim))
 				if not dense_paths:
-					_draw_tread_marks(piece, band_width * 1.7, Color(0.04, 0.05, 0.08, 0.45 * trail_dim), run_offset, stroke_total)
+					_draw_tread_marks(stroke, i, piece, band_width * 1.7,
+						Color(0.04, 0.05, 0.08, 0.45 * trail_dim), run_offset, stroke_total)
 			# 方向箭头：丝带靠它读方向；履带本身已经带纹，只在远处留少量箭头。
 			# 同屏 24 条以上时省略箭头/履带纹，保留轨迹本体（省掉大量小图元）。
 			if dense_paths:
@@ -4803,7 +4845,8 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 			var chevron_spacing := maxf(36.0, chevron_size * 2.3)
 			if path_style == "tread":
 				chevron_spacing *= 2.2
-			for sample in _chevron_samples(piece, chevron_spacing, chevron_size * 1.9, run_offset, stroke_total):
+			for sample in _path_chevron_samples(stroke, i, piece, chevron_spacing,
+					chevron_size * 1.9, run_offset, stroke_total):
 				# 试玩时轨迹已经被擦到光标处，剩下的每一段都在前方，不该再按“piece 内比例”压暗。
 				var chevron_color := future if playtest_mode else (passed if sample.fraction < progress else future)
 				_queue_chevron(sample.point, sample.direction, chevron_color, chevron_size)
@@ -7311,12 +7354,23 @@ static func _chevron_samples(points: PackedVector2Array, spacing: float, min_gap
 
 
 ## 履带纹：沿轨迹按固定弧长盖一串暗色 V 纹，读方向、也把实心带区分成“一节一节”。
-func _draw_tread_marks(piece: PackedVector2Array, width: float, color: Color, offset: float = 0.0, full_total: float = 0.0) -> void:
+func _draw_tread_marks(stroke: PathStroke, run: int, piece: PackedVector2Array, width: float,
+		color: Color, offset: float = 0.0, full_total: float = 0.0) -> void:
 	if piece.size() < 2 or width < 3.0:
 		return
 	var spacing := maxf(10.0, width * 0.75)
 	var size := width * 0.42
-	for sample in _chevron_samples(piece, spacing, spacing * 0.8, offset, full_total):
+	while stroke.treads.size() <= run:
+		stroke.treads.append({})
+	var entry: Dictionary = stroke.treads[run]
+	var samples: Array[PathChevron]
+	if not entry.is_empty() and float(entry["spacing"]) == spacing and float(entry["offset"]) == offset \
+			and float(entry["total"]) == full_total:
+		samples = entry["samples"]
+	else:
+		samples = _chevron_samples(piece, spacing, spacing * 0.8, offset, full_total)
+		stroke.treads[run] = {"spacing": spacing, "offset": offset, "total": full_total, "samples": samples}
+	for sample in samples:
 		_queue_chevron(sample.point, sample.direction, color, size)
 
 

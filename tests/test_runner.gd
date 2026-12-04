@@ -1391,6 +1391,16 @@ func test_path_stroke_cache() -> bool:
 	preview._path_stroke_runs(chart, note, 0.2, "moved", 8)
 	offsets = preview._path_run_grid(note)[0]
 	near(offsets[0], 0.53125, 0.0001, "a mid-sample cut keeps its exact offset")
+	# 逐帧重画时的几何缓存：同样的 run/宽度/间距复用上一帧的结果，重新投影才作废。
+	var stroke: Preview3D.PathStroke = preview._path_strokes.get(note)
+	var piece: PackedVector2Array = stroke.runs[0]
+	var band := Preview3D._path_band(stroke, 0, piece, 8.0)
+	ok(is_same(band, Preview3D._path_band(stroke, 0, piece, 8.0)), "the band strip is reused for the same width")
+	ok(not is_same(band, Preview3D._path_band(stroke, 0, piece, 12.0)), "a different width builds its own strip")
+	var marks := Preview3D._path_chevron_samples(stroke, 0, piece, 40.0, 20.0, 0.0, 8.0)
+	ok(is_same(marks, Preview3D._path_chevron_samples(stroke, 0, piece, 40.0, 20.0, 0.0, 8.0)), "chevrons are reused")
+	preview._path_stroke_runs(chart, note, 0.2, "projected-again", 8)
+	ok(stroke.bands.is_empty() and stroke.chevrons.is_empty(), "reprojecting drops the cached geometry")
 	preview.free()
 	return true
 
