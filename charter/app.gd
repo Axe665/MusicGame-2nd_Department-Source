@@ -436,7 +436,11 @@ func import_set_target(source: String) -> String:
 
 ## 打开一个谱面工程文件夹（包含 main.json / chartN.json）。
 func open_project(path: String) -> bool:
-	var loaded := ChartIO.load_project(path)
+	return apply_project(path, ChartIO.load_project(path))
+
+
+## 应用已经解析好的工程结果；主线程只做切换与素材准备。
+func apply_project(path: String, loaded: Dictionary) -> bool:
 	if not bool(loaded.get("ok", false)):
 		notice.emit("打开谱面工程失败：%s" % String(loaded.get("error", "")), "error")
 		return false
@@ -452,7 +456,11 @@ func open_project(path: String) -> bool:
 
 ## 打开一个难度套组文件（.set.json）。
 func open_set_file(path: String) -> bool:
-	var loaded := ChartIO.load_set(path)
+	return apply_set_file(path, ChartIO.load_set(path))
+
+
+## 应用已经解析好的套组结果。
+func apply_set_file(path: String, loaded: Dictionary) -> bool:
 	if not bool(loaded.get("ok", false)):
 		notice.emit("打开难度套组失败：%s" % String(loaded.get("error", "")), "error")
 		return false
@@ -1684,7 +1692,11 @@ func load_chart(path: String) -> bool:
 
 ## .tmc / .lbp 包：单个 zip（谱面 JSON + 音频/曲绘/视频/故事板）；导出自难度组时带回整组。
 func _open_package(path: String) -> bool:
-	var pack := LBPIO.read_package(path)
+	return apply_package(path, LBPIO.read_package(path))
+
+
+## 应用已经解析好的包结果；素材已由调用方在主线程解包。
+func apply_package(path: String, pack: Dictionary) -> bool:
 	if pack.is_empty():
 		notice.emit("打开失败：%s" % LBPIO.last_error, "error")
 		return false
@@ -1867,16 +1879,7 @@ func restore_active_tab() -> void:
 
 
 func _is_set_file(path: String) -> bool:
-	if not FileAccess.file_exists(path):
-		return false
-	var file := FileAccess.open(path, FileAccess.READ)
-	if file == null:
-		return false
-	# 只读头部：单谱可能有几十 MB，打开前在主线程整读会抵消后台解析。
-	# shortcut: 4KB 探测；套组把 format 写在最前，若以后允许前置大字段再改。
-	var head := file.get_buffer(4096).get_string_from_utf8()
-	file.close()
-	return head.contains("\"tamaki3-set\"")
+	return ChartIO.is_set_file(path)
 
 
 func new_chart(meta: Dictionary) -> void:

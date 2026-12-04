@@ -3038,15 +3038,10 @@ func _prepare_import_media() -> void:
 	_app.save_set_file()
 
 
-## 只有「单谱 JSON」走异步；工程集/三文件/lbp 还带素材处理，保持原来的同步路径。
+## 解析阶段能放进 Worker 的入口：单谱 JSON、工程集(set.json)、三文件套组、.lbp。
+## 旧 .tmc / main.json 工程还要写 set.json 并删旧文件，保持同步。
 func _can_async_open(path: String) -> bool:
-	if not path.to_lower().ends_with(".json"):
-		return false
-	if _app._is_set_file(path) or ChartIO.is_project_path(path):
-		return false
-	if ChartIO.is_three_file_path(path):
-		return false
-	return true
+	return AsyncChartLoad.can_open(path)
 
 
 func _begin_async_open(path: String) -> void:
@@ -3070,22 +3065,39 @@ func _poll_async_open() -> void:
 			_ensure_load_overlay()
 			_load_overlay.visible = true
 		if _load_bar != null:
-			var total := ChartIO.parse_total
-			_load_bar.value = 0.0 if total <= 0 else clampf(float(ChartIO.parse_done) / float(total), 0.0, 1.0) * 100.0
+			_load_bar.value = _load_task.progress() * 100.0
 		return
 	var task := _load_task
 	_load_task = null
 	if _load_overlay != null:
 		_load_overlay.visible = false
-	if task.chart == null:
+	if done == 2:
 		_show_toast("打开失败：%s" % task.error, "error")
 		_app.restore_active_tab()
 		return
-	_app.set_chart(task.chart, task.path)
+	match task.kind:
+		AsyncChartLoad.KIND_PROJECT:
+			if not _app.apply_project(task.path, task.data):
+				_app.restore_active_tab()
+				return
+		AsyncChartLoad.KIND_SET:
+			if not _app.apply_set_file(task.path, task.data):
+				_app.restore_active_tab()
+				return
+		AsyncChartLoad.KIND_LBP:
+			# 素材解包是 I/O，留在主线程，保证切难度时音频已经就位。
+			LBPIO.unpack_package(task.path, String(task.data.get("base", "")), task.data.get("files", []))
+			if not _app.apply_package(task.path, task.data):
+				_app.restore_active_tab()
+				return
+		_:
+			# 单谱 / 三文件套组：解析结果就是一张 Chart。
+			_app.set_chart(task.chart, task.path)
 	_app.add_tab_from_current()
 	_sync_from_app()
 	_refresh_tabs()
-	_show_toast("已打开 %s" % task.path.get_file())
+	if task.kind == AsyncChartLoad.KIND_CHART or task.kind == AsyncChartLoad.KIND_THREE:
+		_show_toast("已打开 %s" % task.path.get_file())
 
 
 func _ensure_load_overlay() -> void:
