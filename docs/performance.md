@@ -33,7 +33,7 @@
 - **MultiMesh 不平移**：我们的音符和 Path 是 2D 条带，已经按贴图合批（1k / 10k 音符都是 120 个 2D draw call）。再上 MultiMesh 在 #202 失败过，实测也没有收益。4096 实例微基准里，逐实例写入 0.402ms，整缓冲构建 + `set_buffer` 0.493ms，GDScript 反而慢约 23%。
 - **扫描窗口已有等价物**：`_notes_in_range` 对按拍排序的数组二分，`_visible_paths` 用前缀表 + 二分；不需要 Estella 的 1 秒分桶。
 - **可借鉴但收益不够**：
-  - 排序缓存：`_notes_in_range` 已按 `chart._note_stamp()` 失效；拖动音符时无法复用整谱排序，改成线性窗口扫描（10k 谱 4 次窗口约 5.3ms），松手后重建。notes + holds 合计约 0.8ms，继续改收益有限。
+  - 排序缓存：`_notes_in_range` 按 `chart._note_stamp()` 失效；拖动音符时不再整谱过滤 + 排序，而是拿拍号快照逐颗比对，只把拍号变了的几颗从缓存里摘出来插回正确位置（1 万音符、每帧 5 次窗口：约 7ms → 约 1.1ms），松手后一次性重建。`_draw_notes`/`_draw_holds` 改成反向遍历这份排序缓存，不再每帧对窗口 `sort_custom`；同拍叠放次序仍是 Anchor 压底、Bell 最上，逐像素对比一致。notes + holds 合计约 0.8ms，所以 `perf_harness` 的 playtest 场景里这些改动低于噪声（<0.05ms），收益在拖动那条路径上。
   - 条带法线复用：同一条 Path 的黑边和色芯各跑一次 `NoteBand.build_strip`，共享法线/斜接可以省约 0.04ms/条；不够阈值。
   - 轨道光每条光带原来要建 outer/inner/两个颜色数组再拼一次；现在只建一个多边形（外缘正向 + 内缘反向），火花索引也写进预分配数组。顶点顺序不变，逐像素对比一致；`playtest_fx` 的 track 层从 2.17–2.21ms 降到 2.12–2.14ms（40 帧 A/B，约 2%）。
   - 采样数 96 → 64：能省约 0.1ms/条，但会牺牲长 Path 的圆滑度。
