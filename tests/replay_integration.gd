@@ -25,6 +25,8 @@ func _ready() -> void:
 	replay.add_move(hit_ms - 50.0, Vector2(0.5, 0.5))
 	replay.add_press(hit_ms, hit_ms - 8.0, hit_ms + 8.0, 65, Vector2(0.5, 0.5), 90.0, 0.25, true)
 	replay.add_release(hit_ms + 60.0, 65)
+	# 录制时命中的打击音：回放载入后整表预排，不再等命中那一刻。
+	replay.add_hit(hit_ms, "don", 1.0)
 	var run := Playtest.new()
 	add_child(run)
 	await get_tree().process_frame
@@ -37,6 +39,11 @@ func _ready() -> void:
 	_check(is_equal_approx(run.playback_rate, 1.25), "replay uses the recorded speed")
 	_check(run._preview.custom_cursor_visible, "replay keeps the custom cursor visible")
 	_check(run._preview.auto_cursor.is_finite(), "replay uses the recorded cursor")
+	_check(run._replay_hits.size() == 1, "replay loads the recorded hit table")
+	_check(run._sfx_events.size() == 1 and is_equal_approx(float(run._sfx_events[0]["ms"]), hit_ms),
+		"replay preschedules the recorded hit at its chart time")
+	_check(run._sfx_events.size() == 1 and String(run._sfx_events[0]["kind"]) == "don",
+		"prescheduled replay hit keeps its kind")
 	# 回放拖动：先快进到 0.8，再拖回 0.3，时钟必须真的跟回去（不能停在前面的位置）。
 	run._seek_replay(0.8)
 	await get_tree().process_frame
@@ -47,6 +54,7 @@ func _ready() -> void:
 	_check(run._replay_ms < forward_ms - 100.0, "scrubbing backwards moves the replay clock backwards")
 	_check(absf(run._replay_ms - backwards_target) < 120.0,
 		"scrubbing backwards lands near the requested position")
+	_check(run._sfx_events.size() == 1, "scrubbing keeps the recorded hit table")
 	# 前进时已经判成 hit 的音符，在 Preview3D 里会被直接跳过绘制。
 	# 后退重算必须连这些画面状态一起清掉，否则音符看起来永远消失。
 	_check(String(run._preview.note_state(0)) not in ["hit", "miss"],
@@ -56,6 +64,8 @@ func _ready() -> void:
 	await get_tree().process_frame
 	_check(run._finished, "replay reaches the results screen")
 	_check(int(run._tier_counts.get("PERFECT", 0)) == 1, "recorded press judges as PERFECT")
+	_check(run._sfx_events.size() == int(run._tier_counts.get("PERFECT", 0)),
+		"prescheduled hits match the judged hit count")
 	_check(run._replay_index == 2, "events up to the end are dispatched once")
 	_check(is_equal_approx(run._replay_ms, run._replay_total_ms),
 		"replay ends at the chart end (ms=%.1f total=%.1f)" % [run._replay_ms, run._replay_total_ms])

@@ -312,6 +312,7 @@ func _run() -> void:
 	_check(playtest._sfx._index == before_pre + 1, "AUTO anchor still uses the immediate path")
 	playtest._sfx_pre_scheduled = false
 	# 回放：press 不带 kind，不能提前排程；命中真正发生时才按当前音频时间排。
+	playtest._replay_hits.clear()
 	playtest._sfx_events.clear()
 	playtest._sfx_event_cursor = 0
 	playtest._sfx_anchor_ms = 0.0
@@ -343,6 +344,59 @@ func _run() -> void:
 		{"ms": 2000.0, "kind": "bell", "pitch": 1.0}]
 	playtest._set_sfx_anchor(1500.0, 1.5)
 	_check(playtest._sfx_event_cursor == 1, "replay seek rebases the sfx cursor")
+	# 新回放带命中表：载入即整表预排（升序），命中发生时不再即时补排。
+	playtest._sfx_events.clear()
+	playtest._replay_hits = [
+		{"t": 1200.0, "k": "bell", "p": 1.0},
+		{"t": 500.0, "k": "don", "p": 0.99},
+		{"t": 900.0, "k": "slide", "p": 1.0},
+	]
+	playtest._timeline_start_ms = 0.0
+	playtest._build_replay_sfx_events()
+	_check(playtest._sfx_events.size() == 3, "a replay hit table preschedules every hit")
+	var prescheduled_ms := -INF
+	for event in playtest._sfx_events:
+		_check(float(event["ms"]) >= prescheduled_ms, "replay hit table is sorted by chart time")
+		prescheduled_ms = float(event["ms"])
+	_check(String(playtest._sfx_events[0]["kind"]) == "don"
+		and String(playtest._sfx_events[2]["kind"]) == "bell",
+		"replay hit table keeps the recorded kinds in order")
+	var tabled: int = playtest._sfx_events.size()
+	var prescheduled_before: int = playtest._sfx._index
+	playtest._play_hit("don", 1.0)
+	playtest._play_hit("anchor")
+	_check(playtest._sfx._index == prescheduled_before, "a prescheduled replay hit is not played twice")
+	_check(playtest._sfx_events.size() == tabled, "a prescheduled replay hit is not queued again")
+	# seek：命中表与判定状态无关，保留整表；游标按新位置跳过已经过去的命中。
+	playtest._init_states()
+	_check(playtest._sfx_events.size() == tabled, "replay seek keeps the recorded hit table")
+	playtest._set_sfx_anchor(1000.0, 1.0)
+	_check(playtest._sfx_event_cursor == 2, "replay seek rebases past hit sounds")
+	# 录制：实际命中写进回放，MISS 根本不经过 _play_hit。
+	playtest._sfx_events.clear()
+	playtest._replay_hits.clear()
+	playtest._sfx_pre_scheduled = false
+	playtest._sfx.set_muted(true)
+	var rec := Replay.new()
+	playtest._record = rec
+	playtest._recording = true
+	playtest._play_hit("don", 1.02)
+	playtest._play_hit("tail")
+	playtest._recording = false
+	playtest._record = null
+	playtest._sfx.set_muted(false)
+	_check(rec.hits.size() == 2, "live hits are recorded into the replay")
+	if rec.hits.size() == 2:
+		_check(String(rec.hits[0]["k"]) == "don" and is_equal_approx(float(rec.hits[0]["p"]), 1.02),
+			"a recorded hit keeps its kind and pitch")
+		_check(float(rec.hits[1]["t"]) >= float(rec.hits[0]["t"]), "recorded hits keep chart-time order")
+	var saved := rec.to_dict()
+	var restored := Replay.from_dict(saved)
+	_check(restored != null and restored.hits.size() == 2, "the replay hit table survives save/load")
+	var legacy := saved.duplicate(true)
+	legacy.erase("hits")
+	var old := Replay.from_dict(legacy)
+	_check(old != null and old.hits.is_empty(), "an old replay without a hit table still loads")
 	playtest.replay_mode = false
 	playtest._sfx_pre_scheduled = false
 	# MISS 不进预排表（回放和试玩共用 _judge_tap）；这里复用 ev_chart 的状态。

@@ -47,6 +47,7 @@ BGA: VideoStreamPlayer（自己的解码线程/播放位置） ◄── beat �
 - `_mix()` 结束时把 `playhead` 推进 `p_frames`（`addons/tamaki_hitmix/src/tamaki_hitmix.cpp:281`）；这个计数在头文件里已存在（`addons/tamaki_hitmix/src/tamaki_hitmix.h:81`），但只以秒的形式暴露：`_get_playback_position()` 返回 `playhead / mix_rate`（`addons/tamaki_hitmix/src/tamaki_hitmix.cpp:90-92`）。
 - 原生层忽略 `p_rate_scale`，固定原速（`addons/tamaki_hitmix/src/tamaki_hitmix.cpp:109`）；倍速由音乐流自己处理（`addons/tamaki_hitmix/README.md:67`）。
 - 原生层不可用时回退到每种音色 6 个 `AudioStreamPlayer` 的池（`charter/hit_sfx.gd:24-26`、`charter/hit_sfx.gd:72-89`、`charter/hit_sfx.gd:428-451`）；这条路径没有采样级预排。
+- 回放把录制时写进回放文件的命中表整表预排（`charter/playtest.gd:1225`、`charter/playtest.gd:1805`、`core/replay.gd`）：事件按谱面 ms 升序，1 秒窗口喂给 `push_hit_at`；seek 用 `reset_at` 清环再按新位置重排游标。老回放没有命中表，仍在命中时按当前音频时间排队。
 
 **时钟**
 
