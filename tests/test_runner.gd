@@ -274,6 +274,7 @@ func _initialize() -> void:
 		"test_track_glow_angle",
 		"test_track_particles",
 		"test_track_press_pulse",
+		"test_fx_ring_table",
 		"test_track_pulse_envelope",
 		"test_track_hit_pulse_width",
 		"test_path_head_ball_scale",
@@ -7964,6 +7965,29 @@ func test_track_particles() -> bool:
 	var spark: Dictionary = preview._track_sparks[0]
 	ok(float(spark["radius"]) > 0.05 and float(spark["life"]) > 0.0,
 		"a spark starts above the inner edge with a lifetime")
+	preview.free()
+	return true
+
+
+## 特效采样表：每度一个点、每帧只求一次；插值结果要贴着精确边界，缺口照样跳过。
+func test_fx_ring_table() -> bool:
+	var preview := Preview3D.new()
+	var chart := Chart.new()
+	chart.shapes["S0"] = BoundaryShape.circle("S0", 300.0, 48)
+	chart.default_shape_id = "S0"
+	var exact := preview._boundary_point(chart, 0.25, 0.0)
+	var fast := preview._fx_ring_point(chart, 90.0, 0.0)
+	near(fast.distance_to(exact.point), 0.0, 0.05, "特效采样贴着精确边界")
+	var frame := preview._fx_table_frame
+	preview._fx_ring_point(chart, 12.0, 0.0)
+	ok(preview._fx_table_frame == frame, "同一帧不重建采样表")
+	# 48 段圆每段 7.5°；把 90°–105° 两段标成缺口。改形状后缓存帧会作废（编辑器里同样如此）。
+	chart.shapes["S0"].set_gap(12, true)
+	chart.shapes["S0"].set_gap(13, true)
+	chart.mark_dirty()
+	preview._boundary_frame_cache = null
+	eq(preview._fx_ring_point(chart, 95.0, 0.0), Vector2.INF, "缺口返回 INF")
+	ok(preview._fx_ring_point(chart, 180.0, 0.0) != Vector2.INF, "缺口外仍然有采样点")
 	preview.free()
 	return true
 

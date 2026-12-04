@@ -91,6 +91,14 @@ const TRACK_PULSE_SEC := 0.16
 const TRACK_HIT_SEC := 0.22
 const TRACK_HIT_SPAN := 30.0
 const TRACK_HIT_BUDGET := 8
+## 特效采样表：环上每度一个点，每帧只求一次，火花/光带/命中光都从这里线性插值取。
+## 以前每个火花、每条光带各自求边界（密集段落一帧几百次），帧时间尖峰就出在这里。
+const FX_RING_SAMPLES := 360
+## 火花只用一个八边形近似圆点：比逐个 draw_circle 省掉几百次绘制调用，形状还看不出棱角。
+const SPARK_OCTAGON := [
+	Vector2(1, 0), Vector2(0.7071, 0.7071), Vector2(0, 1), Vector2(-0.7071, 0.7071),
+	Vector2(-1, 0), Vector2(-0.7071, -0.7071), Vector2(0, -1), Vector2(0.7071, -0.7071),
+]
 
 var chart_override: Chart = null
 ## 洋葱皮：相邻关键帧的轮廓，由环工作区填。
@@ -396,6 +404,10 @@ var _tilt_target: Vector2 = Vector2.ZERO
 var _force_3d_frame: bool = false
 var _playhead_redraw_pending: bool = false
 var _boundary_frame_cache: BoundaryFrame = null
+## 特效采样表缓存：BoundaryFrame 每帧一个新对象，用对象身份判断这张表还能不能复用。
+var _fx_table_frame: BoundaryFrame = null
+var _fx_table_points := PackedVector2Array()
+var _fx_table_gaps := PackedByteArray()
 var _max_design_radius: float = -1.0
 var _path_local_cache: Dictionary = {}
 
@@ -2803,6 +2815,44 @@ func _boundary_point(chart: Chart, u: float, beat: float) -> Dictionary:
 	return _frame_for(chart, beat).point_at(u)
 
 
+func _fx_ring_table(chart: Chart, beat: float) -> void:
+	var frame := _frame_for(chart, beat)
+	if frame == _fx_table_frame:
+		return
+	_fx_table_frame = frame
+	var samples := frame.sample_points(FX_RING_SAMPLES)
+	_fx_table_points.resize(samples.size())
+	_fx_table_gaps.resize(samples.size())
+	for i in samples.size():
+		var item: Dictionary = samples[i]
+		var gap := bool(item.get("gap", false))
+		_fx_table_gaps[i] = 1 if gap else 0
+		_fx_table_points[i] = Vector2.ZERO if gap else item["point"]
+
+
+## 角度（度）→ 环上设计坐标；落在缺口里返回 Vector2.INF（绘制时跳过）。
+func _fx_ring_point(chart: Chart, angle_deg: float, beat: float) -> Vector2:
+	_fx_ring_table(chart, beat)
+	var count := _fx_table_points.size()
+	if count == 0:
+		return Vector2.INF
+	var u := fposmod(angle_deg, 360.0) / 360.0 * float(count)
+	var index := int(u) % count
+	if _fx_table_gaps[index] != 0:
+		return Vector2.INF
+	return _fx_table_points[index].lerp(_fx_table_points[(index + 1) % count], u - floorf(u))
+
+
+func _fx_arc_point_scaled(angle: float, beat: float, scale: float) -> Vector2:
+	var chart := get_chart()
+	if chart == null:
+		return Vector2.INF
+	var point := _fx_ring_point(chart, angle, beat)
+	if point == Vector2.INF:
+		return Vector2.INF
+	return project_design(point * scale)
+
+
 func project_u(u: float, beat: float) -> Vector2:
 	var chart := get_chart()
 	if chart == null:
@@ -3959,8 +4009,8 @@ func _track_fill_soft_wedge(canvas: Control, chart: Chart, t: float, center: Vec
 	var inner_colors := PackedColorArray()
 	for i in samples + 1:
 		var q := float(i) / float(samples) * 2.0 - 1.0
-		var data := _boundary_point(chart, fposmod(rad_to_deg(base + q * half), 360.0) / 360.0, t)
-		var p := project_design((data.point as Vector2) * 1.005) if not bool(data.get("gap", false)) else Vector2.INF
+		var ring := _fx_ring_point(chart, rad_to_deg(base + q * half), t)
+		var p := project_design(ring * 1.005) if ring != Vector2.INF else Vector2.INF
 		if not _valid_point(p):
 			_flush_track_band(canvas, outer, inner, outer_colors, inner_colors)
 			outer = PackedVector2Array()
@@ -4058,17 +4108,36 @@ func _spawn_track_spark(angle: float, width: float, color: Color) -> void:
 
 
 ## 粒子层只画火花；轨道光带统一由 _draw_track_hover 画，避免重复。
+## 火花合成一次提交：一帧几百个 draw_circle 在密集段落里就是帧时间尖峰。
 func _draw_track_sparks(canvas: Control, chart: Chart, t: float) -> void:
+	if _track_sparks.is_empty():
+		return
+	var verts := PackedVector2Array()
+	var colors := PackedColorArray()
+	var indices := PackedInt32Array()
 	for spark in _track_sparks:
-		var data := _boundary_point(chart, fposmod(float(spark["angle"]), 360.0) / 360.0, t)
-		if bool(data.get("gap", false)):
+		var design := _fx_ring_point(chart, float(spark["angle"]), t)
+		if design == Vector2.INF:
 			continue
-		var p := project_design((data.point as Vector2) * float(spark["radius"]))
+		var p := project_design(design * float(spark["radius"]))
 		if not _valid_point(p):
 			continue
 		var fade := 1.0 - float(spark["age"]) / maxf(0.001, float(spark["life"]))
 		var c: Color = spark["color"]
-		canvas.draw_circle(p, float(spark["size"]), Color(c.r, c.g, c.b, fade * 0.85))
+		var tint := Color(c.r, c.g, c.b, fade * 0.85)
+		var r := float(spark["size"])
+		var base := verts.size()
+		for corner in SPARK_OCTAGON:
+			verts.append(p + corner * r)
+			colors.append(tint)
+		# 八边形 = 6 个三角形，和相邻火花一起只提交一次。
+		indices.append_array(PackedInt32Array([
+			base, base + 1, base + 2, base, base + 2, base + 3, base, base + 3, base + 4,
+			base, base + 4, base + 5, base, base + 5, base + 6, base, base + 6, base + 7,
+		]))
+	if verts.is_empty():
+		return
+	RenderingServer.canvas_item_add_triangle_array(canvas.get_canvas_item(), indices, verts, colors)
 
 
 ## 屏幕点反算成环平面角度：用当前相机/倾斜的仿射轴，鼠标在环外也能算。
@@ -6189,7 +6258,7 @@ func _draw_glow_bands(canvas: Control, beat: float, lights: Array, sec: float, s
 			var colors: PackedColorArray = PackedColorArray()
 			for i in 17:
 				var q: float = float(i) / 16.0 * 2.0 - 1.0
-				var at: Vector2 = _arc_point_scaled(base + q * span, beat, float(band[0]))
+				var at: Vector2 = _fx_arc_point_scaled(base + q * span, beat, float(band[0]))
 				if not _valid_point(at):
 					continue
 				var envelope: float = pow(maxf(0.0, cos(q * PI * 0.5)), 1.4)
