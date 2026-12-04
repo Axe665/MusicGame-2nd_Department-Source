@@ -274,7 +274,6 @@ func _with_playtest() -> void:
 	# 落在密集段：0 拍附近只有一两颗音符，测不出每帧成本。
 	preview.time_beat = 400.0
 	await _frames(_warmup)
-	var beat := 400.0
 	var probe: StoryboardProbe = null
 	if not sb_dir.is_empty():
 		probe = StoryboardProbe.new()
@@ -282,9 +281,8 @@ func _with_playtest() -> void:
 		probe.size = Vector2(1280, 720)
 		add_child(probe)
 	preview.reset_bench()
-	await _sample("playtest", func(_index: int) -> void:
-		beat += 1.0 / 60.0
-		preview.time_beat = beat
+	await _sample("playtest", func(index: int) -> void:
+		preview.time_beat = 400.0 + float(index + 1) / 60.0
 		if probe != null:
 			probe.queue_redraw())
 	if probe != null:
@@ -326,12 +324,10 @@ func _with_playtest_swipe() -> void:
 	preview.track_pressed = true
 	preview.time_beat = 400.0
 	await _frames(_warmup)
-	var beat := 400.0
 	var center := Vector2(640, 360)
 	preview.reset_bench()
 	await _sample("playtest_swipe", func(index: int) -> void:
-		beat += 1.0 / 60.0
-		preview.time_beat = beat
+		preview.time_beat = 400.0 + float(index + 1) / 60.0
 		var angle := deg_to_rad(float(index) * 12.0)
 		preview.mouse_screen = center + Vector2(cos(angle), sin(angle) * 0.82) * 300.0)
 	var draws := maxi(1, int(preview.draw_count))
@@ -366,11 +362,10 @@ func _with_playtest_fx() -> void:
 	preview.track_pressed = true
 	preview.time_beat = 400.0
 	await _frames(_warmup)
-	var beat := 400.0
 	var center := Vector2(640, 360)
 	preview.reset_bench()
 	await _sample("playtest_fx", func(index: int) -> void:
-		beat += 1.0 / 60.0
+		var beat := 400.0 + float(index + 1) / 60.0
 		preview.time_beat = beat
 		var angle := fposmod(float(index) * 7.0, 360.0)
 		preview.mouse_screen = center + Vector2(cos(deg_to_rad(angle)), sin(deg_to_rad(angle)) * 0.82) * 300.0

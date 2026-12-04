@@ -237,6 +237,16 @@ const AUTO_RELEASE_MS := 60.0          # Hold 尾判之后再松手，避免被�
 const AUTO_PREVIEW_MS := 900.0         # 光标提前多久开始预判下一个要点
 const AUTO_KEY_A := 65                 # 'A'
 const AUTO_KEY_B := 66                 # 'B'
+## AUTO 预排窗口：只排 1 秒内的事件，seek/暂停时清掉重来。
+const SFX_PREROLL_MS := 1000.0
+const SFX_PREROLL_MAX := 600
+const SFX_PRE_KINDS := ["don", "bell", "slide", "tail"]
+var _sfx_events: Array[Dictionary] = []
+var _sfx_event_cursor: int = 0
+var _sfx_pre_scheduled: bool = false
+var _sfx_anchor_ms: float = 0.0
+var _sfx_anchor_sec: float = 0.0
+var _sfx_pump_cooldown: int = 0
 var _judge_from: int = 0
 ## One frame-wide press assignment: a press belongs to the note it fits best,
 ## not to whichever note happens to be judged first.
@@ -1169,6 +1179,75 @@ func _init_states() -> void:
 		previous_bell = note
 	for region in chart.regions:
 		_red_states[region.id] = {"time": 0.0, "broken": false, "last_ms": -INF}
+	_build_sfx_events()
+
+
+## AUTO 预排表：只放“时间已知”的打击音，anchor 仍由判定即时播。
+## 必须按 ms 升序，原生 sched 环遇到第一个未来事件就会停住。
+func _build_sfx_events() -> void:
+	_sfx_events.clear()
+	for note in _ordered_notes:
+		var state: Dictionary = _states.get(note.id, {})
+		if state.is_empty() or bool(state.get("done", false)):
+			continue
+		var target := float(state["target_ms"])
+		match note.type:
+			"tap", "hold":
+				_sfx_events.append({"ms": target, "kind": "don", "pitch": 1.0})
+			"path":
+				_sfx_events.append({"ms": target, "kind": "don", "pitch": 1.0})
+				if note.show_trail:
+					_sfx_events.append({"ms": slide_start_ms(chart, note, _active_offset()),
+						"kind": "slide", "pitch": 1.0})
+					_sfx_events.append({"ms": float(state["end_ms"]), "kind": "tail", "pitch": 1.0})
+			"bell", "seek":
+				_sfx_events.append({"ms": target, "kind": "bell", "pitch": 1.0})
+	_sfx_events.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		return float(a["ms"]) < float(b["ms"]))
+	_rebase_sfx_events(_timeline_start_ms)
+
+
+func _rebase_sfx_events(from_ms: float) -> void:
+	_sfx_event_cursor = 0
+	while _sfx_event_cursor < _sfx_events.size() \
+			and float(_sfx_events[_sfx_event_cursor]["ms"]) < from_ms - 1.0:
+		_sfx_event_cursor += 1
+
+
+## 原生打击层是独立播放器，只有它的时间轴能用来预排。
+static func sfx_sec_for(anchor_ms: float, anchor_sec: float, chart_ms: float, stream_rate: float) -> float:
+	return maxf(0.0, anchor_sec + (chart_ms - anchor_ms) / 1000.0 / maxf(0.01, stream_rate))
+
+
+func _set_sfx_anchor(chart_ms: float, stream_sec: float) -> void:
+	_sfx_anchor_ms = chart_ms
+	_sfx_anchor_sec = stream_sec
+	_rebase_sfx_events(chart_ms)
+	_sfx_pump_cooldown = 2
+
+
+## 每帧只把 1 秒内的事件按升序送进原生层；at_sec 必须单调递增。
+func _pump_sfx(chart_ms: float) -> void:
+	if not _sfx_pre_scheduled or _hit_player == null or not _hit_player.playing:
+		return
+	if _sfx_pump_cooldown > 0:
+		_sfx_pump_cooldown -= 1
+		return
+	var now_sec := sfx_sec_for(_sfx_anchor_ms, _sfx_anchor_sec, chart_ms, _audio_stream_rate)
+	var horizon := now_sec + SFX_PREROLL_MS / 1000.0
+	var pushed := 0
+	while _sfx_event_cursor < _sfx_events.size() and pushed < SFX_PREROLL_MAX:
+		var event: Dictionary = _sfx_events[_sfx_event_cursor]
+		var at := sfx_sec_for(_sfx_anchor_ms, _sfx_anchor_sec,
+			float(event["ms"]), _audio_stream_rate)
+		if at > horizon:
+			break
+		_sfx_event_cursor += 1
+		if at < now_sec - 0.02:
+			continue
+		if not _sfx.play_at(String(event["kind"]), at, float(event["pitch"])):
+			return
+		pushed += 1
 
 
 ## Chains are drawn as one Path (one head, one guide ball, one tail), so they
@@ -1282,6 +1361,7 @@ func _prepare_audio(token: int) -> void:
 
 
 func _start_audio() -> void:
+	_sfx_pre_scheduled = false
 	_last_chart_ms = -INF
 	_clock = AudioClock.new()
 	_audio_delay_ms = 0.0
@@ -1324,10 +1404,12 @@ func _start_audio() -> void:
 	if lead_sec >= 0.0:
 		_audio.play(lead_sec)
 		_start_hit_player(lead_sec)
+		_set_sfx_anchor(_start_chart_ms, lead_sec)
 	else:
 		# 时间轴比音频更长：先跑前奏静音，等时间轴走到音频 0 秒再起播。
 		_audio_delay_ms = audio_delay_ms(_start_chart_ms, chart.offset_ms)
 		_start_hit_player(0.0, false)
+		_set_sfx_anchor(chart.offset_ms, 0.0)
 	# 起播时刻交给 AudioClock：等音频真的出声后，用它自己的播放位置锚定，
 	# 不再预测「下一次 mix + 驱动延迟」（那个值一次采样就能偏 40ms）。
 	_clock.start(_start_chart_ms, Time.get_ticks_usec())
@@ -1347,6 +1429,8 @@ func _start_hit_player(from_sec: float, autoplay: bool = true) -> void:
 		_sfx.set_external_playback(false)
 		return
 	_sfx.set_external_playback(true)
+	_sfx_pre_scheduled = auto_play and not replay_mode and not offline_mode \
+		and is_equal_approx(playback_rate, _audio_stream_rate)
 	if _hit_player != null:
 		_hit_player.stop()
 		remove_child(_hit_player)
@@ -1356,6 +1440,8 @@ func _start_hit_player(from_sec: float, autoplay: bool = true) -> void:
 	_hit_player.bus = "SFX"
 	_hit_player.stream = native
 	add_child(_hit_player)
+	# 新 playback 的 _start() 只清声部、不清环；先 reset_at 把上一局残留的 sched 事件清掉。
+	native.call("reset_at", maxf(0.0, from_sec))
 	if autoplay:
 		_hit_player.play(maxf(0.0, from_sec))
 
@@ -1382,6 +1468,8 @@ func _process(delta: float) -> void:
 		if _hit_player != null:
 			_hit_player.play(0.0)
 	_last_frame_ms = clampf(delta * 1000.0, 1.0, 200.0)
+	if _sfx_pre_scheduled:
+		_pump_sfx(chart_ms)
 	var judge_ms := chart_ms + _active_offset()
 	_judge_ms_now = judge_ms
 	var beat := chart.timing.chart_ms_to_beat(chart_ms)
@@ -1660,6 +1748,7 @@ func _seek_audio_to(ms: float) -> void:
 	var from_sec := maxf(0.0, (ms - float(chart.offset_ms)) / 1000.0 / maxf(0.01, _audio_stream_rate))
 	if _sfx != null:
 		_sfx.reset_native(from_sec)
+		_set_sfx_anchor(ms, from_sec)
 	if _paused:
 		# 暂停中快进：不要在暂停时重新 play，只把流位置挪过去，恢复时从新位置继续。
 		_audio.seek(from_sec)
@@ -1680,6 +1769,9 @@ func _play_hit(kind: String, pitch: float = 1.0) -> void:
 		sfx_capture.append({"t": _chart_ms(), "k": kind, "p": pitch})
 		return
 	if _sim_silent:
+		return
+	# AUTO 的 don/bell/slide/tail 已经在 _pump_sfx 里按谱面时间预排，避免二次出声。
+	if _sfx_pre_scheduled and kind in SFX_PRE_KINDS:
 		return
 	_sfx.play(kind, pitch)
 

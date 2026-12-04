@@ -274,6 +274,42 @@ func _run() -> void:
 	_check(editor._sfx_head_label != null and editor._sfx_slide_label != null, "settings audio page lists both sfx rows")
 	_check(editor._sfx_slide_label.text == "内置（slide）", "slide row shows the builtin label by default")
 	# 原生打击音层：扩展存在时必须能出峰值，并保持 AudioStreamPlayer 的触发语义。
+	# AUTO 预排的时间换算：50ms 在 48k 下必须仍是 2400 帧。
+	_check(is_equal_approx(Playtest.sfx_sec_for(1000.0, 2.0, 1050.0, 1.0), 2.05),
+		"AUTO sfx time anchor maps 50ms to 0.05s")
+	_check(is_equal_approx(Playtest.sfx_sec_for(1000.0, 2.0, 1050.0, 1.5), 2.0 + 0.05 / 1.5),
+		"AUTO sfx time respects stream rate")
+	# AUTO 预排表：tap/path/bell 都有，anchor 不预排，按 ms 升序。
+	var ev_chart := DemoChart.make_empty({"bpm": 120.0})
+	ev_chart.notes.clear()
+	var ev_tap := Note.new("tap", 1.0, 0.0, 60.0)
+	ev_tap.id = 1
+	var ev_path := Note.new("path", 2.0, 90.0, 60.0)
+	ev_path.id = 2
+	ev_path.end_beat = 3.0
+	ev_path.tail_angle = 180.0
+	var ev_bell := Note.new("bell", 4.0, 180.0, 60.0)
+	ev_bell.id = 3
+	var ev_anchor := Note.new("anchor", 5.0, 270.0, 60.0)
+	ev_anchor.id = 4
+	ev_chart.notes.append_array([ev_tap, ev_path, ev_bell, ev_anchor])
+	playtest.setup(ev_chart, 0.0, "")
+	var ev_kinds: Array[String] = []
+	var ev_last := -INF
+	for event in playtest._sfx_events:
+		ev_kinds.append(String(event["kind"]))
+		_check(float(event["ms"]) >= ev_last, "AUTO sfx events are sorted by chart time")
+		ev_last = float(event["ms"])
+	_check(ev_kinds == ["don", "don", "slide", "tail", "bell"], "AUTO sfx table covers tap/path/bell and skips anchor")
+	# 预排开启时 _play_hit 不能再即时出声；anchor 不在预排集合里，仍走即时。
+	playtest._sfx_pre_scheduled = true
+	var before_pre: int = playtest._sfx._index
+	playtest._play_hit("don")
+	_check(playtest._sfx._index == before_pre, "AUTO pre-scheduled don is not played twice")
+	playtest._play_hit("anchor")
+	_check(playtest._sfx._index == before_pre + 1, "AUTO anchor still uses the immediate path")
+	playtest._sfx_pre_scheduled = false
+
 	if ClassDB.class_exists("TamakiHitStream"):
 		var native_sfx := HitSfx.new()
 		root.add_child(native_sfx)
@@ -305,9 +341,11 @@ func _run() -> void:
 		await create_timer(0.1).timeout
 		_check(_capture_peak(capture) < 0.001, "cut_sample does not spawn a duplicate voice")
 		capture.clear_buffer()
-		layered.call("push_hit_at", 0, 0.10, 1.0, 1.0)
-		layered.call("push_hit_at", 0, 0.15, 1.0, 1.0)
-		await create_timer(0.5).timeout
+		# 用当前播放位置之后的绝对时间，避免慢机器上 0.10s 已经过去、事件被当成迟到丢弃。
+		var at := maxf(0.2, native_player.get_playback_position() + 0.05)
+		layered.call("push_hit_at", 0, at, 1.0, 1.0)
+		layered.call("push_hit_at", 0, at + 0.05, 1.0, 1.0)
+		await create_timer(0.6).timeout
 		var onsets: Array[int] = []
 		var armed := true
 		var buf := capture.get_buffer(capture.get_frames_available())
@@ -322,6 +360,32 @@ func _run() -> void:
 		_check(onsets.size() >= 2 and absi(onsets[1] - onsets[0] - 2400) <= 2,
 			"native layer schedules hits on exact sample frames (onsets=%s)" % str(onsets))
 		native_player.free()
+		# AUTO 预排走公共 play_at/_pump_sfx：0.5s 的目标必须在原生层响一次。
+		playtest._sfx.set_native_enabled(true)
+		if await playtest._sfx.ensure_native_ready():
+			var auto_native = playtest._sfx.get_native_stream(5.0)
+			var auto_player := AudioStreamPlayer.new()
+			auto_player.bus = "SFX"
+			auto_player.stream = auto_native
+			root.add_child(auto_player)
+			playtest._hit_player = auto_player
+			playtest._sfx.set_external_playback(true)
+			await process_frame
+			auto_player.play(0.0)
+			capture.clear_buffer()
+			playtest._sfx_pre_scheduled = true
+			playtest._sfx_anchor_ms = 0.0
+			playtest._sfx_anchor_sec = 0.0
+			playtest._sfx_events = [{"ms": 500.0, "kind": "don", "pitch": 1.0}]
+			playtest._sfx_event_cursor = 0
+			playtest._sfx_pump_cooldown = 0
+			playtest._pump_sfx(0.0)
+			await create_timer(0.7).timeout
+			_check(_capture_peak(capture) > 0.001, "AUTO pre-scheduled hit reaches SFX bus")
+			playtest._sfx_pre_scheduled = false
+			playtest._hit_player = null
+			playtest._sfx.set_external_playback(false)
+			auto_player.free()
 	else:
 		_check(true, "native hit layer unavailable; fallback path only")
 	AudioServer.remove_bus_effect(bus, 0)

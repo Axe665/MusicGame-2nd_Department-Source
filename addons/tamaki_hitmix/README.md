@@ -55,12 +55,13 @@ sfx.play("don")
 
 试玩中由 `Playtest` 创建独立的 SFX 播放器（音乐仍在 Music 总线），两者同帧 `play()`；
 编辑器也会启用原生层。无扩展、headless、或命令行加 `-- --no-native-hitmix` 时回退到原来的 `AudioStreamPlayer` 池。
+AUTO 会用 `push_hit_at` 提前 1 秒预排打击音；实时手打、回放和编辑器播放仍走即时 `push_hit`。
 
 ## 已知边界
 
 - 实时输入仍受主线程帧时间和 Godot 512-frame mix block（48k 下 10.67ms）限制；
   原生层保证的是“事件进入 `_mix` 后按采样帧落点”，不是消除驱动/块延迟。
-- 预排的 `push_hit_at(sample, at_sec, ...)` 本身是采样精确的；但生产路径（AUTO/回放/编辑器）目前仍走即时 `push_hit`，预排尚未接入。
+- 预排的 `push_hit_at(sample, at_sec, ...)` 是采样精确的；AUTO 已接入，回放/编辑器仍走即时 `push_hit`。预排必须按时间递增提交。
 - `AudioStreamPlayback._mix()` 不得分配或加锁；这里用固定数组、SPSC 环和不可变 Bank。
 - `push_hit`/`cut_sample` 只能从主线程调用（单生产者 SPSC）；`push_hit_at` 的目标时间按 `AudioServer` mix rate 计算，且必须按时间递增顺序提交（乱序事件会等前一个事件之后才处理）。
 - 打击音层固定按原速混音，`AudioStreamPlayer.pitch_scale` 不参与；倍速由音乐流自身的 atempo/pitch 处理。

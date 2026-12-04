@@ -355,12 +355,29 @@ func stream_path_for(kind: String) -> String:
 	return String(PATHS.get(kind, ""))
 
 
+func _base_db(kind: String) -> float:
+	return VOLUME_DB if kind in HEAD_KINDS and _custom_head != null else float(KIND_DB.get(kind, VOLUME_DB))
+
+
+## 预排：at_sec 是原生打击层的播放时间轴（不是谱面 ms），必须非降序提交。
+## 只给 AUTO/回放这类“目标时间已知”的路径用；实时输入仍走 play()。
+func play_at(kind: String, at_sec: float, pitch: float = 1.0, db_offset: float = 0.0) -> bool:
+	if muted or at_sec < 0.0 or not _native_enabled or not _native_ready or _native_stream == null:
+		return false
+	var native_id := int(_native_ids.get(kind, -1))
+	if native_id < 0:
+		return false
+	_native_stream.call("push_hit_at", native_id, at_sec, pitch, db_to_linear(_base_db(kind) + db_offset))
+	_ensure_native_player()
+	return true
+
+
 func play(kind: String, pitch: float = 1.0, db_offset: float = 0.0) -> void:
 	if muted:
 		return
 	var custom := kind in HEAD_KINDS and _custom_head != null
 	var custom_slide := kind == "slide" and _custom_slide != null
-	var base_db: float = VOLUME_DB if custom else float(KIND_DB.get(kind, VOLUME_DB))
+	var base_db := _base_db(kind)
 	if _native_enabled and _native_ready and _native_stream != null:
 		var native_id := int(_native_ids.get(kind, -1))
 		if native_id >= 0:
