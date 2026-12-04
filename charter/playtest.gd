@@ -314,10 +314,16 @@ var _paused: bool = false
 var _resume_buffer_left: float = 0.0
 ## 「鼠标左右键算 Tap」关掉时，第一次点击提示一次，避免看起来像试玩没响应。
 var _mouse_keys_hint_shown: bool = false
+## --audio-debug：把 BGM/打击音两个播放头的采样帧差写进 user://audio_debug.csv。
+var _audio_debug: bool = false
+var _audio_debug_file: FileAccess = null
+var _audio_debug_last_ms: int = 0
+var _audio_debug_start_ms: int = 0
 
 
 func _ready() -> void:
 	_app = get_node_or_null("/root/App")
+	_audio_debug = "--audio-debug" in OS.get_cmdline_user_args()
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_sfx = HitSfx.new()
@@ -1509,6 +1515,8 @@ func _process(delta: float) -> void:
 	_last_frame_ms = clampf(delta * 1000.0, 1.0, 200.0)
 	if _sfx_pre_scheduled:
 		_pump_sfx(chart_ms)
+	if _audio_debug and not offline_mode:
+		_debug_audio_tick()
 	var judge_ms := chart_ms + _active_offset()
 	_judge_ms_now = judge_ms
 	# 判定/输入的时刻用真实音频时钟；画面只追它，卡顿时单帧最多走一帧。
@@ -1956,6 +1964,34 @@ func _effective_latency() -> float:
 	if _app != null:
 		return _app.effective_latency_sec()
 	return maxf(0.0, AudioServer.get_output_latency())
+
+
+## --audio-debug：每 250ms 记一行 BGM 与打击音播放头的帧数，用来验证两者是否稳定。
+## 只写 user://audio_debug.csv，不参与判定；没有原生层时整段跳过。
+func _debug_audio_tick() -> void:
+	if _hit_player == null or _audio == null:
+		return
+	if _audio_debug_file == null:
+		_audio_debug_file = FileAccess.open("user://audio_debug.csv", FileAccess.WRITE)
+		if _audio_debug_file == null:
+			return
+		_audio_debug_start_ms = Time.get_ticks_msec()
+		_audio_debug_file.store_line("t_ms,hit_frames,bgm_frames,clock_ms,latency_ms")
+	var now := Time.get_ticks_msec()
+	if now - _audio_debug_last_ms < 250:
+		return
+	var playback := _hit_player.get_stream_playback()
+	if playback == null or not playback.has_method("get_playhead_frames"):
+		return
+	_audio_debug_last_ms = now
+	var rate: float = AudioServer.get_mix_rate()
+	_audio_debug_file.store_line("%d,%d,%d,%.1f,%.4f" % [
+		now - _audio_debug_start_ms,
+		int(playback.call("get_playhead_frames")),
+		int(round(_audio.get_playback_position() * rate)),
+		_clock.clock_ms if _clock != null else 0.0,
+		AudioServer.get_output_latency()])
+	_audio_debug_file.flush()
 
 
 func _chart_ms() -> float:

@@ -47,7 +47,9 @@ void TamakiHitStream::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("reset_at", "sec"), &TamakiHitStream::reset_at);
 }
 
-void TamakiHitPlayback::_bind_methods() {}
+void TamakiHitPlayback::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("get_playhead_frames"), &TamakiHitPlayback::get_playhead_frames);
+}
 
 void TamakiHitPlayback::set_layer(hitmix::Layer *p_layer, float p_mix_rate, double p_length) {
 	layer = p_layer;
@@ -57,6 +59,7 @@ void TamakiHitPlayback::set_layer(hitmix::Layer *p_layer, float p_mix_rate, doub
 
 void TamakiHitPlayback::_start(double p_from_pos) {
 	playhead.store((int64_t)llround(p_from_pos * mix_rate));
+	mixed_frames.store(0);
 	active = true;
 	stop_requested.store(false);
 	// 声部里的 bank 只在混音线程释放：主线程 reset 可能回收掉音频线程正在用的旧 bank。
@@ -75,6 +78,10 @@ void TamakiHitPlayback::drop_voices_now() {
 		v.active = false;
 		v.bank.reset();
 	}
+}
+
+int64_t TamakiHitPlayback::get_playhead_frames() const {
+	return mixed_frames.load(std::memory_order_relaxed);
 }
 
 bool TamakiHitPlayback::_is_playing() const {
@@ -116,6 +123,7 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 	const int64_t reset = l.reset_seek.exchange(-1);
 	if (generation != seen_generation || reset >= 0) {
 		seen_generation = generation;
+		mixed_frames.store(0);
 		if (reset >= 0) {
 			playhead.store(std::max<int64_t>(0, reset));
 		}
@@ -126,6 +134,7 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 
 	const int64_t seek = pending_seek.exchange(-1);
 	if (seek >= 0) {
+		mixed_frames.store(0);
 		playhead.store(std::max<int64_t>(0, seek));
 		l.now_tail.store(l.now_head.load());
 		l.sched_tail.store(l.sched_head.load());
@@ -279,6 +288,7 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 	}
 
 	playhead.store(block_end);
+	mixed_frames.fetch_add(p_frames, std::memory_order_relaxed);
 	return p_frames;
 }
 

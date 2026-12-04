@@ -501,6 +501,52 @@ func _run() -> void:
 		_check(bank_during - bank_base >= 1, "a sounding voice keeps its old bank alive across a swap (delta=%d)" % (bank_during - bank_base))
 		_check(bank_end - bank_base == 0, "finished voices release their bank (delta=%d)" % (bank_end - bank_base))
 		voice_player.free()
+		# 采样计数：get_playhead_frames() 返回真正混出的帧（不是秒），增量应跟着 mix_rate 走。
+		var probe_stream = ClassDB.instantiate("TamakiHitStream")
+		probe_stream.call("set_length", 10.0)
+		probe_stream.call("set_sample", 0, _write_test_pcm(), 48000)
+		var probe_player := AudioStreamPlayer.new()
+		probe_player.bus = "SFX"
+		probe_player.stream = probe_stream
+		root.add_child(probe_player)
+		await process_frame
+		probe_player.play(0.0)
+		var mix_rate: float = AudioServer.get_mix_rate()
+		var frames_a := -1
+		for i in 40:
+			await create_timer(0.01).timeout
+			frames_a = _playhead_frames(probe_player)
+			if frames_a > 0:
+				break
+		if frames_a > 0:
+			# 无头 Dummy 驱动按 4096 帧（~85ms）一块出帧，50ms 内可能一格都不走；
+			# 用 1s 窗口比较“帧数 ≈ 经过时间 × mix_rate”，等价且不受块粒度影响。
+			var t0 := Time.get_ticks_usec()
+			await create_timer(1.0).timeout
+			var elapsed := (Time.get_ticks_usec() - t0) / 1000000.0
+			var frames_b := _playhead_frames(probe_player)
+			var delta := frames_b - frames_a
+			var expected := elapsed * mix_rate
+			print("native playhead frames: delta=%d expected=%d (%.1fms)" % [
+				delta, int(expected), elapsed * 1000.0])
+			_check(absf(delta - expected) <= expected * 0.2,
+				"native playhead counts real mixed frames (delta=%d, expected=%d, %.1fms)" % [
+					delta, int(expected), elapsed * 1000.0])
+			# reset_at / seek 后归零：计数在重置前只增不减，出现回退即已归零。
+			var before_reset := _playhead_frames(probe_player)
+			probe_stream.call("reset_at", 0.0)
+			_check(await _await_frames_below(probe_player, before_reset),
+				"native reset_at zeroes the mixed frame counter (was %d)" % before_reset)
+			for i in 10:
+				await create_timer(0.01).timeout
+			var before_seek := _playhead_frames(probe_player)
+			probe_player.seek(0.0)
+			_check(before_seek > 0 and await _await_frames_below(probe_player, before_seek),
+				"native seek zeroes the mixed frame counter (was %d)" % before_seek)
+		else:
+			print("native playhead frames do not advance on this audio driver; frame assertion skipped")
+			_check(true, "native playhead frame counter unavailable (skipped)")
+		probe_player.free()
 		# AUTO 预排走公共 play_at/_pump_sfx：0.5s 的目标必须在原生层响一次。
 		playtest._sfx.set_native_enabled(true)
 		if await playtest._sfx.ensure_native_ready():
@@ -523,6 +569,19 @@ func _run() -> void:
 			playtest._pump_sfx(0.0)
 			await create_timer(0.7).timeout
 			_check(_capture_peak(capture) > 0.001, "AUTO pre-scheduled hit reaches SFX bus")
+			# --audio-debug 的 CSV：手动置位后调一次 tick，确认两个播放头的帧数都写出来了。
+			playtest._audio = auto_player
+			playtest._audio_debug = true
+			playtest._audio_debug_last_ms = 0
+			playtest._debug_audio_tick()
+			var debug_csv := FileAccess.open("user://audio_debug.csv", FileAccess.READ)
+			var rows: PackedStringArray = debug_csv.get_as_text().split("\n", false) if debug_csv != null else []
+			_check(rows.size() == 2 and String(rows[0]).begins_with("t_ms,hit_frames,bgm_frames"),
+				"audio-debug csv records hit and bgm frames")
+			playtest._audio = null
+			playtest._audio_debug = false
+			playtest._audio_debug_file = null
+			DirAccess.remove_absolute(ProjectSettings.globalize_path("user://audio_debug.csv"))
 			playtest._sfx_pre_scheduled = false
 			playtest._hit_player = null
 			playtest._sfx.set_external_playback(false)
@@ -601,6 +660,23 @@ func _await_peak(capture: AudioEffectCapture, timeout_sec := 1.0) -> float:
 		if peak > 0.001:
 			return peak
 	return 0.0
+
+
+## 原生 playback 的采样计数；没有扩展/playback 时返回 -1。
+func _playhead_frames(player: AudioStreamPlayer) -> int:
+	var playback := player.get_stream_playback()
+	if playback == null or not playback.has_method("get_playhead_frames"):
+		return -1
+	return int(playback.call("get_playhead_frames"))
+
+
+## 等计数回退到 threshold 以下（reset/seek 在音频线程的下一个 block 生效）。
+func _await_frames_below(player: AudioStreamPlayer, threshold: int) -> bool:
+	for i in 60:
+		await process_frame
+		if _playhead_frames(player) < threshold:
+			return true
+	return false
 
 
 ## 池是轮转的，_index 会一直涨；不能用 _index - 1 直接当下标。
