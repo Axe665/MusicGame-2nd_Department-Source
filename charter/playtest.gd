@@ -206,6 +206,8 @@ var _recording: bool = false
 var replay_source: Replay = null
 var replay_mode: bool = false
 var _replay_events: Array = []
+## 回放自带的命中音效表（老回放为空 → 沿用命中时即时排队）。
+var _replay_hits: Array = []
 var _replay_index: int = 0
 var _replay_ms: float = 0.0
 var _replay_cursor: Vector2 = Vector2.INF
@@ -1187,7 +1189,8 @@ func _init_states() -> void:
 		_red_states[region.id] = {"time": 0.0, "broken": false, "last_ms": -INF}
 	if auto_play and not replay_mode and not offline_mode:
 		_build_sfx_events()
-	else:
+	elif _replay_hits.is_empty():
+		# 回放自带命中表时不在这里清：那张表与判定状态无关，seek 只重排游标。
 		_sfx_events.clear()
 		_sfx_event_cursor = 0
 
@@ -1212,6 +1215,22 @@ func _build_sfx_events() -> void:
 					_sfx_events.append({"ms": float(state["end_ms"]), "kind": "tail", "pitch": 1.0})
 			"bell", "seek":
 				_sfx_events.append({"ms": target, "kind": "bell", "pitch": 1.0})
+	_sfx_events.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		return float(a["ms"]) < float(b["ms"]))
+	_rebase_sfx_events(_timeline_start_ms)
+
+
+## 回放预排表：录制时已经知道每一颗命中，整张表按谱面时间升序提前交给原生层。
+## 没有命中表的老回放保持空表，命中发生时仍走 _queue_replay_sfx。
+func _build_replay_sfx_events() -> void:
+	_sfx_events.clear()
+	for hit in _replay_hits:
+		var kind := String(hit.get("k", ""))
+		# 未知 kind 会让 play_at 一直返回 false，卡住整条预排队列。
+		if not HitSfx.PATHS.has(kind):
+			continue
+		_sfx_events.append({"ms": float(hit.get("t", 0.0)), "kind": kind,
+			"pitch": float(hit.get("p", 1.0))})
 	_sfx_events.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
 		return float(a["ms"]) < float(b["ms"]))
 	_rebase_sfx_events(_timeline_start_ms)
@@ -1440,8 +1459,7 @@ func _start_hit_player(from_sec: float, autoplay: bool = true) -> void:
 		_sfx.set_external_playback(false)
 		return
 	_sfx.set_external_playback(true)
-	# AUTO 的整张预排表已知；回放的 press 不带 kind，不能提前知道哪颗会命中，
-	# 只能在实际命中时按当前音频时间排程（见 _queue_replay_sfx）。
+	# AUTO 和新回放的整张预排表都已知；老回放（没有命中表）仍按命中即时排队。
 	_sfx_pre_scheduled = (auto_play or replay_mode) and not offline_mode \
 		and is_equal_approx(playback_rate, _audio_stream_rate)
 	if _sfx_pre_scheduled and not replay_mode and _sfx_events.is_empty():
@@ -1536,6 +1554,7 @@ func _start_recording() -> void:
 	# AUTO 也录合成输入（_auto_step 会写进同一份 Replay）：
 	# 不录的话结算页的「回放本局 / 导出回放」对 AUTO 局完全没有反应。
 	_record = Replay.new()
+	_replay_hits.clear()
 	_record.coords = Replay.COORDS_UNIT
 	_record.chart_path = chart_path
 	# hash 按原谱算：镜像只是本局的副本，拿镜像后的音符算会让回放永远匹配不上原谱。
@@ -1586,6 +1605,7 @@ func _enter_replay(data: Replay) -> void:
 	_seek_scroll = 0.0
 	_seek_scroll_ms = -INF
 	_replay_events = data.events
+	_replay_hits = data.hits
 	_replay_coords = data.coords
 	var recorded_size: Array = data.settings.get("cursor_size", [])
 	if recorded_size.size() >= 2:
@@ -1597,6 +1617,7 @@ func _enter_replay(data: Replay) -> void:
 	_replay_start_offset = _offset_override
 	# 回放跨度 = 谱面长度（和对局一致；片尾音乐照常放，但不占进度条）。
 	_replay_total_ms = chart.timing.beat_to_chart_ms(chart.duration_beats())
+	_build_replay_sfx_events()
 	_timeline_start_beat = start_beat
 	_replay_cursor = Vector2.INF
 	_preview.flow_scale = float(data.settings.get("flow", _preview.flow_scale))
@@ -1790,18 +1811,26 @@ func _play_hit(kind: String, pitch: float = 1.0) -> void:
 		return
 	if _sim_silent:
 		return
-	# AUTO 的 don/bell/slide/tail 已经在 _pump_sfx 里按谱面时间预排，避免二次出声。
-	# 回放不知道下一刻会打中哪颗，只能在命中发生时才排到当前音频时间。
-	if _sfx_pre_scheduled and kind in SFX_PRE_KINDS:
+	# 录制实际命中：回放时整张表提前进原生调度环，不再等命中发生才补排。
+	if _recording and _record != null:
+		_record.add_hit(_chart_ms(), kind, pitch)
+	# AUTO 的整张预排表已知；回放自带命中表时整张表也已知，两者都不再即时出声。
+	if _sfx_pre_scheduled:
 		if replay_mode:
-			_queue_replay_sfx(kind, pitch)
-		return
+			if not _replay_hits.is_empty():
+				# 表里已经有这一声（含 anchor），这里再响就是双声。
+				return
+			if kind in SFX_PRE_KINDS:
+				_queue_replay_sfx(kind, pitch)
+				return
+		elif kind in SFX_PRE_KINDS:
+			return
 	_sfx.play(kind, pitch)
 
 
-## 回放的 press 只带按键/坐标，不带 kind，无法提前映射成音符命中；所以这里
-## 在命中真正发生时把音效排到当前音频时间。复用 AUTO 的锚点、1 秒窗口和游标，
-## 但这是“当前音频时间”的排程，不是对原始 press 的采样级还原。
+## 老回放没有命中表：press 只带按键/坐标，不带 kind，无法提前映射成音符命中；
+## 所以这里在命中真正发生时把音效排到当前音频时间。复用 AUTO 的锚点、1 秒窗口
+## 和游标，但这是“当前音频时间”的排程，不是对原始 press 的采样级还原。
 func _queue_replay_sfx(kind: String, pitch: float) -> void:
 	var ms := _chart_ms()
 	_sfx_events.append({"ms": ms, "kind": kind, "pitch": pitch})
