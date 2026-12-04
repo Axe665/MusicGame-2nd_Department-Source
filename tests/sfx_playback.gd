@@ -362,6 +362,51 @@ func _run() -> void:
 		_check(onsets.size() >= 2 and absi(onsets[1] - onsets[0] - 2400) <= 2,
 			"native layer schedules hits on exact sample frames (onsets=%s)" % str(onsets))
 		native_player.free()
+		# 每音色 6 声部：6 个同采样同时命中必须全部出声，峰值明显高于 4 路。
+		# 0.4s 同相位 tone、幅度 0.6、每路 0.1 gain → 4 路 ≈ 0.24，6 路 ≈ 0.36。
+		var tone = ClassDB.instantiate("TamakiHitStream")
+		tone.call("set_length", 10.0)
+		tone.call("set_sample", 0, _write_tone_pcm(0.4, 0.6), 48000)
+		var tone_player := AudioStreamPlayer.new()
+		tone_player.bus = "SFX"
+		tone_player.stream = tone
+		root.add_child(tone_player)
+		await process_frame
+		tone_player.play()
+		var four_peak := await _chord_peak(tone, tone_player, capture, 4)
+		var six_peak := await _chord_peak(tone, tone_player, capture, 6)
+		print("native chord peak: 4 voices=%.3f, 6 voices=%.3f" % [four_peak, six_peak])
+		_check(six_peak > 0.30, "native layer mixes 6 voices of one sample (peak=%.3f)" % six_peak)
+		_check(six_peak > four_peak * 1.2, "6 voices are clearly louder than 4 (4=%.3f, 6=%.3f)" % [four_peak, six_peak])
+		# 换采样不能把旧 bank 留在停用声部里：停掉播放后连换 20 次，只该剩当前这一个 bank。
+		tone_player.stop()
+		await create_timer(0.05).timeout
+		var banks_before: int = tone.call("get_live_bank_count")
+		for i in 20:
+			tone.call("set_sample", 0, _write_tone_pcm(0.02, 0.3), 48000)
+		var banks_after: int = tone.call("get_live_bank_count")
+		_check(banks_after - banks_before <= 2, "hot-swapping samples releases old banks (delta=%d)" % (banks_after - banks_before))
+		# 在响的声部要替旧 bank 续命，采样播完后必须放掉（不能等下一次换采样才清）。
+		var voice_stream = ClassDB.instantiate("TamakiHitStream")
+		voice_stream.call("set_length", 10.0)
+		voice_stream.call("set_sample", 0, _write_tone_pcm(0.4, 0.6), 48000)
+		var voice_player := AudioStreamPlayer.new()
+		voice_player.bus = "SFX"
+		voice_player.stream = voice_stream
+		root.add_child(voice_player)
+		await process_frame
+		voice_player.play(0.0)
+		var bank_base: int = voice_stream.call("get_live_bank_count")
+		voice_stream.call("push_hit_at", 0, 0.1, 1.0, 0.1)
+		await create_timer(0.2).timeout
+		for i in 20:
+			voice_stream.call("set_sample", 0, _write_tone_pcm(0.02, 0.3), 48000)
+		var bank_during: int = voice_stream.call("get_live_bank_count")
+		await create_timer(0.6).timeout
+		var bank_end: int = voice_stream.call("get_live_bank_count")
+		_check(bank_during - bank_base >= 1, "a sounding voice keeps its old bank alive across a swap (delta=%d)" % (bank_during - bank_base))
+		_check(bank_end - bank_base == 0, "finished voices release their bank (delta=%d)" % (bank_end - bank_base))
+		voice_player.free()
 		# AUTO 预排走公共 play_at/_pump_sfx：0.5s 的目标必须在原生层响一次。
 		playtest._sfx.set_native_enabled(true)
 		if await playtest._sfx.ensure_native_ready():
@@ -429,6 +474,28 @@ func _write_test_pcm() -> PackedByteArray:
 	for i in frames:
 		var t := float(i) / float(rate)
 		var sample := sin(TAU * 1000.0 * t) * exp(-t * 200.0) * 0.6
+		data.encode_s16(i * 2, int(clampf(sample, -1.0, 1.0) * 32767.0))
+	return data
+
+
+## 同一采样同时砸 voices 声（每路 0.1 gain），返回这段的峰值。
+func _chord_peak(stream, player: AudioStreamPlayer, capture: AudioEffectCapture, voices: int) -> float:
+	capture.clear_buffer()
+	var at := maxf(0.2, player.get_playback_position() + 0.05)
+	for i in voices:
+		stream.call("push_hit_at", 0, at, 1.0, 0.1)
+	await create_timer(0.5).timeout
+	return _capture_peak(capture)
+
+
+## 固定幅度、同相位的正弦音：多声部同时命中时峰值就是各路 gain 之和。
+func _write_tone_pcm(seconds: float, amp: float) -> PackedByteArray:
+	var rate := 48000
+	var frames := int(rate * seconds)
+	var data := PackedByteArray()
+	data.resize(frames * 2)
+	for i in frames:
+		var sample := sin(TAU * 440.0 * float(i) / float(rate)) * amp
 		data.encode_s16(i * 2, int(clampf(sample, -1.0, 1.0) * 32767.0))
 	return data
 

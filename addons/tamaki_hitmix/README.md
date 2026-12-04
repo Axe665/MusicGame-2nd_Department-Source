@@ -7,7 +7,7 @@ Godot 4.7 GDExtension：一个自定义 `AudioStreamPlayback`，在音频线程�
 
 - `AudioStreamPlayback._mix()` 只在 GDExtension 里可用；GDScript/C# 都拿不到 `AudioFrame*`。
 - `AudioStreamPlaybackPolyphonic.play_stream()` 没有锁，不能从 1kHz 线程安全调用。
-- 原生层负责：采样池、每音色 4 声部、全局 32 声部、按采样帧启动、`cut_sample` 截停。
+- 原生层负责：采样池、每音色 6 声部、全局 32 声部、按采样帧启动、`cut_sample` 截停。
 
 ## 文件
 
@@ -62,7 +62,7 @@ AUTO 会用 `push_hit_at` 提前 1 秒预排打击音；实时手打、回放和
 - 实时输入仍受主线程帧时间和 Godot 512-frame mix block（48k 下 10.67ms）限制；
   原生层保证的是“事件进入 `_mix` 后按采样帧落点”，不是消除驱动/块延迟。
 - 预排的 `push_hit_at(sample, at_sec, ...)` 是采样精确的；AUTO 已接入，回放/编辑器仍走即时 `push_hit`。预排必须按时间递增提交。
-- `AudioStreamPlayback._mix()` 不得分配或加锁；这里用固定数组、SPSC 环和不可变 Bank。
+- `AudioStreamPlayback._mix()` 不得分配或长时间加锁；这里用固定数组、SPSC 环和不可变 Bank。换采样时整 bank 拷贝在锁外做，`_mix` 只在每个 block 开头取一次 `shared_ptr` 引用（持锁时间以纳秒计）；旧 bank 由仍引用它的声部持有，最后一个引用释放时回收。声部停用/播完都在混音线程放掉引用，所以换采样时如果还有旧声部在响，那一个旧 bank 的最后一次释放会落在音频线程（一次换采样至多一个）。
 - `push_hit`/`cut_sample` 只能从主线程调用（单生产者 SPSC）；`push_hit_at` 的目标时间按 `AudioServer` mix rate 计算，且必须按时间递增顺序提交（乱序事件会等前一个事件之后才处理）。
 - 打击音层固定按原速混音，`AudioStreamPlayer.pitch_scale` 不参与；倍速由音乐流自身的 atempo/pitch 处理。
 - Linux 二进制在 Ubuntu 22.04 构建，要求 glibc ≥ 2.34（Ubuntu 22.04 起）；更老的发行版需要在对应容器里重新编译。
