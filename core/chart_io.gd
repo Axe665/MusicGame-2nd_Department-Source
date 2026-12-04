@@ -1838,11 +1838,17 @@ static func can_decode_video_directly(path: String) -> bool:
 	return ffmpeg_video_available() and ext in MediaIO.SUPPORTED_VIDEO
 
 
-static func resolve_path(_chart_path: String, path: String) -> String:
+static func resolve_path(chart_path: String, path: String) -> String:
 	if path.is_empty():
 		return ""
 	if path.begins_with("res://") or path.begins_with("user://") or path.is_absolute_path():
 		return path
+	# 老的单文件谱、拖进来的谱面：相对路径是相对谱面文件本身，例如 "song.mp3"。
+	# 解析不出来就退化成占位线/没声音，所以这里必须先试谱面目录。
+	if not chart_path.is_empty():
+		var near := chart_path.get_base_dir().path_join(path)
+		if FileAccess.file_exists(near):
+			return near
 	# v2.1 paths are relative to the project, not to the chart file.
 	return "res://" + path.trim_prefix("/")
 
