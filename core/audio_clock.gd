@@ -55,6 +55,14 @@ func resume(now_usec: int) -> void:
 	_last_usec = now_usec
 
 
+## 设备切换后重新采样驱动延迟，不重置时钟位置。
+func reset_latency() -> void:
+	_latency = 0.0
+	latency_ms = 0.0
+	_latency_samples.clear()
+	_latency_frozen = false
+
+
 ## 起播锚定是一次真实的向后对齐（要把延迟减掉），调用方要允许这一帧回跳。
 func consume_anchor_jump() -> bool:
 	var jumped := _anchor_jump

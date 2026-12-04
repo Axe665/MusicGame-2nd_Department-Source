@@ -299,6 +299,8 @@ func _initialize() -> void:
 		"test_audio_buffer_override",
 		"test_audio_latency_fallback",
 		"test_audio_device_pick",
+		"test_audio_device_poll",
+		"test_audio_clock_reset_latency",
 		"test_bell_center_merges",
 		"test_cursor_trail_is_time_based",
 		"test_dropped_file_kinds",
@@ -7535,6 +7537,35 @@ func test_audio_device_pick() -> bool:
 	eq(String(app_script.pick_audio_device("USB", PackedStringArray(["Default", "USB"]))), "USB", "a present device is kept")
 	eq(String(app_script.pick_audio_device("Gone", PackedStringArray(["Default"]))), "Default", "a missing device falls back")
 	eq(String(app_script.pick_audio_device("", PackedStringArray(["Default"]))), "Default", "no saved device uses the default")
+	return true
+
+
+## 轮询判定：顺序无关、空列表=未知、Default/空=不干预。
+func test_audio_device_poll() -> bool:
+	var app_script := load("res://charter/app.gd")
+	eq(String(app_script.audio_device_state("USB", PackedStringArray(["Default", "USB"]))), "present",
+		"a present saved device is kept regardless of order")
+	eq(String(app_script.audio_device_state("USB", PackedStringArray(["USB", "Default"]))), "present",
+		"device list order does not matter")
+	eq(String(app_script.audio_device_state("USB", PackedStringArray(["Default"]))), "missing",
+		"a lost saved device is detected")
+	eq(String(app_script.audio_device_state("USB", PackedStringArray())), "",
+		"an empty enumeration is treated as unknown")
+	eq(String(app_script.audio_device_state("", PackedStringArray(["Default"]))), "",
+		"no preference means follow the system default")
+	eq(String(app_script.audio_device_state("Default", PackedStringArray(["Default"]))), "",
+		"explicit Default is not treated as a lost device")
+	return true
+
+
+func test_audio_clock_reset_latency() -> bool:
+	var clock := AudioClock.new()
+	clock.start(1000.0, 0)
+	clock.update(16000, true, 1.0, 0.0, 0.05, 0.0)
+	near(clock.latency_ms, 50.0, 0.01, "latency is sampled before the freeze window")
+	clock.reset_latency()
+	clock.update(48000, true, 2.0, 0.0, 0.012, 0.0)
+	near(clock.latency_ms, 12.0, 0.01, "reset_latency accepts the new device latency")
 	return true
 
 

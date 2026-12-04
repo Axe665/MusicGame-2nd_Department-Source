@@ -104,6 +104,7 @@ var start_beat: float = 0.0
 
 var _preview: Preview3D
 var _audio: AudioStreamPlayer
+var _hit_player: AudioStreamPlayer
 var _running: bool = false
 var _finished: bool = false
 var _audio_available: bool = false
@@ -303,9 +304,11 @@ func _ready() -> void:
 	_sfx = HitSfx.new()
 	_sfx.name = "PlaytestHitSfx"
 	add_child(_sfx)
+	_sfx.set_native_enabled(DisplayServer.get_name() != "headless" and not ("--no-native-hitmix" in OS.get_cmdline_user_args()))
 	_sync_sfx_settings()
 	if _app != null:
 		_app.appearance_changed.connect(_sync_sfx_settings)
+		_app.audio_device_changed.connect(_on_audio_device_changed)
 	_build_ui()
 	_build_ready_layer()
 	_build_pause_overlay()
@@ -315,6 +318,12 @@ func _sync_sfx_settings() -> void:
 	_sfx.set_muted(_app != null and bool(_app.mute_hit_sfx))
 	_sfx.set_custom_head(String(_app.hit_sfx_custom_head) if _app != null else "")
 	_sfx.set_custom_slide(String(_app.path_sfx_custom) if _app != null else "")
+
+
+## 设备切换后驱动延迟会变；下次 update 重新采样，不重置播放位置。
+func _on_audio_device_changed(_device: String) -> void:
+	if _clock != null and _running and _audio != null and _audio.playing:
+		_clock.reset_latency()
 
 
 ## 回放倍速：优先用录制时记下的；老回放没有 rate 字段就按 1×。
@@ -346,6 +355,8 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String, p_level: f
 	# 重开时旧的音轨不能继续响过加载/倒计时这一段。
 	if _audio != null:
 		_audio.stop()
+	if _hit_player != null:
+		_hit_player.stop()
 	_setup_token += 1
 	var token := _setup_token
 	_pending_results = {}
@@ -915,6 +926,8 @@ func _set_paused(value: bool) -> void:
 		_cancel_resume_buffer()
 		if _audio_available and _audio != null:
 			_audio.stream_paused = true
+		if _hit_player != null:
+			_hit_player.stream_paused = true
 		_preview.set_video_paused(true)
 		# 暂停时 3D 子视口以前还停在 UPDATE_ALWAYS：整场景每帧照渲，GPU 白烧。
 		_preview.freeze_ring_3d(true)
@@ -954,6 +967,8 @@ func _finish_resume() -> void:
 	_cancel_resume_buffer()
 	if _audio_available and _audio != null:
 		_audio.stream_paused = false
+	if _hit_player != null:
+		_hit_player.stream_paused = false
 	_preview.set_video_paused(false)
 	_preview.freeze_ring_3d(false)
 	_clock.resume(Time.get_ticks_usec())
@@ -1208,6 +1223,9 @@ func _prepare_audio(token: int) -> void:
 	var bench_audio := bench_mode and "--bench-audio" in OS.get_cmdline_user_args()
 	if bench_mode and not bench_audio:
 		return
+	# 原生打击音层在后台解 PCM；和音乐加载并行，GO 之前基本已经就绪。
+	if _sfx != null:
+		await _sfx.ensure_native_ready()
 	var path := chart.audio_path
 	if not path.begins_with("res://") and not path.begins_with("user://") and not path.is_absolute_path() and not chart_path.is_empty():
 		path = ChartIO.resolve_path(chart_path, path)
@@ -1271,6 +1289,11 @@ func _start_audio() -> void:
 		remove_child(_audio)
 		_audio.queue_free()
 		_audio = null
+	if _hit_player != null:
+		_hit_player.stop()
+		remove_child(_hit_player)
+		_hit_player.queue_free()
+		_hit_player = null
 	if bench_mode and not bench_audio:
 		_audio_available = false
 		_clock.start(_start_chart_ms, Time.get_ticks_usec())
@@ -1293,12 +1316,38 @@ func _start_audio() -> void:
 	var lead_sec := (_start_chart_ms - chart.offset_ms) / 1000.0 / maxf(0.01, _audio_stream_rate)
 	if lead_sec >= 0.0:
 		_audio.play(lead_sec)
+		_start_hit_player(lead_sec)
 	else:
 		# 时间轴比音频更长：先跑前奏静音，等时间轴走到音频 0 秒再起播。
 		_audio_delay_ms = audio_delay_ms(_start_chart_ms, chart.offset_ms)
 	# 起播时刻交给 AudioClock：等音频真的出声后，用它自己的播放位置锚定，
 	# 不再预测「下一次 mix + 驱动延迟」（那个值一次采样就能偏 40ms）。
 	_clock.start(_start_chart_ms, Time.get_ticks_usec())
+
+
+## 原生打击音单独走 SFX 总线（AudioStreamSynchronized 没有按成员分 bus 的能力，
+## 会把音符并进 Music）。两个播放器同帧 play，共享音频服务器的块边界和 lookahead。
+func _start_hit_player(from_sec: float) -> void:
+	if _sfx == null:
+		return
+	var music_length := _loaded_audio.get_length() if _loaded_audio != null else 0.0
+	if music_length <= 0.0 and chart != null:
+		music_length = chart.timing.beat_to_chart_ms(chart.duration_beats()) / 1000.0 + 10.0
+	var native := _sfx.get_native_stream(maxf(1.0, music_length))
+	if native == null:
+		_sfx.set_external_playback(false)
+		return
+	_sfx.set_external_playback(true)
+	if _hit_player != null:
+		_hit_player.stop()
+		remove_child(_hit_player)
+		_hit_player.queue_free()
+	_hit_player = AudioStreamPlayer.new()
+	_hit_player.name = "PlaytestHitLayer"
+	_hit_player.bus = "SFX"
+	_hit_player.stream = native
+	add_child(_hit_player)
+	_hit_player.play(maxf(0.0, from_sec))
 
 
 func _process(delta: float) -> void:
@@ -1320,6 +1369,8 @@ func _process(delta: float) -> void:
 	if _audio_delay_ms > 0.0 and _audio != null and chart_ms >= chart.offset_ms:
 		_audio_delay_ms = 0.0
 		_audio.play(0.0)
+		if _hit_player != null:
+			_hit_player.play(0.0)
 	_last_frame_ms = clampf(delta * 1000.0, 1.0, 200.0)
 	var judge_ms := chart_ms + _active_offset()
 	_judge_ms_now = judge_ms
@@ -1596,7 +1647,12 @@ func _seek_replay(fraction: float) -> void:
 func _seek_audio_to(ms: float) -> void:
 	if not _audio_available or _audio == null or _paused:
 		return
-	_audio.play(maxf(0.0, (ms - float(chart.offset_ms)) / 1000.0))
+	if _sfx != null:
+		_sfx.reset_native(maxf(0.0, (ms - float(chart.offset_ms)) / 1000.0))
+	var from_sec := maxf(0.0, (ms - float(chart.offset_ms)) / 1000.0)
+	_audio.play(from_sec)
+	if _hit_player != null:
+		_hit_player.play(from_sec)
 
 
 ## 快进模拟时静音：seek 会重跑几千步，不能把音效全放出来。

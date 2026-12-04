@@ -24,6 +24,8 @@ signal flow_changed(down: bool)
 signal stretch_changed(value: float)
 signal audio_import_requested
 signal audio_detect_requested(path: String)
+## 输出设备在运行中发生变化（丢失回退/重新接入/手动切换）。
+signal audio_device_changed(device: String)
 
 var chart: Chart = null
 var chart_path: String = ""
@@ -202,6 +204,10 @@ var _job_version: int = -1
 var _commands_since_autosave: int = 0
 var _autosave_timer: Timer
 var _settings_save_timer: Timer
+## 运行时设备轮询：设备丢失时自动退回 Default，保存的设备重新出现时自动恢复。
+var _audio_poll: Timer = null
+var _audio_device_list: PackedStringArray = PackedStringArray()
+var _audio_device_lost: bool = false
 
 ## ── 转谱窗口 ─────────────────────────────────────────────────────────────
 ## 导入（osu / 舞萌）不再覆盖当前谱面：另开一个窗口，窗口顶部能切难度。
@@ -231,6 +237,7 @@ var active_tab: int = -1
 func _ready() -> void:
 	_load_settings()
 	_apply_saved_audio_device()
+	_start_audio_device_poll()
 	_autosave_timer = Timer.new()
 	_autosave_timer.wait_time = 60.0
 	_autosave_timer.autostart = true
@@ -985,10 +992,54 @@ static func pick_audio_device(saved: String, devices: PackedStringArray) -> Stri
 	return saved if saved != "" and devices.has(saved) else "Default"
 
 
+## 设备轮询的纯判定："" = 跟随系统默认/未知，present = 保存的设备还在，missing = 已断开。
+static func audio_device_state(saved: String, devices: PackedStringArray) -> String:
+	if saved.is_empty() or saved == "Default" or devices.is_empty():
+		return ""
+	return "present" if devices.has(saved) else "missing"
+
+
+func _start_audio_device_poll() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	_audio_device_list = AudioServer.get_output_device_list()
+	_audio_poll = Timer.new()
+	_audio_poll.wait_time = 1.5
+	_audio_poll.autostart = true
+	_audio_poll.timeout.connect(_poll_audio_device)
+	add_child(_audio_poll)
+
+
+func _poll_audio_device() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	var devices := AudioServer.get_output_device_list()
+	if devices.is_empty():
+		return
+	_audio_device_list = devices
+	match audio_device_state(audio_device, devices):
+		"present":
+			if AudioServer.get_output_device() != audio_device:
+				AudioServer.set_output_device(audio_device)
+				audio_device_changed.emit(audio_device)
+			if _audio_device_lost:
+				_audio_device_lost = false
+				notice.emit("音频设备已恢复：%s" % audio_device, "info")
+		"missing":
+			if not _audio_device_lost:
+				_audio_device_lost = true
+				notice.emit("音频设备 %s 已断开，已切换到系统默认输出。" % audio_device, "warning")
+			if AudioServer.get_output_device() != "Default":
+				AudioServer.set_output_device("Default")
+				audio_device_changed.emit("Default")
+
+
 func apply_audio_device(name: String) -> void:
 	audio_device = name
+	_audio_device_lost = false
 	save_settings()
 	AudioServer.set_output_device(pick_audio_device(name, AudioServer.get_output_device_list()))
+	audio_device_changed.emit(AudioServer.get_output_device())
 	notice.emit("音频输出：%s" % AudioServer.get_output_device(), "info")
 
 
