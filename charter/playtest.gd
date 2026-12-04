@@ -1433,9 +1433,11 @@ func _start_hit_player(from_sec: float, autoplay: bool = true) -> void:
 		_sfx.set_external_playback(false)
 		return
 	_sfx.set_external_playback(true)
-	_sfx_pre_scheduled = auto_play and not replay_mode and not offline_mode \
+	# AUTO 的整张预排表已知；回放的 press 不带 kind，不能提前知道哪颗会命中，
+	# 只能在实际命中时按当前音频时间排程（见 _queue_replay_sfx）。
+	_sfx_pre_scheduled = (auto_play or replay_mode) and not offline_mode \
 		and is_equal_approx(playback_rate, _audio_stream_rate)
-	if _sfx_pre_scheduled and _sfx_events.is_empty():
+	if _sfx_pre_scheduled and not replay_mode and _sfx_events.is_empty():
 		_build_sfx_events()
 	if _hit_player != null:
 		_hit_player.stop()
@@ -1777,9 +1779,21 @@ func _play_hit(kind: String, pitch: float = 1.0) -> void:
 	if _sim_silent:
 		return
 	# AUTO 的 don/bell/slide/tail 已经在 _pump_sfx 里按谱面时间预排，避免二次出声。
+	# 回放不知道下一刻会打中哪颗，只能在命中发生时才排到当前音频时间。
 	if _sfx_pre_scheduled and kind in SFX_PRE_KINDS:
+		if replay_mode:
+			_queue_replay_sfx(kind, pitch)
 		return
 	_sfx.play(kind, pitch)
+
+
+## 回放的 press 只带按键/坐标，不带 kind，无法提前映射成音符命中；所以这里
+## 在命中真正发生时把音效排到当前音频时间。复用 AUTO 的锚点、1 秒窗口和游标，
+## 但这是“当前音频时间”的排程，不是对原始 press 的采样级还原。
+func _queue_replay_sfx(kind: String, pitch: float) -> void:
+	var ms := _chart_ms()
+	_sfx_events.append({"ms": ms, "kind": kind, "pitch": pitch})
+	_pump_sfx(ms)
 
 
 ## 回放时用录制里的 offset，不去改用户设置。
