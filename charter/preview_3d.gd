@@ -274,7 +274,7 @@ var _cursor_layer: Control
 ## 分层 overlay：每层一个 CanvasItem，只有内容变化的层才 queue_redraw。
 ## 顺序就是绘制顺序（下 → 上），和 draw_overlay() 的历史顺序一致。
 const OVERLAY_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes", "fx", "hud_live", "hud_static"]
-## 时间/镜头/几何变化时，这些层都要重画。
+## 所有场景层（含 FX）：只有整层强制重画时用；每帧路径见 OVERLAY_DRAWN_LAYERS。
 const OVERLAY_SCENE_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes", "fx"]
 ## 每帧重画的场景层（FX 单独判断：没有粒子时整层不重画）。
 const OVERLAY_DRAWN_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes"]
@@ -3107,7 +3107,8 @@ func _invalidate_hud_if_changed(chart: Chart, t: float) -> void:
 		progress = clampf(t / maxf(1.0, chart.duration_beats()), 0.0, 1.0)
 	var last_error := hud_errors[-1] if not hud_errors.is_empty() else 0.0
 	# 进度环（hud_live）也画编辑器的评级和误差条，所以判定相关的东西进同一段键。
-	var shared := "%s|%s|%s|%s|%s|%s|%s|%s|%s|%d" % [playtest_mode, size,
+	var shared := "%s|%d|%s|%s|%s|%s|%s|%s|%s|%s|%d" % [playtest_mode,
+		chart.get_instance_id() if chart != null else 0, size,
 		hud_options.get("opacity", 100), hud_options.get("scale", 100), hud_accuracy,
 		hud_rating, hud_errors.size(), last_error, hud_auto, roundi(progress * 4096.0)]
 	if shared != _hud_live_key:
