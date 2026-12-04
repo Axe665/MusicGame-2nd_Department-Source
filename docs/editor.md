@@ -175,7 +175,7 @@
 
 - 基准 BPM，带 ×2 / ÷2 按钮
 - offset：可以在迷你波形上直接拖动对齐
-- 波形支持 WAV / OGG / MP3 / FLAC：非 WAV 由 ffmpeg 解码并缓存，第一次打开在后台生成，不卡界面。ADPCM 等非 16-bit PCM 的 WAV 也走这条后台路径。
+- 波形支持 WAV / OGG / MP3 / FLAC：非 WAV 由 ffmpeg 解码并缓存，第一次打开在后台生成，不卡界面。ADPCM 等非 16-bit PCM 的 WAV 也走这条后台路径。Godot 载不进来的容器（例如 M4A）只要 ffmpeg 能解码也会出波形，只是没有声音；解码失败会在 15 秒后自动重试。
 - BPM 点列表：双击跳转
 - 选中 BPM 点的起始拍、BPM 和拍号（分子 1–16）
 - 在播放头处加 BPM 点、删除、把播放头设为起始拍

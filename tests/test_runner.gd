@@ -249,6 +249,9 @@ func _initialize() -> void:
 		"test_canvas_flow_mapping",
 		"test_wav_decode",
 		"test_waveform_peaks",
+		"test_canvas_waveform_apply",
+		"test_canvas_waveform_discards_stale_job",
+		"test_resolve_audio_path",
 		"test_media_cache_key_tracks_file_changes",
 		"test_bpm_detect_128",
 		"test_bpm_detect_87",
@@ -5826,6 +5829,94 @@ func test_waveform_peaks() -> bool:
 		# 全曲都是正弦，任何一桶都不应该是空的
 		ok(minimum > 0.2, "every bucket has signal")
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	return true
+
+
+## 峰值保留全分辨率（20ms 一桶），绘制时才按可见拍区间采样；时长能由桶数反推。
+func test_canvas_waveform_apply() -> bool:
+	var canvas := ChartCanvas.new()
+	var peaks := PackedFloat32Array()
+	for i in 1500:
+		peaks.append(float(i % 10) / 10.0)
+	canvas._apply_waveform_peaks(peaks)
+	eq(canvas._waveform_peaks.size(), 1500, "peaks keep full 20ms resolution")
+	# AudioPCM 的桶是 20ms：1500 * 0.02 = 30 秒，stream 报不出长度时靠它。
+	near(canvas._waveform_duration, 30.0, 0.001, "duration inferred from 20ms buckets")
+	near(canvas._waveform_peaks[1499], 0.9, 0.001, "tail peak survives")
+	# stream 已经报出准确长度时不要被桶数覆盖。
+	canvas._waveform_duration = 31.5
+	canvas._apply_waveform_peaks(peaks)
+	near(canvas._waveform_duration, 31.5, 0.001, "decoder duration wins over bucket count")
+	# 空输入清掉波形，但别把已知长度抹成 0。
+	canvas._apply_waveform_peaks(PackedFloat32Array())
+	eq(canvas._waveform_peaks.size(), 0, "empty peaks clear the waveform")
+	near(canvas._waveform_duration, 31.5, 0.001, "empty peaks keep the duration")
+	# 可见区间的包络：每行一个值、都在 0..1，峰值比行数少也不越界。
+	var chart := Chart.new()
+	canvas._waveform_peaks = PackedFloat32Array([0.0, 0.5, 1.0])
+	canvas._waveform_duration = 0.06
+	var envelope := canvas._wave_envelope(chart, 0.0, 8.0, 400)
+	eq(envelope.size(), 400, "envelope has one value per row")
+	var maximum := 0.0
+	for value in envelope:
+		maximum = maxf(maximum, value)
+	near(maximum, 1.0, 0.0001, "envelope keeps the loudest bucket")
+	# 空峰值 / 零行数不发散。
+	canvas._waveform_peaks = PackedFloat32Array()
+	eq(canvas._wave_envelope(chart, 0.0, 8.0, 400).size(), 0, "no peaks means no envelope")
+	canvas._waveform_peaks = PackedFloat32Array([0.5])
+	eq(canvas._wave_envelope(chart, 3.0, 3.0, 0).size(), 0, "zero rows means no envelope")
+	# 窄画布上波形条也不能跑到画布外面被裁掉。
+	canvas.size = Vector2(120.0, 400.0)
+	var strip := canvas._wave_strip_rect(canvas._plot_rect())
+	ok(strip.position.x >= 0.0 and strip.end.x <= canvas.size.x, "waveform strip stays inside a narrow canvas")
+	canvas.free()
+	return true
+
+
+## 换谱后旧任务的结果不能套到新谱上：路径对不上就丢掉重算。
+func test_canvas_waveform_discards_stale_job() -> bool:
+	var path := "user://test_stale_wave.wav"
+	_write_test_wav(path, 22050, 0.5, 441.0)
+	var real := AudioPCM.resolve(path)
+	if real.is_empty():
+		return true
+	var canvas := ChartCanvas.new()
+	canvas._wave_job = WaveformJob.new()
+	canvas._wave_job.begin(real)
+	# 任务还在跑的时候谱面已经切到另一份音频。
+	canvas._wave_pending_path = "user://test_never_existed.wav"
+	var guard := 0
+	while guard < 600:
+		canvas._poll_waveform()
+		if canvas._wave_retry_at >= 0 or not canvas._waveform_peaks.is_empty():
+			break
+		OS.delay_msec(5)
+		guard += 1
+	eq(canvas._waveform_peaks.size(), 0, "stale waveform job result is dropped")
+	near(canvas._waveform_duration, 0.0, 0.001, "stale job does not set the duration")
+	# 把手上的任务跑完再释放，别让线程继续碰已经 free 的节点。
+	guard = 0
+	while canvas._wave_job.poll() == 0 and guard < 600:
+		OS.delay_msec(5)
+		guard += 1
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	canvas.free()
+	return true
+
+
+## 相对路径音频（"song.mp3"）要按谱面文件所在目录解析；否则 stream 为 null，波形只剩占位线。
+func test_resolve_audio_path() -> bool:
+	var dir := "user://test_resolve"
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir))
+	var audio := dir.path_join("song.wav")
+	_write_test_wav(audio, 8000, 0.1, 440.0)
+	var chart_path := dir.path_join("chart.json")
+	eq(ChartIO.resolve_path(chart_path, "song.wav"), audio, "relative audio resolves next to the chart")
+	eq(ChartIO.resolve_path(chart_path, "missing.wav"), "res://missing.wav", "missing relative audio falls back to the project root")
+	eq(ChartIO.resolve_path(chart_path, "user://x.wav"), "user://x.wav", "user:// paths pass through")
+	eq(ChartIO.resolve_path(chart_path, ""), "", "empty path stays empty")
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(audio))
 	return true
 
 
