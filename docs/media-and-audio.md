@@ -11,7 +11,7 @@
 
 - 转码结果缓存在 `user://media/`，按「源路径 + 文件 mtime + 文件大小」的哈希命名；替换同一路径的源文件后会自动重新转码。谱面保存的仍然是原始路径，便于重新链接。
 - FLAC 经 ffmpeg 解码后缓存。
-- 超过 64MB 的 WAV 在试玩/播放准备阶段转成 OGG Vorbis（显示进度），避免整段 PCM 常驻内存：10 分钟 48kHz 立体声 16-bit 约 110MB。谱面里的路径不变，编辑与导出仍用原始 WAV。
+- 超过 64MB 的 WAV 在试玩/播放准备阶段转成 OGG Vorbis（READY 层显示加载动画），避免整段 PCM 常驻内存：10 分钟 48kHz 立体声 16-bit 约 110MB。谱面里的路径不变，编辑与导出仍用原始 WAV。
 - 应用自动识别结果的条件：BPM 检测成功、offset 在一拍范围以内，并且播放流的时长和解码后音频的时长一致。
 
 ### 视频（BGA）
@@ -83,7 +83,7 @@ BPM 检测、FLAC 转码、变速不变调和视频封装都走同一个入口 `
 
 编辑器播放和 F5 试玩共用 `charter/hit_sfx.gd` 里的 `HitSfx` 音效池：每种音色独立 4 路播放器（`PLAYERS_PER_KIND`），加轻微的随机音高；密集连打时开头音不会抢掉还在响的尾音。音效文件都在 `audio/sfx/`。
 
-试玩还会优先加载 `addons/tamaki_hitmix` 的原生打击音层（GDExtension，不依赖 BASS）：采样在后台解成 48k 单声道 PCM，`_mix()` 按采样帧混音，每音色 4 声部、全局 32 声部；原生层缺失、headless，或命令行加 `-- --no-native-hitmix` 时仍走上面的播放器池。构建方法与边界见 `addons/tamaki_hitmix/README.md`。
+编辑器和试玩都会优先加载 `addons/tamaki_hitmix` 的原生打击音层（GDExtension，不依赖 BASS）：采样在后台解成 48k 单声道 PCM，`_mix()` 按采样帧混音，每音色 4 声部、全局 32 声部；原生层缺失、headless，或命令行加 `-- --no-native-hitmix` 时仍走上面的播放器池。构建方法与边界见 `addons/tamaki_hitmix/README.md`。
 
 | 文件 | 用途 |
 |---|---|

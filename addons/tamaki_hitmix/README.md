@@ -32,7 +32,16 @@ scons -C addons/tamaki_hitmix platform=windows target=template_debug arch=x86_64
 ```
 
 Windows 交叉编译在 `node:22-bookworm-slim` 容器里验证过；需要 `g++-mingw-w64-x86-64-posix`，
-否则 mingw 的 win32 线程模型没有 `std::mutex`。
+否则 mingw 的 win32 线程模型没有 `std::mutex`：
+
+```bash
+docker run --rm -v "$PWD":/work -v /path/to/godot-cpp:/work/godot-cpp-host -w /work \
+  node:22-bookworm-slim bash -lc '
+    apt-get update -qq && apt-get install -y -qq python3 scons g++-mingw-w64-x86-64-posix &&
+    update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix &&
+    ln -sfn /work/godot-cpp-host godot-cpp &&
+    scons platform=windows target=template_release arch=x86_64 use_mingw=yes -j8'
+```
 
 ## GDScript
 
@@ -51,7 +60,7 @@ sfx.play("don")
 
 - 实时输入仍受主线程帧时间和 Godot 512-frame mix block（48k 下 10.67ms）限制；
   原生层保证的是“事件进入 `_mix` 后按采样帧落点”，不是消除驱动/块延迟。
-- 预排的 `push_hit_at(sample, at_sec, ...)` 是采样精确的，适合 AUTO/回放/编辑器预览。
+- 预排的 `push_hit_at(sample, at_sec, ...)` 本身是采样精确的；但生产路径（AUTO/回放/编辑器）目前仍走即时 `push_hit`，预排尚未接入。
 - `AudioStreamPlayback._mix()` 不得分配或加锁；这里用固定数组、SPSC 环和不可变 Bank。
 - `push_hit`/`cut_sample` 只能从主线程调用（单生产者 SPSC）；`push_hit_at` 的目标时间按 `AudioServer` mix rate 计算，且必须按时间递增顺序提交（乱序事件会等前一个事件之后才处理）。
 - 打击音层固定按原速混音，`AudioStreamPlayer.pitch_scale` 不参与；倍速由音乐流自身的 atempo/pitch 处理。

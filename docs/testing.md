@@ -10,7 +10,7 @@ godot --headless --path . --import
 
 CI（`.github/workflows/ci.yml`）在 PR 和 push 到 `main` 时运行下面这些套件，`tests` job 是合并的必需检查。CI 环境装了 ffmpeg，所以 atempo 和转码相关的用例也会真的运行；本地没有 ffmpeg 时，这些用例会被 `has_ffmpeg` 守卫跳过。
 
-`tests/sfx_playback.gd` 在扩展存在时会额外验证原生打击音层（`addons/tamaki_hitmix`）：PCM bank 就绪、命中出峰值、50ms 两次命中正好差 2400 帧 @48k；扩展缺失时自动跳过并只跑 `AudioStreamPlayer` 回退。原生扩展必须和 Godot 4.7 一起构建，升级引擎 minor 后要重新编译。
+`tests/sfx_playback.gd` 在扩展存在时会额外验证原生打击音层（`addons/tamaki_hitmix`）：PCM bank 就绪、命中出峰值、50ms 两次命中相差 2400 ± 2 帧 @48k；扩展缺失时自动跳过并只跑 `AudioStreamPlayer` 回退。原生扩展必须和 Godot 4.7 一起构建，升级引擎 minor 后要重新编译。
 
 ```bash
 godot --headless --path . --script res://tests/test_runner.gd      # 主测试集
