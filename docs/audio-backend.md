@@ -257,11 +257,11 @@ now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix
    - 在 `TamakiHitPlayback` 增加 `int64_t get_playhead_frames() const;`。
 2. `addons/tamaki_hitmix/src/tamaki_hitmix.cpp`
    - `_bind_methods()` 绑定 `get_playhead_frames`（现有 `_get_playback_position` 只返回秒，见 `addons/tamaki_hitmix/src/tamaki_hitmix.cpp:90-92`）；
-   - 实现返回 `playhead.load(std::memory_order_relaxed)`。
+   - 实现返回独立的 `mixed_frames` 计数：回到 `_mix()` 里按 `p_frames` 累加，`_start`/seek/`reset_at` 后归零。不要直接返回 `playhead`——那个值会被 seek 跳到目标位置，不是“实际混出的帧数”。
 3. `tests/sfx_playback.gd`
-   - 在现有原生层测试里，播放后读两次 `get_playhead_frames()`，间隔 50ms，断言差值约 2400 帧 @48k（参考现有 2400±2 的测试，`tests/sfx_playback.gd:371-403`）。
+   - 在现有原生层测试里读两次 `get_playhead_frames()`，断言帧增量 ≈ 经过时间 × mix_rate（±20%）。无头 Dummy 驱动按 4096 帧的块出帧，50ms 窗口可能一格都不走，所以窗口取 1s。
 4. `charter/playtest.gd`
-   - 仅在 `--audio-debug` 下，每 0.5 秒记录：
+   - 仅在 `--audio-debug` 下，每 250ms 记录：
      - `bgm_frames = round(_audio.get_playback_position() * mix_rate)`
      - `hit_frames = _hit_player.get_stream_playback().get_playhead_frames()`（`AudioStreamPlayer.get_stream_playback()` 能拿到当前 playback；为空时跳过）
      - `Δ = bgm_frames - hit_frames`

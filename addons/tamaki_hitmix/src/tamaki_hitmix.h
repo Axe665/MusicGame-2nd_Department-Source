@@ -79,6 +79,8 @@ class TamakiHitPlayback : public AudioStreamPlayback {
 	float mix_rate = 48000.0f;
 	double length_sec = 0.0;
 	std::atomic<int64_t> playhead{ 0 };
+	// 自 _start / seek / reset 以来真正混出的帧数。playhead 会被 seek 跳变，这个不会。
+	std::atomic<int64_t> mixed_frames{ 0 };
 	std::atomic<int64_t> pending_seek{ -1 };
 	std::atomic<bool> active{ false };
 	std::atomic<bool> stop_requested{ false };
@@ -97,6 +99,7 @@ public:
 	void _seek(double p_position) override;
 	int32_t _mix(AudioFrame *p_buffer, float p_rate_scale, int32_t p_frames) override;
 	void drop_voices_now();
+	int64_t get_playhead_frames() const;
 
 	void set_layer(hitmix::Layer *p_layer, float p_mix_rate, double p_length);
 };
