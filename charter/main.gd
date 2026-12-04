@@ -271,6 +271,7 @@ func _ready() -> void:
 	_sfx = HitSfx.new()
 	_sfx.name = "EditorHitSfx"
 	add_child(_sfx)
+	_sfx.set_native_enabled(DisplayServer.get_name() != "headless" and not ("--no-native-hitmix" in OS.get_cmdline_user_args()))
 	_sfx.set_muted(_app != null and bool(_app.mute_hit_sfx))
 	_sfx.set_custom_head(String(_app.hit_sfx_custom_head) if _app != null else "")
 	_sfx.set_custom_slide(String(_app.path_sfx_custom) if _app != null else "")
