@@ -4035,11 +4035,13 @@ func _track_fill_soft_wedge(canvas: Control, chart: Chart, t: float, center: Vec
 
 ## 当前实现只建一个多边形（外缘正向 + 内缘反向），不再为每条光带另建
 ## inner/color 数组再拼一次；顶点顺序与原来的 draw_polygon 完全一致。
+## 注意：内缘会追加到入参，调用方 flush 后要 clear 才能复用。
 func _flush_track_polygon(canvas: Control, center: Vector2,
 		points: PackedVector2Array, colors: PackedColorArray) -> void:
 	var count := points.size()
 	if count < 2:
 		return
+	assert(count == colors.size())
 	for i in range(count - 1, -1, -1):
 		var c := colors[i]
 		points.append(center + (points[i] - center) * TRACK_GLOW_INNER)
@@ -4119,6 +4121,7 @@ func _spawn_track_spark(angle: float, width: float, color: Color) -> void:
 func _draw_track_sparks(canvas: Control, chart: Chart, t: float) -> void:
 	if _track_sparks.is_empty():
 		return
+	assert(SPARK_OCTAGON.size() == 8)
 	var count := _track_sparks.size()
 	var verts := PackedVector2Array()
 	var colors := PackedColorArray()
@@ -4152,10 +4155,9 @@ func _draw_track_sparks(canvas: Control, chart: Chart, t: float) -> void:
 			idx += 3
 	if v == 0:
 		return
-	if v < verts.size():
-		verts.resize(v)
-		colors.resize(v)
-		indices.resize(idx)
+	verts.resize(v)
+	colors.resize(v)
+	indices.resize(idx)
 	RenderingServer.canvas_item_add_triangle_array(canvas.get_canvas_item(), indices, verts, colors)
 
 
