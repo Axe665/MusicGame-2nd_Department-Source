@@ -28,6 +28,28 @@
 
 单条 Path 的 0.41ms 拆分是旧测量：`_path_stroke_runs`（缓存命中）0.12、两条 `NoteBand` 条带 0.08、履带纹 0.05、箭头 0.04、星头/尾环/等待环约 0.11。路径仍是几何录制成本，不是某一处浪费。
 
+## 不限帧下的主线程提交成本（2026-12）
+
+试玩真实谱、1920×1080、`--bench-unlimited`（vsync off）时 GPU 只占 0.28–0.44ms，
+帧率由主线程决定。用 `frame_pre_draw`/`frame_post_draw` 把一帧拆成
+`_process` / `RenderingServer.sync()`（canvas `_draw`）/ `draw`（提交+present）三段测出：
+
+| 项 | 改法 | 前 | 后 |
+|---|---|---|---|
+| 环形 ribbon 网格 | 三个环带不再每帧 `ImmediateMesh.new()` + 逐顶点 `surface_add_vertex`；顶点写进复用的 Packed 数组，拓扑不变时 `surface_update_vertex_region` 原地刷新 | mesh 0.77ms | 0.38ms |
+| Path 轨迹几何 | `NoteBand.build_strip` 的三角网格与箭头/履带纹采样按 run 缓存到 `PathStroke`，重新投影/裁切才作废 | path 0.34ms（静态环段） | 0.21ms |
+| HUD / FX 层 | FX 只在真有 pulse/pop/light/hit 时重画；HUD 两层各用自己的输入签名，进度按 1/4096 量化 | hud 0.16 + fx 0.02ms | 0.01 + 0.01ms |
+| 小节线 | 144 点设计坐标采样按形状键缓存，键不变就跳过 | bar 0.16ms | 0.05ms |
+
+示例谱（环在形变）`proc` p50 **1.00 → 0.66ms**，帧时间 p50 **2.57 → 2.27ms**；
+1029 音符真实谱（静态环）`sync` p50 **1.67 → 1.44ms**，帧时间 p50 **2.79 → 2.31ms**。
+
+**不要**再按「小节线只在拍线上变化」去缓存它的几何：`TimingMap.approach()` 按毫秒连续推进，
+小节线每帧都在从圆心往外飞，能缓存的只有环的设计坐标采样。
+`MultiMesh.buffer` 整缓冲提交在本项目实测比逐实例写入慢约 23%（见下节），也不要用。
+`ArrayMesh.surface_update_*` 只写 GPU 缓冲，`surface_get_arrays()` 回读仍是旧数据，
+所以 `tests/test_runner.gd` 的 `test_ribbon_arrays` 只校验几何，像素一致性靠同拍点截图 A/B。
+
 ## 差异与可借鉴性
 
 - **MultiMesh 不平移**：我们的音符和 Path 是 2D 条带，已经按贴图合批（1k / 10k 音符都是 120 个 2D draw call）。再上 MultiMesh 在 #202 失败过，实测也没有收益。4096 实例微基准里，逐实例写入 0.402ms，整缓冲构建 + `set_buffer` 0.493ms，GDScript 反而慢约 23%。

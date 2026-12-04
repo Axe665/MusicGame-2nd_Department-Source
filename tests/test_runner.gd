@@ -57,6 +57,8 @@ func _initialize() -> void:
 		"test_path_chain_code",
 		"test_path_paste_chain",
 		"test_path_chain_judgement",
+		"test_ribbon_arrays",
+		"test_hud_redraw_key",
 		"test_path_preview_visibility",
 		"test_path_stroke_cache",
 		"test_path_erase_overlap",
@@ -1322,6 +1324,71 @@ class PathStrokeProbe:
 		return Vector2(relative_beat, 0.0)
 
 
+## 环带网格：数组几何与逐顶点 ImmediateMesh 时代一致；原地刷新必须和重建逐字节相同。
+func test_ribbon_arrays() -> bool:
+	var points: Array[Dictionary] = []
+	for i in 8:
+		var angle := TAU * float(i) / 8.0
+		points.append({"point": Vector2(cos(angle), sin(angle)) * 300.0, "gap": false})
+	var split: Array = Preview3D.ring_points(points)
+	var ring: PackedVector2Array = split[0]
+	var gaps: PackedByteArray = split[1]
+	eq(ring.size(), 8, "every sample becomes one ring point")
+	eq(gaps.size(), 8, "every sample becomes one gap flag")
+	var normals := Preview3D.ribbon_normals(ring)
+	eq(normals.size(), 8, "one normal per ring point")
+	near(normals[0].length(), 1.0, 0.0001, "normals are unit length")
+	var vertices := Preview3D.ribbon_vertices(ring, normals, gaps, 8.0)
+	var uvs := Preview3D.ribbon_uvs(ring.size(), gaps)
+	eq(vertices.size(), 48, "one quad per segment")
+	eq(uvs.size(), 48, "uvs match the vertex count")
+	near(vertices[0].z, 0.0, 0.0001, "ribbon stays on the z=0 plane")
+	# 环带内外缘离中心线正好半个带宽。
+	near(vertices[0].distance_to(Vector3(300.0, 0.0, 0.0)), 4.0, 0.001, "edge sits half a width off the centre line")
+	near(vertices[1].distance_to(Vector3(300.0, 0.0, 0.0)), 4.0, 0.001, "both edges are symmetric")
+	eq(uvs[0], Vector2(0.0, 1.0), "inner edge uv")
+	eq(uvs[1], Vector2(0.0, 0.0), "outer edge uv")
+	eq(uvs[5], Vector2(0.125, 1.0), "uv advances by one sample")
+	var cut_gaps := gaps.duplicate()
+	cut_gaps[2] = 1
+	eq(Preview3D.ribbon_vertices(ring, normals, cut_gaps, 8.0).size(), 36, "gap edges drop their quad")
+	eq(Preview3D.ribbon_uvs(ring.size(), cut_gaps).size(), 36, "uvs drop the same quad")
+	# 顶点数相同的两次刷新走 surface_update_*（GPU 侧原地写）；CPU 回读仍是旧数据，
+	# 所以这里只校验走的是复用分支、表面没有被重建。
+	var surface := Preview3D.RibbonSurface.new(StandardMaterial3D.new())
+	surface.update(ring, normals, cut_gaps, 8.0)
+	var first: Variant = surface.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	surface.update(ring, normals, cut_gaps, 12.0)
+	eq(surface.mesh.get_surface_count(), 1, "the surface is reused instead of rebuilt")
+	eq(surface.mesh.surface_get_array_len(0), 36, "the vertex count is unchanged")
+	eq(surface.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX], first, "in-place refresh keeps the same surface")
+	return true
+
+
+## HUD 只在输入变化时重画：键不变就不能再 queue_redraw 整层。
+func test_hud_redraw_key() -> bool:
+	var chart := ChartIO.load_chart("res://charts/夜に駆ける（示例）/chart.json")
+	if chart == null:
+		return false
+	var preview := PathStrokeProbe.new()
+	preview._invalidate_hud_if_changed(chart, 1.0)
+	var live := preview._hud_live_key
+	var stat := preview._hud_static_key
+	ok(not live.is_empty() and not stat.is_empty(), "the hud key is built from the hud inputs")
+	preview._invalidate_hud_if_changed(chart, 1.0)
+	eq(preview._hud_live_key, live, "an unchanged frame keeps the same hud key")
+	eq(preview._hud_static_key, stat, "the static column keeps its key too")
+	preview.hud_accuracy = 99.5
+	preview._invalidate_hud_if_changed(chart, 1.0)
+	ok(preview._hud_live_key != live, "a new accuracy invalidates the hud")
+	# 进度按 1/4096 量化：远小于一格的移动不该让进度环重画。
+	var steady := preview._hud_live_key
+	preview._invalidate_hud_if_changed(chart, 1.0 + chart.duration_beats() / 65536.0)
+	eq(preview._hud_live_key, steady, "sub-step progress keeps the key")
+	preview.free()
+	return true
+
+
 func test_path_stroke_cache() -> bool:
 	var preview := PathStrokeProbe.new()
 	var chart := Chart.new()
@@ -1349,6 +1416,16 @@ func test_path_stroke_cache() -> bool:
 	preview._path_stroke_runs(chart, note, 0.2, "moved", 8)
 	offsets = preview._path_run_grid(note)[0]
 	near(offsets[0], 0.53125, 0.0001, "a mid-sample cut keeps its exact offset")
+	# 逐帧重画时的几何缓存：同样的 run/宽度/间距复用上一帧的结果，重新投影才作废。
+	var stroke: Preview3D.PathStroke = preview._path_strokes.get(note)
+	var piece: PackedVector2Array = stroke.runs[0]
+	var band := Preview3D._path_band(stroke, 0, piece, 8.0)
+	ok(is_same(band, Preview3D._path_band(stroke, 0, piece, 8.0)), "the band strip is reused for the same width")
+	ok(not is_same(band, Preview3D._path_band(stroke, 0, piece, 12.0)), "a different width builds its own strip")
+	var marks := Preview3D._path_chevron_samples(stroke, 0, piece, 40.0, 20.0, 0.0, 8.0)
+	ok(is_same(marks, Preview3D._path_chevron_samples(stroke, 0, piece, 40.0, 20.0, 0.0, 8.0)), "chevrons are reused")
+	preview._path_stroke_runs(chart, note, 0.2, "projected-again", 8)
+	ok(stroke.bands.is_empty() and stroke.chevrons.is_empty(), "reprojecting drops the cached geometry")
 	preview.free()
 	return true
 

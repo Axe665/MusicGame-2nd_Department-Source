@@ -61,6 +61,11 @@ static func draw(canvas: CanvasItem, points: PackedVector2Array, width: float, t
 	_submit(canvas, strip, texture, color)
 
 
+## 已建好的条带直接提交：几何可以跨帧复用（Path 轨迹每帧只有颜色/进度在变）。
+static func draw_strip(canvas: CanvasItem, strip: Dictionary, texture: Texture2D, color: Color) -> void:
+	_submit(canvas, strip, texture, color)
+
+
 ## 内外两条边已知的带（Hold 身体、Limit 墙）：inner/outer 一一对应，v=0 在 inner。
 static func draw_pairs(canvas: CanvasItem, inner: PackedVector2Array, outer: PackedVector2Array, texture: Texture2D, color: Color) -> void:
 	var count := mini(inner.size(), outer.size())
