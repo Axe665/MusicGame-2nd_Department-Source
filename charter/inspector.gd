@@ -1429,7 +1429,7 @@ func _build_group_page(page: VBoxContainer) -> void:
 		return
 	chart.ensure_groups()
 	_section(page, "组")
-	_label(page, "当前组：组 %d。编辑区只允许编辑当前组；其他组以 25% 标记显示。" % chart.current_group, 12, UITheme.MUTED)
+	_label(page, "当前组：组 %d。编辑区只允许编辑当前组；其他组以 25%% 标记显示。" % chart.current_group, 12, UITheme.MUTED)
 	for group in chart.groups:
 		var gid := int(group.get("id", 0))
 		var box := VBoxContainer.new()
