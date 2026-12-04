@@ -9,7 +9,7 @@
 - 现状的核心问题不是 Godot 的 `AudioStreamPlayer` 音质，而是 **BGM 和打击音是两个独立播放器、两个播放头、三套时钟**：试玩用 `AudioClock`，编辑器用逐帧 `playback_position + mix - latency`，校准对话框又一套（`charter/main.gd:2395-2397`、`charter/calibration_dialog.gd:157-161`）。同帧 `play()` 只保证块边界接近，不保证采样对齐（`charter/playtest.gd:1429-1430`）。
 - 首选路线：**保留 Godot 的设备层，先把 BGM 解码和打击音混音合并进同一个 `AudioStreamPlayback._mix()`**；用 `miniaudio` 只做解码（`MA_NO_DEVICE_IO`，不碰设备），OGG Vorbis 用 `stb_vorbis`。这样不引入新设备线程、不改变 Godot 的设备选择/导出流程，却拿到唯一的采样计数。
 - 备选路线：如果测量证明设备层本身是瓶颈（Windows 独占、设备热插拔、PipeWire 之外的延迟），再把 `ma_device` 接到同一个 `AudioMixer::mix()` 后面；这是第 5 阶段，不是第一步。
-- 不建议 SoLoud：它的稳定版停在 2020 年，且没有采样级“在指定帧起播”的调度语义；SDL3 音频的设备层很好，但解码要额外带 SDL_mixer，接入成本高于先合并混音。
+- 不建议 SoLoud：稳定发布版停在 2020（仓库提交到 2024-08），且没有采样级“在指定帧起播”的调度语义；SDL3 音频的设备层很好，但解码要额外带 SDL_mixer，接入成本高于先合并混音。
 - 第一步（1–2 天，独立 PR）：在 `addons/tamaki_hitmix` 暴露精确的 `playhead` 帧数，加一个 `--audio-debug` 日志对比 BGM 与打击音的帧差；不改声音、不改时钟。验证通过后再动解码。
 
 ## 1. 现状图
