@@ -151,7 +151,7 @@ static func _pcm16(samples: PackedFloat32Array) -> PackedByteArray:
 	var data := PackedByteArray()
 	data.resize(samples.size() * 2)
 	for i in samples.size():
-		data.encode_s16(i * 2, int(clampf(samples[i], -1.0, 1.0) * 32767.0))
+		data.encode_s16(i * 2, roundi(clampf(samples[i], -1.0, 1.0) * 32767.0))
 	return data
 
 

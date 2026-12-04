@@ -24,6 +24,17 @@ using hitmix::Voice;
 // 主线程持有 Layer，避免 playback 在音频线程析构时释放 PCM/ring。
 std::vector<std::shared_ptr<hitmix::Layer>> g_layer_keepalive;
 
+// 0.9 以下保持线性（正常音量音色不变），以上用 tanh 软拐点渐近到 1.0，避免硬削产生方波谐波。
+inline float soft_limit(float p_x) {
+	constexpr float KNEE = 0.9f;
+	constexpr float RANGE = 1.0f - KNEE;
+	const float a = std::fabs(p_x);
+	if (a <= KNEE) {
+		return p_x;
+	}
+	return std::copysign(KNEE + RANGE * std::tanh((a - KNEE) / RANGE), p_x);
+}
+
 inline void ring_push(std::atomic<uint32_t> &head, std::atomic<uint32_t> &tail, Event *ring, int size, const Event &event) {
 	const uint32_t h = head.load(std::memory_order_relaxed);
 	const uint32_t t = tail.load(std::memory_order_acquire);
@@ -267,8 +278,14 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 			if (idx >= frames) {
 				break;
 			}
-			const uint8_t *p = s.pcm.data() + idx * 2;
-			const float sample = (float)(int16_t)(p[0] | (p[1] << 8)) / 32768.0f;
+			const uint8_t *p0 = s.pcm.data() + idx * 2;
+			const float s0 = (float)(int16_t)(p0[0] | (p0[1] << 8));
+			// 分数位置线性插值；越过末采样时复制最后一个，避免补 0 造成尾部爆音。
+			const int64_t next = idx + 1 < frames ? idx + 1 : idx;
+			const uint8_t *p1 = s.pcm.data() + next * 2;
+			const float s1 = (float)(int16_t)(p1[0] | (p1[1] << 8));
+			const float frac = (float)(pos - (double)idx);
+			const float sample = (s0 + (s1 - s0) * frac) * (1.0f / 32768.0f);
 			p_buffer[out].left += sample * v.gain;
 			p_buffer[out].right += sample * v.gain;
 			pos += v.step;
@@ -283,8 +300,8 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 
 	// 密集和弦可能叠加超过 1.0；在块末尾软限幅，避免驱动硬削。
 	for (int32_t i = 0; i < p_frames; i++) {
-		p_buffer[i].left = std::clamp(p_buffer[i].left, -1.0f, 1.0f);
-		p_buffer[i].right = std::clamp(p_buffer[i].right, -1.0f, 1.0f);
+		p_buffer[i].left = soft_limit(p_buffer[i].left);
+		p_buffer[i].right = soft_limit(p_buffer[i].right);
 	}
 
 	playhead.store(block_end);

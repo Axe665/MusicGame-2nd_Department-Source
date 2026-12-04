@@ -472,6 +472,31 @@ func _run() -> void:
 		print("native chord peak: 4 voices=%.3f, 6 voices=%.3f" % [four_peak, six_peak])
 		_check(six_peak > 0.30, "native layer mixes 6 voices of one sample (peak=%.3f)" % six_peak)
 		_check(six_peak > four_peak * 1.2, "6 voices are clearly louder than 4 (4=%.3f, 6=%.3f)" % [four_peak, six_peak])
+		# 线性插值：24k 源在 48k 输出下 step=0.5。最近邻只会输出 0/±1，
+		# 线性插值应在相邻源采样之间留下 ±0.5 的中间值。
+		var interp = ClassDB.instantiate("TamakiHitStream")
+		interp.call("set_length", 1.0)
+		interp.call("set_sample", 0, _write_step_pcm(), 24000)
+		var interp_player := AudioStreamPlayer.new()
+		interp_player.bus = "SFX"
+		interp_player.stream = interp
+		root.add_child(interp_player)
+		await process_frame
+		interp_player.play()
+		capture.clear_buffer()
+		var interp_at := maxf(0.2, interp_player.get_playback_position() + 0.05)
+		interp.call("push_hit_at", 0, interp_at, 1.0, 1.0)
+		await create_timer(0.3).timeout
+		var interp_peak := 0.0
+		var mids := 0
+		for frame in capture.get_buffer(capture.get_frames_available()):
+			var a := absf(frame.x)
+			interp_peak = maxf(interp_peak, a)
+			if a > 0.25 and a < 0.75:
+				mids += 1
+		_check(interp_peak > 0.9, "native interpolation tone plays (peak=%.3f)" % interp_peak)
+		_check(mids > 0, "native resampler interpolates between source samples (mids=%d)" % mids)
+		interp_player.free()
 		# 换采样不能把旧 bank 留在停用声部里：停掉播放后连换 20 次，只该剩当前这一个 bank。
 		tone_player.stop()
 		await create_timer(0.05).timeout
@@ -711,6 +736,18 @@ func _chord_peak(stream, player: AudioStreamPlayer, capture: AudioEffectCapture,
 		stream.call("push_hit_at", 0, at, 1.0, 0.1)
 	await create_timer(0.5).timeout
 	return _capture_peak(capture)
+
+
+## 24k 方波状 [0, +1, 0, -1]：48k 输出 step=0.5，可区分线性插值与最近邻。
+func _write_step_pcm() -> PackedByteArray:
+	var rate := 24000
+	var frames := int(rate * 0.1)
+	var data := PackedByteArray()
+	data.resize(frames * 2)
+	for i in frames:
+		var sample: float = [0.0, 1.0, 0.0, -1.0][i % 4]
+		data.encode_s16(i * 2, roundi(sample * 32767.0))
+	return data
 
 
 ## 固定幅度、同相位的正弦音：多声部同时命中时峰值就是各路 gain 之和。
