@@ -259,6 +259,9 @@ var _world: Node3D
 var _camera: Camera3D
 var _ring_root: Node3D
 var _ring_mesh: MeshInstance3D
+var _ring_surface: RibbonSurface
+var _glow_surface: RibbonSurface
+var _shadow_surface: RibbonSurface
 var _glow_mesh: MeshInstance3D
 var _stage_mesh: MeshInstance3D
 var _bezel_mesh: MeshInstance3D
@@ -350,6 +353,37 @@ class PathChevron:
 	var fraction: float
 	var point: Vector2
 	var direction: Vector2
+
+
+## 环带网格的复用缓冲：ImmediateMesh 每帧 new 一次 + 逐顶点 surface_add_vertex，
+## 形变时三个环带每帧 3456 次 GDScript→C++ 调用（实测 0.85ms）。
+## 顶点/UV 先写进复用的 Packed 数组，拓扑不变时用 surface_update_* 原地刷新。
+class RibbonSurface:
+	var mesh := ArrayMesh.new()
+	var material: Material
+	## 环整圈都在画面里，AABB 固定即可；否则每次更新顶点后引擎都要重算一遍。
+	var _aabb := AABB(Vector3(-1024, -1024, -128), Vector3(2048, 2048, 256))
+	## 断口图案：只有它变化时才需要重建表面（UV 也跟着变），否则只刷新顶点。
+	var _gaps := PackedByteArray()
+
+	func _init(source_material: Material) -> void:
+		material = source_material
+		mesh.custom_aabb = _aabb
+
+	func update(ring: PackedVector2Array, normals: PackedVector2Array, gaps: PackedByteArray, width: float) -> void:
+		var vertices := Preview3D.ribbon_vertices(ring, normals, gaps, width)
+		# 顶点数和断口都不变时走原地刷新：一次调用、一次内存拷贝，不重建 GPU 缓冲。
+		if mesh.get_surface_count() == 1 and mesh.surface_get_array_len(0) == vertices.size() and gaps == _gaps:
+			mesh.surface_update_vertex_region(0, 0, vertices.to_byte_array())
+			return
+		var arrays := []
+		arrays.resize(Mesh.ARRAY_MAX)
+		arrays[Mesh.ARRAY_VERTEX] = vertices
+		arrays[Mesh.ARRAY_TEX_UV] = Preview3D.ribbon_uvs(ring.size(), gaps)
+		mesh.clear_surfaces()
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+		mesh.surface_set_material(0, material)
+		_gaps = gaps.duplicate()
 
 
 var _indexed_path_chart: Chart
@@ -1015,6 +1049,12 @@ func _build_3d() -> void:
 	_ring_root.add_child(_glow_mesh)
 	_ring_mesh = MeshInstance3D.new()
 	_ring_root.add_child(_ring_mesh)
+	_ring_surface = RibbonSurface.new(_ring_material)
+	_glow_surface = RibbonSurface.new(_glow_material)
+	_shadow_surface = RibbonSurface.new(_shadow_material)
+	_ring_mesh.mesh = _ring_surface.mesh
+	_glow_mesh.mesh = _glow_surface.mesh
+	_shadow_mesh.mesh = _shadow_surface.mesh
 
 
 ## The playtest advances geometry once before judgement, using the same camera
@@ -1333,10 +1373,13 @@ func _update_camera_fit(chart: Chart, zoom: float, ellipse: float, dolly: float 
 
 
 func _update_ring_mesh(chart: Chart, beat: float) -> void:
-	var points := _frame_for(chart, beat).sample_points(192)
-	_ring_mesh.mesh = _build_ribbon(points, _ring_line_width, _ring_material)
-	_glow_mesh.mesh = _build_ribbon(points, _ring_glow_width, _glow_material)
-	_shadow_mesh.mesh = _build_ribbon(points, 30.0, _shadow_material)
+	var split := ring_points(_frame_for(chart, beat).sample_points(192))
+	var ring: PackedVector2Array = split[0]
+	var gaps: PackedByteArray = split[1]
+	var normals := ribbon_normals(ring)
+	_ring_surface.update(ring, normals, gaps, _ring_line_width)
+	_glow_surface.update(ring, normals, gaps, _ring_glow_width)
+	_shadow_surface.update(ring, normals, gaps, 30.0)
 	_last_mesh_beat = beat
 	_mesh_dirty = false
 
@@ -1521,58 +1564,89 @@ static func _edge_fade_texture() -> Texture2D:
 	return _edge_fade_tex
 
 
-func _build_ribbon(points: Array[Dictionary], width: float, material: Material) -> ImmediateMesh:
-	var mesh := ImmediateMesh.new()
-	mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES, material)
-	var half := width * 0.5
+## 一帧只解一次采样字典：位置、断口、单位法线都摊成 Packed 数组，三个环带共用。
+static func ring_points(points: Array[Dictionary]) -> Array:
 	var count := points.size()
-	# 每个点取相邻两条边的平均法线（miter）：段与段之间共用顶点，
-	# 接缝不会裂开，折角也不会出现锯齿状缺口。
-	var normals: Array[Vector2] = []
+	var ring := PackedVector2Array()
+	var gaps := PackedByteArray()
+	ring.resize(count)
+	gaps.resize(count)
+	for i in count:
+		var sample: Dictionary = points[i]
+		ring[i] = sample.point
+		gaps[i] = 1 if bool(sample.get("gap", false)) else 0
+	return [ring, gaps]
+
+
+## 每个点取相邻两条边的平均法线（miter）：段与段之间共用顶点，
+## 接缝不会裂开，折角也不会出现锯齿状缺口。返回单位法线。
+static func ribbon_normals(ring: PackedVector2Array) -> PackedVector2Array:
+	var count := ring.size()
+	var normals := PackedVector2Array()
 	normals.resize(count)
 	for i in count:
-		var prev: Vector2 = points[(i - 1 + count) % count].point
-		var next: Vector2 = points[(i + 1) % count].point
+		var prev: Vector2 = ring[(i - 1 + count) % count]
+		var next: Vector2 = ring[(i + 1) % count]
 		var tangent := next - prev
 		if tangent.length_squared() < 0.000001:
 			tangent = Vector2.RIGHT
-		var normal := Vector2(-tangent.y, tangent.x).normalized() * half
-		# 尖角限制：miter 最多 2 倍宽度，避免长刺。
-		if normal.length() > half * 2.0:
-			normal = normal.normalized() * half * 2.0
-		normals[i] = normal
+		normals[i] = Vector2(-tangent.y, tangent.x).normalized()
+	return normals
+
+
+## 环带顶点：顶点顺序与 ImmediateMesh 版本逐字节一致，每段 6 个顶点（两个三角形），
+## 断口处整段跳过。
+static func ribbon_vertices(ring: PackedVector2Array, normals: PackedVector2Array,
+		gaps: PackedByteArray, width: float) -> PackedVector3Array:
+	var half := width * 0.5
+	var count := ring.size()
+	var vertices := PackedVector3Array()
+	vertices.resize(count * 6)
+	var used := 0
 	for i in count:
-		var a := points[i]
-		var b := points[(i + 1) % count]
-		if bool(a.get("gap", false)) or bool(b.get("gap", false)):
+		if gaps[i] != 0 or gaps[(i + 1) % count] != 0:
 			continue
-		var pa: Vector2 = a.point
-		var pb: Vector2 = b.point
+		var pa: Vector2 = ring[i]
+		var pb: Vector2 = ring[(i + 1) % count]
 		if (pb - pa).length_squared() < 0.000001:
 			continue
-		var na: Vector2 = normals[i]
-		var nb: Vector2 = normals[(i + 1) % count]
+		var na: Vector2 = normals[i] * half
+		var nb: Vector2 = normals[(i + 1) % count] * half
 		var v0 := pa + na
 		var v1 := pa - na
 		var v2 := pb + nb
 		var v3 := pb - nb
-		# UV.y: 1 = 内缘（法线朝圆心），0 = 外缘。环带着色器靠它画边缘高光。
+		vertices[used] = Vector3(v0.x, v0.y, 0.0)
+		vertices[used + 1] = Vector3(v1.x, v1.y, 0.0)
+		vertices[used + 2] = Vector3(v2.x, v2.y, 0.0)
+		vertices[used + 3] = Vector3(v1.x, v1.y, 0.0)
+		vertices[used + 4] = Vector3(v3.x, v3.y, 0.0)
+		vertices[used + 5] = Vector3(v2.x, v2.y, 0.0)
+		used += 6
+	vertices.resize(used)
+	return vertices
+
+
+## UV 与顶点一一对应：UV.y 1 = 内缘（法线朝圆心），0 = 外缘；UV.x 按采样推进。
+## 环带着色器靠它画边缘高光。
+static func ribbon_uvs(count: int, gaps: PackedByteArray) -> PackedVector2Array:
+	var uvs := PackedVector2Array()
+	uvs.resize(count * 6)
+	var used := 0
+	for i in count:
+		if gaps[i] != 0 or gaps[(i + 1) % count] != 0:
+			continue
 		var u0 := float(i) / float(count)
 		var u1 := float(i + 1) / float(count)
-		mesh.surface_set_uv(Vector2(u0, 1.0))
-		mesh.surface_add_vertex(Vector3(v0.x, v0.y, 0.0))
-		mesh.surface_set_uv(Vector2(u0, 0.0))
-		mesh.surface_add_vertex(Vector3(v1.x, v1.y, 0.0))
-		mesh.surface_set_uv(Vector2(u1, 1.0))
-		mesh.surface_add_vertex(Vector3(v2.x, v2.y, 0.0))
-		mesh.surface_set_uv(Vector2(u0, 0.0))
-		mesh.surface_add_vertex(Vector3(v1.x, v1.y, 0.0))
-		mesh.surface_set_uv(Vector2(u1, 0.0))
-		mesh.surface_add_vertex(Vector3(v3.x, v3.y, 0.0))
-		mesh.surface_set_uv(Vector2(u1, 1.0))
-		mesh.surface_add_vertex(Vector3(v2.x, v2.y, 0.0))
-	mesh.surface_end()
-	return mesh
+		uvs[used] = Vector2(u0, 1.0)
+		uvs[used + 1] = Vector2(u0, 0.0)
+		uvs[used + 2] = Vector2(u1, 1.0)
+		uvs[used + 3] = Vector2(u0, 0.0)
+		uvs[used + 4] = Vector2(u1, 0.0)
+		uvs[used + 5] = Vector2(u1, 1.0)
+		used += 6
+	uvs.resize(used)
+	return uvs
 
 
 func _update_background(chart: Chart) -> void:

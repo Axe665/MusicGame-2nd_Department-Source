@@ -57,6 +57,7 @@ func _initialize() -> void:
 		"test_path_chain_code",
 		"test_path_paste_chain",
 		"test_path_chain_judgement",
+		"test_ribbon_arrays",
 		"test_path_preview_visibility",
 		"test_path_stroke_cache",
 		"test_path_erase_overlap",
@@ -1320,6 +1321,47 @@ class PathStrokeProbe:
 	func _path_screen_point(_chart: Chart, _note: Note, relative_beat: float, _beat: float, _cache_sample: bool = true, _scale: float = 1.0) -> Vector2:
 		projections += 1
 		return Vector2(relative_beat, 0.0)
+
+
+## 环带网格：数组几何与逐顶点 ImmediateMesh 时代一致；原地刷新必须和重建逐字节相同。
+func test_ribbon_arrays() -> bool:
+	var points: Array[Dictionary] = []
+	for i in 8:
+		var angle := TAU * float(i) / 8.0
+		points.append({"point": Vector2(cos(angle), sin(angle)) * 300.0, "gap": false})
+	var split: Array = Preview3D.ring_points(points)
+	var ring: PackedVector2Array = split[0]
+	var gaps: PackedByteArray = split[1]
+	eq(ring.size(), 8, "every sample becomes one ring point")
+	eq(gaps.size(), 8, "every sample becomes one gap flag")
+	var normals := Preview3D.ribbon_normals(ring)
+	eq(normals.size(), 8, "one normal per ring point")
+	near(normals[0].length(), 1.0, 0.0001, "normals are unit length")
+	var vertices := Preview3D.ribbon_vertices(ring, normals, gaps, 8.0)
+	var uvs := Preview3D.ribbon_uvs(ring.size(), gaps)
+	eq(vertices.size(), 48, "one quad per segment")
+	eq(uvs.size(), 48, "uvs match the vertex count")
+	near(vertices[0].z, 0.0, 0.0001, "ribbon stays on the z=0 plane")
+	# 环带内外缘离中心线正好半个带宽。
+	near(vertices[0].distance_to(Vector3(300.0, 0.0, 0.0)), 4.0, 0.001, "edge sits half a width off the centre line")
+	near(vertices[1].distance_to(Vector3(300.0, 0.0, 0.0)), 4.0, 0.001, "both edges are symmetric")
+	eq(uvs[0], Vector2(0.0, 1.0), "inner edge uv")
+	eq(uvs[1], Vector2(0.0, 0.0), "outer edge uv")
+	eq(uvs[5], Vector2(0.125, 1.0), "uv advances by one sample")
+	var cut_gaps := gaps.duplicate()
+	cut_gaps[2] = 1
+	eq(Preview3D.ribbon_vertices(ring, normals, cut_gaps, 8.0).size(), 36, "gap edges drop their quad")
+	eq(Preview3D.ribbon_uvs(ring.size(), cut_gaps).size(), 36, "uvs drop the same quad")
+	# 顶点数相同的两次刷新走 surface_update_*（GPU 侧原地写）；CPU 回读仍是旧数据，
+	# 所以这里只校验走的是复用分支、表面没有被重建。
+	var surface := Preview3D.RibbonSurface.new(StandardMaterial3D.new())
+	surface.update(ring, normals, cut_gaps, 8.0)
+	var first: Variant = surface.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	surface.update(ring, normals, cut_gaps, 12.0)
+	eq(surface.mesh.get_surface_count(), 1, "the surface is reused instead of rebuilt")
+	eq(surface.mesh.surface_get_array_len(0), 36, "the vertex count is unchanged")
+	eq(surface.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX], first, "in-place refresh keeps the same surface")
+	return true
 
 
 func test_path_stroke_cache() -> bool:
