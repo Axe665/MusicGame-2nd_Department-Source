@@ -16,6 +16,18 @@ class AsyncOpenFakeApp extends Node:
 		restored = true
 
 
+## 编辑器播放头测试用：只给 _rebase_playback / _playback_chart_ms 需要的东西。
+class EditorClockFakeApp extends Node:
+	var chart: Chart = null
+	var latency := 0.0
+
+	func set_playhead(_beat: float) -> void:
+		pass
+
+	func effective_latency_sec() -> float:
+		return latency
+
+
 func _initialize() -> void:
 	var tests := [
 		"test_timing",
@@ -307,6 +319,7 @@ func _initialize() -> void:
 		"test_results_hold",
 		"test_results_backdrop_blur",
 		"test_audio_clock",
+		"test_audio_clock_far_error_reanchor",
 		"test_audio_clock_rate",
 		"test_calibration_offset",
 		"test_chart_offset_for_bias",
@@ -315,6 +328,7 @@ func _initialize() -> void:
 		"test_audio_device_pick",
 		"test_audio_device_poll",
 		"test_audio_clock_reset_latency",
+		"test_editor_audio_clock",
 		"test_bell_center_merges",
 		"test_cursor_trail_is_time_based",
 		"test_dropped_file_kinds",
@@ -7753,6 +7767,137 @@ func test_audio_clock() -> bool:
 	hitch.start(0.0, 0)
 	var after_hitch := hitch.update(500000, true, 0.5, 0.0, 0.0, 0.0)
 	near(after_hitch, 500.0, 5.0, "a half-second hitch advances the clock instead of latching behind")
+	return true
+
+
+## 起播/seek 后的大误差：连续几帧都偏 >600ms 就重锚，偶发坏采样只计一帧。
+## 计数按渲染帧（frame_id），同一帧内多次 update 只算一帧。
+## 2 秒卡顿后 wall 被 clamp 到 1s，和音频差 1s，不重锚就永远追不回来。
+func test_audio_clock_far_error_reanchor() -> bool:
+	var stall := AudioClock.new()
+	stall.start(0.0, 0)
+	var now := 0
+	var frame := 0
+	for i in 60:
+		now += 16000
+		frame += 1
+		stall.update(now, true, float(now) / 1000000.0, 0.0, 0.0, 0.0, 1.0, 1.0, frame)
+	ok(stall.anchored, "steady playback anchors before the hitch")
+	var before := stall.clock_ms
+	now += 2000000
+	frame += 1
+	var after := stall.update(now, true, float(now) / 1000000.0, 0.0, 0.0, 0.0, 1.0, 1.0, frame)
+	ok(after - before < 1100.0, "the first frame after a 2s hitch stays clamped")
+	eq(stall.reanchors, 0, "one far frame is not enough to reanchor")
+	eq(stall.far_error_frames, 1, "the far frame is counted")
+	for i in 3:
+		now += 16000
+		frame += 1
+		after = stall.update(now, true, float(now) / 1000000.0, 0.0, 0.0, 0.0, 1.0, 1.0, frame)
+	eq(stall.reanchors, 1, "three consecutive far frames reanchor")
+	eq(stall.far_error_frames, 0, "the far-frame counter resets after reanchoring")
+	near(after, float(now) / 1000.0, 50.0, "the clock is back on the audio position after the hitch")
+	# 单帧坏采样：误差 700ms 只出现在一帧，下一帧就恢复。
+	var bad := AudioClock.new()
+	bad.start(0.0, 0)
+	now = 0
+	frame = 0
+	for i in 60:
+		now += 16000
+		frame += 1
+		bad.update(now, true, float(now) / 1000000.0, 0.0, 0.0, 0.0, 1.0, 1.0, frame)
+	before = bad.clock_ms
+	now += 16000
+	frame += 1
+	var spike := bad.update(now, true, float(now) / 1000000.0 + 0.7, 0.0, 0.0, 0.0, 1.0, 1.0, frame)
+	ok(spike - before < 20.0, "a bad forward sample cannot teleport the clock")
+	eq(bad.far_error_frames, 1, "the bad sample is counted once")
+	now += 16000
+	frame += 1
+	bad.update(now, true, float(now) / 1000000.0, 0.0, 0.0, 0.0, 1.0, 1.0, frame)
+	eq(bad.far_error_frames, 0, "a good frame clears the count")
+	eq(bad.reanchors, 0, "a one-frame bad sample never reanchors")
+	ok(absf(bad.clock_ms - float(now) / 1000.0) < 40.0, "the clock recovers without a jump")
+	# 同一渲染帧内输入/判定会多次调用 update：5 次 700ms 坏采样只算 1 帧。
+	var same := AudioClock.new()
+	same.start(0.0, 0)
+	now = 0
+	frame = 0
+	for i in 60:
+		now += 16000
+		frame += 1
+		same.update(now, true, float(now) / 1000000.0, 0.0, 0.0, 0.0, 1.0, 1.0, frame)
+	now += 16000
+	frame += 1
+	for i in 5:
+		same.update(now, true, float(now) / 1000000.0 + 0.7, 0.0, 0.0, 0.0, 1.0, 1.0, frame)
+	eq(same.far_error_frames, 1, "repeated calls inside one frame count as one frame")
+	eq(same.reanchors, 0, "one bad frame is never reanchored however many calls it makes")
+	now += 16000
+	frame += 1
+	same.update(now, true, float(now) / 1000000.0, 0.0, 0.0, 0.0, 1.0, 1.0, frame)
+	eq(same.far_error_frames, 0, "a good frame clears the same-frame count")
+	eq(same.reanchors, 0, "the same-frame bad sample never reanchors")
+	# 小误差行为不变：4ms 死区不修，100ms 按 5% 修。
+	var dead := AudioClock.new()
+	dead.start(0.0, 0)
+	dead.update(16000, true, 0.5, 0.0, 0.0, 0.0)
+	near(dead.update(32000, true, 0.519, 0.0, 0.0, 0.0), 516.0, 0.01,
+		"a 3ms error stays inside the deadband")
+	var corr := AudioClock.new()
+	corr.start(0.0, 0)
+	corr.update(16000, true, 0.5, 0.0, 0.0, 0.0)
+	near(corr.update(32000, true, 0.526, 0.0, 0.0, 0.0), 516.5, 0.01,
+		"a 10ms error is corrected at 5%")
+	eq(corr.reanchors, 0, "a small error never reanchors")
+	return true
+
+
+## 编辑器播放头走 AudioClock：起播/seek 重新锚定，设备切换重采样延迟，暂停回退墙钟。
+func test_editor_audio_clock() -> bool:
+	var main: Control = MainScript.new()
+	var fake := EditorClockFakeApp.new()
+	fake.chart = DemoChart.make_empty({"title": "editor clock", "bpm": 120.0})
+	fake.latency = 0.02
+	main._app = fake
+	main._playing = true
+	main._rebase_playback(4.0)
+	var target: float = fake.chart.timing.beat_to_chart_ms(4.0)
+	near(main._play_clock.clock_ms, target, 0.01, "a seek moves the clock to the new beat")
+	ok(not main._play_clock.anchored, "the seek waits for the audio to sound")
+	var now: int = main._play_start_usec
+	var from_sec := maxf(0.0, (target - fake.chart.offset_ms) / 1000.0)
+	near(main._playback_chart_ms(now, true, 0.0, 0.0), target, 0.01,
+		"an inaudible frame falls back to the wall clock")
+	now += 16000
+	var ms: float = main._playback_chart_ms(now, true, from_sec + 0.016, 0.0)
+	ok(main._play_clock.anchored, "editor playback anchors to the audio")
+	near(ms, target + 16.0 - 20.0, 10.0, "the playhead follows the audio position")
+	var playback := from_sec + 0.016
+	for i in 20:
+		now += 16000
+		playback += 0.016
+		ms = main._playback_chart_ms(now, true, playback, 0.0)
+	ok(main._play_clock._latency_frozen, "the latency estimate freezes during editor playback")
+	var kept: float = main._play_clock.clock_ms
+	main._on_audio_device_changed("Default")
+	ok(not main._play_clock._latency_frozen, "a device switch reopens the latency window")
+	near(main._play_clock.clock_ms, kept, 0.01, "a device switch keeps the playhead")
+	# seek 后从新位置重新锚定，而不是沿用旧误差。
+	main._rebase_playback(16.0)
+	var target2: float = fake.chart.timing.beat_to_chart_ms(16.0)
+	ok(not main._play_clock.anchored, "a seek reanchors from scratch")
+	near(main._play_clock.clock_ms, target2, 0.01, "the clock jumps to the seek target")
+	now = main._play_start_usec + 16000
+	var from2 := maxf(0.0, (target2 - fake.chart.offset_ms) / 1000.0)
+	ms = main._playback_chart_ms(now, true, from2 + 0.016, 0.0)
+	ok(main._play_clock.anchored, "the seeked playback anchors again")
+	near(ms, target2 + 16.0 - 20.0, 10.0, "the clock reanchors to the new position")
+	# 暂停（_playing = false）走墙钟，和旧行为一致。
+	near(main._playback_chart_ms(now + 16000, false, 0.0, 0.0), target2 + 32.0, 0.01,
+		"paused editor playback falls back to the wall clock")
+	fake.free()
+	main.free()
 	return true
 
 

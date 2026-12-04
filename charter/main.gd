@@ -120,6 +120,8 @@ var _playing: bool = false
 var _seeking: bool = false
 ## 上一次重建音频的时刻：拖动时按这个节流，避免每个鼠标事件都重启播放器。
 var _last_audio_rebase_msec: int = 0
+## 拖动时节流掉的 seek；松手时补一次，避免音频停在旧位置。
+var _audio_seek_pending := false
 var _loop_enabled: bool = false
 var _loop_start: float = 0.0
 var _loop_end: float = 0.0
@@ -134,6 +136,8 @@ var _sfx_event_index: int = 0
 var _sfx_last_beat: float = -INF
 var _play_start_usec: int = 0
 var _play_start_chart_ms: float = 0.0
+## 编辑器播放头也走 AudioClock：和试玩同一套起播锚定 / 延迟冻结 / 大误差重锚。
+var _play_clock := AudioClock.new()
 var _last_beat_int: int = -1
 
 var _open_dialog: FileDialog
@@ -307,6 +311,7 @@ func _ready() -> void:
 		_app.stretch_changed.connect(_on_stretch_value_changed)
 		_app.audio_import_requested.connect(_on_audio_import_requested)
 		_app.audio_detect_requested.connect(_on_audio_detect_requested)
+		_app.audio_device_changed.connect(_on_audio_device_changed)
 		_app.import_set_changed.connect(_refresh_import_difficulty)
 		_app.tabs_changed.connect(_refresh_tabs)
 		_app.chart_changed.emit()
@@ -1039,6 +1044,9 @@ func _build_ui() -> void:
 	_progress.drag_ended.connect(func() -> void:
 		_seeking = false
 		_sync_playback_view()
+		# 节流掉的最后一次 seek 在这里补上，音频和播放头才对得上落点。
+		if _audio_seek_pending and _playing and _app != null and _app.chart != null:
+			_rebase_playback(_app.playhead_beat)
 	)
 	transport_row.add_child(_progress)
 	_beat_label = Label.new()
@@ -2175,7 +2183,9 @@ func _rebase_playback(beat: float) -> void:
 	_play_start_usec = Time.get_ticks_usec()
 	_sfx_event_index = _first_sfx_event(beat)
 	_sfx_last_beat = beat - 0.001
-	if _audio.stream != null:
+	if _audio == null or _audio.stream == null:
+		_play_clock.start(_play_start_chart_ms, _play_start_usec)
+	else:
 		_audio.pitch_scale = 1.0
 		var from_sec := maxf(0.0, (_play_start_chart_ms - _app.chart.offset_ms) / 1000.0)
 		# 拖进度条时每个鼠标事件都重建音频太贵：节流到约 120ms 一次，
@@ -2183,6 +2193,9 @@ func _rebase_playback(beat: float) -> void:
 		var now := Time.get_ticks_msec()
 		if not _seeking or now - _last_audio_rebase_msec >= 120:
 			_last_audio_rebase_msec = now
+			_audio_seek_pending = false
+			# 音频真的跳了，时钟也重新从目标位置锚定。
+			_play_clock.start(_play_start_chart_ms, _play_start_usec)
 			# 音频比谱面短（或跳到了音频末尾之后）就别播了，交给墙钟继续推，
 			# 否则 play() 立刻 finished，播放会被误停。
 			if from_sec < _audio.stream.get_length():
@@ -2193,6 +2206,9 @@ func _rebase_playback(beat: float) -> void:
 			else:
 				_audio.stop()
 				_sfx.stop_native()
+		else:
+			# 节流掉的这次 seek 在松手时补上，否则音频停在最后一次重建的位置。
+			_audio_seek_pending = true
 	_app.set_playhead(beat)
 
 
@@ -2203,6 +2219,23 @@ func _on_seek_requested(beat: float) -> void:
 		_rebase_playback(beat)
 	_update_transport(true)
 	_preview.request_playhead_redraw()
+
+
+## 设备切换后驱动延迟会变：下次 update 重新采样，不重置播放头。
+func _on_audio_device_changed(_device: String) -> void:
+	if _playing:
+		_play_clock.reset_latency()
+
+
+## 播放头时间：音频真的在放时用 AudioClock 锚定，否则退回原来的墙钟路径。
+## 未锚定（刚 play() 还没出声）也先用墙钟，避免播放头冻在起点。
+func _playback_chart_ms(now_usec: int, audio_playing: bool, playback_sec: float, mix_sec: float) -> float:
+	if audio_playing:
+		var ms := _play_clock.update(now_usec, true, playback_sec, _app.chart.offset_ms,
+			_app.effective_latency_sec(), mix_sec)
+		if _play_clock.anchored:
+			return ms
+	return _play_start_chart_ms + float(now_usec - _play_start_usec) / 1000.0
 
 
 ## 进度条拖动 → 拍号。进度条和时间轴共用谱面本身的长度，避免两边刻度不一致。
@@ -2221,6 +2254,7 @@ func _set_loop(start: float, end: float, enabled: bool) -> void:
 
 func _stop_play() -> void:
 	_loop_enabled = false
+	_audio_seek_pending = false
 	if _audio != null:
 		_audio.stop()
 	if _sfx != null:
@@ -2391,12 +2425,11 @@ func _process(_delta: float) -> void:
 	if _app == null or _app.chart == null:
 		return
 	if _playing:
-		var chart_ms := 0.0
-		if _audio.stream != null and _audio.playing:
-			chart_ms = (_audio.get_playback_position()
-				+ AudioServer.get_time_since_last_mix() - AudioServer.get_output_latency()) * 1000.0 + _app.chart.offset_ms
-		else:
-			chart_ms = _play_start_chart_ms + float(Time.get_ticks_usec() - _play_start_usec) / 1000.0
+		var now_usec := Time.get_ticks_usec()
+		var audio_playing := _audio != null and _audio.stream != null and _audio.playing
+		var chart_ms := _playback_chart_ms(now_usec, audio_playing,
+			_audio.get_playback_position() if audio_playing else 0.0,
+			AudioServer.get_time_since_last_mix() if audio_playing else 0.0)
 		var beat: float = _app.chart.timing.chart_ms_to_beat(chart_ms)
 		if _loop_enabled and _loop_end > _loop_start and beat >= _loop_end:
 			_rebase_playback(_loop_start)
@@ -2411,7 +2444,6 @@ func _process(_delta: float) -> void:
 				if _beat_label != null:
 					_beat_label.add_theme_color_override("font_color", UITheme.GOLD)
 			)
-		var audio_playing := _audio.stream != null and _audio.playing
 		var storyboard_editor_open := _sb_editor != null and _sb_editor.visible
 		if beat >= _app.chart_content_end_beats() + 2.0 and not audio_playing and not storyboard_editor_open:
 			_stop_play()
