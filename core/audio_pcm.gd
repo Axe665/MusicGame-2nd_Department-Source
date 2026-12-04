@@ -37,6 +37,11 @@ static func load_mono(path: String, target_rate: int = DEFAULT_RATE) -> PackedFl
 		if source.is_empty():
 			return PackedFloat32Array()
 	var decoded := _read_wav(source)
+	# ADPCM / µ-law 之类原生解析不了，交给 ffmpeg；顺带修好这类 WAV 的 BPM 分析。
+	if decoded.is_empty() and source == resolved and resolved.get_extension().to_lower() == "wav":
+		var converted := _transcode_to_wav(resolved, target_rate)
+		if not converted.is_empty():
+			decoded = _read_wav(converted)
 	if decoded.is_empty():
 		if last_error.is_empty():
 			last_error = "无法解析 WAV：%s" % source.get_file()
