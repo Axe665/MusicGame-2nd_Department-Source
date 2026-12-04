@@ -3733,7 +3733,9 @@ func _storyboard_sample_interval() -> float:
 		return 1000.0 / float(storyboard_sample_hz)
 	var cap := int(Engine.max_fps)
 	if cap <= 0:
-		cap = 60
+		# 不限帧/垂直同步都在这里：按 120 采样。60 会让故事板元素比音符慢一拍，
+		# 和注释里的约定也对不上（以前这里写的是 60）。
+		cap = 120
 	cap = clampi(cap, 30, 120)
 	return 1000.0 / float(cap)
 
