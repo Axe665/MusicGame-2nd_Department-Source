@@ -306,6 +306,7 @@ func _ready() -> void:
 	_sync_sfx_settings()
 	if _app != null:
 		_app.appearance_changed.connect(_sync_sfx_settings)
+		_app.audio_device_changed.connect(_on_audio_device_changed)
 	_build_ui()
 	_build_ready_layer()
 	_build_pause_overlay()
@@ -315,6 +316,12 @@ func _sync_sfx_settings() -> void:
 	_sfx.set_muted(_app != null and bool(_app.mute_hit_sfx))
 	_sfx.set_custom_head(String(_app.hit_sfx_custom_head) if _app != null else "")
 	_sfx.set_custom_slide(String(_app.path_sfx_custom) if _app != null else "")
+
+
+## 设备切换后驱动延迟会变；下次 update 重新采样，不重置播放位置。
+func _on_audio_device_changed(_device: String) -> void:
+	if _clock != null and _running and _audio != null and _audio.playing:
+		_clock.reset_latency()
 
 
 ## 回放倍速：优先用录制时记下的；老回放没有 rate 字段就按 1×。

@@ -882,16 +882,24 @@ func _draw_vertical_lines(plot: Rect2) -> void:
 	if offsets.is_empty():
 		return
 	var color := Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.09)
+	var segments := PackedVector2Array()
 	for u in offsets:
 		var x := _u_to_x(u)
-		draw_line(Vector2(x, plot.position.y), Vector2(x, plot.end.y), color, 1.0)
+		segments.append(Vector2(x, plot.position.y))
+		segments.append(Vector2(x, plot.end.y))
+	if not segments.is_empty():
+		draw_multiline(segments, color, 1.0)
 
 
 func _draw_dashed_vertical(x: float, y0: float, y1: float, color: Color) -> void:
+	var segments := PackedVector2Array()
 	var y := y0
 	while y < y1:
-		draw_line(Vector2(x, y), Vector2(x, minf(y + 5.0, y1)), color, 1.0)
+		segments.append(Vector2(x, y))
+		segments.append(Vector2(x, minf(y + 5.0, y1)))
 		y += 10.0
+	if not segments.is_empty():
+		draw_multiline(segments, color, 1.0)
 
 
 func _draw_regions(plot: Rect2) -> void:
@@ -1052,10 +1060,14 @@ func _draw_tap(note: Note) -> void:
 		draw_line(Vector2(x0, y), Vector2(x1, y), Color(UITheme.CORAL.r, UITheme.CORAL.g, UITheme.CORAL.b, 0.92), 10.0, true)
 		_draw_dot(Vector2(x0, y), 5.0, UITheme.CORAL)
 		_draw_dot(Vector2(x1, y), 5.0, UITheme.CORAL)
+		var tick_points := PackedVector2Array()
 		var tick_x := x0 + 5.0
 		while tick_x < x1 - 4.0:
-			draw_line(Vector2(tick_x, y - 4.0), Vector2(tick_x, y + 4.0), Color(0, 0, 0, 0.24), 1.0)
+			tick_points.append(Vector2(tick_x, y - 4.0))
+			tick_points.append(Vector2(tick_x, y + 4.0))
 			tick_x += 7.0
+		if not tick_points.is_empty():
+			draw_multiline(tick_points, Color(0, 0, 0, 0.24), 1.0)
 		if selected:
 			draw_line(Vector2(x0, y - 7.0), Vector2(x1, y - 7.0), UITheme.INK, 1.0)
 			draw_line(Vector2(x0, y + 7.0), Vector2(x1, y + 7.0), UITheme.INK, 1.0)

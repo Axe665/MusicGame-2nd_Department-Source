@@ -362,6 +362,10 @@ var _path_overlap_samples: Dictionary[Note, PackedVector2Array] = {}
 var _overlap_paths: Array[Note] = []
 var _overlap_any: bool = false
 var _sorted_notes_chart: Chart = null
+var _sorted_notes_stamp: int = -1
+var _group_ratio_chart: Chart = null
+var _group_ratio_version: int = -1
+var _group_ratio_value: float = 1.0
 var _last_view_key: String = ""
 var _last_fit_key: String = ""
 var _last_mesh_key: String = ""
@@ -2636,6 +2640,8 @@ func _group_travel_ms(chart: Chart, target_beat: float, group_id: int, base_ms: 
 ## 所有组里最慢的下落倍率：取窗口时要按它多回溯一段，否则慢组音符会
 ## 在预读窗口外生成，直到半路才突然出现。
 func _max_group_speed_ratio(chart: Chart) -> float:
+	if _group_ratio_chart == chart and _group_ratio_version == chart.version:
+		return _group_ratio_value
 	var ratio := 1.0
 	for group in chart.groups:
 		var gid := int(group.get("id", 0))
@@ -2644,7 +2650,10 @@ func _max_group_speed_ratio(chart: Chart) -> float:
 		var base := maxf(1.0, _group_base_bpm(chart, gid, 0.0))
 		for point in chart.group_bpm_points_for(gid):
 			ratio = maxf(ratio, maxf(1.0, point.bpm) / base)
-	return clampf(ratio, 1.0, 8.0)
+	_group_ratio_chart = chart
+	_group_ratio_version = chart.version
+	_group_ratio_value = clampf(ratio, 1.0, 8.0)
+	return _group_ratio_value
 
 
 func _spawn_beat(chart: Chart, target_beat: float, group_id: int = -1) -> float:
@@ -7448,8 +7457,10 @@ func _notes_around(chart: Chart, t: float, back: float = 0.0, ahead: float = 0.0
 
 
 func _notes_in_range(chart: Chart, from_beat: float, to_beat: float) -> Array[Note]:
-	if _sorted_notes_chart != chart or _sorted_notes_cache.size() != chart.notes.size():
+	var stamp := chart._note_stamp()
+	if _sorted_notes_chart != chart or _sorted_notes_stamp != stamp:
 		_sorted_notes_chart = chart
+		_sorted_notes_stamp = stamp
 		_sorted_notes_cache = chart.notes.duplicate()
 		_sorted_notes_cache.sort_custom(func(a: Note, b: Note) -> bool: return a.beat < b.beat)
 	var low := 0
