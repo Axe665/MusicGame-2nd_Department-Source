@@ -1,9 +1,19 @@
 extends SceneTree
 
 const MainScript := preload("res://charter/main.gd")
+const AsyncChartLoad := preload("res://core/async_chart_load.gd")
 
 var passed := 0
 var failed := 0
+
+
+## 只实现失败路径需要的接口，避免在测试里搭整套编辑器 UI。
+class AsyncOpenFakeApp extends Node:
+	var chart: Chart = null
+	var restored := false
+
+	func restore_active_tab() -> void:
+		restored = true
 
 
 func _initialize() -> void:
@@ -188,6 +198,9 @@ func _initialize() -> void:
 		"test_osu_bpm_change",
 		"test_osu_multi_difficulty",
 		"test_json_roundtrip",
+		"test_async_chart_load_supersedes",
+		"test_async_chart_load_round_trip",
+		"test_async_open_failure_keeps_chart",
 		"test_chart_project_format",
 		"test_project_group_path_round_trip",
 		"test_note_groups",
@@ -4761,6 +4774,79 @@ func test_json_roundtrip() -> bool:
 		eq(String(from_file.metadata.get("title", "")), String(chart.metadata.get("title", "")), "project title survives")
 	_remove_test_tree(ProjectSettings.globalize_path(dir))
 	return true
+
+
+## 连续打开：旧任务完成也不能覆盖后一次打开的结果。
+func test_async_chart_load_supersedes() -> bool:
+	var dir := "user://async_load_test"
+	_remove_test_tree(ProjectSettings.globalize_path(dir))
+	var path_a := dir.path_join("a.json")
+	var path_b := dir.path_join("b.json")
+	var old_chart := DemoChart.make_empty({"title": "旧谱 A", "bpm": 120.0})
+	var new_chart := DemoChart.make_empty({"title": "新谱 B", "bpm": 180.0})
+	eq(ChartIO.save_chart_file(old_chart, path_a), OK, "旧谱写入单谱 JSON")
+	eq(ChartIO.save_chart_file(new_chart, path_b), OK, "新谱写入单谱 JSON")
+
+	var task := AsyncChartLoad.new()
+	task.begin(path_a)
+	task.begin(path_b)
+	eq(_wait_async_load(task, 5000), 1, "连续打开后最后一次解析成功")
+	ok(task.chart != null, "最后一张谱面有结果")
+	if task.chart != null:
+		eq(String(task.chart.metadata.get("title", "")), "新谱 B", "旧结果不覆盖新结果")
+	eq(task.path, path_b, "结果路径是最后一次打开的")
+	_remove_test_tree(ProjectSettings.globalize_path(dir))
+	return true
+
+
+## 后台读取与同步 load_chart 的保存/加载往返结果一致。
+func test_async_chart_load_round_trip() -> bool:
+	var dir := "user://async_load_test"
+	_remove_test_tree(ProjectSettings.globalize_path(dir))
+	var path := dir.path_join("roundtrip.json")
+	var chart := DemoChart.make_demo()
+	eq(ChartIO.save_chart_file(chart, path), OK, "示例谱写入单谱 JSON")
+	var sync_chart := ChartIO.load_chart(path)
+	ok(sync_chart != null, "同步读取成功")
+	var task := AsyncChartLoad.new()
+	task.begin(path)
+	eq(_wait_async_load(task, 5000), 1, "后台读取成功")
+	if sync_chart != null and task.chart != null:
+		eq(ChartIO.to_json(task.chart), ChartIO.to_json(sync_chart), "后台与同步的往返结果一致")
+	else:
+		ok(false, "后台与同步都应有谱面结果")
+	_remove_test_tree(ProjectSettings.globalize_path(dir))
+	return true
+
+
+## 打开失败时主线程不换谱，只把当前标签的来源状态恢复回来。
+func test_async_open_failure_keeps_chart() -> bool:
+	var main: Control = MainScript.new()
+	var fake := AsyncOpenFakeApp.new()
+	var current := DemoChart.make_empty({"title": "当前谱面", "bpm": 120.0})
+	fake.chart = current
+	main._app = fake
+	main._begin_async_open("user://async_load_missing/none.json")
+	var deadline := Time.get_ticks_msec() + 5000
+	while main._load_task != null and Time.get_ticks_msec() < deadline:
+		main._poll_async_open()
+		OS.delay_msec(1)
+	ok(main._load_task == null, "失败后异步任务结束")
+	ok(fake.restored, "失败后恢复当前标签来源")
+	ok(fake.chart == current, "失败保留当前谱面")
+	fake.free()
+	main.free()
+	return true
+
+
+func _wait_async_load(task: RefCounted, timeout_ms: int) -> int:
+	var deadline := Time.get_ticks_msec() + timeout_ms
+	while Time.get_ticks_msec() < deadline:
+		var status: int = task.poll()
+		if status != 0:
+			return status
+		OS.delay_msec(1)
+	return 0
 
 
 func test_chart_project_format() -> bool:
