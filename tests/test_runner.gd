@@ -141,6 +141,11 @@ func _initialize() -> void:
 		"test_path_axis_drag",
 		"test_path_head_beat",
 		"test_path_smoothing",
+		"test_path_draw_sampling",
+		"test_path_draw_smoothing",
+		"test_path_draw_creates_path",
+		"test_path_draw_rescale",
+		"test_path_draw_vertex_resample",
 		"test_seek_limit_animation_curves",
 		"test_seek_grow_matches_tap",
 		"test_hit_ring_light",
@@ -7135,6 +7140,127 @@ func test_path_smoothing() -> bool:
 	ok(kept.size() <= Preview3D.PATH_SMOOTH_MAX_POINTS, "corner path also respects the budget")
 	var line: Array[Vector2] = [Vector2(0, 0), Vector2(0.5, 0), Vector2(1, 0), Vector2(1.5, 0)]
 	ok(Preview3D._rdp_path(line, 0.018).size() == 2, "a straight line collapses to its endpoints")
+	return true
+
+
+## 画布手绘采样：屏幕去抖按 3px，角度跨 0° 时按累计差展开，不抄近路。
+func test_path_draw_sampling() -> bool:
+	ok(not ChartCanvas.path_stroke_accept(Vector2.ZERO, Vector2(2.9, 0.0)),
+		"screen samples under 3px are dropped")
+	ok(ChartCanvas.path_stroke_accept(Vector2.ZERO, Vector2(3.5, 0.0)),
+		"screen samples past 3px are kept")
+	var forward: Array[Vector2] = [
+		Vector2(0.90, 0.0), Vector2(0.95, 1.0), Vector2(0.02, 2.0), Vector2(0.10, 3.0),
+	]
+	var unwrapped := ChartCanvas.unwrap_stroke_points(forward)
+	near(unwrapped[2].x, 1.02, 0.0001, "crossing 0° continues past 1.0")
+	near(unwrapped[3].x, 1.10, 0.0001, "the stroke keeps its accumulated angle")
+	var backward: Array[Vector2] = [
+		Vector2(0.10, 0.0), Vector2(0.05, 1.0), Vector2(0.98, 2.0),
+	]
+	var back_unwrapped := ChartCanvas.unwrap_stroke_points(backward)
+	near(back_unwrapped[2].x, -0.02, 0.0001, "crossing 0° backwards continues below 0")
+	return true
+
+
+## 手绘平滑：Catmull-Rom 后按归一化弧长重采样，端点不动，点数只随长度增长，
+## 相邻采样点同时满足 ≤0.05 拍和 ≤2°。
+func test_path_draw_smoothing() -> bool:
+	var short: Array[Vector2] = [Vector2(0.10, 0.0), Vector2(0.15, 0.25)]
+	var long: Array[Vector2] = [Vector2(0.10, 0.0), Vector2(0.50, 4.0)]
+	var short_smooth := ChartCanvas.smooth_path_stroke(short)
+	var long_smooth := ChartCanvas.smooth_path_stroke(long)
+	ok(long_smooth.size() > short_smooth.size(), "longer strokes get more samples")
+	ok(short_smooth[0].is_equal_approx(short[0]) and short_smooth[-1].is_equal_approx(short[-1]),
+		"short stroke endpoints are preserved")
+	ok(long_smooth[0].is_equal_approx(long[0]) and long_smooth[-1].is_equal_approx(long[-1]),
+		"long stroke endpoints are preserved")
+	var zigzag: Array[Vector2] = []
+	for i in 41:
+		zigzag.append(Vector2(0.2 + float(i) * 0.005, float(i) * 0.05 + (0.02 if i % 2 == 0 else -0.02)))
+	var smoothed := ChartCanvas.smooth_path_stroke(zigzag)
+	ok(smoothed[0].is_equal_approx(zigzag[0]) and smoothed[-1].is_equal_approx(zigzag[-1]),
+		"wiggly stroke endpoints are preserved")
+	var steps_ok := true
+	for i in range(1, smoothed.size()):
+		if absf(smoothed[i].y - smoothed[i - 1].y) > ChartCanvas.PATH_DRAW_STEP_BEAT + 0.0001:
+			steps_ok = false
+		if absf(smoothed[i].x - smoothed[i - 1].x) * 360.0 > ChartCanvas.PATH_DRAW_STEP_ANGLE + 0.0001:
+			steps_ok = false
+	ok(steps_ok, "resampled gaps stay within 0.05 beat and 2 degrees")
+	return true
+
+
+## 画一笔生成 Path：trace 首尾与 angle / tail_angle 一致，db 从 0 到总时长且单调。
+func test_path_draw_creates_path() -> bool:
+	var samples: Array[Vector2] = [
+		Vector2(0.90, 2.0), Vector2(0.95, 2.5), Vector2(0.02, 3.0), Vector2(0.10, 3.5),
+	]
+	var note := ChartCanvas.build_path_from_stroke(samples, 2.0, 4.0)
+	eq(note.type, "path", "stroke builds a path")
+	near(note.beat, 2.0, 0.0001, "start beat is kept")
+	near(note.end_beat, 4.0, 0.0001, "end beat is kept")
+	near(note.angle, 324.0, 0.0001, "head angle comes from the first sample")
+	near(note.tail_angle, 36.0, 0.0001, "tail angle comes from the last unwrapped sample")
+	ok(note.path_custom_shape, "drawn paths keep their custom shape")
+	ok(note.trace_pts.size() > 2, "the trace is resampled")
+	var head: Dictionary = note.trace_pts[0]
+	var tail: Dictionary = note.trace_pts[-1]
+	near(fposmod(rad_to_deg(atan2(float(head["y"]), float(head["x"]))), 360.0), 324.0, 0.01, "trace head matches angle")
+	near(rad_to_deg(atan2(float(tail["y"]), float(tail["x"]))), 36.0, 0.01, "trace tail matches tail_angle")
+	near(float(head["db"]), 0.0, 0.0001, "trace starts at relative beat 0")
+	near(float(tail["db"]), 2.0, 0.0001, "trace ends at the note duration")
+	var monotonic := true
+	for i in range(1, note.trace_pts.size()):
+		if float(note.trace_pts[i]["db"]) < float(note.trace_pts[i - 1]["db"]):
+			monotonic = false
+	ok(monotonic, "trace beats only move forward")
+	return true
+
+
+## 改结束拍只改时长：所有 trace db 等比缩放，x/y 形状不变。
+func test_path_draw_rescale() -> bool:
+	var samples: Array[Vector2] = [
+		Vector2(0.85, 1.0), Vector2(0.90, 1.4), Vector2(0.05, 2.0), Vector2(0.20, 2.6),
+	]
+	var note := ChartCanvas.build_path_from_stroke(samples, 1.0, 3.0)
+	var original_db: Array[float] = []
+	var original_xy: Array[Vector2] = []
+	for point in note.trace_pts:
+		original_db.append(float(point["db"]))
+		original_xy.append(Vector2(float(point["x"]), float(point["y"])))
+	note.rescale_path_end(6.0)
+	near(note.end_beat, 6.0, 0.0001, "end beat follows the new duration")
+	var scaled := true
+	for i in note.trace_pts.size():
+		if absf(float(note.trace_pts[i]["db"]) - original_db[i] * 2.5) > 0.0001:
+			scaled = false
+		if Vector2(float(note.trace_pts[i]["x"]), float(note.trace_pts[i]["y"])).distance_to(original_xy[i]) > 0.0001:
+			scaled = false
+	ok(scaled, "trace beats scale with duration and the shape stays put")
+	return true
+
+
+## 拖动一个顶点后只重采样局部：端点不动、被拉长的相邻段补点、db 仍单调。
+func test_path_draw_vertex_resample() -> bool:
+	var samples: Array[Vector2] = [
+		Vector2(0.20, 0.0), Vector2(0.35, 0.5), Vector2(0.50, 1.0),
+		Vector2(0.65, 1.5), Vector2(0.80, 2.0),
+	]
+	var note := ChartCanvas.build_path_from_stroke(samples, 0.0, 2.0)
+	var trace := note.trace_pts.duplicate(true)
+	var middle := trace.size() / 2
+	trace[middle]["x"] = 0.0
+	trace[middle]["y"] = 1.0
+	var resampled := ChartCanvas.resample_trace_window(trace, middle)
+	ok(resampled.size() > trace.size(), "the dragged segment is resampled denser")
+	eq(resampled[0], trace[0], "head vertex is untouched")
+	eq(resampled[-1], trace[-1], "tail vertex is untouched")
+	var monotonic := true
+	for i in range(1, resampled.size()):
+		if float(resampled[i]["db"]) < float(resampled[i - 1]["db"]):
+			monotonic = false
+	ok(monotonic, "local resampling keeps beats ordered")
 	return true
 
 
