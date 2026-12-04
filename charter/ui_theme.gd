@@ -210,6 +210,18 @@ static func bold_font() -> Font:
 	return FONT_BOLD
 
 
+## 中文文本在 Button / CheckBox / OptionButton 进树时会同步量一次最小尺寸
+## （实测 50–70ms/条，整页能到秒级）。延迟到本帧末、控件已在树里再赋，代价消失。
+## 控件若在延迟执行前被释放，Godot 会安全跳过。
+static func defer_text(control: Control, text: String) -> void:
+	control.set_deferred("text", text)
+
+
+## 同上：带中文的 OptionButton 选项也要等控件进树后再 add_item。
+static func defer_item(option: OptionButton, text: String) -> void:
+	option.call_deferred("add_item", text)
+
+
 static func style_label(label: Label, size: int = 14, color: Color = INK) -> Label:
 	label.add_theme_font_size_override("font_size", size)
 	label.add_theme_color_override("font_color", color)
