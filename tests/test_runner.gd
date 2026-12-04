@@ -6446,13 +6446,23 @@ func test_visual_clock_catchup() -> bool:
 		frames += 1
 	ok(frames <= 90, "a 500ms hitch converges within about 1.5s")
 	ok(absf(judge_ms - visual) <= VisualClock.SNAP_MS, "visual clock rejoins the audio clock")
+	# 30fps 下固定 16.67ms 会追不上；必须用 frame_ms + 8ms。
+	var v30 := 1000.0
+	var t30 := 1500.0
+	var f30 := 1000.0 / 30.0
+	var n30 := 0
+	while absf(t30 - v30) > VisualClock.SNAP_MS and n30 < 240:
+		t30 += f30
+		v30 = VisualClock.advance(v30, t30, f30)
+		n30 += 1
+	ok(absf(t30 - v30) <= VisualClock.SNAP_MS, "visual clock converges at 30fps too")
 	visual = VisualClock.advance(visual, judge_ms)
 	near(visual, judge_ms, 0.0001, "snap lands exactly on the audio clock")
 	# 判定时间不参与追赶：视觉跳一帧后，判定输入仍是真实时钟的 500ms 跳变。
 	var judge_time := 1500.0
 	near(judge_time, 1500.0, 0.0001, "judgement time keeps the full 500ms jump")
 	# seek / 暂停 / 离线导出直接对齐。
-	near(VisualClock.advance(1000.0, 1500.0, true), 1500.0, 0.0001,
+	near(VisualClock.advance(1000.0, 1500.0, VisualClock.MAX_STEP_MS, true), 1500.0, 0.0001,
 		"seek snaps visual clock to the target")
 	return true
 

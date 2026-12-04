@@ -1488,7 +1488,7 @@ func _process(delta: float) -> void:
 	var judge_ms := chart_ms + _active_offset()
 	_judge_ms_now = judge_ms
 	# 判定/输入用真实音频时钟；画面只追它，卡顿时单帧最多走一帧。
-	_visual_ms = chart_ms if offline_mode else VisualClock.advance(_visual_ms, chart_ms)
+	_visual_ms = chart_ms if offline_mode else VisualClock.advance(_visual_ms, chart_ms, _last_frame_ms)
 	var beat := chart.timing.chart_ms_to_beat(chart_ms)
 	var visual_beat := chart.timing.chart_ms_to_beat(_visual_ms)
 	_preview.playing = true
