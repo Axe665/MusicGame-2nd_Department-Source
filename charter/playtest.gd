@@ -110,7 +110,8 @@ var _finished: bool = false
 var _audio_available: bool = false
 var _start_chart_ms: float = 0.0
 var _last_chart_ms: float = -INF
-## 画面时间：只喂预览/HUD，判定仍用 _chart_ms()。长卡顿后逐帧追赶。
+## 画面时间：喂预览/HUD 和判定几何（投影用哪一拍），判定时刻仍用 _chart_ms()。
+## 长卡顿后逐帧追赶，避免整段谱面瞬移。
 var _visual_ms: float = 0.0
 var _clock := AudioClock.new()
 ## 本局倍速（setup 时从 next_playback_rate 取，跑起来后不再变）。
@@ -270,6 +271,8 @@ var _results: ResultsView
 var _scatter: Array[Dictionary] = []
 ## 当前帧的判定时刻（_record_error 没显式给时间时用它）。
 var _judge_ms_now: float = 0.0
+## 本帧判定几何用的拍号：必须等于 _preview 画出来的那一拍（追赶期自测用）。
+var _judge_beat_now: float = 0.0
 ## 当前难度星级：复用难度组里的 stars，-1 = 未设置。
 var level: float = -1.0
 ## 结算页数据与出场倒计时：先冻结画面停 1 秒，再显示结算。
@@ -1487,7 +1490,7 @@ func _process(delta: float) -> void:
 		_pump_sfx(chart_ms)
 	var judge_ms := chart_ms + _active_offset()
 	_judge_ms_now = judge_ms
-	# 判定/输入用真实音频时钟；画面只追它，卡顿时单帧最多走一帧。
+	# 判定/输入的时刻用真实音频时钟；画面只追它，卡顿时单帧最多走一帧。
 	_visual_ms = chart_ms if offline_mode else VisualClock.advance(_visual_ms, chart_ms, _last_frame_ms)
 	var beat := chart.timing.chart_ms_to_beat(chart_ms)
 	var visual_beat := chart.timing.chart_ms_to_beat(_visual_ms)
@@ -1496,13 +1499,15 @@ func _process(delta: float) -> void:
 	if replay_mode:
 		_apply_replay_input(judge_ms)
 	elif auto_play:
-		_auto_step(judge_ms, beat, delta)
+		_auto_step(judge_ms, visual_beat, delta)
 		_preview.mouse_screen = _auto_cursor
 		_preview._update_cursor()
-	_judge_all(judge_ms, beat)
+	# 几何投影必须和这一帧画出来的拍号一致，否则追赶期间画的是 visual、
+	# 判的是 audio，Path 的角度和鼠标位置就对不上。
+	_judge_all(judge_ms, visual_beat)
 	_path_motion_samples.clear()
 	if bench_mode:
-		_bench_tick(judge_ms, beat)
+		_bench_tick(judge_ms, visual_beat)
 		_bench_mouse(beat)
 		if "--bench-tilt" in OS.get_cmdline_user_args():
 			# 模拟鼠标持续移动带来的镜头视差（get_local_mouse_position 无法在基准里伪造）。
@@ -1989,6 +1994,7 @@ static func hold_release_grace_alive(released_ms: float, now_ms: float) -> bool:
 	return now_ms - released_ms < HOLD_RELEASE_GRACE_MS
 
 
+## `beat` 是画面拍号：AUTO 光标要贴着画出来的星星走；按键时刻仍用 `ms`。
 func _auto_step(ms: float, beat: float, _delta: float) -> void:
 	if chart == null or _preview == null:
 		return
@@ -2216,7 +2222,10 @@ func _take_over_from_auto(source: String) -> void:
 	_show_toast("%s输入已接管，AUTO 已关闭" % source)
 
 
+## `beat` 是这一帧的**画面拍号**（VisualClock），只用来投影屏幕位置和放特效；
+## 所有时间判定走 `ms`（音频时钟）。两者在追赶期间会差几百毫秒，不能混用。
 func _judge_all(ms: float, beat: float) -> void:
+	_judge_beat_now = beat
 	_judge_anchor_pairs(ms, beat)
 	_assign_presses(ms, beat)
 	var mouse: Vector2 = _preview.mouse_screen
