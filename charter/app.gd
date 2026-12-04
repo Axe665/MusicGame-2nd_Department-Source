@@ -208,6 +208,7 @@ var _settings_save_timer: Timer
 var _audio_poll: Timer = null
 var _audio_device_list: PackedStringArray = PackedStringArray()
 var _audio_device_lost: bool = false
+var _audio_device_attempt: String = ""
 
 ## ── 转谱窗口 ─────────────────────────────────────────────────────────────
 ## 导入（osu / 舞萌）不再覆盖当前谱面：另开一个窗口，窗口顶部能切难度。
@@ -1013,30 +1014,42 @@ func _start_audio_device_poll() -> void:
 func _poll_audio_device() -> void:
 	if DisplayServer.get_name() == "headless":
 		return
+	# 跟随系统默认时不需要枚举；驱动自己会跟随默认端点。
+	if audio_device.is_empty() or audio_device == "Default":
+		return
 	var devices := AudioServer.get_output_device_list()
 	if devices.is_empty():
 		return
 	_audio_device_list = devices
 	match audio_device_state(audio_device, devices):
 		"present":
-			if AudioServer.get_output_device() != audio_device:
-				AudioServer.set_output_device(audio_device)
-				audio_device_changed.emit(audio_device)
+			var actual := AudioServer.get_output_device()
 			if _audio_device_lost:
+				# 恢复：就算后端已经自己切回来了，也要让 AudioClock 重新采样延迟。
 				_audio_device_lost = false
+				if actual != audio_device:
+					AudioServer.set_output_device(audio_device)
+				audio_device_changed.emit(audio_device)
 				notice.emit("音频设备已恢复：%s" % audio_device, "info")
+			elif actual != audio_device and _audio_device_attempt != audio_device:
+				_audio_device_attempt = audio_device
+				AudioServer.set_output_device(audio_device)
+				if AudioServer.get_output_device() == audio_device:
+					audio_device_changed.emit(audio_device)
 		"missing":
 			if not _audio_device_lost:
 				_audio_device_lost = true
-				notice.emit("音频设备 %s 已断开，已切换到系统默认输出。" % audio_device, "warning")
-			if AudioServer.get_output_device() != "Default":
-				AudioServer.set_output_device("Default")
+				_audio_device_attempt = ""
+				if AudioServer.get_output_device() != "Default":
+					AudioServer.set_output_device("Default")
 				audio_device_changed.emit("Default")
+				notice.emit("音频设备 %s 已断开，已切换到系统默认输出。" % audio_device, "warning")
 
 
 func apply_audio_device(name: String) -> void:
 	audio_device = name
 	_audio_device_lost = false
+	_audio_device_attempt = ""
 	save_settings()
 	AudioServer.set_output_device(pick_audio_device(name, AudioServer.get_output_device_list()))
 	audio_device_changed.emit(AudioServer.get_output_device())

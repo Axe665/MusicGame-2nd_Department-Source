@@ -25,6 +25,7 @@ func _run() -> void:
 	var editor = load("res://charter/main.tscn").instantiate()
 	root.add_child(editor)
 	editor.set_process(false)
+	editor._sfx.set_native_enabled(false)
 	var capture := AudioEffectCapture.new()
 	capture.buffer_length = 0.5
 	var bus := AudioServer.get_bus_index("SFX")
@@ -87,6 +88,7 @@ func _run() -> void:
 	var playtest := Playtest.new()
 	root.add_child(playtest)
 	playtest.set_process(false)
+	playtest._sfx.set_native_enabled(false)
 	app.mute_hit_sfx = true
 	app.appearance_changed.emit()
 	_check(playtest._sfx.muted, "playtest applies live mute setting")
@@ -298,6 +300,11 @@ func _run() -> void:
 		root.add_child(native_player)
 		await process_frame
 		native_player.play()
+		capture.clear_buffer()
+		layered.call("cut_sample", 0)
+		await create_timer(0.1).timeout
+		_check(_capture_peak(capture) < 0.001, "cut_sample does not spawn a duplicate voice")
+		capture.clear_buffer()
 		layered.call("push_hit_at", 0, 0.10, 1.0, 1.0)
 		layered.call("push_hit_at", 0, 0.15, 1.0, 1.0)
 		await create_timer(0.5).timeout

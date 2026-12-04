@@ -118,7 +118,8 @@ func set_native_enabled(value: bool) -> void:
 		_native_paths.clear()
 		for kind in PATHS:
 			_native_paths[kind] = stream_path_for(String(kind))
-		_native_task = WorkerThreadPool.add_task(_native_load_worker, false, "hitmix pcm")
+		var paths := _native_paths.duplicate()
+		_native_task = WorkerThreadPool.add_task(_native_load_worker.bind(paths), false, "hitmix pcm")
 		set_process(true)
 
 
@@ -133,10 +134,9 @@ func _process(_delta: float) -> void:
 		set_process(false)
 
 
-## 后台解出 48k 单声道 PCM；worker 只写局部字典，主线程完成后才读。
-func _native_load_worker() -> void:
+## 后台解出 48k 单声道 PCM；paths 是主线程快照，worker 不碰 Node 字段。
+func _native_load_worker(paths: Dictionary) -> void:
 	var pcm: Dictionary = {}
-	var paths: Dictionary = _native_paths.duplicate()
 	for kind in paths:
 		var samples := AudioPCM.load_mono(String(paths[kind]), 48000)
 		if samples.is_empty():
@@ -180,13 +180,15 @@ func ensure_native_ready() -> bool:
 		return false
 	if _native_ready:
 		return true
-	while _native_task >= 0 and is_inside_tree():
+	var deadline := Time.get_ticks_msec() + 3000
+	while _native_task >= 0 and is_inside_tree() and Time.get_ticks_msec() < deadline:
 		if WorkerThreadPool.is_task_completed(_native_task):
 			WorkerThreadPool.wait_for_task_completion(_native_task)
 			_native_task = -1
 			_apply_native_bank()
 			break
 		await get_tree().process_frame
+	# 超时后后台任务继续跑；本次试玩先用回退，不把 READY 卡死。
 	return _native_ready
 
 
@@ -229,6 +231,10 @@ func _refresh_native_sample(kind: String) -> void:
 		return
 	var samples := AudioPCM.load_mono(String(_native_paths[kind]), 48000)
 	if samples.is_empty():
+		# 自定义 OGG/MP3 在无 ffmpeg 时解不出来：丢掉 native id，让 play() 回退到
+		# AudioStreamPlayer（它用 Godot 原生解码，能播这个文件）。
+		_native_ids.erase(kind)
+		push_warning("HitSfx: 原生层无法解码 %s，回退到 AudioStreamPlayer。" % _native_paths[kind])
 		return
 	_native_stream.call("set_sample", id, _pcm16(samples), 48000)
 

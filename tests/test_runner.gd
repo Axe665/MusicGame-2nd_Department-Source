@@ -7561,10 +7561,11 @@ func test_audio_device_poll() -> bool:
 func test_audio_clock_reset_latency() -> bool:
 	var clock := AudioClock.new()
 	clock.start(1000.0, 0)
-	clock.update(16000, true, 1.0, 0.0, 0.05, 0.0)
-	near(clock.latency_ms, 50.0, 0.01, "latency is sampled before the freeze window")
+	for i in 20:
+		clock.update(16000 * (i + 1), true, 1.0 + float(i) * 0.01, 0.0, 0.05, 0.0)
+	near(clock.latency_ms, 50.0, 0.01, "latency is frozen after the sampling window")
 	clock.reset_latency()
-	clock.update(48000, true, 2.0, 0.0, 0.012, 0.0)
+	clock.update(400000, true, 2.0, 0.0, 0.012, 0.0)
 	near(clock.latency_ms, 12.0, 0.01, "reset_latency accepts the new device latency")
 	return true
 

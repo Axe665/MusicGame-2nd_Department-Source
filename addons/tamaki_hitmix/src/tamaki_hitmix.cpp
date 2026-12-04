@@ -11,36 +11,18 @@ using namespace godot;
 
 namespace {
 
-constexpr int MAX_LAYERS = 16;
 constexpr int NOW_RING = 128;
 constexpr int SCHED_RING = 1024;
 constexpr int PER_SAMPLE = 4;
 
 using hitmix::Bank;
+using hitmix::Event;
+using hitmix::Layer;
 using hitmix::Sample;
 using hitmix::Voice;
 
-struct Event {
-	int sample_id = -1;
-	int64_t target = -1;
-	float pitch = 1.0f;
-	float gain = 1.0f;
-	bool cut = false;
-};
-
-struct Layer {
-	std::shared_ptr<Bank> bank;
-	std::atomic<uint32_t> now_head{ 0 };
-	std::atomic<uint32_t> now_tail{ 0 };
-	Event now[NOW_RING];
-	std::atomic<uint32_t> sched_head{ 0 };
-	std::atomic<uint32_t> sched_tail{ 0 };
-	Event sched[SCHED_RING];
-	std::atomic<uint32_t> reset_generation{ 1 };
-};
-
-Layer g_layers[MAX_LAYERS];
-std::atomic<int> g_next_layer{ 0 };
+// 主线程持有 Layer，避免 playback 在音频线程析构时释放 PCM/ring。
+std::vector<std::shared_ptr<hitmix::Layer>> g_layer_keepalive;
 
 inline void ring_push(std::atomic<uint32_t> &head, std::atomic<uint32_t> &tail, Event *ring, int size, const Event &event) {
 	const uint32_t h = head.load(std::memory_order_relaxed);
@@ -66,8 +48,8 @@ void TamakiHitStream::_bind_methods() {
 
 void TamakiHitPlayback::_bind_methods() {}
 
-void TamakiHitPlayback::set_layer(int p_layer, float p_mix_rate, double p_length) {
-	layer_id = p_layer;
+void TamakiHitPlayback::set_layer(hitmix::Layer *p_layer, float p_mix_rate, double p_length) {
+	layer = p_layer;
 	mix_rate = std::max(1.0f, p_mix_rate);
 	length_sec = p_length;
 }
@@ -75,7 +57,8 @@ void TamakiHitPlayback::set_layer(int p_layer, float p_mix_rate, double p_length
 void TamakiHitPlayback::_start(double p_from_pos) {
 	playhead.store((int64_t)llround(p_from_pos * mix_rate));
 	active = true;
-	seen_generation = g_layers[layer_id].reset_generation.load();
+	stop_requested.store(false);
+	seen_generation = layer ? layer->reset_generation.load() : 1;
 	for (Voice &v : voices) {
 		v.active = false;
 	}
@@ -83,9 +66,7 @@ void TamakiHitPlayback::_start(double p_from_pos) {
 
 void TamakiHitPlayback::_stop() {
 	active = false;
-	for (Voice &v : voices) {
-		v.active = false;
-	}
+	stop_requested.store(true);
 }
 
 bool TamakiHitPlayback::_is_playing() const {
@@ -103,7 +84,7 @@ double TamakiHitPlayback::_get_playback_position() const {
 }
 
 void TamakiHitPlayback::_seek(double p_position) {
-	pending_seek.store((int64_t)llround(p_position * mix_rate));
+	pending_seek.store(std::max<int64_t>(0, (int64_t)llround(p_position * mix_rate)));
 }
 
 int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_t p_frames) {
@@ -111,19 +92,26 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 		return 0;
 	}
 	std::memset(p_buffer, 0, sizeof(AudioFrame) * p_frames);
-	if (!active) {
-		return p_frames;
-	}
-	if (length_sec > 0.0 && (double)playhead.load() / mix_rate >= length_sec) {
+	if (!layer || !active) {
 		return 0;
 	}
+	(void)p_rate_scale; // 打击音层固定原速；pitch 由每个事件自己的 e.pitch 控制。
 
-	Layer &layer = g_layers[layer_id];
-	const uint32_t generation = layer.reset_generation.load();
-	if (generation != seen_generation) {
+	Layer &l = *layer;
+	if (stop_requested.exchange(false)) {
+		for (Voice &v : voices) {
+			v.active = false;
+		}
+	}
+	const uint32_t generation = l.reset_generation.load();
+	const int64_t reset = l.reset_seek.exchange(-1);
+	if (generation != seen_generation || reset >= 0) {
 		seen_generation = generation;
-		layer.now_tail.store(layer.now_head.load());
-		layer.sched_tail.store(layer.sched_head.load());
+		if (reset >= 0) {
+			playhead.store(std::max<int64_t>(0, reset));
+		}
+		l.now_tail.store(l.now_head.load());
+		l.sched_tail.store(l.sched_head.load());
 		for (Voice &v : voices) {
 			v.active = false;
 		}
@@ -131,19 +119,31 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 
 	const int64_t seek = pending_seek.exchange(-1);
 	if (seek >= 0) {
-		playhead.store(seek);
-		layer.now_tail.store(layer.now_head.load());
-		layer.sched_tail.store(layer.sched_head.load());
+		playhead.store(std::max<int64_t>(0, seek));
+		l.now_tail.store(l.now_head.load());
+		l.sched_tail.store(l.sched_head.load());
 		for (Voice &v : voices) {
 			v.active = false;
 		}
 	}
 
-	const std::shared_ptr<Bank> bank = std::atomic_load(&layer.bank);
+	if (length_sec > 0.0 && (double)playhead.load() / mix_rate >= length_sec) {
+		return 0;
+	}
+
+	Bank *bank = l.bank_raw.load(std::memory_order_acquire);
 	const int64_t block_start = playhead.load();
 	const int64_t block_end = block_start + p_frames;
 
 	auto spawn = [&](const Event &e) {
+		if (e.cut) {
+			for (Voice &v : voices) {
+				if (v.active && v.sample_id == e.sample_id) {
+					v.active = false;
+				}
+			}
+			return;
+		}
 		if (bank == nullptr || e.sample_id < 0 || e.sample_id >= hitmix::MAX_SAMPLES) {
 			return;
 		}
@@ -151,10 +151,15 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 		if (!s.valid || s.frames <= 0 || e.pitch <= 0.0f) {
 			return;
 		}
+		const double step = ((double)s.rate / (double)mix_rate) * (double)e.pitch;
+		if (step <= 0.0) {
+			return;
+		}
 		int64_t start = e.target < 0 ? block_start : e.target;
 		double offset = 0.0;
 		if (start < block_start) {
-			offset = (double)(block_start - start);
+			// 迟到的事件按源采样位置跳过已经过去的部分，不能用输出帧当源帧。
+			offset = (double)(block_start - start) * step;
 			start = block_start;
 		}
 		if (offset >= (double)s.frames) {
@@ -198,29 +203,29 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 		v.start_frame = start;
 		v.pos = offset;
 		v.gain = e.gain;
-		v.step = ((double)s.rate / (double)mix_rate) * (double)e.pitch * (double)p_rate_scale;
+		v.step = step;
 		v.bank = bank;
 	};
 
-	uint32_t tail = layer.now_tail.load(std::memory_order_relaxed);
-	const uint32_t now_head = layer.now_head.load(std::memory_order_acquire);
+	uint32_t tail = l.now_tail.load(std::memory_order_relaxed);
+	const uint32_t now_head = l.now_head.load(std::memory_order_acquire);
 	while (tail != now_head) {
-		spawn(layer.now[tail % NOW_RING]);
+		spawn(l.now[tail % NOW_RING]);
 		tail++;
 	}
-	layer.now_tail.store(tail, std::memory_order_release);
+	l.now_tail.store(tail, std::memory_order_release);
 
-	tail = layer.sched_tail.load(std::memory_order_relaxed);
-	const uint32_t sched_head = layer.sched_head.load(std::memory_order_acquire);
+	tail = l.sched_tail.load(std::memory_order_relaxed);
+	const uint32_t sched_head = l.sched_head.load(std::memory_order_acquire);
 	while (tail != sched_head) {
-		const Event &e = layer.sched[tail % SCHED_RING];
+		const Event &e = l.sched[tail % SCHED_RING];
 		if (e.target > block_end) {
-			break; // events are pushed in chart order
+			break;
 		}
 		spawn(e);
 		tail++;
 	}
-	layer.sched_tail.store(tail, std::memory_order_release);
+	l.sched_tail.store(tail, std::memory_order_release);
 
 	for (Voice &v : voices) {
 		if (!v.active || v.bank == nullptr) {
@@ -255,19 +260,19 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 		}
 	}
 
+	// 密集和弦可能叠加超过 1.0；在块末尾软限幅，避免驱动硬削。
+	for (int32_t i = 0; i < p_frames; i++) {
+		p_buffer[i].left = std::clamp(p_buffer[i].left, -1.0f, 1.0f);
+		p_buffer[i].right = std::clamp(p_buffer[i].right, -1.0f, 1.0f);
+	}
+
 	playhead.store(block_end);
 	return p_frames;
 }
 
 TamakiHitStream::TamakiHitStream() {
-	layer_id = g_next_layer.fetch_add(1) % MAX_LAYERS;
-	Layer &layer = g_layers[layer_id];
-	layer.now_head.store(0);
-	layer.now_tail.store(0);
-	layer.sched_head.store(0);
-	layer.sched_tail.store(0);
-	layer.reset_generation.fetch_add(1);
-	std::atomic_store(&layer.bank, std::shared_ptr<Bank>());
+	layer = std::make_shared<hitmix::Layer>();
+	g_layer_keepalive.push_back(layer);
 }
 
 TamakiHitStream::~TamakiHitStream() = default;
@@ -283,12 +288,12 @@ bool TamakiHitStream::_is_monophonic() const {
 Ref<AudioStreamPlayback> TamakiHitStream::_instantiate_playback() const {
 	Ref<TamakiHitPlayback> playback;
 	playback.instantiate();
-	playback->set_layer(layer_id, (float)AudioServer::get_singleton()->get_mix_rate(), length_sec);
+	playback->set_layer(layer.get(), (float)AudioServer::get_singleton()->get_mix_rate(), length_sec);
 	return playback;
 }
 
 int TamakiHitStream::get_layer_id() const {
-	return layer_id;
+	return 0;
 }
 
 void TamakiHitStream::set_length(double p_seconds) {
@@ -299,15 +304,18 @@ void TamakiHitStream::set_sample(int p_sample_id, const PackedByteArray &p_pcm, 
 	if (p_sample_id < 0 || p_sample_id >= hitmix::MAX_SAMPLES) {
 		return;
 	}
-	Layer &layer = g_layers[layer_id];
-	std::shared_ptr<Bank> old = std::atomic_load(&layer.bank);
+	std::shared_ptr<Bank> old = layer->bank_owner;
 	std::shared_ptr<Bank> next = old ? std::make_shared<Bank>(*old) : std::make_shared<Bank>();
 	Sample &s = next->samples[p_sample_id];
 	s.valid = p_pcm.size() >= 2;
 	s.rate = std::max(1, p_rate);
 	s.frames = p_pcm.size() / 2;
 	s.pcm.assign(p_pcm.ptr(), p_pcm.ptr() + p_pcm.size());
-	std::atomic_store(&layer.bank, next);
+	if (old) {
+		layer->retired_banks.push_back(old);
+	}
+	layer->bank_owner = next;
+	layer->bank_raw.store(next.get(), std::memory_order_release);
 }
 
 void TamakiHitStream::cut_sample(int p_sample_id) {
@@ -315,8 +323,7 @@ void TamakiHitStream::cut_sample(int p_sample_id) {
 	e.sample_id = p_sample_id;
 	e.target = -1;
 	e.cut = true;
-	Layer &layer = g_layers[layer_id];
-	ring_push(layer.now_head, layer.now_tail, layer.now, NOW_RING, e);
+	ring_push(layer->now_head, layer->now_tail, layer->now, NOW_RING, e);
 }
 
 void TamakiHitStream::push_hit(int p_sample_id, float p_pitch, float p_gain) {
@@ -325,8 +332,7 @@ void TamakiHitStream::push_hit(int p_sample_id, float p_pitch, float p_gain) {
 	e.target = -1;
 	e.pitch = p_pitch;
 	e.gain = p_gain;
-	Layer &layer = g_layers[layer_id];
-	ring_push(layer.now_head, layer.now_tail, layer.now, NOW_RING, e);
+	ring_push(layer->now_head, layer->now_tail, layer->now, NOW_RING, e);
 }
 
 void TamakiHitStream::push_hit_at(int p_sample_id, double p_at_sec, float p_pitch, float p_gain) {
@@ -335,11 +341,11 @@ void TamakiHitStream::push_hit_at(int p_sample_id, double p_at_sec, float p_pitc
 	e.target = (int64_t)llround(p_at_sec * (double)AudioServer::get_singleton()->get_mix_rate());
 	e.pitch = p_pitch;
 	e.gain = p_gain;
-	Layer &layer = g_layers[layer_id];
-	ring_push(layer.sched_head, layer.sched_tail, layer.sched, SCHED_RING, e);
+	ring_push(layer->sched_head, layer->sched_tail, layer->sched, SCHED_RING, e);
 }
 
 void TamakiHitStream::reset_at(double p_sec) {
-	(void)p_sec;
-	g_layers[layer_id].reset_generation.fetch_add(1);
+	const int64_t frame = std::max<int64_t>(0, (int64_t)llround(p_sec * (double)AudioServer::get_singleton()->get_mix_rate()));
+	layer->reset_seek.store(frame, std::memory_order_release);
+	layer->reset_generation.fetch_add(1);
 }

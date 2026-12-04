@@ -1225,7 +1225,12 @@ func _prepare_audio(token: int) -> void:
 		return
 	# 原生打击音层在后台解 PCM；和音乐加载并行，GO 之前基本已经就绪。
 	if _sfx != null:
-		await _sfx.ensure_native_ready()
+		var native_ready: bool = await _sfx.ensure_native_ready()
+		if not native_ready:
+			# 超时/扩展不可用：本局彻底走回退，避免后台稍后完成后切到未同步的独立播放器。
+			_sfx.set_native_enabled(false)
+	if token != _setup_token or not is_inside_tree():
+		return
 	var path := chart.audio_path
 	if not path.begins_with("res://") and not path.begins_with("user://") and not path.is_absolute_path() and not chart_path.is_empty():
 		path = ChartIO.resolve_path(chart_path, path)
@@ -1294,6 +1299,8 @@ func _start_audio() -> void:
 		remove_child(_hit_player)
 		_hit_player.queue_free()
 		_hit_player = null
+	if _sfx != null:
+		_sfx.set_external_playback(false)
 	if bench_mode and not bench_audio:
 		_audio_available = false
 		_clock.start(_start_chart_ms, Time.get_ticks_usec())
@@ -1320,6 +1327,7 @@ func _start_audio() -> void:
 	else:
 		# 时间轴比音频更长：先跑前奏静音，等时间轴走到音频 0 秒再起播。
 		_audio_delay_ms = audio_delay_ms(_start_chart_ms, chart.offset_ms)
+		_start_hit_player(0.0, false)
 	# 起播时刻交给 AudioClock：等音频真的出声后，用它自己的播放位置锚定，
 	# 不再预测「下一次 mix + 驱动延迟」（那个值一次采样就能偏 40ms）。
 	_clock.start(_start_chart_ms, Time.get_ticks_usec())
@@ -1327,12 +1335,13 @@ func _start_audio() -> void:
 
 ## 原生打击音单独走 SFX 总线（AudioStreamSynchronized 没有按成员分 bus 的能力，
 ## 会把音符并进 Music）。两个播放器同帧 play，共享音频服务器的块边界和 lookahead。
-func _start_hit_player(from_sec: float) -> void:
+func _start_hit_player(from_sec: float, autoplay: bool = true) -> void:
 	if _sfx == null:
 		return
 	var music_length := _loaded_audio.get_length() if _loaded_audio != null else 0.0
-	if music_length <= 0.0 and chart != null:
-		music_length = chart.timing.beat_to_chart_ms(chart.duration_beats()) / 1000.0 + 10.0
+	if chart != null:
+		music_length = maxf(music_length, chart.timing.beat_to_chart_ms(chart.duration_beats())
+			/ 1000.0 / maxf(0.01, _audio_stream_rate) + 5.0)
 	var native := _sfx.get_native_stream(maxf(1.0, music_length))
 	if native == null:
 		_sfx.set_external_playback(false)
@@ -1347,7 +1356,8 @@ func _start_hit_player(from_sec: float) -> void:
 	_hit_player.bus = "SFX"
 	_hit_player.stream = native
 	add_child(_hit_player)
-	_hit_player.play(maxf(0.0, from_sec))
+	if autoplay:
+		_hit_player.play(maxf(0.0, from_sec))
 
 
 func _process(delta: float) -> void:
@@ -1647,9 +1657,9 @@ func _seek_replay(fraction: float) -> void:
 func _seek_audio_to(ms: float) -> void:
 	if not _audio_available or _audio == null or _paused:
 		return
+	var from_sec := maxf(0.0, (ms - float(chart.offset_ms)) / 1000.0 / maxf(0.01, _audio_stream_rate))
 	if _sfx != null:
-		_sfx.reset_native(maxf(0.0, (ms - float(chart.offset_ms)) / 1000.0))
-	var from_sec := maxf(0.0, (ms - float(chart.offset_ms)) / 1000.0)
+		_sfx.reset_native(from_sec)
 	_audio.play(from_sec)
 	if _hit_player != null:
 		_hit_player.play(from_sec)

@@ -3689,6 +3689,7 @@ func _build_audio_rows(parent: Control) -> void:
 	grid.add_child(dev_label)
 	_audio_device_option = OptionButton.new()
 	_audio_device_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_audio_device_option.allow_reselect = true
 	_audio_device_option.tooltip_text = "立即切换输出设备；拔掉设备后自动退回系统默认"
 	_audio_device_option.item_selected.connect(func(index: int) -> void:
 		_app.apply_audio_device(String(_audio_device_option.get_item_metadata(index))))

@@ -15,7 +15,7 @@ namespace godot {
 
 namespace hitmix {
 constexpr int MAX_SAMPLES = 16;
-constexpr int MAX_VOICES = 64;
+constexpr int MAX_VOICES = 32;
 
 struct Sample {
 	bool valid = false;
@@ -35,19 +35,42 @@ struct Voice {
 	double pos = 0.0;
 	double step = 1.0;
 	float gain = 1.0f;
-	std::shared_ptr<Bank> bank;
+	Bank *bank = nullptr;
+};
+
+struct Event {
+	int sample_id = -1;
+	int64_t target = -1;
+	float pitch = 1.0f;
+	float gain = 1.0f;
+	bool cut = false;
+};
+
+struct Layer {
+	std::shared_ptr<Bank> bank_owner;
+	std::atomic<Bank *> bank_raw{ nullptr };
+	std::vector<std::shared_ptr<Bank>> retired_banks;
+	std::atomic<uint32_t> now_head{ 0 };
+	std::atomic<uint32_t> now_tail{ 0 };
+	Event now[128];
+	std::atomic<uint32_t> sched_head{ 0 };
+	std::atomic<uint32_t> sched_tail{ 0 };
+	Event sched[1024];
+	std::atomic<uint32_t> reset_generation{ 1 };
+	std::atomic<int64_t> reset_seek{ -1 };
 };
 } // namespace hitmix
 
 class TamakiHitPlayback : public AudioStreamPlayback {
 	GDCLASS(TamakiHitPlayback, AudioStreamPlayback)
 
-	int layer_id = 0;
+	hitmix::Layer *layer = nullptr;
 	float mix_rate = 48000.0f;
 	double length_sec = 0.0;
 	std::atomic<int64_t> playhead{ 0 };
 	std::atomic<int64_t> pending_seek{ -1 };
 	std::atomic<bool> active{ false };
+	std::atomic<bool> stop_requested{ false };
 	uint32_t seen_generation = 1;
 	hitmix::Voice voices[hitmix::MAX_VOICES];
 
@@ -62,13 +85,13 @@ public:
 	void _seek(double p_position) override;
 	int32_t _mix(AudioFrame *p_buffer, float p_rate_scale, int32_t p_frames) override;
 
-	void set_layer(int p_layer, float p_mix_rate, double p_length);
+	void set_layer(hitmix::Layer *p_layer, float p_mix_rate, double p_length);
 };
 
 class TamakiHitStream : public AudioStream {
 	GDCLASS(TamakiHitStream, AudioStream)
 
-	int layer_id = 0;
+	std::shared_ptr<hitmix::Layer> layer;
 	double length_sec = 0.0;
 
 protected:
