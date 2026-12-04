@@ -220,6 +220,7 @@ func _initialize() -> void:
 		"test_canvas_flow_mapping",
 		"test_wav_decode",
 		"test_waveform_peaks",
+		"test_media_cache_key_tracks_file_changes",
 		"test_bpm_detect_128",
 		"test_bpm_detect_87",
 		"test_bpm_detect_silence",
@@ -5516,6 +5517,17 @@ func test_waveform_peaks() -> bool:
 		near(maximum, 0.5, 0.06, "peak amplitude")
 		# 全曲都是正弦，任何一桶都不应该是空的
 		ok(minimum > 0.2, "every bucket has signal")
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	return true
+
+
+func test_media_cache_key_tracks_file_changes() -> bool:
+	var path := "user://test_media_cache.wav"
+	_write_test_wav(path, 8000, 0.2, 441.0)
+	var first := MediaIO.audio_cache_path(path)
+	ok(first == MediaIO.audio_cache_path(path), "cache key stable for unchanged file")
+	_write_test_wav(path, 8000, 0.4, 441.0)
+	ok(first != MediaIO.audio_cache_path(path), "cache key changes when the source file changes")
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
 	return true
 

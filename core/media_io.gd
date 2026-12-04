@@ -233,11 +233,38 @@ static func video_cache_path(path: String) -> String:
 	return "user://media/%s_%s.ogv" % [stem, digest]
 
 
+## 超过这个大小的 WAV 在试玩/播放时转成 OGG：整段 PCM 常驻内存太贵
+## （10 分钟 48kHz 立体声 16-bit 约 110MB）。谱面里的路径不变，编辑/导出仍用原文件。
+const COMPACT_WAV_BYTES := 64 << 20
+
+
+static func _needs_compact(path: String) -> bool:
+	if path.get_extension().to_lower() != "wav":
+		return false
+	var file := FileAccess.open(_source_path(path), FileAccess.READ)
+	if file == null:
+		return false
+	var size := file.get_length()
+	file.close()
+	return size > COMPACT_WAV_BYTES
+
+
+## 大 WAV 的 OGG 缓存路径；不用压或没有 ffmpeg 时返回空串（照常播原文件）。
+static func _compact_target(path: String) -> String:
+	if not _needs_compact(path) or not has_ffmpeg():
+		return ""
+	return _cache_path(path, "ogg")
+
+
 static func prepare_audio(path: String) -> String:
 	last_error = ""
 	if path.is_empty():
 		return ""
 	if is_native_audio(path):
+		var compact := _compact_target(path)
+		# 已经转好的 OGG 直接复用；没有就先用原始 WAV（异步路径会补）。
+		if not compact.is_empty() and FileAccess.file_exists(compact):
+			return compact
 		return path
 	var source := _source_path(path)
 	var target := _cache_path(path, "ogg")
@@ -336,7 +363,8 @@ static func prepare_audio_async(path: String, tree: SceneTree, progress: Callabl
 	last_error = ""
 	if path.is_empty():
 		return ""
-	if is_native_audio(path):
+	# 超大 WAV 也要转：播放时只留 OGG，避免整段 PCM 进内存。
+	if is_native_audio(path) and _compact_target(path).is_empty():
 		return path
 	var target := _cache_path(path, "ogg")
 	if FileAccess.file_exists(target):
@@ -537,5 +565,14 @@ static func _job_running(target: String) -> bool:
 
 static func _cache_path(path: String, extension: String) -> String:
 	var stem := path.get_file().get_basename().validate_filename()
-	var digest := path.md5_text().substr(0, 10)
+	# 键里带 mtime/size：曲库按 id 覆盖 track.mp3 后必须重新转码，不能读旧缓存。
+	var stamp := 0
+	var size := 0
+	var source := _source_path(path)
+	var file := FileAccess.open(source, FileAccess.READ)
+	if file != null:
+		size = file.get_length()
+		file.close()
+		stamp = FileAccess.get_modified_time(source)
+	var digest := ("%d|%s|%d|%d" % [CACHE_VERSION, path, stamp, size]).md5_text().substr(0, 10)
 	return "user://media/%s_%s.%s" % [stem, digest, extension]
