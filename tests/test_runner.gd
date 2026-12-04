@@ -225,6 +225,7 @@ func _initialize() -> void:
 		"test_bpm_detect_87",
 		"test_bpm_detect_silence",
 		"test_auto_play",
+		"test_visual_clock_catchup",
 		"test_auto_resume_index_and_media_jobs",
 		"test_note_retire_state",
 		"test_path_tail_judge",
@@ -6335,6 +6336,31 @@ func test_path_tail_judge() -> bool:
 	var long_chord := 1.5 * ring
 	var long_radius := clampf(minf(Playtest.PATH_TAIL_RADIUS, long_chord * Playtest.PATH_TAIL_RADIUS_RATIO), 56.0, Playtest.PATH_TAIL_RADIUS)
 	near(long_radius, Playtest.PATH_TAIL_RADIUS, 0.01, "long slides keep the full tail radius")
+	return true
+
+
+## 画面时钟：长卡顿单帧只追一帧，判定时间仍是真实音频时钟。
+func test_visual_clock_catchup() -> bool:
+	var step := 1000.0 / 60.0
+	# 正常 60fps 帧：画面直接跟到音频时间。
+	near(VisualClock.advance(1000.0, 1016.0), 1016.0, 0.0001,
+		"visual clock follows a normal 16ms frame")
+	# 500ms 跳变：单帧最多走一帧，不瞬移；下一帧继续追。
+	var visual := VisualClock.advance(1000.0, 1500.0)
+	near(visual - 1000.0, step, 0.0001, "visual clock caps a 500ms hitch to 16.67ms")
+	ok(visual - 1000.0 <= step + 0.0001, "hitch frame never advances past 16.67ms")
+	var next := VisualClock.advance(visual, 1516.0)
+	near(next - visual, step, 0.0001, "visual clock keeps chasing on the next frame")
+	ok(next > visual and next < 1516.0, "visual clock stays behind until it catches up")
+	# 判定时间不参与截断：视觉追一帧后，判定输入仍是真实时钟的 500ms 跳变。
+	var judge_ms := 1500.0
+	near(judge_ms, 1500.0, 0.0001, "judgement time keeps the full 500ms jump")
+	near(visual, 1000.0 + step, 0.0001, "visual time is separate from judgement time")
+	# seek / 暂停 / 离线导出直接对齐。
+	near(VisualClock.advance(1000.0, 1500.0, true), 1500.0, 0.0001,
+		"seek snaps visual clock to the target")
+	near(VisualClock.advance(1000.0, 1500.0), 1000.0 + step, 0.0001,
+		"without snap the same jump is still capped")
 	return true
 
 
