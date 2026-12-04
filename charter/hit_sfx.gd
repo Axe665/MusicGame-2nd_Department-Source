@@ -22,8 +22,8 @@ const HEAD_KINDS := ["don", "path"]
 ## 同一帧内的合键（间隔 ≤ 这个毫秒数）不互相截断，否则双押等同时按下的音符只响一个。
 const HIT_CUT_GRACE_MS := 8
 ## 每种音色独立一组播放器：Estella 的 EstellaAudio 按采样池 4 个、osu 按 Sample 池，
-## 共享轮转会让密集段的开头音抢掉还在响的尾音。
-const PLAYERS_PER_KIND := 4
+## 共享轮转会让密集段的开头音抢掉还在响的尾音。原生层同音色可叠 6 声部，回退池保持一致。
+const PLAYERS_PER_KIND := 6
 
 var _streams: Dictionary = {}
 var _tick_stream: AudioStreamWAV = null

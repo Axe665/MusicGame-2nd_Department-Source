@@ -13,7 +13,7 @@ namespace {
 
 constexpr int NOW_RING = 128;
 constexpr int SCHED_RING = 1024;
-constexpr int PER_SAMPLE = 4;
+constexpr int PER_SAMPLE = 6;
 
 using hitmix::Bank;
 using hitmix::Event;
@@ -38,6 +38,7 @@ inline void ring_push(std::atomic<uint32_t> &head, std::atomic<uint32_t> &tail, 
 
 void TamakiHitStream::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_layer_id"), &TamakiHitStream::get_layer_id);
+	ClassDB::bind_method(D_METHOD("get_live_bank_count"), &TamakiHitStream::get_live_bank_count);
 	ClassDB::bind_method(D_METHOD("set_length", "seconds"), &TamakiHitStream::set_length);
 	ClassDB::bind_method(D_METHOD("set_sample", "sample_id", "pcm", "rate"), &TamakiHitStream::set_sample);
 	ClassDB::bind_method(D_METHOD("cut_sample", "sample_id"), &TamakiHitStream::cut_sample);
@@ -58,15 +59,22 @@ void TamakiHitPlayback::_start(double p_from_pos) {
 	playhead.store((int64_t)llround(p_from_pos * mix_rate));
 	active = true;
 	stop_requested.store(false);
+	// 声部里的 bank 只在混音线程释放：主线程 reset 可能回收掉音频线程正在用的旧 bank。
+	drop_voices.store(true);
 	seen_generation = layer ? layer->reset_generation.load() : 1;
-	for (Voice &v : voices) {
-		v.active = false;
-	}
 }
 
 void TamakiHitPlayback::_stop() {
 	active = false;
 	stop_requested.store(true);
+	drop_voices.store(true);
+}
+
+void TamakiHitPlayback::drop_voices_now() {
+	for (Voice &v : voices) {
+		v.active = false;
+		v.bank.reset();
+	}
 }
 
 bool TamakiHitPlayback::_is_playing() const {
@@ -92,6 +100,9 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 		return 0;
 	}
 	std::memset(p_buffer, 0, sizeof(AudioFrame) * p_frames);
+	if (drop_voices.exchange(false)) {
+		drop_voices_now();
+	}
 	if (!layer || !active) {
 		return 0;
 	}
@@ -99,9 +110,7 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 
 	Layer &l = *layer;
 	if (stop_requested.exchange(false)) {
-		for (Voice &v : voices) {
-			v.active = false;
-		}
+		drop_voices_now();
 	}
 	const uint32_t generation = l.reset_generation.load();
 	const int64_t reset = l.reset_seek.exchange(-1);
@@ -112,9 +121,7 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 		}
 		l.now_tail.store(l.now_head.load());
 		l.sched_tail.store(l.sched_head.load());
-		for (Voice &v : voices) {
-			v.active = false;
-		}
+		drop_voices_now();
 	}
 
 	const int64_t seek = pending_seek.exchange(-1);
@@ -122,16 +129,20 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 		playhead.store(std::max<int64_t>(0, seek));
 		l.now_tail.store(l.now_head.load());
 		l.sched_tail.store(l.sched_head.load());
-		for (Voice &v : voices) {
-			v.active = false;
-		}
+		drop_voices_now();
 	}
 
 	if (length_sec > 0.0 && (double)playhead.load() / mix_rate >= length_sec) {
+		drop_voices_now();
 		return 0;
 	}
 
-	Bank *bank = l.bank_raw.load(std::memory_order_acquire);
+	// 每个 block 只取一次 bank 引用：换 bank 时旧采样仍由各声部自己的 shared_ptr 保活。
+	std::shared_ptr<const Bank> bank;
+	{
+		std::lock_guard<std::mutex> lock(l.bank_mutex);
+		bank = l.bank;
+	}
 	const int64_t block_start = playhead.load();
 	const int64_t block_end = block_start + p_frames;
 
@@ -140,6 +151,7 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 			for (Voice &v : voices) {
 				if (v.active && v.sample_id == e.sample_id) {
 					v.active = false;
+					v.bank.reset();
 				}
 			}
 			return;
@@ -234,14 +246,16 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 		const Sample &s = v.bank->samples[v.sample_id];
 		if (!s.valid) {
 			v.active = false;
+			v.bank.reset();
 			continue;
 		}
+		// reset 会放掉这份引用，之后不能再碰 s；先把长度取出来。
+		const int64_t frames = s.frames;
 		const int64_t out0 = std::max<int64_t>(0, v.start_frame - block_start);
 		double pos = v.pos;
-		bool started = false;
 		for (int64_t out = out0; out < p_frames; out++) {
 			const int64_t idx = (int64_t)pos;
-			if (idx >= s.frames) {
+			if (idx >= frames) {
 				break;
 			}
 			const uint8_t *p = s.pcm.data() + idx * 2;
@@ -249,14 +263,12 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 			p_buffer[out].left += sample * v.gain;
 			p_buffer[out].right += sample * v.gain;
 			pos += v.step;
-			started = true;
 		}
 		v.pos = pos;
-		if (started && (int64_t)v.pos < s.frames) {
-			continue;
-		}
-		if ((int64_t)v.pos >= s.frames) {
+		if ((int64_t)v.pos >= frames) {
+			// 播完立刻放掉 bank：换过自定义音效的旧 bank 不会跟着停用声部常驻。
 			v.active = false;
+			v.bank.reset();
 		}
 	}
 
@@ -296,6 +308,10 @@ int TamakiHitStream::get_layer_id() const {
 	return 0;
 }
 
+int TamakiHitStream::get_live_bank_count() const {
+	return hitmix::live_banks.load(std::memory_order_relaxed);
+}
+
 void TamakiHitStream::set_length(double p_seconds) {
 	length_sec = std::max(0.0, p_seconds);
 }
@@ -304,18 +320,23 @@ void TamakiHitStream::set_sample(int p_sample_id, const PackedByteArray &p_pcm, 
 	if (p_sample_id < 0 || p_sample_id >= hitmix::MAX_SAMPLES) {
 		return;
 	}
-	std::shared_ptr<Bank> old = layer->bank_owner;
-	std::shared_ptr<Bank> next = old ? std::make_shared<Bank>(*old) : std::make_shared<Bank>();
+	std::shared_ptr<const Bank> old;
+	{
+		std::lock_guard<std::mutex> lock(layer->bank_mutex);
+		old = layer->bank;
+	}
+	// 整 bank 拷贝在锁外做；持锁时间只有两次 shared_ptr 赋值。
+	hitmix::live_banks.fetch_add(1, std::memory_order_relaxed);
+	std::shared_ptr<Bank> next(old ? new Bank(*old) : new Bank(), hitmix::BankDeleter());
 	Sample &s = next->samples[p_sample_id];
 	s.valid = p_pcm.size() >= 2;
 	s.rate = std::max(1, p_rate);
 	s.frames = p_pcm.size() / 2;
 	s.pcm.assign(p_pcm.ptr(), p_pcm.ptr() + p_pcm.size());
-	if (old) {
-		layer->retired_banks.push_back(old);
+	{
+		std::lock_guard<std::mutex> lock(layer->bank_mutex);
+		layer->bank = next;
 	}
-	layer->bank_owner = next;
-	layer->bank_raw.store(next.get(), std::memory_order_release);
 }
 
 void TamakiHitStream::cut_sample(int p_sample_id) {
