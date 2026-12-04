@@ -179,10 +179,12 @@ func refresh(force: bool = false) -> void:
 		return
 	_page_box = VBoxContainer.new()
 	_page_box.add_theme_constant_override("separation", 7)
-	add_child(_page_box)
 	_curve = null
 	_widgets = {}
 	_build()
+	# 建好再进树、文本延迟还原：中文控件带着 text 进树会把整页同步排版（实测 1s）。
+	UITheme.defer_tree_text(_page_box)
+	add_child(_page_box)
 	_pages[key] = _page_box
 	_page_widgets[key] = _widgets
 	_page_curves[key] = _curve

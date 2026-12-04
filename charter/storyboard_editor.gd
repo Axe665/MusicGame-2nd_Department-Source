@@ -564,8 +564,9 @@ func _build_ui() -> void:
 	props.add_child(ease_row)
 	ease_row.add_child(_label("缓动"))
 	_easing_option = OptionButton.new()
+	# 36 项带着进树要 600ms 左右；等控件进树后再加项。
 	for id in 36:
-		_easing_option.add_item("%d %s" % [id, Storyboard.Easing.name_of(id)])
+		UITheme.defer_item(_easing_option, "%d %s" % [id, Storyboard.Easing.name_of(id)])
 	_easing_option.item_selected.connect(func(_i: int) -> void: _easing_curve.queue_redraw())
 	ease_row.add_child(_easing_option)
 	_easing_curve = Control.new()
@@ -720,6 +721,8 @@ func _build_ui() -> void:
 	_add_dialog.title = "添加故事板图片"
 	_add_dialog.file_selected.connect(_add_image_file)
 	add_child(_add_dialog)
+	# 整套 UI 在 _init 里建好、随后才进树；带文本进树会把排版拖到秒级。
+	UITheme.defer_tree_text(self)
 
 
 func _button(text: String, target: Callable, width: int = 0) -> Button:

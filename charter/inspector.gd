@@ -177,6 +177,8 @@ func _rebuild() -> void:
 			_build_group_page(host)
 		5:
 			_build_chart_page(host)
+	# 中文控件带着 text 进树会同步排版整页（实测视图页 760ms）；先清空、进树后还原。
+	UITheme.defer_tree_text(host)
 	current_page.add_child(host)
 	if current_tab != 0:
 		_page_keys[current_tab] = _page_key(current_tab)
