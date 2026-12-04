@@ -187,6 +187,13 @@ func _initialize() -> void:
 		"test_storyboard_loop_indent_scope",
 		"test_replay_normalized_coords",
 		"test_video_export_frame_total",
+		"test_video_export_frame_cap_restore",
+		"test_video_export_write_thread",
+		"test_video_export_shortfall_fails",
+		"test_video_export_even_size",
+		"test_video_export_disk_estimate",
+		"test_video_export_ffmpeg_args",
+		"test_video_export_faststart",
 		"test_ring_tilt_keeps_center",
 		"test_note_color_palette",
 		"test_note_color_contrast",
@@ -3687,6 +3694,123 @@ func test_video_export_frame_total() -> bool:
 	eq(VideoExport.frame_total(1000.0, 30), 30, "1s @30 = 30 frames")
 	eq(VideoExport.frame_total(1.0, 60), 1, "tiny span still produces one frame")
 	eq(VideoExport.frame_total(0.0, 60), 1, "empty span still produces one frame")
+	return true
+
+
+## 导出要暂时解除用户的帧率/垂直同步；结束后按用户设置恢复，不能钉死回 60。
+func test_video_export_frame_cap_restore() -> bool:
+	var exporter := VideoExport.new()
+	var saved := Engine.max_fps
+	Engine.max_fps = 144
+	var previous: Dictionary = exporter._unlimit_frames()
+	eq(Engine.max_fps, 0, "export lifts the user frame cap")
+	var restored := [0]
+	exporter.restore_frame_cap = func() -> void: restored[0] += 1
+	exporter._restore_frames(previous)
+	eq(restored[0], 1, "export restores through the editor's frame-cap entry point")
+	exporter.restore_frame_cap = Callable()
+	exporter._restore_frames(previous)
+	eq(Engine.max_fps, 144, "without an editor it restores the pre-export cap")
+	Engine.max_fps = saved
+	exporter.free()
+	return true
+
+
+## 写线程独占 stdin：主线程入队的每一帧都要按序落盘并计数。
+func test_video_export_write_thread() -> bool:
+	var exporter := VideoExport.new()
+	var tmp := ProjectSettings.globalize_path("user://ve_write_thread.bin")
+	var file := FileAccess.open(tmp, FileAccess.WRITE)
+	ok(file != null, "write-thread test opens its sink")
+	if file == null:
+		exporter.free()
+		return true
+	exporter._stdin = file
+	exporter._writer = Thread.new()
+	exporter._writer.start(exporter._write_loop)
+	var frame := PackedByteArray()
+	frame.resize(1024)
+	for i in frame.size():
+		frame[i] = i % 251
+	var accepted := true
+	for i in VideoExport.WRITE_QUEUE_FRAMES:
+		accepted = accepted and exporter._push_frame(frame)
+	ok(accepted, "bounded queue accepts frames up to its limit")
+	exporter._stop_writer()
+	eq(exporter._written, VideoExport.WRITE_QUEUE_FRAMES, "writer flushes every queued frame")
+	var bytes := FileAccess.get_file_as_bytes(tmp)
+	eq(bytes.size(), frame.size() * VideoExport.WRITE_QUEUE_FRAMES, "writer keeps all frame bytes")
+	ok(bytes.size() >= frame.size() and bytes.slice(0, frame.size()) == frame, "writer keeps frame order")
+	ok(VideoExport.WRITE_QUEUE_FRAMES >= 4 and VideoExport.WRITE_QUEUE_FRAMES <= 8,
+		"queue stays in the 4-8 frame range")
+	DirAccess.remove_absolute(tmp)
+	exporter.free()
+	return true
+
+
+## 少写帧必须是硬失败文案，不能被当成「已导出」。
+func test_video_export_shortfall_fails() -> bool:
+	eq(VideoExport._shortfall_message(360, 360, "libx264"), "", "complete frame count passes")
+	var message := VideoExport._shortfall_message(359, 360, "libx264")
+	ok(message.begins_with("导出中断"), "short write reports an interruption")
+	ok(message.contains("359/360"), "shortfall names written and expected frames")
+	ok(message.contains("libx264"), "shortfall names the encoder")
+	return true
+
+
+## yuv420p 要偶数宽高：自定义奇数尺寸向下取偶，普通尺寸不变。
+func test_video_export_even_size() -> bool:
+	eq(VideoExport._even_size(Vector2i(1921, 1081)), Vector2i(1920, 1080), "odd custom size is rounded down")
+	eq(VideoExport._even_size(Vector2i(3840, 2160)), Vector2i(3840, 2160), "even size is untouched")
+	return true
+
+
+## 磁盘估算要拦得住「4K/120 几分钟」的几 GB 量级，又不能把普通短片估到离谱。
+func test_video_export_disk_estimate() -> bool:
+	var four_k := VideoExport._estimate_bytes(VideoExport.frame_total(180000.0, 120), Vector2i(3840, 2160))
+	ok(four_k > 1000000000 and four_k < 20000000000, "4K/120 estimate stays in the GB range")
+	var short_clip := VideoExport._estimate_bytes(VideoExport.frame_total(6000.0, 60), Vector2i(1920, 1080))
+	ok(short_clip > 1000000 and short_clip < 200000000, "6s 1080p estimate stays in the MB range")
+	return true
+
+
+## 输入像素格式必须匹配回读（RGB8），编码器侧负责转 yuv420p。
+func test_video_export_ffmpeg_args() -> bool:
+	var exporter := VideoExport.new()
+	var input := exporter._input_args(Vector2i(1280, 720))
+	ok(input.has("rgb24"), "rawvideo input matches the viewport readback")
+	ok(not input.has("rgba"), "no extra rgba conversion on the main thread")
+	var lib := exporter._probe_args({"name": "libx264", "args": ["-c:v", "libx264"]}, "")
+	ok(lib.has("-vf") and lib.has("format=yuv420p"), "encoder converts to yuv420p")
+	var qsv := exporter._probe_args({"name": "h264_qsv",
+		"args": ["-vf", "format=nv12,hwupload", "-c:v", "h264_qsv"]}, "")
+	eq(qsv.count("-vf"), 1, "encoder-specific -vf is not duplicated")
+	exporter.free()
+	return true
+
+
+## 硬件编码器没有 faststart：copy 补一次后 moov 必须在 mdat 前。
+func test_video_export_faststart() -> bool:
+	if not MediaIO.has_ffmpeg():
+		return true
+	var src := ProjectSettings.globalize_path("user://ve_fast_src.mp4")
+	var dst := ProjectSettings.globalize_path("user://ve_fast_dst.mp4")
+	var code := OS.execute(MediaIO.exe(), ["-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.4:r=10", "-c:v", "libx264",
+		"-pix_fmt", "yuv420p", src], [], true, false)
+	if code != 0:
+		return true
+	var exporter := VideoExport.new()
+	ok(exporter._faststart(src, dst), "faststart copy succeeds")
+	var bytes := FileAccess.get_file_as_bytes(dst)
+	var hex := bytes.hex_encode()
+	var moov := hex.find("6d6f6f76")
+	var mdat := hex.find("6d646174")
+	ok(moov >= 0, "faststart copy has a moov atom")
+	ok(mdat < 0 or moov < mdat, "moov is ahead of mdat")
+	DirAccess.remove_absolute(src)
+	DirAccess.remove_absolute(dst)
+	exporter.free()
 	return true
 
 

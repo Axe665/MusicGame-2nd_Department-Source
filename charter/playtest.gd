@@ -4272,6 +4272,8 @@ func _start_video_export(path: String) -> void:
 		)
 		add_child(_video_export)
 	_video_export.encoder_pref = String(_app.video_encoder if _app != null else "auto")
+	# 导出期间会解除帧率/垂直同步；结束后让编辑器按用户设置重设，而不是硬编码回 60。
+	_video_export.restore_frame_cap = Callable(_app, "apply_frame_cap") if _app != null else Callable()
 	_video_export.background_brightness = float(_app.background_brightness) / 100.0 if _app != null else 1.0
 	_video_export.size = _selected_video_size()
 	_video_export.fps = _selected_video_fps()
