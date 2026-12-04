@@ -3733,9 +3733,10 @@ func _storyboard_sample_interval() -> float:
 		return 1000.0 / float(storyboard_sample_hz)
 	var cap := int(Engine.max_fps)
 	if cap <= 0:
-		# 不限帧/垂直同步：按 120 采样。60 会让故事板元素比音符慢一拍。
-		cap = 120
-	cap = clampi(cap, 30, 120)
+		# 不限帧/垂直同步：跟显示器刷新率走，别让故事板比音符慢半拍。
+		var hz := DisplayServer.screen_get_refresh_rate()
+		cap = int(roundf(hz)) if hz >= 30.0 else 120
+	cap = clampi(cap, 30, 240)
 	return 1000.0 / float(cap)
 
 
