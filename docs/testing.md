@@ -93,6 +93,7 @@ godot --headless --path . res://tests/perf_harness.tscn -- \
 ```
 
 `--scenario=playtest_swipe` 单独测快速划动：按住 + 粒子全开、每帧约 12°，额外输出 `track` 层耗时。
+`--scenario=playtest_fx` 测特效全开：PERFECT 光扇 + 命中脉冲 + 粒子，每帧都有命中（各项预算打满）。
 
 `tests/` 下还有这些工具：
 

@@ -51,6 +51,25 @@
 
 `process_ms` 从 1.87 升到 2.60，因为按住期间每帧都在推进粒子；仍低于 16.7ms 预算。
 
+## PERFECT 光扇与粒子
+
+粒子层和命中光以前每个火花、每条光带各自调 `BoundaryFrame.point_at()` 求一次环上位置。
+密集段落一帧几百次，每次都带一次字典分配，帧时间就是这么尖出去的。
+
+现在特效走一张「环上每度一个点」的采样表：`BoundaryFrame.sample_points(360)` 每帧只算一次，
+火花、命中光带、悬停光带都从表里线性插值（1° 的弦高误差在 300px 半径上约 0.01px）。
+火花也从逐个 `draw_circle` 改成一次 `canvas_item_add_triangle_array` 提交。
+
+压力场景：`--scenario=playtest_fx --notes=10000 --keys=200`，每帧都有命中，光扇/爆点/火花预算打满。
+headless 只能量 CPU（引擎地板约 6.9ms）：
+
+| | frame p50 | frame p95 | frame max | 火花绘制 | 命中光扇 | track 层 |
+|---|---|---|---|---|---|---|
+| 改前 | 12.50ms | 13.83ms | 14.99ms | 1.44ms | 1.46ms | 1.96ms |
+| 改后 | 10.05ms | 11.37ms | 11.87ms | 0.96ms | 1.10ms | 1.39ms |
+
+扣掉引擎地板后，每帧特效开销 p50 从 5.6ms 降到 3.2ms、p95 从 6.9ms 降到 4.5ms。
+
 ## 度量注意
 
 - `PERF playtest.sections` 在 **headless** 下没有意义：没有渲染帧就不会调用 `_draw`，只能测到 3 次左右的初始化帧。要看分层耗时必须用 `xvfb-run`。

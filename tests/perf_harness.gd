@@ -102,7 +102,7 @@ func _scenario_list() -> Array[String]:
 		if text.begins_with("--scenario="):
 			requested = text.split("=", true, 1)[1]
 	if requested == "all":
-		return ["editor_idle", "ring_idle", "ring_scrub", "ring_playback", "ring_all_zoom", "ring_key_drag", "playtest", "playtest_swipe"]
+		return ["editor_idle", "ring_idle", "ring_scrub", "ring_playback", "ring_all_zoom", "ring_key_drag", "playtest", "playtest_swipe", "playtest_fx"]
 	var result: Array[String] = []
 	for name in requested.split(",", false):
 		result.append(name)
@@ -167,6 +167,8 @@ func _run(scenario: String) -> void:
 			await _with_playtest()
 		"playtest_swipe":
 			await _with_playtest_swipe()
+		"playtest_fx":
+			await _with_playtest_fx()
 		_:
 			print("PERF_SKIP unknown scenario %s" % scenario)
 
@@ -336,6 +338,52 @@ func _with_playtest_swipe() -> void:
 	print("PERF playtest_swipe.overlay_ms=%.2f" % overlay_ms)
 	print("PERF playtest_swipe.overlay_draws=%d" % int(preview.draw_count))
 	print("PERF playtest_swipe.sections %s" % preview.summary())
+	preview.queue_free()
+	await _frames(4)
+
+
+## 特效全开：PERFECT 光扇 + 命中脉冲 + 粒子，每帧都有命中（各项预算打满）。
+## 量的是「复杂谱面 + 全部特效」这一档：以前每个火花/光带各自求边界，帧时间会尖出去。
+func _with_playtest_fx() -> void:
+	var chart := _chart()
+	var preview: Preview3D = load("res://tests/bench_preview.gd").new()
+	add_child(preview)
+	preview.position = Vector2.ZERO
+	preview.size = Vector2(1280, 720)
+	preview.chart_override = chart
+	preview.follow_app = false
+	preview.playtest_mode = true
+	preview.show_hud = true
+	preview.show_notes = true
+	preview.show_perfect_fx = true
+	preview.track_glow = true
+	preview.track_particles = true
+	preview.custom_cursor_visible = true
+	preview.mouse_inside = true
+	preview.mouse_screen = Vector2(640, 360)
+	preview.track_pressed = true
+	preview.time_beat = 400.0
+	await _frames(_warmup)
+	var beat := 400.0
+	var center := Vector2(640, 360)
+	await _sample("playtest_fx", func(index: int) -> void:
+		beat += 1.0 / 60.0
+		preview.time_beat = beat
+		var angle := fposmod(float(index) * 7.0, 360.0)
+		preview.mouse_screen = center + Vector2(cos(deg_to_rad(angle)), sin(deg_to_rad(angle)) * 0.82) * 300.0
+		var note := Note.new("tap", beat, angle, 60.0)
+		note.id = 900000
+		preview.add_note_pop("tap", note, beat)
+		preview.add_ring_light(note, true)
+		preview.add_track_hit(angle, Color(1, 0.8, 0.9), 30.0)
+		preview.add_hit_pulse(center + Vector2(cos(deg_to_rad(angle)), sin(deg_to_rad(angle))) * 210.0,
+			Color(1, 0.8, 0.9), "PERFECT", "tap", ""))
+	var draws := maxi(1, int(preview.draw_count))
+	var overlay_ms := float(preview.total_us) / float(draws) / 1000.0
+	_metrics["playtest_fx.overlay_ms"] = overlay_ms
+	print("PERF playtest_fx.overlay_ms=%.2f" % overlay_ms)
+	print("PERF playtest_fx.overlay_draws=%d" % int(preview.draw_count))
+	print("PERF playtest_fx.sections %s" % preview.summary())
 	preview.queue_free()
 	await _frames(4)
 
