@@ -738,6 +738,7 @@ func _draw_waveform(plot: Rect2) -> void:
 	var envelope := _wave_envelope(chart, top_beat, bottom_beat, rows)
 	_wave_right = PackedVector2Array()
 	_wave_left = PackedVector2Array()
+	var peaks_vis := PackedFloat32Array()
 	for i in envelope.size():
 		var y := _beat_to_y(lerpf(top_beat, bottom_beat, float(i + 1) / float(rows)))
 		if y < strip.position.y or y > strip.end.y:
@@ -745,13 +746,20 @@ func _draw_waveform(plot: Rect2) -> void:
 		var peak := envelope[i]
 		_wave_right.append(Vector2(center_x + peak * half, y))
 		_wave_left.append(Vector2(center_x - peak * half, y))
+		peaks_vis.append(peak)
 	var cyan := UITheme.CYAN
 	if _wave_right.size() > 1:
-		# 先填出对称的包络，再描两条边：只描边时窄条看起来就是一条线。
-		var hull := PackedVector2Array(_wave_right)
-		for i in range(_wave_left.size() - 1, -1, -1):
-			hull.append(_wave_left[i])
-		draw_colored_polygon(hull, Color(cyan.r, cyan.g, cyan.b, 0.20))
+		# 填充用逐行横线一次提交，不用 draw_colored_polygon：静音段峰值全 0 时
+		# 多边形会退化成零面积，Godot 三角化失败并刷屏报错。
+		var fill := PackedVector2Array()
+		for i in _wave_right.size():
+			var peak := peaks_vis[i]
+			if peak * half < 0.5:
+				continue
+			fill.append(Vector2(center_x - peak * half, _wave_right[i].y))
+			fill.append(Vector2(center_x + peak * half, _wave_right[i].y))
+		if not fill.is_empty():
+			draw_multiline(fill, Color(cyan.r, cyan.g, cyan.b, 0.20), 1.0)
 		draw_polyline(_wave_right, Color(cyan.r, cyan.g, cyan.b, 0.70), 1.0, true)
 		draw_polyline(_wave_left, Color(cyan.r, cyan.g, cyan.b, 0.70), 1.0, true)
 	draw_line(Vector2(center_x, strip.position.y), Vector2(center_x, strip.end.y), Color(1, 1, 1, 0.10), 1.0)
