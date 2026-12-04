@@ -271,6 +271,52 @@ func _run() -> void:
 	editor._open_settings()
 	_check(editor._sfx_head_label != null and editor._sfx_slide_label != null, "settings audio page lists both sfx rows")
 	_check(editor._sfx_slide_label.text == "内置（slide）", "slide row shows the builtin label by default")
+	# 原生打击音层：扩展存在时必须能出峰值，并保持 AudioStreamPlayer 的触发语义。
+	if ClassDB.class_exists("TamakiHitStream"):
+		var native_sfx := HitSfx.new()
+		root.add_child(native_sfx)
+		await process_frame
+		native_sfx.set_native_enabled(true)
+		var native_ok: bool = await native_sfx.ensure_native_ready()
+		_check(native_ok, "native hit layer prepares its PCM bank")
+		_check(native_sfx.get_native_stream(10.0) != null, "native hit layer exposes a stream")
+		capture.clear_buffer()
+		var before_native: int = native_sfx._index
+		native_sfx.play("don")
+		_check(native_sfx._index == before_native + 1, "native hit layer counts a trigger")
+		_check(await _await_peak(capture) > 0.001, "native hit layer reaches the SFX bus")
+		native_sfx.free()
+		await create_timer(0.1).timeout
+		capture.clear_buffer()
+		# 采样级调度：两次相隔 50ms 的命中必须正好差 2400 帧 @48k。
+		var layered = ClassDB.instantiate("TamakiHitStream")
+		layered.call("set_length", 1.0)
+		layered.call("set_sample", 0, _write_test_pcm(), 48000)
+		var native_player := AudioStreamPlayer.new()
+		native_player.bus = "SFX"
+		native_player.stream = layered
+		root.add_child(native_player)
+		await process_frame
+		native_player.play()
+		layered.call("push_hit_at", 0, 0.10, 1.0, 1.0)
+		layered.call("push_hit_at", 0, 0.15, 1.0, 1.0)
+		await create_timer(0.5).timeout
+		var onsets: Array[int] = []
+		var armed := true
+		var buf := capture.get_buffer(capture.get_frames_available())
+		for i in buf.size():
+			var value: float = maxf(absf(buf[i].x), absf(buf[i].y))
+			if value > 0.02 and armed:
+				if onsets.is_empty() or i - onsets[onsets.size() - 1] > 1500:
+					onsets.append(i)
+				armed = false
+			elif value < 0.001:
+				armed = true
+		_check(onsets.size() >= 2 and absi(onsets[1] - onsets[0] - 2400) <= 2,
+			"native layer schedules hits on exact sample frames (onsets=%s)" % str(onsets))
+		native_player.free()
+	else:
+		_check(true, "native hit layer unavailable; fallback path only")
 	AudioServer.remove_bus_effect(bus, 0)
 	playtest.free()
 	editor.free()
@@ -300,6 +346,18 @@ func _capture_peak(capture: AudioEffectCapture) -> float:
 	for frame in capture.get_buffer(capture.get_frames_available()):
 		peak = maxf(peak, maxf(absf(frame.x), absf(frame.y)))
 	return peak
+
+
+func _write_test_pcm() -> PackedByteArray:
+	var rate := 48000
+	var frames := int(rate * 0.05)
+	var data := PackedByteArray()
+	data.resize(frames * 2)
+	for i in frames:
+		var t := float(i) / float(rate)
+		var sample := sin(TAU * 1000.0 * t) * exp(-t * 200.0) * 0.6
+		data.encode_s16(i * 2, int(clampf(sample, -1.0, 1.0) * 32767.0))
+	return data
 
 
 ## 生成一个 44.1k / 16 位单声道 wav，当作「用户自己选的音效」。

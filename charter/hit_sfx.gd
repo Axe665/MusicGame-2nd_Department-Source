@@ -52,6 +52,19 @@ var _last_head_player: AudioStreamPlayer = null
 var _last_head_ms: int = -1000
 var _last_slide_player: AudioStreamPlayer = null
 var _last_slide_ms: int = -1000
+## 原生打击音层（BASS 替代）：一个 TamakiHitStream 负责按采样帧混音。
+## 扩展缺失/无显示/测试时保持 false，走上面的 AudioStreamPlayer 回退。
+var _native_enabled: bool = false
+var _native_external: bool = false
+var _native_stream: AudioStream = null
+var _native_player: AudioStreamPlayer = null
+var _native_ready: bool = false
+var _native_task: int = -1
+var _native_ids: Dictionary = {}
+var _native_pcm: Dictionary = {}
+var _native_paths: Dictionary = {}
+var _last_head_native_id: int = -1
+var _last_slide_native_id: int = -1
 
 
 func _ready() -> void:
@@ -82,6 +95,150 @@ func _new_player() -> AudioStreamPlayer:
 	return player
 
 
+## 原生层是否可用（扩展已加载）。headless/CI 默认不启用，保证回退路径可测。
+func native_available() -> bool:
+	return ClassDB.class_exists("TamakiHitStream")
+
+
+func set_native_enabled(value: bool) -> void:
+	var wanted := value and native_available()
+	if not wanted:
+		_native_enabled = false
+		_native_external = false
+		if _native_player != null:
+			_native_player.stop()
+		return
+	_native_enabled = true
+	if _native_stream == null:
+		_native_stream = ClassDB.instantiate("TamakiHitStream")
+	if _native_stream == null:
+		_native_enabled = false
+		return
+	if not _native_ready and _native_task < 0:
+		_native_paths.clear()
+		for kind in PATHS:
+			_native_paths[kind] = stream_path_for(String(kind))
+		_native_task = WorkerThreadPool.add_task(_native_load_worker, false, "hitmix pcm")
+		set_process(true)
+
+
+func _process(_delta: float) -> void:
+	if _native_task < 0:
+		set_process(false)
+		return
+	if WorkerThreadPool.is_task_completed(_native_task):
+		WorkerThreadPool.wait_for_task_completion(_native_task)
+		_native_task = -1
+		_apply_native_bank()
+		set_process(false)
+
+
+## 后台解出 48k 单声道 PCM；worker 只写局部字典，主线程完成后才读。
+func _native_load_worker() -> void:
+	var pcm: Dictionary = {}
+	var paths: Dictionary = _native_paths.duplicate()
+	for kind in paths:
+		var samples := AudioPCM.load_mono(String(paths[kind]), 48000)
+		if samples.is_empty():
+			continue
+		pcm[kind] = _pcm16(samples)
+	_native_pcm = pcm
+
+
+static func _pcm16(samples: PackedFloat32Array) -> PackedByteArray:
+	var data := PackedByteArray()
+	data.resize(samples.size() * 2)
+	for i in samples.size():
+		data.encode_s16(i * 2, int(clampf(samples[i], -1.0, 1.0) * 32767.0))
+	return data
+
+
+func _apply_native_bank() -> void:
+	if _native_stream == null:
+		return
+	_native_ids.clear()
+	var id := 0
+	for kind in PATHS:
+		var bytes: PackedByteArray = _native_pcm.get(kind, PackedByteArray())
+		if bytes.is_empty():
+			continue
+		_native_ids[kind] = id
+		_native_stream.call("set_sample", id, bytes, 48000)
+		id += 1
+	_native_ready = not _native_ids.is_empty()
+	if _native_ready:
+		if not custom_head_path.is_empty():
+			_refresh_native_sample("don")
+			_refresh_native_sample("path")
+		if not custom_slide_path.is_empty():
+			_refresh_native_sample("slide")
+
+
+## 试玩准备阶段等待后台 PCM 完成；超时/扩展缺失返回 false，调用方回退。
+func ensure_native_ready() -> bool:
+	if not _native_enabled:
+		return false
+	if _native_ready:
+		return true
+	while _native_task >= 0 and is_inside_tree():
+		if WorkerThreadPool.is_task_completed(_native_task):
+			WorkerThreadPool.wait_for_task_completion(_native_task)
+			_native_task = -1
+			_apply_native_bank()
+			break
+		await get_tree().process_frame
+	return _native_ready
+
+
+func get_native_stream(music_length_sec: float = 0.0) -> AudioStream:
+	if not _native_ready or _native_stream == null:
+		return null
+	if music_length_sec > 0.0:
+		_native_stream.call("set_length", music_length_sec)
+	return _native_stream
+
+
+func set_external_playback(value: bool) -> void:
+	_native_external = value
+	if value and _native_player != null:
+		_native_player.stop()
+
+
+func reset_native(sec: float) -> void:
+	if _native_stream != null:
+		_native_stream.call("reset_at", sec)
+
+
+func _ensure_native_player() -> void:
+	if _native_external or not _native_ready or _native_stream == null:
+		return
+	if _native_player == null:
+		_native_player = _new_player()
+		_native_player.stream = _native_stream
+		_native_player.volume_db = 0.0
+	if not _native_player.playing:
+		_native_player.play()
+
+
+func _refresh_native_sample(kind: String) -> void:
+	_native_paths[kind] = stream_path_for(kind)
+	if not _native_ready or _native_stream == null:
+		return
+	var id := int(_native_ids.get(kind, -1))
+	if id < 0:
+		return
+	var samples := AudioPCM.load_mono(String(_native_paths[kind]), 48000)
+	if samples.is_empty():
+		return
+	_native_stream.call("set_sample", id, _pcm16(samples), 48000)
+
+
+func _exit_tree() -> void:
+	if _native_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_native_task)
+		_native_task = -1
+
+
 func set_muted(value: bool) -> void:
 	muted = value
 
@@ -95,6 +252,8 @@ func set_custom_head(path: String) -> void:
 		_custom_head_key = ""
 		_custom_head_mtime = 0
 		_custom_head = null
+		_refresh_native_sample("don")
+		_refresh_native_sample("path")
 		return
 	var mtime := FileAccess.get_modified_time(path)
 	if path == _custom_head_key and mtime == _custom_head_mtime:
@@ -105,8 +264,12 @@ func set_custom_head(path: String) -> void:
 	var stream := ChartIO.audio_stream_from_path(path)
 	if stream == null:
 		push_warning("HitSfx: 无法加载自定义开头音效 %s，回退到内置音。" % path)
+		_refresh_native_sample("don")
+		_refresh_native_sample("path")
 		return
 	_custom_head = stream
+	_refresh_native_sample("don")
+	_refresh_native_sample("path")
 
 
 func has_custom_head() -> bool:
@@ -122,6 +285,7 @@ func set_custom_slide(path: String) -> void:
 		_custom_slide_key = ""
 		_custom_slide_mtime = 0
 		_custom_slide = null
+		_refresh_native_sample("slide")
 		return
 	var mtime := FileAccess.get_modified_time(path)
 	if path == _custom_slide_key and mtime == _custom_slide_mtime:
@@ -132,8 +296,10 @@ func set_custom_slide(path: String) -> void:
 	var stream := ChartIO.audio_stream_from_path(path)
 	if stream == null:
 		push_warning("HitSfx: 无法加载自定义 Path 启动音效 %s，回退到内置音。" % path)
+		_refresh_native_sample("slide")
 		return
 	_custom_slide = stream
+	_refresh_native_sample("slide")
 
 
 func has_custom_slide() -> bool:
@@ -188,6 +354,26 @@ func play(kind: String, pitch: float = 1.0, db_offset: float = 0.0) -> void:
 		return
 	var custom := kind in HEAD_KINDS and _custom_head != null
 	var custom_slide := kind == "slide" and _custom_slide != null
+	var base_db: float = VOLUME_DB if custom else float(KIND_DB.get(kind, VOLUME_DB))
+	if _native_enabled and _native_ready and _native_stream != null:
+		var native_id := int(_native_ids.get(kind, -1))
+		if native_id >= 0:
+			_index += 1
+			var now := Time.get_ticks_msec()
+			if kind in HEAD_KINDS:
+				if _last_head_native_id >= 0 and now - _last_head_ms > HIT_CUT_GRACE_MS:
+					_native_stream.call("cut_sample", _last_head_native_id)
+				_last_head_native_id = native_id
+				_last_head_ms = now
+			elif kind == "slide":
+				if _last_slide_native_id >= 0 and now - _last_slide_ms > HIT_CUT_GRACE_MS:
+					_native_stream.call("cut_sample", _last_slide_native_id)
+				_last_slide_native_id = native_id
+				_last_slide_ms = now
+			_native_stream.call("push_hit", native_id, pitch, db_to_linear(base_db + db_offset))
+			_ensure_native_player()
+			last_player = null
+			return
 	var stream: AudioStream = _custom_head if custom else (_custom_slide if custom_slide else _streams.get(kind))
 	var pool: Array = _pools.get(kind, [])
 	if stream == null or pool.is_empty():
@@ -208,7 +394,6 @@ func play(kind: String, pitch: float = 1.0, db_offset: float = 0.0) -> void:
 		player.stream = stream
 	# 自定义开头音效统一用一个音量基准，避免 don/path 两档不同音量把同一采样拆成两种响度；
 	# Path 启动音只有 slide 一种 kind，仍用它的 0dB 基准，换采样不改变提示音的响度。
-	var base_db: float = VOLUME_DB if custom else float(KIND_DB.get(kind, VOLUME_DB))
 	player.volume_db = base_db + db_offset
 	player.pitch_scale = pitch
 	last_player = player

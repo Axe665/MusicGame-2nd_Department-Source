@@ -1,0 +1,56 @@
+# Tamaki HitMix（BASS-free 打击音层）
+
+Godot 4.7 GDExtension：一个自定义 `AudioStreamPlayback`，在音频线程的 `_mix()` 里按采样帧混音打击音。
+不依赖 BASS、不需要商业音频授权；音乐仍由 Godot 的 `AudioStreamPlayer` 播放。
+
+## 为什么
+
+- `AudioStreamPlayback._mix()` 只在 GDExtension 里可用；GDScript/C# 都拿不到 `AudioFrame*`。
+- `AudioStreamPlaybackPolyphonic.play_stream()` 没有锁，不能从 1kHz 线程安全调用。
+- 原生层负责：采样池、每音色 4 声部、全局 32 声部、按采样帧启动、`cut_sample` 截停。
+
+## 文件
+
+- `src/tamaki_hitmix.h/.cpp`：`TamakiHitStream`（资源）和 `TamakiHitPlayback`（混音）。
+- `src/register_types.cpp`：GDExtension 注册入口。
+- `SConstruct`：godot-cpp 构建脚本。
+- `bin/`：Linux/Windows 预编译库（release/debug）。
+
+## 构建
+
+```bash
+# 一次性：把 godot-cpp 放到 addons/tamaki_hitmix/godot-cpp（不提交）
+git clone --depth 1 https://github.com/godotengine/godot-cpp.git addons/tamaki_hitmix/godot-cpp
+
+# Linux
+scons -C addons/tamaki_hitmix platform=linux target=template_release arch=x86_64
+scons -C addons/tamaki_hitmix platform=linux target=template_debug arch=x86_64
+
+# Windows（需要 mingw-w64；CI/容器里先 update-alternatives 到 posix 线程版）
+scons -C addons/tamaki_hitmix platform=windows target=template_release arch=x86_64 use_mingw=yes
+scons -C addons/tamaki_hitmix platform=windows target=template_debug arch=x86_64 use_mingw=yes
+```
+
+Windows 交叉编译在 `node:22-bookworm-slim` 容器里验证过；需要 `g++-mingw-w64-x86-64-posix`，
+否则 mingw 的 win32 线程模型没有 `std::mutex`。
+
+## GDScript
+
+```gdscript
+var sfx := HitSfx.new()
+add_child(sfx)
+sfx.set_native_enabled(true)
+await sfx.ensure_native_ready()
+sfx.play("don")
+```
+
+试玩中由 `Playtest` 创建独立的 SFX 播放器（音乐仍在 Music 总线），两者同帧 `play()`；
+编辑器/无扩展/headless 自动回退到原来的 `AudioStreamPlayer` 池。
+
+## 已知边界
+
+- 实时输入仍受主线程帧时间和 Godot 512-frame mix block（48k 下 10.67ms）限制；
+  原生层保证的是“事件进入 `_mix` 后按采样帧落点”，不是消除驱动/块延迟。
+- 预排的 `push_hit_at(sample, at_sec, ...)` 是采样精确的，适合 AUTO/回放/编辑器预览。
+- `AudioStreamPlayback._mix()` 不得分配或加锁；这里用固定数组、SPSC 环和不可变 Bank。
+- 每次 Godot 升级 minor 版本都要重新编译扩展。
