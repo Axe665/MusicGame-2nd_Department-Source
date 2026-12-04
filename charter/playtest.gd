@@ -304,7 +304,7 @@ func _ready() -> void:
 	_sfx = HitSfx.new()
 	_sfx.name = "PlaytestHitSfx"
 	add_child(_sfx)
-	_sfx.set_native_enabled(DisplayServer.get_name() != "headless")
+	_sfx.set_native_enabled(DisplayServer.get_name() != "headless" and not ("--no-native-hitmix" in OS.get_cmdline_user_args()))
 	_sync_sfx_settings()
 	if _app != null:
 		_app.appearance_changed.connect(_sync_sfx_settings)
@@ -1330,7 +1330,10 @@ func _start_audio() -> void:
 func _start_hit_player(from_sec: float) -> void:
 	if _sfx == null:
 		return
-	var native := _sfx.get_native_stream(maxf(1.0, _loaded_audio.get_length() if _loaded_audio != null else 1.0))
+	var music_length := _loaded_audio.get_length() if _loaded_audio != null else 0.0
+	if music_length <= 0.0 and chart != null:
+		music_length = chart.timing.beat_to_chart_ms(chart.duration_beats()) / 1000.0 + 10.0
+	var native := _sfx.get_native_stream(maxf(1.0, music_length))
 	if native == null:
 		_sfx.set_external_playback(false)
 		return
