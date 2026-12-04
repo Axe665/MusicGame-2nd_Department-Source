@@ -3876,8 +3876,6 @@ const VIDEO_READBACK_FPS := [[1280, 720, 186], [1920, 1080, 130], [2560, 1440, 9
 func _export_video() -> void:
 	if _video_options == null:
 		_video_options = AcceptDialog.new()
-		_video_options.title = "导出设置"
-		_video_options.ok_button_text = "选保存位置…"
 		var box := VBoxContainer.new()
 		box.custom_minimum_size = Vector2(360, 0)
 		box.add_theme_constant_override("separation", 6)
@@ -3910,6 +3908,8 @@ func _export_video() -> void:
 		_video_size_option.item_selected.connect(func(_i: int) -> void: _update_video_warning())
 		_video_fps_option.item_selected.connect(func(_i: int) -> void: _update_video_warning())
 		add_child(_video_options)
+		_video_options.title = "导出设置"
+		_video_options.ok_button_text = "选保存位置…"
 	_update_video_warning()
 	_video_options.popup_centered()
 

@@ -82,21 +82,21 @@ func _ready() -> void:
 	modes.alignment = BoxContainer.ALIGNMENT_CENTER
 	box.add_child(modes)
 	_audio_button = Button.new()
-	_audio_button.text = "① 听声音"
+	UITheme.defer_text(_audio_button, "① 听声音")
 	_audio_button.tooltip_text = "跟节拍点击；结果写入「判定偏移」（主要用这个）"
 	_audio_button.pressed.connect(_start.bind(MODE_AUDIO))
 	modes.add_child(_audio_button)
 	_visual_button = Button.new()
-	_visual_button.text = "② 看脉冲"
+	UITheme.defer_text(_visual_button, "② 看脉冲")
 	_visual_button.tooltip_text = "看圆环闪到最大时点击；同样写入「判定偏移」。和①二选一，不要连着做"
 	_visual_button.pressed.connect(_start.bind(MODE_VISUAL))
 	modes.add_child(_visual_button)
 	_retry_button = Button.new()
-	_retry_button.text = "重新开始"
+	UITheme.defer_text(_retry_button, "重新开始")
 	_retry_button.pressed.connect(func() -> void: _start(_mode))
 	box.add_child(_retry_button)
 	_close_button = Button.new()
-	_close_button.text = "关闭"
+	UITheme.defer_text(_close_button, "关闭")
 	_close_button.pressed.connect(close)
 	box.add_child(_close_button)
 	set_process(true)

@@ -64,6 +64,8 @@ var _app: Node = null
 var _preview: Preview3D = null
 var _preview_slot: Control = null
 var _restore_preview: Callable = Callable()
+## 隐藏期间先空文本排版；第一次打开时还原。
+var _restore_texts: Callable = Callable()
 var _thumbs: GridContainer = null
 var _panel: VBoxContainer = null
 var _inspector: RingInspector = null
@@ -517,6 +519,9 @@ func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_STOP
 	focus_mode = Control.FOCUS_ALL
 	_build()
+	# 全屏工作区在打开前一直是隐藏的，但容器照样会排版；先空文本排一遍，
+	# 第一次打开时再还原文字，避免点“环形编辑”时卡 1 秒。
+	_restore_texts = UITheme.stash_tree_text(self)
 	_pad = ShapePadOverlay.new(self)
 	add_child(_pad)
 	_preview_gesture_timer = Timer.new()
@@ -709,6 +714,10 @@ func _build() -> void:
 ## 复用主预览：把同一个 Preview3D 挪进来，省掉第二个 3D 视口。
 func open_workspace(preview: Preview3D = null, restore: Callable = Callable()) -> void:
 	visible = true
+	# 隐藏期间是空文本排版的，第一次打开时把文字还原（之后置空，避免重复）。
+	if _restore_texts.is_valid():
+		_restore_texts.call()
+		_restore_texts = Callable()
 	# 每次打开都要重新搬入预览并记录恢复回调；只搬第一次会导致第二次打开时预览槽为空。
 	if preview != null:
 		if preview.get_parent() != _preview_slot:

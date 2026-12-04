@@ -49,6 +49,9 @@ var _offset_spin: SpinBox
 var _offset_strip: Control
 var _offset_peaks: PackedFloat32Array = PackedFloat32Array()
 var _offset_peaks_path: String = ""
+## 时间页的波形在后台解码（非 WAV 要 ffmpeg），不要卡住第一次打开。
+var _offset_wave_job: WaveformJob = null
+var _offset_wave_pending: String = ""
 
 
 func _ready() -> void:
@@ -174,6 +177,8 @@ func _rebuild() -> void:
 			_build_group_page(host)
 		5:
 			_build_chart_page(host)
+	# 中文控件带着 text 进树会同步排版整页（实测视图页 760ms）；先清空、进树后还原。
+	UITheme.defer_tree_text(host)
 	current_page.add_child(host)
 	if current_tab != 0:
 		_page_keys[current_tab] = _page_key(current_tab)
@@ -1424,7 +1429,7 @@ func _build_group_page(page: VBoxContainer) -> void:
 		return
 	chart.ensure_groups()
 	_section(page, "组")
-	_label(page, "当前组：组 %d。编辑区只允许编辑当前组；其他组以 25% 标记显示。" % chart.current_group, 12, UITheme.MUTED)
+	_label(page, "当前组：组 %d。编辑区只允许编辑当前组；其他组以 25%% 标记显示。" % chart.current_group, 12, UITheme.MUTED)
 	for group in chart.groups:
 		var gid := int(group.get("id", 0))
 		var box := VBoxContainer.new()
@@ -1736,9 +1741,10 @@ func _set_offset(value: float) -> void:
 func _build_offset_strip(page: VBoxContainer, chart: Chart) -> void:
 	if chart.audio_path.is_empty():
 		return
-	if _offset_peaks.is_empty() or _offset_peaks_path != chart.audio_path:
-		_offset_peaks = _offset_peaks_for(chart.audio_path)
+	if _offset_peaks_path != chart.audio_path:
+		_offset_peaks = PackedFloat32Array()
 		_offset_peaks_path = chart.audio_path
+		_start_offset_wave(chart.audio_path)
 	var strip := Control.new()
 	strip.custom_minimum_size = Vector2(0, 64)
 	strip.clip_contents = true
@@ -1775,19 +1781,49 @@ func _offset_redraw() -> void:
 
 
 ## 波形峰值（0..1），按 OFFSET_STRIP_SEC 秒窗口取；解码走 AudioPCM 的缓存。
-func _offset_peaks_for(path: String) -> PackedFloat32Array:
-	var samples := AudioPCM.load_mono(path)
-	if samples.is_empty():
+## 在后台算：非 WAV 的第一次打开要 ffmpeg 转码，同步做会卡 0.3–0.5 秒。
+func _start_offset_wave(path: String) -> void:
+	if path.is_empty():
+		return
+	if _offset_wave_job == null:
+		_offset_wave_job = WaveformJob.new()
+	_offset_wave_pending = path
+	_offset_wave_job.begin(path)
+	set_process(true)
+
+
+func _process(_delta: float) -> void:
+	if _offset_wave_job == null:
+		set_process(false)
+		return
+	var state := _offset_wave_job.poll()
+	if state == 0:
+		return
+	if _offset_wave_job.path != _offset_wave_pending:
+		if not _offset_wave_pending.is_empty():
+			_offset_wave_job.begin(_offset_wave_pending)
+		return
+	if state == 1:
+		_offset_peaks = _offset_bins(_offset_wave_job.peaks)
+		_offset_redraw()
+	_offset_wave_pending = ""
+	set_process(false)
+
+
+## 20ms 一桶 → 时间条 20 秒窗口的 320 段，每段取最大。
+func _offset_bins(peaks: PackedFloat32Array) -> PackedFloat32Array:
+	var count := mini(peaks.size(),
+		int(OFFSET_STRIP_SEC * 1000.0 / float(AudioPCM.PEAK_BUCKET_MS)))
+	if count <= 0:
 		return PackedFloat32Array()
-	var rate := float(AudioPCM.DEFAULT_RATE)
-	var limit := mini(samples.size(), int(rate * OFFSET_STRIP_SEC))
 	var bins := 320
-	var step := maxi(1, limit / bins)
 	var out := PackedFloat32Array()
-	for i in range(0, limit, step):
+	for i in bins:
+		var start := int(float(i) / bins * count)
+		var finish := maxi(start + 1, int(float(i + 1) / bins * count))
 		var peak := 0.0
-		for j in range(i, mini(limit, i + step)):
-			peak = maxf(peak, absf(samples[j]))
+		for j in range(start, mini(finish, count)):
+			peak = maxf(peak, peaks[j])
 		out.append(peak)
 	return out
 

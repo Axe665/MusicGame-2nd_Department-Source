@@ -70,6 +70,9 @@ var _pending_hold: Note = null
 var _waveform_peaks: PackedFloat32Array = PackedFloat32Array()
 var _waveform_duration: float = 0.0
 var _waveform_audio_path: String = ""
+## 非 WAV 的峰值在后台算（解码要几百毫秒）；WAV 仍走 AudioStreamWAV 的快速路径。
+var _wave_job: WaveformJob = null
+var _wave_pending_path: String = ""
 var _wave_key: String = ""
 ## 波形按「音频位置 → 拍」采样一次（与滚动无关），每帧只做拍→y 映射。
 var _wave_beats: PackedFloat32Array = PackedFloat32Array()
@@ -136,6 +139,7 @@ func _ready() -> void:
 
 
 func _process(_delta: float) -> void:
+	_poll_waveform()
 	if not _clipboard_active or _ghost_layer == null:
 		return
 	var stretch: float = float(_app.vertical_stretch) if _app != null else 0.0
@@ -573,24 +577,25 @@ func _refresh_waveform() -> void:
 		return
 	var chart: Chart = _app.chart
 	var path := chart.audio_path
-	if path == _waveform_audio_path:
+	var resolved := path
+	if not path.is_empty() and not path.begins_with("res://") and not path.begins_with("user://") and not path.is_absolute_path():
+		if _app.chart_path != "":
+			resolved = ChartIO.resolve_path(_app.chart_path, path)
+	# 同路径重新导入时文件内容会变：键里带 mtime，波形才会跟着重算。
+	var stamp := "%s|%d" % [path, FileAccess.get_modified_time(resolved)]
+	if stamp == _waveform_audio_path:
 		return
-	_waveform_audio_path = path
+	_waveform_audio_path = stamp
 	_waveform_peaks.clear()
 	_waveform_duration = 0.0
 	_wave_key = ""
-	if path.is_empty() or not path.to_lower().ends_with(".wav"):
+	_wave_pending_path = ""
+	if path.is_empty():
 		return
-	var resolved := path
-	if not path.begins_with("res://") and not path.begins_with("user://") and not path.is_absolute_path():
-		if _app.chart_path != "":
-			resolved = ChartIO.resolve_path(_app.chart_path, path)
 	# 导出后的 res:// 里只有导入资源，raw .wav 不在包内；统一走 load() 那条路。
 	var stream: AudioStream = ChartIO.audio_stream_from_path(resolved)
-	if stream is AudioStreamWAV:
-		var wav := stream as AudioStreamWAV
-		if wav.format != AudioStreamWAV.FORMAT_16_BITS:
-			return
+	var wav := stream as AudioStreamWAV
+	if wav != null and wav.format == AudioStreamWAV.FORMAT_16_BITS:
 		var data := wav.data
 		var channels := 2 if wav.stereo else 1
 		var frame_bytes := 2 * channels
@@ -610,11 +615,53 @@ func _refresh_waveform() -> void:
 				peak = maxf(peak, value)
 			_waveform_peaks.append(clampf(peak / 32768.0, 0.0, 1.0))
 		_waveform_duration = wav.get_length()
+	elif stream != null:
+		# OGG/MP3/FLAC，以及 ADPCM 等非 16-bit WAV：AudioPCM 解成 11kHz 单声道，
+		# 峰值在后台线程算（WAV 快速路径只认 16-bit PCM）。
+		_waveform_duration = stream.get_length()
+		var real := AudioPCM.resolve(resolved)
+		if not real.is_empty():
+			if _wave_job == null:
+				_wave_job = WaveformJob.new()
+			_wave_pending_path = real
+			_wave_job.begin(real)
 	# 没有存过音频长度时顺手补上：老谱面打开就能滚到正确的终点。
 	if stream != null and stream.get_length() > 0.0:
 		var length_ms := stream.get_length() * 1000.0
 		if absf(chart.audio_length_ms() - length_ms) > 1.0:
 			chart.editor["audio_length_ms"] = length_ms
+
+
+## 后台峰值算完就换成 512 段；换谱时丢掉旧结果、接着算新的。
+func _poll_waveform() -> void:
+	if _wave_job == null:
+		return
+	var state := _wave_job.poll()
+	if state == 0:
+		return
+	# 旧谱面的任务：丢弃结果，接着算当前路径的。
+	if _wave_job.path != _wave_pending_path:
+		if not _wave_pending_path.is_empty():
+			_wave_job.begin(_wave_pending_path)
+		return
+	if state == 1:
+		_apply_waveform_peaks(_wave_job.peaks)
+	_wave_pending_path = ""
+
+
+func _apply_waveform_peaks(peaks: PackedFloat32Array) -> void:
+	_waveform_peaks.clear()
+	if peaks.is_empty():
+		return
+	var count := 512
+	for i in count:
+		var start := int(float(i) / count * peaks.size())
+		var finish := maxi(start + 1, int(float(i + 1) / count * peaks.size()))
+		var peak := 0.0
+		for j in range(start, mini(finish, peaks.size())):
+			peak = maxf(peak, peaks[j])
+		_waveform_peaks.append(peak)
+	queue_redraw()
 
 
 func _draw() -> void:

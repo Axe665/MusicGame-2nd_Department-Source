@@ -1599,6 +1599,7 @@ func _build_quality_rows(parent: Control) -> void:
 		grid.add_child(label)
 		var pick := OptionButton.new()
 		pick.add_theme_font_size_override("font_size", 11)
+		grid.add_child(pick)
 		for choice in option["choices"]:
 			pick.add_item(String(choice[0]))
 		if key == "preset":
@@ -1611,7 +1612,6 @@ func _build_quality_rows(parent: Control) -> void:
 			_apply_visual_options()
 			_refresh_view_menu()
 		)
-		grid.add_child(pick)
 		var picks: Array = _quality_widgets.get(key, [])
 		picks.append(pick)
 		_quality_widgets[key] = picks
@@ -1638,6 +1638,7 @@ func _build_hud_rows(parent: Control) -> void:
 		pick.add_theme_font_size_override("font_size", 11)
 		if key == "hud_judge_filter":
 			pick.tooltip_text = "PERFECT 以下 = 隐藏 PERFECT，只显示 GREAT 及更低档；GREAT 以下同理。"
+		grid.add_child(pick)
 		for choice in option["choices"]:
 			pick.add_item(String(choice[0]))
 		pick.item_selected.connect(func(index: int) -> void:
@@ -1646,12 +1647,11 @@ func _build_hud_rows(parent: Control) -> void:
 			_apply_visual_options()
 			_refresh_view_menu()
 		)
-		grid.add_child(pick)
 		var picks: Array = _hud_widgets.get(key, [])
 		picks.append(pick)
 		_hud_widgets[key] = picks
 	var motion := CheckBox.new()
-	motion.text = "减少动效（结算页直接出终态）"
+	UITheme.defer_text(motion, "减少动效（结算页直接出终态）")
 	motion.button_pressed = bool(_app.reduce_motion)
 	motion.toggled.connect(func(on: bool) -> void:
 		_app.reduce_motion = on
@@ -3140,10 +3140,11 @@ func _build_add_difficulty_dialog() -> void:
 	if _add_difficulty_dialog != null:
 		return
 	_add_difficulty_dialog = ConfirmationDialog.new()
-	_add_difficulty_dialog.ok_button_text = "创建"
-	_add_difficulty_dialog.cancel_button_text = "取消"
+	# 先入树：里面的中文 Label 之后才不用在整棵子树入树时同步排版。
+	add_child(_add_difficulty_dialog)
 	var box := VBoxContainer.new()
 	box.add_theme_constant_override("separation", 6)
+	_add_difficulty_dialog.add_child(box)
 	var hint := Label.new()
 	hint.text = "复制当前谱面的全部内容；空白难度只保留曲目信息、音频/视频、BPM 和边界动画。"
 	hint.add_theme_font_size_override("font_size", 11)
@@ -3154,7 +3155,6 @@ func _build_add_difficulty_dialog() -> void:
 	box.add_child(hint)
 	_add_difficulty_picker = DifficultyPicker.new()
 	box.add_child(_add_difficulty_picker)
-	_add_difficulty_dialog.add_child(box)
 	_add_difficulty_dialog.confirmed.connect(func() -> void:
 		if _app == null or _app.chart == null:
 			return
@@ -3166,18 +3166,20 @@ func _build_add_difficulty_dialog() -> void:
 		_sync_from_app()
 		_show_toast("已新增难度 %s（Ctrl+S 会保存整组）" % _app.difficulty_name(index), "info")
 	)
-	add_child(_add_difficulty_dialog)
+	_add_difficulty_dialog.ok_button_text = "创建"
+	_add_difficulty_dialog.cancel_button_text = "取消"
 
 
 func _build_difficulty_dialogs() -> void:
 	if _difficulty_edit != null:
 		return
 	_difficulty_edit = ConfirmationDialog.new()
-	_difficulty_edit.ok_button_text = "应用"
-	_difficulty_edit.cancel_button_text = "取消"
+	add_child(_difficulty_edit)
 	var box := VBoxContainer.new()
 	box.add_theme_constant_override("separation", 6)
+	_difficulty_edit.add_child(box)
 	var name_row := HBoxContainer.new()
+	box.add_child(name_row)
 	var name_label := Label.new()
 	name_label.text = "名字"
 	UITheme.style_mono(name_label, 11, UITheme.MUTED)
@@ -3185,8 +3187,8 @@ func _build_difficulty_dialogs() -> void:
 	_difficulty_name_edit = LineEdit.new()
 	_difficulty_name_edit.custom_minimum_size = Vector2(240, 24)
 	name_row.add_child(_difficulty_name_edit)
-	box.add_child(name_row)
 	var stars_row := HBoxContainer.new()
+	box.add_child(stars_row)
 	var stars_label := Label.new()
 	stars_label.text = "星数"
 	UITheme.style_mono(stars_label, 11, UITheme.MUTED)
@@ -3201,8 +3203,6 @@ func _build_difficulty_dialogs() -> void:
 	stars_hint.text = "0 = 未知"
 	UITheme.style_mono(stars_hint, 10, UITheme.MUTED)
 	stars_row.add_child(stars_hint)
-	box.add_child(stars_row)
-	_difficulty_edit.add_child(box)
 	_difficulty_edit.confirmed.connect(func() -> void:
 		if _app == null or _app.difficulties.is_empty():
 			return
@@ -3213,12 +3213,10 @@ func _build_difficulty_dialogs() -> void:
 		_app.set_difficulty_stars(index, _difficulty_stars_spin.value)
 		_sync_from_app()
 	)
-	add_child(_difficulty_edit)
+	_difficulty_edit.ok_button_text = "应用"
+	_difficulty_edit.cancel_button_text = "取消"
 
 	_difficulty_confirm = ConfirmationDialog.new()
-	_difficulty_confirm.title = "删除难度"
-	_difficulty_confirm.ok_button_text = "删除"
-	_difficulty_confirm.cancel_button_text = "取消"
 	_difficulty_confirm.confirmed.connect(func() -> void:
 		if _app == null or _difficulty_delete_index < 0:
 			return
@@ -3228,6 +3226,9 @@ func _build_difficulty_dialogs() -> void:
 		_difficulty_delete_index = -1
 	)
 	add_child(_difficulty_confirm)
+	_difficulty_confirm.title = "删除难度"
+	_difficulty_confirm.ok_button_text = "删除"
+	_difficulty_confirm.cancel_button_text = "取消"
 
 
 func _open_difficulty_edit(edit_name: bool) -> void:
@@ -3626,7 +3627,8 @@ func _open_playtest_setup(from_start: bool) -> void:
 	if _playtest_latency != null:
 		_playtest_latency.value = float(_app.audio_latency_ms)
 	if _playtest_mirror != null:
-		_playtest_mirror.selected = maxi(0, ["off", "lr", "rot180"].find(_app.playtest_mirror))
+		# 选项是延迟加的，selected 也要延迟，否则首次打开会落回“关闭”。
+		_playtest_mirror.set_deferred("selected", maxi(0, ["off", "lr", "rot180"].find(_app.playtest_mirror)))
 	if _playtest_bias != null:
 		_playtest_bias.text = "上次平均偏差 %+.1fms" % float(_app.last_bias_ms)
 	_sync_volume_sliders()
@@ -3639,9 +3641,11 @@ func _open_settings() -> void:
 		return
 	if _settings_dialog == null:
 		_settings_dialog = AcceptDialog.new()
+		_settings_dialog.min_size = Vector2i(560, 680)
+		# 先让弹窗进树：里面的 OptionButton 之后 add_item 才不用同步排版（50ms/条）。
+		add_child(_settings_dialog)
 		_settings_dialog.title = "设置"
 		_settings_dialog.ok_button_text = "关闭"
-		_settings_dialog.min_size = Vector2i(560, 680)
 		var scroll := ScrollContainer.new()
 		scroll.custom_minimum_size = Vector2(520, 600)
 		scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
@@ -3661,7 +3665,6 @@ func _open_settings() -> void:
 		_build_calibration_rows(box)
 		box.add_child(HSeparator.new())
 		_build_update_rows(box)
-		add_child(_settings_dialog)
 	_refresh_view_menu()
 	_sync_volume_sliders()
 	_settings_dialog.popup_centered_ratio(0.72)
@@ -3732,7 +3735,7 @@ func _build_audio_rows(parent: Control) -> void:
 	buf.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	buf_row.add_child(buf)
 	var apply_buf := Button.new()
-	apply_buf.text = "应用（重启）"
+	UITheme.defer_text(apply_buf, "应用（重启）")
 	apply_buf.pressed.connect(func() -> void: _app.set_audio_buffer(int(buf.value)))
 	buf_row.add_child(apply_buf)
 	grid.add_child(buf_row)
@@ -3745,13 +3748,13 @@ func _build_audio_rows(parent: Control) -> void:
 		_audio_backend_option = OptionButton.new()
 		_audio_backend_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		_audio_backend_option.tooltip_text = "写进 override.cfg，重启后生效；ALSA 不经过 PipeWire 的缓冲"
+		grid.add_child(_audio_backend_option)
 		for name in ["自动", "PulseAudio", "ALSA"]:
 			_audio_backend_option.add_item(name)
 		var backend_index := ["", "PulseAudio", "ALSA"].find(_app.audio_backend)
 		_audio_backend_option.select(backend_index if backend_index >= 0 else 0)
 		_audio_backend_option.item_selected.connect(func(index: int) -> void:
 			_app.set_audio_backend(["", "PulseAudio", "ALSA"][index]))
-		grid.add_child(_audio_backend_option)
 	_fill_audio_devices()
 	# 音符开头音效：只换 tap / Hold 头 / Path 头用的采样。
 	_sfx_head_label = _add_sfx_file_row(grid, "开头音效",
@@ -3820,12 +3823,12 @@ func _add_sfx_file_row(grid: GridContainer, title: String, tooltip: String,
 	path_label.clip_text = true
 	row.add_child(path_label)
 	var pick := Button.new()
-	pick.text = "选择…"
+	UITheme.defer_text(pick, "选择…")
 	pick.tooltip_text = tooltip
 	pick.pressed.connect(on_pick)
 	row.add_child(pick)
 	var reset := Button.new()
-	reset.text = "恢复默认"
+	UITheme.defer_text(reset, "恢复默认")
 	reset.pressed.connect(on_reset)
 	row.add_child(reset)
 	grid.add_child(row)
@@ -3976,8 +3979,6 @@ func _ensure_update_dialog() -> void:
 	if _update_dialog != null:
 		return
 	_update_dialog = AcceptDialog.new()
-	_update_dialog.title = "检查更新"
-	_update_dialog.ok_button_text = "关闭"
 	var box := VBoxContainer.new()
 	box.custom_minimum_size = Vector2(520, 0)
 	box.add_theme_constant_override("separation", 10)
@@ -4001,6 +4002,8 @@ func _ensure_update_dialog() -> void:
 	_update_action.pressed.connect(_on_update_action)
 	box.add_child(_update_action)
 	add_child(_update_dialog)
+	_update_dialog.title = "检查更新"
+	_update_dialog.ok_button_text = "关闭"
 
 
 func _refresh_update_dialog() -> void:
@@ -4090,7 +4093,7 @@ func _build_update_rows(parent: Control) -> void:
 	version.add_theme_color_override("font_color", UITheme.MUTED)
 	parent.add_child(version)
 	var toggle := CheckBox.new()
-	toggle.text = "启动时检查更新（每天最多一次）"
+	UITheme.defer_text(toggle, "启动时检查更新（每天最多一次）")
 	toggle.button_pressed = bool(_app.auto_update)
 	toggle.tooltip_text = "只有导出的成品会真的下载；源码运行时只提示去 git pull"
 	toggle.disabled = _updater == null or not _updater.is_supported()
@@ -4100,7 +4103,7 @@ func _build_update_rows(parent: Control) -> void:
 	)
 	parent.add_child(toggle)
 	var check := Button.new()
-	check.text = "立即检查更新…"
+	UITheme.defer_text(check, "立即检查更新…")
 	check.pressed.connect(_check_updates_now)
 	parent.add_child(check)
 
@@ -4116,17 +4119,17 @@ func _build_cache_rows(parent: Control) -> void:
 	parent.add_child(_cache_label)
 	_refresh_cache_label()
 	var clear := Button.new()
-	clear.text = "清理转码 / 变速缓存…"
+	UITheme.defer_text(clear, "清理转码 / 变速缓存…")
 	clear.pressed.connect(func() -> void:
 		var dialog := ConfirmationDialog.new()
-		dialog.title = "清理转码 / 变速缓存"
-		dialog.dialog_text = "删除 %s 的 BGA / 音频转码 / 变速音频文件；源文件不动，下次需要时重新生成。要继续吗？" % _format_bytes(MediaIO.cache_size())
 		dialog.confirmed.connect(func() -> void:
 			var freed := MediaIO.clear_cache()
 			_refresh_cache_label()
 			_show_toast("已清理缓存 %s" % _format_bytes(freed), "info")
 		)
 		add_child(dialog)
+		dialog.title = "清理转码 / 变速缓存"
+		dialog.dialog_text = "删除 %s 的 BGA / 音频转码 / 变速音频文件；源文件不动，下次需要时重新生成。要继续吗？" % _format_bytes(MediaIO.cache_size())
 		dialog.popup_centered()
 		dialog.confirmed.connect(dialog.queue_free)
 		dialog.canceled.connect(dialog.queue_free)
@@ -4162,7 +4165,7 @@ func _build_calibration_rows(parent: Control) -> void:
 	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	parent.add_child(hint)
 	var open_cal := Button.new()
-	open_cal.text = "打开校准…"
+	UITheme.defer_text(open_cal, "打开校准…")
 	open_cal.pressed.connect(func() -> void:
 		if _settings_dialog != null:
 			_settings_dialog.hide()
@@ -4173,9 +4176,11 @@ func _build_calibration_rows(parent: Control) -> void:
 
 func _build_playtest_dialog() -> void:
 	_playtest_dialog = AcceptDialog.new()
+	_playtest_dialog.min_size = Vector2i(420, 260)
+	# 先让弹窗进树：里面的 Label 之后才不用在整棵子树入树时同步排版。
+	add_child(_playtest_dialog)
 	_playtest_dialog.title = "试玩设置"
 	_playtest_dialog.ok_button_text = "开始"
-	_playtest_dialog.min_size = Vector2i(420, 260)
 	# 选项越加越多，内容放进滚动区，小窗口也不会把按钮挤出屏幕。
 	var scroll := ScrollContainer.new()
 	scroll.custom_minimum_size = Vector2(440, 520)
@@ -4195,35 +4200,36 @@ func _build_playtest_dialog() -> void:
 	var mirror_row := HBoxContainer.new()
 	mirror_row.add_theme_constant_override("separation", 6)
 	var mirror_label := Label.new()
-	mirror_label.text = "谱面镜像"
+	UITheme.defer_text(mirror_label, "谱面镜像")
 	mirror_label.custom_minimum_size = Vector2(64, 0)
 	UITheme.style_mono(mirror_label, 12, UITheme.MUTED)
 	mirror_row.add_child(mirror_label)
 	_playtest_mirror = OptionButton.new()
-	for label in ["关闭", "左右翻转", "旋转 180°"]:
-		_playtest_mirror.add_item(label)
 	_playtest_mirror.tooltip_text = "只翻试玩用的副本：音符与 Limit 红区一起翻，原谱面不变；下一局生效"
 	_playtest_mirror.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	mirror_row.add_child(_playtest_mirror)
 	box.add_child(mirror_row)
+	# 中文选项等 OptionButton 进树后再加，否则每条要同步排版 50ms。
+	for label in ["关闭", "左右翻转", "旋转 180°"]:
+		UITheme.defer_item(_playtest_mirror, label)
 	_playtest_auto = CheckBox.new()
-	_playtest_auto.text = "AUTO 自动演示（游戏内 F8 切换）"
+	UITheme.defer_text(_playtest_auto, "AUTO 自动演示（游戏内 F8 切换）")
 	_playtest_auto.tooltip_text = "自动完美演奏所有音符，用来快速看谱面；结算会标注 AUTO"
 	box.add_child(_playtest_auto)
 	_playtest_mouse = CheckBox.new()
-	_playtest_mouse.text = "鼠标左右键算 Tap"
+	UITheme.defer_text(_playtest_mouse, "鼠标左右键算 Tap")
 	_playtest_mouse.tooltip_text = "关掉后左右键不参与判定；鼠标移动、滚轮 Seek 照常（暂停菜单也能改）"
 	box.add_child(_playtest_mouse)
 	_playtest_perfect_fx = CheckBox.new()
-	_playtest_perfect_fx.text = "显示 PERFECT 特效"
+	UITheme.defer_text(_playtest_perfect_fx, "显示 PERFECT 特效")
 	_playtest_perfect_fx.tooltip_text = "关闭后 PERFECT 命中不再出爆点、环外光扇和碎屑，只留判定字；默认开启"
 	box.add_child(_playtest_perfect_fx)
 	_playtest_timing_detail = CheckBox.new()
-	_playtest_timing_detail.text = "显示 FAST / LATE 偏差"
+	UITheme.defer_text(_playtest_timing_detail, "显示 FAST / LATE 偏差")
 	_playtest_timing_detail.tooltip_text = "非 PERFECT 判定字下面只显示 FAST / LATE，不显示毫秒；默认关闭"
 	box.add_child(_playtest_timing_detail)
 	_playtest_track_particles = CheckBox.new()
-	_playtest_track_particles.text = "粒子光效（实验）"
+	UITheme.defer_text(_playtest_track_particles, "粒子光效（实验）")
 	_playtest_track_particles.tooltip_text = "按下 / 命中光改用粒子层近似 WACCA key beam；悬停光不变。默认关闭"
 	box.add_child(_playtest_track_particles)
 
@@ -4233,7 +4239,7 @@ func _build_playtest_dialog() -> void:
 	_playtest_latency = _playtest_spin_row(box, "输出延迟", 0.0, 250.0, 1.0, 0.0, "ms")
 	_playtest_latency.tooltip_text = "0 = 用驱动报告值；>0 = 强制覆盖（可升可降）。驱动明显不准时才手动填"
 	_playtest_dynamic = CheckBox.new()
-	_playtest_dynamic.text = "动态 offset（局内自动校准，≤±50ms）"
+	UITheme.defer_text(_playtest_dynamic, "动态 offset（局内自动校准，≤±50ms）")
 	_playtest_dynamic.tooltip_text = "至少 8 次命中后，每次命中按偏差的 5% 自动微调判定偏移"
 	box.add_child(_playtest_dynamic)
 	_playtest_bias = Label.new()
@@ -4256,14 +4262,14 @@ func _build_playtest_dialog() -> void:
 	box.add_child(HSeparator.new())
 	_playtest_section(box, "更多")
 	var open_settings := Button.new()
-	open_settings.text = "画质 / 界面 / 音频 / 校准设置…"
+	UITheme.defer_text(open_settings, "画质 / 界面 / 音频 / 校准设置…")
 	open_settings.tooltip_text = "统一设置窗口：画质、界面、音频与校准"
 	open_settings.pressed.connect(_open_settings)
 	box.add_child(open_settings)
 	# 底部只留两种开始方式：继续游玩（播放头）、从头开始玩；
 	# 试玩中从暂停菜单打开时只剩「完成」。
-	_playtest_start_button = _playtest_dialog.add_button("从头开始玩", true, "start_from_beginning")
-	add_child(_playtest_dialog)
+	_playtest_start_button = _playtest_dialog.add_button("", true, "start_from_beginning")
+	UITheme.defer_text(_playtest_start_button, "从头开始玩")
 	_playtest_dialog.confirmed.connect(_begin_playtest_with_settings)
 	_playtest_dialog.custom_action.connect(func(action: StringName) -> void:
 		if String(action) == "start_from_beginning":

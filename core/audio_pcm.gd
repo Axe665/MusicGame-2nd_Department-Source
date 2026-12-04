@@ -16,6 +16,8 @@ extends RefCounted
 const DEFAULT_RATE := 11025
 const MAX_SECONDS := 600.0
 const CACHE_DIR := "user://analysis"
+## 波形峰值的时间分辨率。20ms 既够画 24px 竖条，也够检查器 20 秒窗口的 320 段。
+const PEAK_BUCKET_MS := 20
 
 static var last_error: String = ""
 
@@ -35,11 +37,37 @@ static func load_mono(path: String, target_rate: int = DEFAULT_RATE) -> PackedFl
 		if source.is_empty():
 			return PackedFloat32Array()
 	var decoded := _read_wav(source)
+	# ADPCM / µ-law 之类原生解析不了，交给 ffmpeg；顺带修好这类 WAV 的 BPM 分析。
+	if decoded.is_empty() and source == resolved and resolved.get_extension().to_lower() == "wav":
+		var converted := _transcode_to_wav(resolved, target_rate)
+		if not converted.is_empty():
+			decoded = _read_wav(converted)
 	if decoded.is_empty():
 		if last_error.is_empty():
 			last_error = "无法解析 WAV：%s" % source.get_file()
 		return PackedFloat32Array()
 	return resample_mono(decoded["samples"], int(decoded["rate"]), target_rate)
+
+
+## 波形峰值（0..1），每 `bucket_ms` 取一次 |sample| 最大值。
+## 解码可能要几百毫秒，调用方应该放到后台线程（见 WaveformJob）。
+## shortcut: 只覆盖 load_mono 的 MAX_SECONDS，超过 10 分钟的音频尾部没有波形。
+static func peaks(path: String, bucket_ms: int = PEAK_BUCKET_MS) -> PackedFloat32Array:
+	var samples := load_mono(path)
+	if samples.is_empty():
+		return PackedFloat32Array()
+	var step := maxi(1, int(float(DEFAULT_RATE) * float(bucket_ms) / 1000.0))
+	var count := int(ceil(float(samples.size()) / float(step)))
+	var out := PackedFloat32Array()
+	out.resize(count)
+	for i in count:
+		var start := i * step
+		var finish := mini(samples.size(), start + step)
+		var peak := 0.0
+		for j in range(start, finish):
+			peak = maxf(peak, absf(samples[j]))
+		out[i] = peak
+	return out
 
 
 static func resolve(path: String) -> String:
@@ -59,7 +87,15 @@ static func _transcode_to_wav(path: String, target_rate: int) -> String:
 		last_error = "%s 需要 ffmpeg 解码：请安装 ffmpeg，或在导入窗口里指定 ffmpeg 路径" % path.get_extension().to_upper()
 		return ""
 	DirAccess.make_dir_recursive_absolute(CACHE_DIR)
-	var target := "%s/%s_%d.wav" % [CACHE_DIR, path.md5_text().substr(0, 12), target_rate]
+	# 键里带 mtime/size：同路径重新导入（曲库按 id 覆盖 track.mp3）必须重新解码。
+	var stamp := FileAccess.get_modified_time(path)
+	var source_size := 0
+	var source := FileAccess.open(path, FileAccess.READ)
+	if source != null:
+		source_size = source.get_length()
+		source.close()
+	var digest := ("%s|%d|%d|%d" % [path, stamp, source_size, target_rate]).md5_text().substr(0, 12)
+	var target := "%s/%s_%d.wav" % [CACHE_DIR, digest, target_rate]
 	var existing := FileAccess.open(target, FileAccess.READ)
 	if existing != null:
 		var size := existing.get_length()
