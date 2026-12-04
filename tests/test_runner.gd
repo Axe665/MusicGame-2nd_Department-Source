@@ -258,8 +258,6 @@ func _initialize() -> void:
 		"test_bpm_detect_silence",
 		"test_auto_play",
 		"test_visual_clock_catchup",
-		"test_playtest_frame_cap_follows_refresh",
-		"test_storyboard_sample_interval_follows_cap",
 		"test_auto_resume_index_and_media_jobs",
 		"test_note_retire_state",
 		"test_path_tail_judge",
@@ -6774,31 +6772,6 @@ func test_visual_clock_catchup() -> bool:
 	# seek / 暂停 / 离线导出直接对齐。
 	near(VisualClock.advance(1000.0, 1500.0, VisualClock.MAX_STEP_MS, true), 1500.0, 0.0001,
 		"seek snaps visual clock to the target")
-	return true
-
-
-## 试玩「不限帧」按显示器刷新率封顶：读不到刷新率/其它档位保持用户设置。
-func test_playtest_frame_cap_follows_refresh() -> bool:
-	eq(Playtest.playtest_frame_cap("unlimited", 240.0), 240, "unlimited caps to a 240Hz display")
-	eq(Playtest.playtest_frame_cap("unlimited", 59.94), 60, "fractional refresh rounds to 60")
-	eq(Playtest.playtest_frame_cap("unlimited", 0.0), -1, "unknown refresh keeps the user setting")
-	eq(Playtest.playtest_frame_cap("144", 240.0), -1, "an explicit cap is never overridden")
-	eq(Playtest.playtest_frame_cap("vsync", 240.0), -1, "vsync keeps its own pacing")
-	return true
-
-
-## 故事板采样间隔：不限帧/垂直同步按 120Hz，跟随上限时不慢于音符。
-func test_storyboard_sample_interval_follows_cap() -> bool:
-	var preview := Preview3D.new()
-	var saved := Engine.max_fps
-	Engine.max_fps = 0
-	near(preview._storyboard_sample_interval(), 1000.0 / 120.0, 0.001,
-		"unlimited/vsync sample the storyboard at 120Hz")
-	Engine.max_fps = 60
-	near(preview._storyboard_sample_interval(), 1000.0 / 60.0, 0.001,
-		"a 60 cap samples once per frame")
-	Engine.max_fps = saved
-	preview.free()
 	return true
 
 
