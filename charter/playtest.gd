@@ -161,6 +161,8 @@ var _seek_scroll: float = 0.0
 var _seek_scroll_ms: float = -1.0e9
 ## 上一帧的实际间隔（ms）：输入每帧刷新一次，按键只可能落在这段时间里。
 var _last_frame_ms: float = 16.7
+## 试玩期间把「不限帧」按显示器刷新率封顶过，退出时要恢复用户设置。
+var _refresh_capped: bool = false
 ## 连续多少个统计窗口装不下目标帧：用来给弱机自动降画质。
 var _slow_windows: int = 0
 ## 高回报率鼠标只提示一次。
@@ -546,6 +548,7 @@ func _start_play() -> void:
 	_ready_phase = "done"
 	_ready_layer.visible = false
 	_running = true
+	_cap_to_refresh()
 	# 鼠标键关掉时只靠键盘，很多人会以为“试玩完全没响应”。开局就说清楚一次。
 	if not replay_mode and not auto_play and _app != null and not bool(_app.mouse_keys) \
 			and not _mouse_keys_hint_shown:
@@ -4368,6 +4371,38 @@ func _retry() -> void:
 	setup(_source_chart if _source_chart != null else chart, 0.0, chart_path)
 
 
+## 「不限」+ 关闭垂直同步时，渲染会在显示器刷新率上下浮动：慢一点就有一批刷新拿到
+## 重复帧、下一拍跳两格（实测 240Hz 屏上 221fps 时 12% 的刷新重复），看起来就是
+## 元素速度忽快忽慢。试玩期间按刷新率封顶、仍不开垂直同步：节奏固定，输入延迟
+## 只多不到一帧。退出试玩时恢复用户设置。
+func _cap_to_refresh() -> void:
+	if _app == null or offline_mode:
+		return
+	var cap := playtest_frame_cap(_app.frame_cap, DisplayServer.screen_get_refresh_rate())
+	if cap < 0:
+		return
+	Engine.max_fps = cap
+	_refresh_capped = true
+
+
+## 试玩期间的帧率：只有「不限」需要按刷新率封顶；读不到刷新率（无头/未知）就不动。
+## 返回 -1 表示保持用户设置。
+static func playtest_frame_cap(frame_cap: String, refresh_hz: float) -> int:
+	if frame_cap != "unlimited" or refresh_hz < 30.0 or refresh_hz > 1000.0:
+		return -1
+	return int(roundf(refresh_hz))
+
+
+func _restore_frame_cap() -> void:
+	if not _refresh_capped:
+		return
+	_refresh_capped = false
+	if _app != null:
+		_app.apply_frame_cap()
+	elif Engine.max_fps > 0:
+		Engine.max_fps = 0
+
+
 func _exit() -> void:
 	_setup_token += 1
 	if _ready_layer != null:
@@ -4384,6 +4419,7 @@ func _exit_tree() -> void:
 	for job in _audio_load_jobs:
 		job.wait_to_finish()
 	_audio_load_jobs.clear()
+	_restore_frame_cap()
 
 
 func _notification(what: int) -> void:
