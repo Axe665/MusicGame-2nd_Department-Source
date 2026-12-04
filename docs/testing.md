@@ -139,6 +139,9 @@ godot --headless --path . res://tests/perf_harness.tscn -- \
 `--scenario=playtest_swipe` 单独测快速划动：按住 + 粒子全开、每帧约 12°，额外输出 `track` 层耗时。
 `--scenario=playtest_fx` 测特效全开：PERFECT 光扇 + 命中脉冲 + 粒子，每帧都有命中（各项预算打满）。
 
+每个场景还会输出 `PERF <scenario>.pipeline_compilations=canvas,mesh,surface,draw,specialization` 以及 `vram_mb`、`tex_mb`，是该场景 warmup 前到采样后的增量；headless 没有光栅化，这五个数都是 0，但照常输出。同样的 `--notes/--keys/--frames` 重跑，`sections` 与这组增量应当一致（帧时间 p50/p95 允许抖动）。
+`--probe-clock` 把时间推进换成固定毫秒步长（默认 1000/60 ms，可用 `--probe-step-ms=` 调整），按谱面 BPM 换算成拍；试玩场景本来就由测试直接写 `time_beat`，这个开关只是让「每帧前进多少拍」显式化，默认关闭时行为不变。合成谱是 120 BPM，旧的每帧 1/60 拍等于 8.333 ms，用 `--probe-step-ms=8.333` 可复现旧节奏。
+
 `tests/` 下还有这些工具：
 
 | 文件 | 用途 |
