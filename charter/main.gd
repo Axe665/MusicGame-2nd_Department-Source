@@ -3737,6 +3737,18 @@ func _open_playtest_setup(from_start: bool) -> void:
 func _open_settings() -> void:
 	if _app == null:
 		return
+	# 另一个 AcceptDialog 还开着时直接 popup 会抢独占焦点（引擎报
+	# "parent window already has another exclusive child"），先收掉已知弹窗。
+	if _playtest_dialog != null:
+		_playtest_dialog.hide()
+	if _report_dialog != null:
+		_report_dialog.hide()
+	if _import_progress != null:
+		_import_progress.hide()
+	if _update_dialog != null:
+		_update_dialog.hide()
+	if _calibration_dialog != null:
+		_calibration_dialog.hide()
 	if _settings_dialog == null:
 		_settings_dialog = AcceptDialog.new()
 		_settings_dialog.min_size = Vector2i(560, 680)
