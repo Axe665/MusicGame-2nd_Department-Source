@@ -322,7 +322,10 @@ var playback_rate: float = 1.0
 var _video_job_token: int = 0
 var _last_cursor_emit: Vector2 = Vector2(-999, -999)
 var _cursor_cache_key: String = ""
+## 按拍升序的谱面缓存（只在本文件内读；拖动时原地修补，见 _ensure_sorted_notes）。
 var _sorted_notes_cache: Array[Note] = []
+## 与缓存逐个对齐的拍号快照：拖动时只靠它找出拍号真的变了的音符。
+var _sorted_notes_beats := PackedFloat64Array()
 class VisiblePath:
 	var parts: Array[Note] = []
 	var first_beat: float = INF
@@ -475,6 +478,13 @@ var _drawing_path: bool = false
 var _path_points: Array[Vector2] = []
 ## 每帧复用的可见音符缓冲，避免 _draw_notes 每次都新建数组。
 var _visible_notes_buf: Array[Note] = []
+## 可见 Path 缓冲：_visible_paths 每次清空重填，_draw_paths 用完即弃。
+var _visible_paths_buf: Array[Note] = []
+## Seek 层的三个取音符缓冲：_draw_seeks → _seek_warnings → _seek_previews 是顺序调用，
+## 但各留一份，避免将来在循环里再取一次窗口时互相踩。
+var _seek_draw_notes: Array[Note] = []
+var _seek_warn_notes: Array[Note] = []
+var _seek_preview_notes: Array[Note] = []
 var _path_head_angle: float = 0.0
 
 
@@ -4420,7 +4430,9 @@ func warm_path_index() -> void:
 
 func _visible_paths(chart: Chart, beat: float) -> Array[Note]:
 	_update_path_index(chart)
-	var visible: Array[Note] = []
+	# 复用同一个数组：_draw_paths 每次调用后就用完，别再每帧新建。
+	var visible: Array[Note] = _visible_paths_buf
+	visible.clear()
 	# Find the first interval that can still be on screen, including chains
 	# whose root is far behind the current beat.
 	var first: int = _path_prefix_end.bsearch(beat)
@@ -4447,8 +4459,9 @@ func _visible_paths(chart: Chart, beat: float) -> Array[Note]:
 
 func _draw_paths(canvas: Control, chart: Chart, t: float, _pre: float) -> void:
 	var visible: Array[Note] = _visible_paths(chart, t)
+	# visible 是复用缓冲，比较用的旧集合必须留一份副本，否则永远是同一个数组。
 	if visible != _overlap_paths:
-		_overlap_paths = visible
+		_overlap_paths = visible.duplicate()
 		_overlap_any = _has_path_overlap(visible)
 		for note: Note in _path_strokes.keys():
 			if not visible.has(note):
@@ -5437,13 +5450,16 @@ func _draw_holds(canvas: Control, chart: Chart, t: float, pre: float) -> void:
 	var visible: Array[Note] = []
 	# 回溯窗口按真实最长音符算：写死 128 拍会白扫上千颗短音符。
 	var back := pre * _max_group_speed_ratio(chart)
-	for note in _notes_in_range(chart, t - back - chart.max_note_length_beats(), t + pre + 0.3):
+	# 按拍降序遍历排序缓存（等价于旧的 sort_custom，但不再每帧排序）。
+	var slice := _notes_slice(chart, t - back - chart.max_note_length_beats(), t + pre + 0.3)
+	var cache := _sorted_notes_cache
+	for i in range(slice.y - 1, slice.x - 1, -1):
+		var note: Note = cache[i]
 		if note.type != "hold":
 			continue
 		var fade_beats := end_fade_beats(chart.timing.bpm_at(note.beat))
 		if t >= _spawn_beat(chart, note.beat, note.group_id) and t <= note.end_beat + maxf(0.3, fade_beats):
 			visible.append(note)
-	visible.sort_custom(func(a: Note, b: Note) -> bool: return a.beat > b.beat)
 	var draw: Dictionary = {}
 	var next_id := -1
 	var next_lead := INF
@@ -5495,16 +5511,7 @@ func _draw_notes(canvas: Control, chart: Chart, t: float, pre: float) -> void:
 	var visible: Array[Note] = _visible_notes_buf
 	visible.clear()
 	# 试玩里音符留到判定出来为止（MISS 窗口最长 0.3s），编辑器预览仍只多留 0.3 拍。
-	var tail_beats := 2.0 if playtest_mode else 0.3
-	for note in _notes_around(chart, t, 0.1, 0.1):
-		if note.type in ["path", "hold", "seek"]:
-			continue
-		if t >= _spawn_beat(chart, note.beat, note.group_id) and t <= note.beat + tail_beats:
-			visible.append(note)
-	visible.sort_custom(func(a: Note, b: Note) -> bool:
-		if not is_equal_approx(a.beat, b.beat):
-			return a.beat > b.beat
-		return _note_layer_rank(a.type) < _note_layer_rank(b.type))
+	_collect_draw_notes(chart, t, 2.0 if playtest_mode else 0.3, visible)
 	for note in visible:
 		if note_is_retired(note_state(note.id)):
 			continue
@@ -5515,6 +5522,28 @@ func _draw_notes(canvas: Control, chart: Chart, t: float, pre: float) -> void:
 				_draw_anchor(canvas, chart, note, t)
 			"bell":
 				_draw_bell(canvas, chart, note, t)
+
+
+## Tap/Anchor/Bell 的可见集合：按拍降序遍历排序缓存；同拍插到层级较低的音符后面，
+## 等价于旧的 sort_custom(拍降序, rank 升序)，但拍号降序时只比一次就停。
+func _collect_draw_notes(chart: Chart, t: float, tail_beats: float, out: Array[Note]) -> void:
+	var window := _beat_window(chart, t, 0.1, 0.1)
+	var slice := _notes_slice(chart, window.x, window.y)
+	var cache := _sorted_notes_cache
+	for i in range(slice.y - 1, slice.x - 1, -1):
+		var note: Note = cache[i]
+		if note.type in ["path", "hold", "seek"]:
+			continue
+		if t < _spawn_beat(chart, note.beat, note.group_id) or t > note.beat + tail_beats:
+			continue
+		var rank := _note_layer_rank(note.type)
+		var at := out.size()
+		while at > 0:
+			var prev: Note = out[at - 1]
+			if not is_equal_approx(prev.beat, note.beat) or _note_layer_rank(prev.type) <= rank:
+				break
+			at -= 1
+		out.insert(at, note)
 
 
 ## 同拍叠放次序（数字小的先画，在下层）：Anchor 宝石最大压底，Tap 次之，Bell 的金键最上。
@@ -5639,7 +5668,8 @@ func _draw_seeks(canvas: Control, chart: Chart, t: float) -> void:
 	var now_ms: float = chart.timing.beat_to_chart_ms(t)
 	_draw_seek_warnings(canvas, _seek_warnings(chart, t, now_ms))
 	var cursor: Vector2 = auto_cursor if auto_cursor.is_finite() else mouse_screen
-	for note in _notes_around(chart, t, 2.0, 0.5):
+	_notes_around(chart, t, 2.0, 0.5, _seek_draw_notes)
+	for note in _seek_draw_notes:
 		if note.type != "seek" or t < _spawn_beat(chart, note.beat, note.group_id):
 			continue
 		var state: String = note_state(note.id)
@@ -5685,7 +5715,8 @@ func _draw_seeks(canvas: Control, chart: Chart, t: float) -> void:
 ## 长出之后交给音符本体，最后 300ms 的就位高亮仍由 _seek_warnings 的 ramp 负责。
 func _seek_previews(chart: Chart, beat: float) -> Array[Dictionary]:
 	var result: Array[Dictionary] = []
-	for note in _notes_in_range(chart, beat, beat + SEEK_PREVIEW_SCAN_BEATS):
+	_notes_in_range(chart, beat, beat + SEEK_PREVIEW_SCAN_BEATS, _seek_preview_notes)
+	for note in _seek_preview_notes:
 		if note.type != "seek" or not chart.note_enabled(note):
 			continue
 		var alpha: float = chart.group_alpha(note.group_id) / 255.0
@@ -5716,7 +5747,8 @@ func _seek_warnings(chart: Chart, beat: float, now_ms: float) -> Array[Dictionar
 	var previous_ms: float = -INF
 	var target_ms: float = INF
 	var targets: Array[Note] = []
-	for note in _notes_in_range(chart, first_beat, last_beat):
+	_notes_in_range(chart, first_beat, last_beat, _seek_warn_notes)
+	for note in _seek_warn_notes:
 		if note.type != "seek" or not chart.note_enabled(note):
 			continue
 		var alpha: float = chart.group_alpha(note.group_id) / 255.0
@@ -7457,47 +7489,92 @@ func note_graphic_radius(kind: String) -> float:
 	return 9.0 * ns
 
 
-## 以“毫秒预读”为准的取音符窗口。
+## 以“毫秒预读”为准的取音符窗口（拍号，返回 Vector2(from, to)）。
 ## 变 BPM 时同一个预读在拍号上会变宽/变窄，按拍号取窗口会让音符提前进/提前出；
 ## 这里先把 t±pre_ms 换成拍号，窗口在时间上永远是同一个长度。
-func _notes_around(chart: Chart, t: float, back: float = 0.0, ahead: float = 0.0) -> Array[Note]:
+func _beat_window(chart: Chart, t: float, back: float, ahead: float) -> Vector2:
 	var pre_ms := _pre_read_ms(chart, t) * _max_group_speed_ratio(chart)
 	var t_ms := chart.timing.beat_to_chart_ms(t)
-	var from_beat := chart.timing.chart_ms_to_beat(t_ms - pre_ms) - back
-	var to_beat := chart.timing.chart_ms_to_beat(t_ms + pre_ms) + ahead
-	return _notes_in_range(chart, from_beat, to_beat)
+	return Vector2(
+		chart.timing.chart_ms_to_beat(t_ms - pre_ms) - back,
+		chart.timing.chart_ms_to_beat(t_ms + pre_ms) + ahead)
 
 
-func _notes_in_range(chart: Chart, from_beat: float, to_beat: float) -> Array[Note]:
-	var stamp := chart._note_stamp()
-	if _sorted_notes_chart != chart or _sorted_notes_stamp != stamp:
-		# 拖音符时 note_version 每帧都变；在 1 万音符上重建排序会 20ms+。
-		# 拖动期间用原始数组线性筛窗口，松手后下一帧再一次性重建。
-		if _app != null and _app.note_drag_active:
-			var scanned: Array[Note] = []
-			for note in chart.notes:
-				if note.beat >= from_beat and note.beat <= to_beat:
-					scanned.append(note)
-			scanned.sort_custom(func(a: Note, b: Note) -> bool: return a.beat < b.beat)
-			return scanned
-		_sorted_notes_chart = chart
-		_sorted_notes_stamp = stamp
-		_sorted_notes_cache = chart.notes.duplicate()
-		_sorted_notes_cache.sort_custom(func(a: Note, b: Note) -> bool: return a.beat < b.beat)
+func _notes_around(chart: Chart, t: float, back: float, ahead: float, out: Array[Note]) -> void:
+	var window := _beat_window(chart, t, back, ahead)
+	_notes_in_range(chart, window.x, window.y, out)
+
+
+## 把 [from_beat, to_beat] 里的音符按拍升序填进 out（调用方复用同一个数组）。
+## out 只保证到下一次取窗口为止，别跨帧留着。
+func _notes_in_range(chart: Chart, from_beat: float, to_beat: float, out: Array[Note]) -> void:
+	var slice := _notes_slice(chart, from_beat, to_beat)
+	out.clear()
+	for i in range(slice.x, slice.y):
+		out.append(_sorted_notes_cache[i])
+
+
+## [from_beat, to_beat] 在 _sorted_notes_cache 里的下标区间 [lo, hi)。
+## 反向遍历这个区间就是旧的「按拍降序」，_draw_notes/_draw_holds 不再每帧 sort_custom。
+func _notes_slice(chart: Chart, from_beat: float, to_beat: float) -> Vector2i:
+	_ensure_sorted_notes(chart)
+	var cache := _sorted_notes_cache
+	return Vector2i(_beat_index(cache, from_beat, false), _beat_index(cache, to_beat, true))
+
+
+## 排序缓存里第一颗边界下标：after=false 取 beat >= value，after=true 取 beat > value。
+func _beat_index(cache: Array[Note], value: float, after: bool) -> int:
 	var low := 0
-	var high := _sorted_notes_cache.size()
+	var high := cache.size()
 	while low < high:
 		var mid := (low + high) / 2
-		if _sorted_notes_cache[mid].beat < from_beat:
+		if cache[mid].beat < value or (after and cache[mid].beat == value):
 			low = mid + 1
 		else:
 			high = mid
-	var result: Array[Note] = []
-	for i in range(low, _sorted_notes_cache.size()):
-		if _sorted_notes_cache[i].beat > to_beat:
-			break
-		result.append(_sorted_notes_cache[i])
-	return result
+	return low
+
+
+## 保证 _sorted_notes_cache 与谱面一致。
+## 拖音符时 note_version 每帧都变；在 1 万音符上重建排序要 20ms+，而拖动实际只改
+## 几颗音符的拍号，所以拖动期间只把这几颗挪到正确位置，松手后再一次性重建。
+func _ensure_sorted_notes(chart: Chart) -> void:
+	var stamp := chart._note_stamp()
+	if _sorted_notes_chart == chart and _sorted_notes_stamp == stamp:
+		return
+	if _sorted_notes_chart == chart and _app != null and _app.note_drag_active \
+			and _sorted_notes_cache.size() == chart.notes.size() and _repair_sorted_notes():
+		_sorted_notes_stamp = stamp
+		return
+	_sorted_notes_chart = chart
+	_sorted_notes_stamp = stamp
+	_sorted_notes_cache = chart.sorted_notes().duplicate()
+	_sorted_notes_beats.resize(_sorted_notes_cache.size())
+	for i in _sorted_notes_cache.size():
+		_sorted_notes_beats[i] = _sorted_notes_cache[i].beat
+
+
+## 位移模式下的缓存修补：缓存里没有挪过位置的音符顺序仍然有效，只把拍号变了的
+## 那几颗摘出来按新拍号插回去。返回 false 表示缓存已不可信，调用方全量重建。
+func _repair_sorted_notes() -> bool:
+	var cache := _sorted_notes_cache
+	var moved: Array[Note] = []
+	for i in cache.size():
+		if cache[i].beat != _sorted_notes_beats[i]:
+			moved.append(cache[i])
+	if moved.is_empty():
+		return true
+	for note in moved:
+		var at := cache.find(note)
+		if at < 0:
+			return false
+		cache.remove_at(at)
+		_sorted_notes_beats.remove_at(at)
+	for note in moved:
+		var at := _beat_index(cache, note.beat, true)
+		cache.insert(at, note)
+		_sorted_notes_beats.insert(at, note.beat)
+	return true
 
 
 func _note_scale() -> float:

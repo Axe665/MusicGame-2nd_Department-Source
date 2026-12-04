@@ -85,6 +85,7 @@ func _initialize() -> void:
 		"test_ring_timeline_command_lanes",
 		"test_ring_timeline_command_copy_paste",
 		"test_ring_note_lane_cache",
+		"test_note_window_cache",
 		"test_ring_timeline_filter_menu",
 		"test_ring_playhead_only_redraws_overlay",
 		"test_ring_marquee_and_drag",
@@ -2407,6 +2408,87 @@ func test_ring_note_lane_cache() -> bool:
 	timeline.free()
 	workspace.free()
 	app.free()
+	return true
+
+
+func test_note_window_cache() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	# 8 拍上叠一颗 Anchor + Tap + Bell：同拍叠放次序必须还是「Anchor 压底、Bell 最上」。
+	var same_beat := ["bell", "anchor", "tap"]
+	var id := 1
+	for i in 40:
+		var type: String = ["tap", "hold", "anchor", "bell"][i % 4]
+		var beat := float(i) * 0.5 + 0.25
+		if i < 3:
+			type = same_beat[i]
+			beat = 8.0
+		var note := Note.new(type, beat, 0.0, 60.0)
+		note.id = id
+		id += 1
+		if type == "hold":
+			note.end_beat = note.beat + 2.0
+		chart.notes.append(note)
+	var preview := Preview3D.new()
+	var out: Array[Note] = []
+	preview._notes_in_range(chart, 4.0, 9.0, out)
+	var want: Array[Note] = []
+	for note in chart.notes:
+		if note.beat >= 4.0 and note.beat <= 9.0:
+			want.append(note)
+	want.sort_custom(func(a: Note, b: Note) -> bool: return a.beat < b.beat)
+	# 同拍之间的先后是排序实现给的，不比较；只比较拍号序列 + 音符集合。
+	var beats_match := out.size() == want.size()
+	if beats_match:
+		for i in out.size():
+			if out[i] != want[i] and absf(out[i].beat - want[i].beat) > 0.000001:
+				beats_match = false
+				break
+	ok(beats_match, "音符窗口和暴力扫窗口一致，且按拍升序")
+	var out_ids: Array[int] = []
+	for note in out:
+		out_ids.append(note.id)
+	var want_ids: Array[int] = []
+	for note in want:
+		want_ids.append(note.id)
+	out_ids.sort()
+	want_ids.sort()
+	eq(out_ids, want_ids, "音符窗口不多不少")
+	# 旧的绘制次序 = sort_custom(拍降序, 同拍 rank 升序)：新次序必须是它的不动点。
+	var drawn: Array[Note] = []
+	preview._collect_draw_notes(chart, 9.0, 2.0, drawn)
+	var reference: Array[Note] = drawn.duplicate()
+	reference.sort_custom(func(a: Note, b: Note) -> bool:
+		if not is_equal_approx(a.beat, b.beat):
+			return a.beat > b.beat
+		return Preview3D._note_layer_rank(a.type) < Preview3D._note_layer_rank(b.type))
+	var drawn_ids: Array[int] = []
+	for note in drawn:
+		drawn_ids.append(note.id)
+	var reference_ids: Array[int] = []
+	for note in reference:
+		reference_ids.append(note.id)
+	ok(drawn.size() > 4, "绘制窗口里有多颗音符可比较")
+	eq(drawn_ids, reference_ids, "绘制次序（拍降序 + 同拍按层级）和旧比较器一致")
+	# 拖动：每帧都改一颗音符的拍号，缓存必须原地修补成和整谱重排一样的顺序。
+	var app: App = load("res://charter/app.gd").new()
+	app.note_drag_active = true
+	preview._app = app
+	preview._notes_in_range(chart, 0.0, 40.0, out)
+	for step in 20:
+		chart.notes[step * 2].beat = 50.0 + float(step) * 0.5
+		chart.note_version += 1
+		preview._notes_in_range(chart, 0.0, 40.0, out)
+	var expected: Array[Note] = chart.notes.duplicate()
+	expected.sort_custom(func(a: Note, b: Note) -> bool: return a.beat < b.beat)
+	eq(preview._sorted_notes_cache, expected, "拖动期间的原地修补和整谱重排结果一致")
+	var moved_into: Note = chart.notes[1]
+	moved_into.beat = 6.0
+	chart.note_version += 1
+	preview._notes_in_range(chart, 5.0, 7.0, out)
+	ok(out.has(moved_into), "拖进窗口的音符立刻出现在窗口里")
+	app.free()
+	preview.free()
 	return true
 
 
@@ -5173,7 +5255,9 @@ func test_group_note_speed() -> bool:
 		"slowed note moves at half speed")
 	near(preview._note_progress(chart, note, note.beat), 1.0, 0.001, "slowed note lands on its beat")
 	var early := chart.timing.spawn_beat(note.beat, 1500.0)
-	ok(preview._notes_around(chart, early, 0.1, 0.1).has(note),
+	var early_window: Array[Note] = []
+	preview._notes_around(chart, early, 0.1, 0.1, early_window)
+	ok(early_window.has(note),
 		"slow group note enters the draw window before the normal 1s pre-read")
 	preview.free()
 	return true
