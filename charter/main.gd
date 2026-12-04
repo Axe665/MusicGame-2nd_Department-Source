@@ -228,6 +228,8 @@ const VALIDATION_POPUP_LIFETIME := 5.0
 ## 编辑器播放：提前 1 秒把未来事件交给原生层；单帧上限防止超密谱卡住主线程。
 const SFX_PREROLL_MS := 1000.0
 const SFX_PREROLL_MAX := 600
+## seek 后 reset_at 要等一个 mix block 才生效；这两帧先走即时，别把刚排的事件清掉。
+var _sfx_seek_grace: int = 0
 ## 所有音量滑条（编辑器音频弹窗 + 设置 + 试玩设置），打开面板时统一同步。
 var _volume_sliders: Array = []
 
@@ -2305,7 +2307,9 @@ func _fire_editor_sfx(beat: float) -> void:
 	if beat < _sfx_last_beat - 0.001:
 		_reanchor_editor_sfx(beat)
 		return
-	var prescheduled := _editor_pre_scheduled()
+	var prescheduled := _editor_pre_scheduled() and _sfx_seek_grace <= 0
+	if _sfx_seek_grace > 0:
+		_sfx_seek_grace -= 1
 	var timing: TimingMap = _app.chart.timing
 	var offset_ms: float = _app.chart.offset_ms
 	var horizon_ms := INF
@@ -2353,7 +2357,8 @@ func _reanchor_editor_sfx(beat: float) -> void:
 	if not _editor_pre_scheduled():
 		return
 	var ms: float = _app.chart.timing.beat_to_chart_ms(beat)
-	_sfx.seek_native(maxf(0.0, (ms - _app.chart.offset_ms) / 1000.0))
+	if _sfx.seek_native(maxf(0.0, (ms - _app.chart.offset_ms) / 1000.0)):
+		_sfx_seek_grace = 2
 
 
 ## 静止档：前台静置 3s 降到 60fps（操作手感不变，少烧 90% CPU），

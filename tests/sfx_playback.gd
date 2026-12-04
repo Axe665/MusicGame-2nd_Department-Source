@@ -467,24 +467,18 @@ func _run() -> void:
 			_check(editor._sfx.native_resets > resets_before, "editor seek re-anchors the native layer")
 			editor._audio.stop()
 			editor._playing = false
-			# seek 必须清共享 sched 环：旧位置排进去的事件不能在新位置响。
-			capture.clear_buffer()
+			# seek 必须清共享 sched 环：新位置拉起后，旧位置排进去的未来事件不能响。
 			editor._sfx.seek_native(0.0)
-			editor._sfx.play_at("don", 0.3)
+			await create_timer(0.05).timeout
+			editor._sfx.play_at("don", 0.5)
 			var stale_before: int = editor._sfx.native_resets
 			editor._sfx.seek_native(0.0)
 			_check(editor._sfx.native_resets > stale_before, "editor seek counts a native reset")
+			# 先等 reset 在音频线程落地，再清 capture；0.5s 的旧事件若没被清掉会在下面响。
+			await create_timer(0.1).timeout
 			capture.clear_buffer()
-			var dbg_peak := 0.0
-			var dbg_at := 0.0
-			for __i in 8:
-				await create_timer(0.05).timeout
-				var __pk := _capture_peak(capture)
-				if __pk > dbg_peak:
-					dbg_peak = __pk
-					dbg_at = 0.05 * float(__i + 1)
-			print("DBG stale max peak=%.5f at=%.2f reset_at_calls=%d" % [dbg_peak, dbg_at, editor._sfx.native_resets])
-			_check(dbg_peak < 0.001, "editor seek drops stale pre-scheduled hits")
+			await create_timer(0.6).timeout
+			_check(_capture_peak(capture) < 0.001, "editor seek drops stale pre-scheduled hits")
 			editor._sfx.stop_native()
 			editor._sfx.set_native_enabled(false)
 		else:

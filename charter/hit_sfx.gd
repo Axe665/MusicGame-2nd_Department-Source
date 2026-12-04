@@ -224,8 +224,9 @@ func seek_native(sec: float) -> bool:
 	if not can_schedule():
 		return false
 	native_resets += 1
-	# _start() 只清声部、不清共享 sched/now 环；先 reset_at 把旧预排丢掉，
-	# 否则 seek/循环到新位置后，旧事件还会按旧目标时间响。
+	# 先停旧 playback，避免它在新位置消费/保留旧 sched；再 reset 清环并重设 playhead。
+	if _native_player != null:
+		_native_player.stop()
 	_native_stream.call("reset_at", maxf(0.0, sec))
 	_ensure_native_player()
 	_native_player.play(maxf(0.0, sec))
