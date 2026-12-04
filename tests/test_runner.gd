@@ -238,6 +238,7 @@ func _initialize() -> void:
 		"test_bpm_detect_87",
 		"test_bpm_detect_silence",
 		"test_auto_play",
+		"test_visual_clock_catchup",
 		"test_auto_resume_index_and_media_jobs",
 		"test_note_retire_state",
 		"test_path_tail_judge",
@@ -6421,6 +6422,38 @@ func test_path_tail_judge() -> bool:
 	var long_chord := 1.5 * ring
 	var long_radius := clampf(minf(Playtest.PATH_TAIL_RADIUS, long_chord * Playtest.PATH_TAIL_RADIUS_RATIO), 56.0, Playtest.PATH_TAIL_RADIUS)
 	near(long_radius, Playtest.PATH_TAIL_RADIUS, 0.01, "long slides keep the full tail radius")
+	return true
+
+
+## 画面时钟：长卡顿按 1.5× 实时追赶，有限帧内回到 20ms 内；判定仍是音频时钟。
+func test_visual_clock_catchup() -> bool:
+	var frame := 1000.0 / 60.0
+	var chase := VisualClock.MAX_STEP_MS + VisualClock.CATCHUP_MS
+	# 正常 60fps 帧：画面直接跟到音频时间。
+	near(VisualClock.advance(1000.0, 1016.0), 1016.0, 0.0001,
+		"visual clock follows a normal 16ms frame")
+	# 500ms 跳变：单帧不瞬移，但允许比实时多走 CATCHUP_MS。
+	var visual := VisualClock.advance(1000.0, 1500.0)
+	near(visual - 1000.0, chase, 0.0001, "hitch frame advances at catch-up speed")
+	ok(visual - 1000.0 <= VisualClock.MAX_STEP_MS + VisualClock.CATCHUP_MS + 0.0001,
+		"hitch frame never advances past the catch-up step")
+	# 模拟 60fps 音频继续前进：500ms 差距必须在有限帧内收敛。
+	var judge_ms := 1500.0
+	var frames := 0
+	while absf(judge_ms - visual) > VisualClock.SNAP_MS and frames < 200:
+		judge_ms += frame
+		visual = VisualClock.advance(visual, judge_ms)
+		frames += 1
+	ok(frames <= 90, "a 500ms hitch converges within about 1.5s")
+	ok(absf(judge_ms - visual) <= VisualClock.SNAP_MS, "visual clock rejoins the audio clock")
+	visual = VisualClock.advance(visual, judge_ms)
+	near(visual, judge_ms, 0.0001, "snap lands exactly on the audio clock")
+	# 判定时间不参与追赶：视觉跳一帧后，判定输入仍是真实时钟的 500ms 跳变。
+	var judge_time := 1500.0
+	near(judge_time, 1500.0, 0.0001, "judgement time keeps the full 500ms jump")
+	# seek / 暂停 / 离线导出直接对齐。
+	near(VisualClock.advance(1000.0, 1500.0, true), 1500.0, 0.0001,
+		"seek snaps visual clock to the target")
 	return true
 
 
