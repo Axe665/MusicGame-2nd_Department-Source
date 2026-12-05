@@ -58,6 +58,7 @@ func _initialize() -> void:
 		"test_path_paste_chain",
 		"test_path_chain_judgement",
 		"test_ribbon_arrays",
+		"test_red_region_approach_window",
 		"test_path_preview_visibility",
 		"test_path_stroke_cache",
 		"test_path_erase_overlap",
@@ -684,9 +685,18 @@ func test_boundary_frame() -> bool:
 	for beat in [0.0, 7.999, 8.0, 9.0, 10.0, 12.0, 12.125, 12.25, 12.5, 13.0, 20.0, 21.0, 24.25, 25.0]:
 		var frame := BoundaryFrame.new(chart, beat, previous)
 		var points := frame.sample_points(128)
+		# 打包版采样（环带/特效表热路径）必须和字典版、精确点求值逐位一致。
+		var ring := frame.sample_ring(128)
+		var ring_points: PackedVector2Array = ring[0]
+		var ring_gaps: PackedByteArray = ring[1]
+		eq(ring_points.size(), 128, "packed ring samples keep the requested count")
 		for i in points.size():
 			var expected := BoundaryRuntime.eval_point(chart, float(i) / 128.0, beat)
 			if (points[i].point as Vector2).distance_to(expected.point) > 0.00001 or points[i].gap != expected.gap:
+				matches = false
+			if ring_points[i].distance_to(expected.point) > 0.00001 \
+					or (ring_gaps[i] != 0) != expected.gap \
+					or ring_points[i] != (points[i].point as Vector2):
 				matches = false
 		for u in [-0.25, 0.0, 0.03125, 0.12345, 0.50789, 1.0]:
 			var actual := frame.point_at(u)
@@ -1336,6 +1346,29 @@ class PathStrokeProbe:
 
 
 ## 环带网格：数组几何与逐顶点 ImmediateMesh 时代一致；原地刷新必须和重建逐字节相同。
+## 红区进场的拍号截断（`_draw_red_regions` 的 fast path）必须和 `TimingMap.approach`
+## 逐点一致：它只是把「离得还很远」的区域提前挡掉，不能改变进度曲线。
+func test_red_region_approach_window() -> bool:
+	var chart := DemoChart.make_demo()
+	var region := Region.new(1, 20.0, 21.0)
+	var travel := chart.note_fall_ms()
+	var matches := true
+	for i in 600:
+		var t := -5.0 + float(i) * 0.05
+		var expected := clampf(chart.timing.approach(region.start_beat, t, travel), 0.0, 1.0)
+		var now_ms := chart.timing.beat_to_chart_ms(t)
+		var start_ms := chart.timing.beat_to_chart_ms(region.start_beat)
+		var actual := 0.0
+		if t >= region.start_beat:
+			actual = 1.0
+		elif start_ms <= now_ms + travel:
+			actual = clampf((now_ms - start_ms + travel) / travel, 0.0, 1.0)
+		if absf(actual - expected) > 0.000001:
+			matches = false
+	ok(matches, "red region approach window matches the timing map")
+	return true
+
+
 func test_ribbon_arrays() -> bool:
 	var points: Array[Dictionary] = []
 	for i in 8:
