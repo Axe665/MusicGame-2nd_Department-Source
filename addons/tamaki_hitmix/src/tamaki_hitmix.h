@@ -5,6 +5,7 @@
 #include <godot_cpp/classes/audio_stream.hpp>
 #include <godot_cpp/classes/audio_stream_playback.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
+#include <godot_cpp/variant/packed_float32_array.hpp>
 
 #include <atomic>
 #include <cstdint>
@@ -17,6 +18,8 @@ namespace godot {
 namespace hitmix {
 constexpr int MAX_SAMPLES = 16;
 constexpr int MAX_VOICES = 32;
+constexpr int FFT_SIZE = 1024;
+constexpr int FFT_BANDS = 256;
 
 struct Sample {
 	bool valid = false;
@@ -44,7 +47,9 @@ struct Voice {
 	int64_t start_frame = 0;
 	double pos = 0.0;
 	double step = 1.0;
-	float gain = 1.0f;
+	// 已含等功率声像系数：pan=0 时等于事件 gain（与没有 pan 时的乘法顺序逐位相同）。
+	float gain_left = 1.0f;
+	float gain_right = 1.0f;
 	// 声部自己持有一份 bank 引用：热换采样后旧 bank 仍随声部存活，最后一个引用释放时自动回收。
 	std::shared_ptr<const Bank> bank;
 };
@@ -54,6 +59,7 @@ struct Event {
 	int64_t target = -1;
 	float pitch = 1.0f;
 	float gain = 1.0f;
+	float pan = 0.0f; // -1 左 .. +1 右，等功率，0 为原样
 	bool cut = false;
 };
 
@@ -65,6 +71,20 @@ struct Music {
 	std::vector<int16_t> pcm; // interleaved L,R
 };
 
+// 流式 BGM：固定容量的单生产者/单消费者环，PCM 已是输出采样率（s16le 立体声）。
+// 生产者是 GDScript 解码线程（push_music_pcm），消费者是音频线程（_mix 只读）。
+struct MusicRing {
+	std::vector<int16_t> pcm; // interleaved L,R
+	uint32_t capacity = 0; // frames
+	int rate = 48000;
+	int64_t length_frames = 0;
+	std::atomic<uint64_t> head{ 0 }; // 生产者发布的帧数
+	std::atomic<uint64_t> tail{ 0 }; // 音频线程已消费的帧数
+	std::atomic<uint32_t> generation{ 1 };
+	std::atomic<bool> eof{ false };
+	std::atomic<int64_t> underruns{ 0 };
+};
+
 struct Layer {
 	// 只在每个 mix block 开始拷一次引用、主线程换 bank 时写一次；拷贝/赋值都在锁内，锁外做整 bank 拷贝。
 	std::mutex bank_mutex;
@@ -72,6 +92,8 @@ struct Layer {
 	// BGM 和打击音共用这一层：起播/块开始拷引用，之后混音线程不再持锁。
 	std::mutex music_mutex;
 	std::shared_ptr<const Music> music;
+	// 流式解码环：指针只换不删（旧环留在 keepalive 里），音频线程无锁读。
+	std::atomic<hitmix::MusicRing *> stream{ nullptr };
 	std::atomic<uint32_t> now_head{ 0 };
 	std::atomic<uint32_t> now_tail{ 0 };
 	Event now[128];
@@ -98,8 +120,30 @@ class TamakiHitPlayback : public AudioStreamPlayback {
 	std::atomic<bool> drop_voices{ false };
 	std::shared_ptr<const hitmix::Music> music;
 	double music_pos = 0.0; // 音乐源帧（不是输出帧）
+	// 流式 BGM：环指针按块取一次，gen 变化时丢弃已在环里的旧位置数据。
+	hitmix::MusicRing *ring = nullptr;
+	uint32_t seen_stream_gen = 0;
+	double ring_pos = 0.0;
 	std::atomic<float> music_gain{ 1.0f };
 	std::atomic<float> sfx_gain{ 1.0f };
+	// Master 前瞻限幅：lookahead 帧的延迟线 + 滑动窗口峰值 + 释放。离线渲染同样走它。
+	std::vector<float> limit_l;
+	std::vector<float> limit_r;
+	std::vector<float> limit_peak; // 单调队列的 |x|
+	std::vector<uint64_t> limit_seq;
+	int limit_head = 0;
+	int limit_tail = 0;
+	int limit_pos = 0;
+	int limit_lookahead = 0;
+	uint64_t limit_index = 0;
+	float limit_gain = 1.0f;
+	float limit_ceiling = 0.0f; // 由 dBFS 换算，见 _mix 初始化
+	std::atomic<float> limit_release_ms{ 80.0f };
+	// 实时振幅/频谱：1024 点 Hann 窗 FFT，双缓冲发布。
+	float fft_hist[hitmix::FFT_SIZE];
+	uint32_t fft_write = 0;
+	std::atomic<uint32_t> amp_seq{ 0 };
+	float amp_buf[2][2 + hitmix::FFT_BANDS];
 	bool offline = false;
 	// 设备回调观测（--audio-debug 基线）：块数、块长、最大块间隔。
 	std::atomic<int64_t> mix_blocks{ 0 };
@@ -108,6 +152,10 @@ class TamakiHitPlayback : public AudioStreamPlayback {
 	std::atomic<int64_t> max_block_gap_ns{ 0 };
 	uint32_t seen_generation = 1;
 	hitmix::Voice voices[hitmix::MAX_VOICES];
+
+	void mix_stream(AudioFrame *p_buffer, int32_t p_frames, float p_rate_scale);
+	void reset_limiter();
+	void reset_analysis();
 
 protected:
 	static void _bind_methods();
@@ -130,6 +178,12 @@ public:
 	// 离线渲染用同一段 _mix()；不打开也不依赖 AudioServer/设备。
 	void start_offline(double p_from_sec);
 	godot::PackedByteArray render_offline(int32_t p_frames);
+	// 流式 BGM 的欠载次数：每个出现缺样本的 block 记一次，只增不减。
+	int64_t get_music_underruns() const;
+	// [0]=L 峰值 [1]=R 峰值 [2..257]=256 个线性频段（0..Nyquist，最大幅度归一化到 1）。
+	godot::PackedFloat32Array get_amplitudes();
+	void set_limiter_release(float p_release_ms);
+	double get_limiter_lookahead_ms() const;
 
 	void set_layer(hitmix::Layer *p_layer, float p_mix_rate, double p_length);
 };
@@ -156,13 +210,23 @@ public:
 	void set_length(double p_seconds);
 	void set_sample(int p_sample_id, const PackedByteArray &p_pcm, int p_rate);
 	void cut_sample(int p_sample_id);
-	void push_hit(int p_sample_id, float p_pitch, float p_gain);
-	void push_hit_at(int p_sample_id, double p_at_sec, float p_pitch, float p_gain);
+	void push_hit(int p_sample_id, float p_pitch, float p_gain, float p_pan = 0.0f);
+	void push_hit_at(int p_sample_id, double p_at_sec, float p_pitch, float p_gain, float p_pan = 0.0f);
 	void reset_at(double p_sec);
 	// 统一混音：把整段 BGM 交给同一个 playback 混。pcm 是 s16le 立体声交错。
 	void set_music(const PackedByteArray &p_pcm, int p_rate);
 	void clear_music();
 	double get_music_seconds() const;
+
+	// 流式 BGM：只分配固定长度的环，之后由 push_music_pcm 边解边喂。
+	bool set_music_stream(int p_rate, double p_seconds);
+	int push_music_pcm(const PackedByteArray &p_pcm, int64_t p_generation);
+	void end_music_stream(int64_t p_generation);
+	// seek：作废旧位置的数据并让生产者重新定位（生产者用新的 generation 推送）。
+	void reset_music_stream();
+	void clear_music_stream();
+	int64_t get_music_stream_generation() const;
+	int get_music_resident_bytes() const;
 };
 
 } // namespace godot

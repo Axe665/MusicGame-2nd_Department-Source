@@ -216,6 +216,19 @@ func set_music(pcm: PackedByteArray, rate: int) -> bool:
 	return true
 
 
+## 统一混音的流式 BGM：只分配固定长度的环，解码由 AudioMix.StreamDecoder 喂。
+func start_music_stream(seconds: float) -> bool:
+	if _native_stream == null or not _native_stream.has_method("set_music_stream"):
+		return false
+	return bool(_native_stream.call("set_music_stream", int(AudioServer.get_mix_rate()), seconds))
+
+
+## seek 前调用：丢弃环里旧位置的数据，解码线程随后用新 generation 从新位置喂。
+func reset_music_stream() -> void:
+	if _native_stream != null and _native_stream.has_method("reset_music_stream"):
+		_native_stream.call("reset_music_stream")
+
+
 ## 回退到两播放器前必须清掉音乐，否则打击音播放器会顺带把 BGM 也放出来。
 func clear_music() -> void:
 	if _native_stream != null and _native_stream.has_method("clear_music"):

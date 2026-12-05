@@ -1,6 +1,6 @@
 # 音频后端重做方案
 
-> 状态：设计 + 测量方案 + 阶段 1/2 的首个实现。默认播放路径仍是原来的两播放器；统一混音用项目设置开关启用。本文所有“现状”判断都带 `file:line`；候选库的结论按本仓库的平台与需求打分，不是通用评测。
+> 状态：设计 + 测量方案 + 阶段 1/2/3 的实现。默认播放路径仍是原来的两播放器；统一混音用项目设置开关启用。本文所有“现状”判断都带 `file:line`；候选库的结论按本仓库的平台与需求打分，不是通用评测。
 >
 > 目标不是“换一个更高级的音频库”，而是让 **BGM 和打击音在同一个混音回调里、用同一个采样计数器** 前进；设备层是否替换是后话。
 
@@ -131,14 +131,47 @@ now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix
 
 ### 2.4 解码与缓冲
 
-- 新增 `MusicDecoder` 线程：`ma_decoder` 输出 `f32 stereo @ mix_rate`，填 0.5–1 秒的 SPSC ring；回调只读 ring。
-- 解码格式：
-  - WAV / FLAC / MP3：miniaudio 内置（`ma_decoder`）。
-  - OGG Vorbis：miniaudio 的 `extras/stb_vorbis.c` 自定义后端，或先用 `stb_vorbis` 解码再送 ring。
-  - M4A/AAC/OPUS/WebM：沿用现有 `MediaIO.prepare_audio()` 转 OGG（`core/media_io.gd:259-282`），再由 Vorbis 解码。
-- 大于 64MB 的 WAV 不再强制转 OGG：流式解码只保留 ring 和 decoder 状态；现有 64MB 逻辑（`core/media_io.gd:236-268`）作为回退保留。
-- 解码线程按 `seek_generation` 处理 seek；seek 后清 ring，回调看到新 generation 就丢弃旧数据。
-- 起播前预填至少 50ms ring，再让 `mix_frames` 开始走；避免第一块是静音但时钟已经前进。
+- 已实现（不引入新依赖）：`AudioMix.StreamDecoder` 用 `OS.execute_with_pipe` 起 ffmpeg
+  （`-f s16le -ac 2 -ar <mix_rate> pipe:1`），在独立 GDScript 线程里读 stdout，
+  通过 `TamakiHitStream.push_music_pcm()` 写进原生 **固定容量 SPSC ring**；
+  `_mix()` 只读 ring，不分配、不等待。
+- ring 容量 = `clamp(曲长, 0.25s, 2s) × mix_rate`，所以常驻 PCM 与曲长无关：
+  10 分钟曲目仍是 **≤ 384KB**（2 秒 @48k 立体声 s16），而不是 115MB。
+- 格式上限不变：还是走现有 `MediaIO`/ffmpeg 管线（WAV/OGG/MP3/FLAC 及转码缓存），
+  只是从“整曲落盘再读”改成“边解边喂”。
+- underrun：环空时 `_mix()` 补静音并给原子计数器 `get_music_underruns()` +1；
+  不重试、不阻塞音频线程。解码线程环满时自己 `OS.delay_msec(2)` 等消费者。
+- seek：`Playtest` 先 `reset_music_stream()`（`tail = head`、generation++），再让
+  `StreamDecoder` 杀掉旧 ffmpeg、用 `-ss` 从新位置重开。旧线程剩下的推送给
+  generation 校验丢弃；seek 边界最多丢一个 block 的数据。
+- 离线导出仍用 `set_music(整曲 PCM)`：不依赖墙钟/线程调度，同一输入两次渲染逐字节一致。
+  `set_music` 与 `set_music_stream` 二选一，`_mix()` 优先用 ring。
+
+### 2.4.1 FFT 振幅/频率（对齐 lazer 语义）
+
+- 每个 mix block 在限幅后对 L/R 取峰值，并把 1024 点 Hann 窗 FFT 的幅度发布成
+  **256 个线性频段（0..Nyquist，≈93.75Hz/格 @48k）**。lazer 的
+  `BassAmplitudeProcessor` 是 `ChannelGetLevel(1/60s, Stereo)` + `FFT512`、256 段（≈78Hz/格
+  @44.1k）；频段数与语义对齐，数值不要求与 BASS 逐位相同。
+- `get_amplitudes()` 返回 258 个 float：`[0]=L 峰值 [1]=R 峰值 [2..257]=频段幅度`，
+  幅度归一化到“满幅正弦 ≈ 1.0”。双缓冲 + 序号（奇数写入中）发布，读侧不加锁。
+- 这是给视觉/特效用的；BPM 检测仍走 `core/bpm_detect.gd`，不用它。
+
+### 2.4.2 采样声像（pan）
+
+- `push_hit(..., gain, pan)` / `push_hit_at(..., gain, pan)` 增加 `pan ∈ [-1,1]`，
+  等功率：`gain_l = gain * sqrt(1-pan)`、`gain_r = gain * sqrt(1+pan)`。
+  `pan=0` 时两系数都是 `1.0`，与旧的四参数调用逐位相同；−1/+1 时对侧声道为 0。
+
+### 2.4.3 Master 前瞻限幅
+
+- 统一混音（`_mix()` 里有 BGM 时）在输出前走 **5ms lookahead** 限幅：
+  ceiling −0.3dBFS（≈0.966），释放时间默认 80ms、可用 `set_limiter_release(ms)` 调；
+  攻击即时，最后再 clamp 到 ceiling。legacy 的纯打击音流不经过它，行为不变。
+- 代价是固定 **5ms 输出延迟**：`Playtest._effective_latency()` 在统一模式下加
+  `AudioMix.LIMITER_LOOKAHEAD_MS`，所以判定用的 `heard_ms` 不变。
+- 离线导出同样经过限幅（同一段 `_mix()`），因此导出/回放也有这 5ms 固定延迟；
+  同一输入逐字节一致的性质不变。
 
 ### 2.5 总线与限幅
 
@@ -245,13 +278,22 @@ now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix
 | 4 | 时钟/总线/设备/导出/BGA | 默认 Linux/Windows | 判定、音量、导出、BGA 全走新时钟 | 全套 + 导出确定性 | 分项开关 |
 | 5 | 可选换设备 | `audio_device=miniaudio` | 只有测量不达标才开 | loopback/热插拔/独占 | 切回 `godot` |
 
-> 阶段 1 已完成（`--audio-debug` 每帧 CSV，见 5.6）。阶段 2 本轮先做了**“单播放器 + 单一采样计数器 + 开关 + 确定性导出”**：
+> 阶段 1 已完成（`--audio-debug` 每帧 CSV，见 5.6）。阶段 2/3 本轮已把统一模式做成
+> **流式解码 + 统一混音 + 确定性导出**：
 >
-> - 原生层：`TamakiHitStream` 新增 `set_music(pcm, rate)`，BGM（s16 立体声）与打击音在同一个 `TamakiHitPlayback::_mix()` 相加，只有 `get_mix_frames()` 一个计数器；新增 `start_offline()` / `render_offline(frames)`，导出走同一段 `_mix()`。
-> - 开关：`audio/engine="legacy"|"unified"`（默认 `legacy`）、`audio/export_engine="legacy"|"engine"`（默认 `legacy`），命令行 `-- --audio-engine=unified` / `-- --audio-export=engine` 可临时 A/B。
-> - 未做：`ma_decoder`/`stb_vorbis` 流式解码。BGM 目前由 ffmpeg 整曲解成 s16 48k 常驻内存（2 分钟约 23MB，10 分钟约 115MB，R5）；解码线程 + SPSC ring 留到下一轮，调用方 API 不变。
-> - 未做：阶段 4 的时钟/总线/BGA 默认切换。统一模式里时钟仍读同一个 playback 的 `get_playback_position()`（即 `playhead/mix_rate`），但 `AudioClock` 本身没删中位数冻结。
-> - 设备：统一模式在 `audio_device_changed` 后按最后听到的位置重锚（2.6 的最小实现）；legacy 行为不变。
+> - 原生层：`TamakiHitStream` 在同一个 `TamakiHitPlayback::_mix()` 里混 BGM 和打击音，
+>   只有 `get_mix_frames()` 一个计数器；新增 `start_offline()` / `render_offline(frames)`，
+>   导出走同一段 `_mix()`。
+> - 流式 BGM：`set_music_stream(rate, seconds)` 分配固定 ring，`push_music_pcm()` 由
+>   `AudioMix.StreamDecoder` 的解码线程喂；`get_music_resident_bytes()` 可断言常驻 PCM
+>   只有 ring 大小。整曲 `set_music()` 只留给离线导出。
+> - FFT/声像/限幅：`get_amplitudes()`（258 个 float）、`push_hit*` 的 `pan`、
+>   5ms 前瞻限幅（见 2.4.1–2.4.3）。
+> - 开关：`audio/engine="legacy"|"unified"`（默认 `legacy`）、`audio/export_engine="legacy"|"engine"`
+>   （默认 `legacy`），命令行 `-- --audio-engine=unified` / `-- --audio-export=engine` 可临时 A/B。
+> - 未做：阶段 4 的时钟/总线/BGA 默认切换；统一模式仍读同一个 playback 的
+>   `get_playback_position()`，`AudioClock` 的中位数冻结还在。设备层仍是 Godot。
+
 
 ### 阶段 0：先测量，不改代码
 
@@ -288,25 +330,21 @@ now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix
 
 **第一步建议就到这里，不要顺手改时钟。** 先把“差多少”测出来，再决定统一混音的验收阈值。
 
-### 阶段 2：BGM 解码进扩展
+### 阶段 2：BGM 解码进扩展（已实现，走 ffmpeg 管线）
 
-- 在 `addons/tamaki_hitmix` 增加 `MusicDecoder`：
-  - `#define MA_NO_DEVICE_IO`，只编译 `ma_decoder`；OGG 加 `stb_vorbis`；
-  - 解码线程填 SPSC ring，输出 `f32 stereo @ AudioServer.get_mix_rate()`；
-  - 暴露 `load(path)`、`seek(sec)`、`get_length()`、`get_position_frames()`、`is_ready()`。
-- 新增 `TamakiMusicStream`（或先并入 `TamakiHitStream` 的资源对象），但仍然用独立的 `AudioStreamPlayer` 播放；这一步只替换 BGM 解码，不合并打击音。
-- 保留 Godot 解码路径作为 `audio_decoder=godot`；默认先不切换。
-- 格式策略：
-  - WAV/FLAC/MP3 直接 `ma_decoder`；
-  - OGG 走 stb_vorbis；
-  - M4A/AAC/OPUS/WebM 先 `MediaIO.prepare_audio()` 转 OGG（`core/media_io.gd:259-282`）；
-  - >64MB WAV 直接流式解码，不再强制转 OGG；保留旧逻辑作回退（`core/media_io.gd:236-268`）。
-- 测试：
-  - 每种格式加载成功，`get_length()` 与 Godot `AudioStream.get_length()`/ffprobe 差 < 1ms；
-  - seek 到 0/25/50/75/100%，解码 0.5s，和 Godot 解码路径做互相关，偏移 < 1ms；
-  - 连续播放 10 分钟，`position_frames / mix_rate` 与墙钟漂移 < 10ppm；
-  - Vorbis 时长/seek 单独列用例（miniaudio 的 `ma_decoder_get_length_in_pcm_frames()` 对 Vorbis 返回 0，必须用 stb_vorbis/外部时长，见风险 R1）。
-- 回退：`audio_decoder=godot` 立即回到现有 `AudioStreamPlayer`。
+- 原方案考虑 `ma_decoder` + `stb_vorbis`；实际实现复用现有 `MediaIO`/ffmpeg，避免新增依赖：
+  - `AudioMix.StreamDecoder` 在独立线程里读 `ffmpeg -f s16le -ac 2 -ar <mix_rate> pipe:1`；
+  - 输出写进 `TamakiHitStream` 的固定 SPSC ring（0.25–2 秒），`_mix()` 只读；
+  - `seek` 走 `reset_music_stream()` + `-ss` 重开；generation 让旧线程的推送自动失效。
+- 因此格式上限仍是 ffmpeg 能解的格式（含转码缓存），不承诺“库内解码”。
+- 格式策略：与 `AudioMix.decode_stereo` 相同——解析后的路径直接交给 ffmpeg，
+  M4A/AAC/OPUS/WebM 等沿用现有转码缓存；超过 64MB 的 WAV 也不再需要先转 OGG。
+- 测试（已覆盖）：
+  - 10 分钟数据推过 ring 后 `get_music_resident_bytes()` 仍等于 ring 大小；
+  - 环空时 `get_music_underruns()` 增长且 `_mix()` 输出静音而不是卡住；
+  - 实时统一路径在 headless 下 `resident ≤ 2MB`、`underruns ≤ 2`。
+  - 未做：每种格式与 Godot 解码的互相关对比（留给阶段 4 的真机回归）。
+- 回退：`audio/engine=legacy` 立即回到现有两个 `AudioStreamPlayer`。
 
 ### 阶段 3：统一混音（核心）
 
@@ -467,6 +505,19 @@ godot --path . --script res://tests/audio_baseline.gd -- --seconds=60
 - 同一台机器再跑 10 秒 `--audio-engine=unified`：`Δ ≡ 0`（2134 行全部为 0），默认 sink 的 monitor 录音峰值 0.888、RMS 0.049，说明统一流确实出了声。统一模式不再有“两个播放头”；剩下的只是混音位置与听到位置的固定延迟。
 - 设备切换 gap 与导出 A/V 偏移本轮未测：前者在统一模式的 headless 用例里只验证“重锚后仍在放、不崩”，后者只有离线 WAV 的字节确定性。
 
+本轮（`feat/audio-stream-fft-1205`）**离线/headless** 验证，不是硬件基线：
+
+| 项 | 实测 |
+|---|---|
+| 流式 BGM 常驻 PCM（10 分钟曲目） | 384,000 字节（2s @48k 立体声 s16），推送 600s 后不变 |
+| underrun | 生产保持领先时 0 次；环空时按 block 增长并补静音 |
+| FFT 1kHz 正弦 | 峰值 band 10/256（bin 21.3，±1 内），L/R 峰值 0.483（幅度 0.5） |
+| FFT 幅度线性 | 50% 幅度的 band 幅度约为 1.0 的 0.52 倍 |
+| pan | −1 右声道 0，+1 左声道 0，0 与旧四参数调用逐字节相同 |
+| Master limiter | 满幅 BGM + 满幅打击音峰值 0.958（ceiling −0.3dB），正常音量仅延迟 5ms（差异 < 0.01） |
+| 导出确定性 | 同一回放两次 WAV 字节一致（见 `tests/sfx_playback.gd`） |
+
+
 初始回归阈值建议（先松后紧）：
 
 - 中位延迟比基线 +3ms 或 P95 +5ms 视为回退；
@@ -493,7 +544,7 @@ godot --path . --script res://tests/audio_baseline.gd -- --seconds=60
 | R2 | Vorbis seek 精度：stb_vorbis seek 可能不精确 | seek 后 BGM 与打击音偏几毫秒 | 测 10 个位置；超过 5ms 就预滚解码或改用 libvorbisfile；保留 Godot 路径回退 |
 | R3 | 重采样质量：miniaudio 默认线性重采样可能不如 Godot 的 cubic | 44.1k 音乐听感/高频差异 | 44.1k→48k AB 盲听 + 频谱/互相关；必要时用 ffmpeg `aresample` 预处理或换高质量重采样 |
 | R4 | MP3 gapless/encoder delay | 时长和 seek 有几十 ms 偏差 | 用 dr_mp3 的 gapless 元数据；和 Godot 播放位置对比；测试首尾 |
-| R5 | 大 WAV 内存 | 旧逻辑转 OGG 是为了避免 110MB 常驻（`core/media_io.gd:236-238`） | 流式 decoder + ring；测 10 分钟 48k 立体声的 RSS；保留 64MB 回退 |
+| R5 | 大 WAV 内存 | 旧逻辑转 OGG 是为了避免 110MB 常驻（`core/media_io.gd:236-238`） | **已缓解**：统一实时模式改成 0.25–2s SPSC ring，内存与曲长无关；离线导出仍整曲，但只用于一次渲染 |
 | R6 | 设备切换/拔出：AudioServer 可能重置播放器或停音频线程 | 时钟停走/两个播放头分叉/ALSA 退出 | 冻结+重锚；设备 generation；试玩短暂暂停；测 unplug/replug（`docs/media-and-audio.md:136`） |
 | R7 | 导出静音：全局 Master mute 是副作用 | 导出失败/取消后可能残留静音 | 新路径用离线渲染，不碰 Master；旧路径确保所有返回路径恢复；测取消/失败 |
 | R8 | 导出确定性：墙钟/设备状态混入 | 同一回放导出两次不一致 | 离线帧驱动 + 样本累加器；WAV 哈希对比 |
@@ -507,6 +558,8 @@ godot --path . --script res://tests/audio_baseline.gd -- --seconds=60
 | R16 | 音量/总线 UI 不再生效 | 滑杆失效或音量跳变 | 统一模式把 `_set_bus_volume` 接到引擎；Master HardLimiter；A/B 测试 |
 | R17 | `finished`/循环/结尾 | 统一流没有 `AudioStreamPlayer.finished` 语义 | 引擎发 `music_finished`；测歌曲结束、循环、导出结尾 |
 | R18 | 预排乱序/seek 残留 | 旧事件在新位置响 | `push_hit_at` 保持单调；seek 清 ring/voices/sched；复用现有 seek 测试（`tests/sfx_playback.gd:508-515`） |
+| R19 | 流式解码线程 | ffmpeg 起播慢/被杀/seek 竞态 | ring 空只补静音并计数；generation 让旧线程推送失效；seek 先 kill 再 join；测 10 分钟推送与空环 |
+| R20 | 解码线程与 `_mix` 的环指针 | 主线程换环时音频线程还在读旧环 | 环只换不删（keepalive）；`tail` 只增，主线程 flush 不会让消费者把旧数据写回去 |
 
 ## 7. 不建议做的事
 
@@ -514,7 +567,7 @@ godot --path . --script res://tests/audio_baseline.gd -- --seconds=60
 - **不要继续依赖“同帧 `play()` + `get_time_since_last_mix`”做采样对齐。** 它只到 block 边界（`charter/playtest.gd:1429-1430`、`addons/tamaki_hitmix/README.md:62-63`）。
 - **不要先换设备层。** 设备层不解决 BGM/打击音相对漂移；先合并混音，设备留到测量不达标时。
 - **不要在音频回调里调用 `mix_audio()`。** 它返回 `PackedVector2Array`，会分配；`_mix()` 里不能分配。
-- **不要用 lookahead limiter 做游戏内保护。** 会额外增加延迟；用 Master 的 `AudioEffectHardLimiter` 或块末 soft clip。
+- **不要把 lookahead limiter 当零延迟保护。** 统一混音用的是 5ms 前瞻限幅，必须把 lookahead 计入 `latency_ms`；legacy 路径不加（`Playtest._effective_latency()`）。
 - **不要把 `get_output_latency()` 当每帧真值。** 它本身抖动 29–58ms（`docs/limitations.md:29`）；起播取一次就够。
 - **不要用 `AudioEffectCapture` 作为端到端延迟的唯一证据。** 它抓的是设备前缓冲（`tests/sfx_playback.gd:29-32`）。
 - **不要解码到 11kHz 再拉回 48kHz。** `AudioPCM.load_mono()` 是给 BPM/波形分析用的（`core/audio_pcm.gd:4-14`），不是播放路径。
@@ -582,10 +635,17 @@ c++ -std=c++17 -O2 poc.cpp -o audio_poc -lpthread -ldl -lm
 
 ```gdscript
 # TamakiHitStream（资源）
-set_music(pcm: PackedByteArray, rate: int) -> void   # s16le 立体声
+set_music(pcm: PackedByteArray, rate: int) -> void   # s16le 立体声，整曲（离线导出）
+set_music_stream(rate: int, seconds: float) -> bool  # 流式：固定 ring
+push_music_pcm(pcm: PackedByteArray, generation: int) -> int  # 解码线程唯一生产者
+end_music_stream(generation: int) -> void
+reset_music_stream() -> void                         # seek：丢旧数据 + generation++
+clear_music_stream() -> void
+get_music_stream_generation() -> int
+get_music_resident_bytes() -> int
 clear_music() -> void
 get_music_seconds() -> float
-# 原有：set_sample / push_hit / push_hit_at / cut_sample / reset_at
+# 原有：set_sample / push_hit / push_hit_at / cut_sample / reset_at（push_hit* 多一个 pan）
 
 # TamakiHitPlayback（get_stream_playback() 拿到）
 get_mix_frames() -> int          # 唯一采样计数；只有 _mix() 递增
@@ -593,19 +653,25 @@ get_playhead_frames() -> int     # 旧名字，等价
 get_mix_blocks() -> int          # 设备回调块数（基线用）
 get_last_block_frames() -> int
 get_max_block_gap_ms() -> float
+get_music_underruns() -> int     # 环空导致的补静音次数
+get_amplitudes() -> PackedFloat32Array  # [L, R, 256 bands]
+set_limiter_release(ms: float) -> void
+get_limiter_lookahead_ms() -> float
 set_gains(music: float, sfx: float) -> void
 start_offline(from_sec: float) -> void
 render_offline(frames: int) -> PackedByteArray   # s16le 立体声
 
 # GDScript 侧（core/audio_mix.gd）
+AudioMix.StreamDecoder.start(stream, path, rate, offset_sec) -> bool
+AudioMix.StreamDecoder.stop() -> void
 AudioMix.frames_for_video_frame(index, rate, fps) -> int
-AudioMix.decode_stereo(path, rate) -> PackedByteArray      # ffmpeg + 缓存
+AudioMix.decode_stereo(path, rate) -> PackedByteArray      # 导出用，ffmpeg + 缓存
 AudioMix.render_wav(audio_path, events, start_ms, span_ms, offset_ms, fps, out_path,
         head_path, slide_path) -> bool
 ```
 
-还没实现、下一轮再收敛成单例的：`get_heard_ms()`、`get_output_latency_frames()`、`get_underruns()`、
-`set_offline()`（现在是 playback 上的 `start_offline`）、运行时的 `set_bus_gain()`（现在是 `set_gains`）。
+还没实现、下一轮再收敛成单例的：`get_heard_ms()`、`get_output_latency_frames()`、
+运行时的 `set_bus_gain()`（现在是 `set_gains`）。
 
 ### 8.3 参考
 

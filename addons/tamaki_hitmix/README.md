@@ -60,10 +60,13 @@ AUTO 会用 `push_hit_at` 提前 1 秒预排打击音；编辑器播放也在 tr
 ## 统一混音（实验，默认关）
 
 `audio/engine=unified`（或 `-- --audio-engine=unified`）时，`Playtest` 只保留一个
-`AudioStreamPlayer`：`set_music(pcm_s16_stereo, rate)` 把 BGM 交给同一个 `TamakiHitStream`，
-BGM 与打击音在同一个 `TamakiHitPlayback::_mix()` 里相加，只有 `get_mix_frames()` 一个计数器。
-BGM 的 `rate` 与设备 `mix_rate` 不同时按 `rate/mix_rate` 线性重采样；`p_rate_scale` 只作用于
-BGM，打击音仍按原速。
+`AudioStreamPlayer`：BGM 与打击音在同一个 `TamakiHitPlayback::_mix()` 里相加，
+只有 `get_mix_frames()` 一个计数器。`p_rate_scale` 只作用于 BGM，打击音仍按原速。
+
+实时 BGM 是流式的：`AudioMix.StreamDecoder`（GDScript 线程）把 ffmpeg 的 s16le 输出
+通过 `push_music_pcm()` 写进原生固定 ring（0.25–2 秒），`_mix()` 只读 ring，环空补静音
+并计 `get_music_underruns()`。常驻 PCM 与曲长无关（10 分钟仍 ≤384KB）。seek 用
+`reset_music_stream()` + `-ss` 重开解码器。整曲 `set_music(pcm, rate)` 只留给离线导出。
 
 导出（`audio/export_engine=engine`）用同一个混音器离线渲染：
 
@@ -74,7 +77,16 @@ var pcm: PackedByteArray = playback.call("render_offline", frames)  # s16le 立�
 ```
 
 `start_offline` 会清空声部和预排环；同一份输入两次渲染字节一致。`render_offline` 不做设备 IO，
-也不依赖 `AudioServer`。整曲 PCM 由 ffmpeg 预解码后常驻内存（2 分钟约 23MB），流式解码是下一轮。
+也不依赖 `AudioServer`。
+
+## 混音内建能力
+
+- **Master 前瞻限幅**：`_mix()` 有 BGM 时在输出前做 5ms lookahead、ceiling −0.3dBFS、
+  释放 80ms（`set_limiter_release()` 可调），代价是 `get_limiter_lookahead_ms()` 的固定延迟。
+  legacy 的纯打击音流不经过它。
+- **采样声像**：`push_hit`/`push_hit_at` 第五个参数 `pan ∈ [-1,1]`，等功率；`pan=0` 与旧调用逐位相同。
+- **振幅/频谱**：`get_amplitudes()` 返回 `[L 峰值, R 峰值, 256 个线性频段]`，每块 1024 点
+  Hann 窗 FFT，频段覆盖 0..Nyquist（48k 下 ≈93.75Hz/格）；供视觉用，不影响 BPM 检测。
 
 ## 已知边界
 
