@@ -376,25 +376,41 @@ class RibbonSurface:
 	var _aabb := AABB(Vector3(-1024, -1024, -128), Vector3(2048, 2048, 256))
 	## 断口图案：只有它变化时才需要重建表面（UV 也跟着变），否则只刷新顶点。
 	var _gaps := PackedByteArray()
+	## 上一次建表面时的采样数；和 gaps 一起判定拓扑是否还适用。
+	var _count := 0
 
 	func _init(source_material: Material) -> void:
 		material = source_material
 		mesh.custom_aabb = _aabb
 
 	func update(ring: PackedVector2Array, normals: PackedVector2Array, gaps: PackedByteArray, width: float) -> void:
-		var vertices := Preview3D.ribbon_vertices(ring, normals, gaps, width)
 		# 顶点数和断口都不变时走原地刷新：一次调用、一次内存拷贝，不重建 GPU 缓冲。
-		if mesh.get_surface_count() == 1 and mesh.surface_get_array_len(0) == vertices.size() and gaps == _gaps:
+		# 同样的 gaps + 采样数意味着跳段位置相同，顶点数也一定相同，不必先算顶点。
+		var rebuild := mesh.get_surface_count() != 1 or gaps != _gaps or ring.size() != _count
+		# 原生后端一次调用算完整面几何（逐顶点结果与 GDScript 版逐元素相同）；
+		# 库不可用时退回 GDScript，画面不变。
+		var native := NativeDraw.ribbon(ring, normals, gaps, width, 0.0, rebuild)
+		var vertices: PackedVector3Array
+		var uvs := PackedVector2Array()
+		if native.size() == 2:
+			vertices = native[0]
+			uvs = native[1]
+		else:
+			vertices = Preview3D.ribbon_vertices(ring, normals, gaps, width)
+		if not rebuild:
 			mesh.surface_update_vertex_region(0, 0, vertices.to_byte_array())
 			return
+		if uvs.is_empty():
+			uvs = Preview3D.ribbon_uvs(ring.size(), gaps)
 		var arrays := []
 		arrays.resize(Mesh.ARRAY_MAX)
 		arrays[Mesh.ARRAY_VERTEX] = vertices
-		arrays[Mesh.ARRAY_TEX_UV] = Preview3D.ribbon_uvs(ring.size(), gaps)
+		arrays[Mesh.ARRAY_TEX_UV] = uvs
 		mesh.clear_surfaces()
 		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 		mesh.surface_set_material(0, material)
 		_gaps = gaps.duplicate()
+		_count = ring.size()
 
 
 var _indexed_path_chart: Chart
@@ -4766,7 +4782,9 @@ static func _path_band(stroke: PathStroke, run: int, piece: PackedVector2Array, 
 	var by_width: Dictionary = stroke.bands[run]
 	if by_width.has(width):
 		return by_width[width]
-	var strip := NoteBand.build_strip(piece, width * 0.5)
+	var strip := NativeDraw.strip(piece, width * 0.5)
+	if strip.is_empty():
+		strip = NoteBand.build_strip(piece, width * 0.5)
 	by_width[width] = strip
 	return strip
 
@@ -7322,6 +7340,24 @@ static func chevron_fractions(points: PackedVector2Array, spacing: float, min_ga
 ## offset / full_total 是这一段在整条轨迹上的绝对弧长起点和全长：
 ## 擦除时箭头和履带纹按整条轨迹的固定弧长排布，只随擦除消失，不再按剩余段重新均分。
 static func _chevron_samples(points: PackedVector2Array, spacing: float, min_gap: float, offset: float = 0.0, full_total: float = 0.0) -> Array[PathChevron]:
+	# 采样点只受 runs/间距影响，缓存未命中时才走到这里；纯几何搬进原生层。
+	var native := NativeDraw.chevrons(points, spacing, min_gap, offset, full_total)
+	if native.is_empty():
+		return _chevron_samples_gdscript(points, spacing, min_gap, offset, full_total)
+	var samples: Array[PathChevron] = []
+	var native_points: PackedVector2Array = native["points"]
+	var directions: PackedVector2Array = native["directions"]
+	var fractions: PackedFloat64Array = native["fractions"]
+	for i in native_points.size():
+		var sample := PathChevron.new()
+		sample.point = native_points[i]
+		sample.direction = directions[i]
+		sample.fraction = fractions[i]
+		samples.append(sample)
+	return samples
+
+
+static func _chevron_samples_gdscript(points: PackedVector2Array, spacing: float, min_gap: float, offset: float = 0.0, full_total: float = 0.0) -> Array[PathChevron]:
 	var samples: Array[PathChevron] = []
 	if points.size() < 2 or spacing <= 0.1:
 		return samples

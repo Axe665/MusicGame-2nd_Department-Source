@@ -70,6 +70,43 @@
 所以按「收益不足就回退」处理。同理未做：整帧一次 `add_surface_from_arrays` 需要贴图图集，
 现在 edge/core 是两张不同的贴图。
 
+## 原生几何模块（2026-12）
+
+`addons/tamaki_draw/` 是一个 C++ GDExtension 单例，把环带和 Path 的**纯几何**搬出 GDScript。
+一次跨语言调用返回整段 Packed 数组，替代原来的逐顶点 `surface_add_vertex`（一帧 3456 次、
+约 0.25µs/次）。材质、颜色、透明度、绘制顺序不动；边界/相机数学仍只在 `core/` 里实现一次。
+
+| 项 | 改法 | 前 | 后 |
+|---|---|---|---|
+| 环形 ribbon 顶点/UV | `TamakiDraw.ribbon()` 一次算完三个环带，`surface_update_vertex_region` 原地写 | `[perf] mesh` 0.24–0.28ms | 0.09–0.13ms |
+| Path 条带三角网格 | `TamakiDraw.strip()` 替代 `NoteBand.build_strip`（只在重投影时调用） | 每条 96 点 0.058ms | 0.013ms |
+| Path 箭头/履带采样 | `TamakiDraw.chevrons()` 替代 `_chevron_samples`（只在重投影时调用） | 每条 0.082ms | 0.019ms |
+
+示例谱（环在形变，1920×1080、Vulkan、`--bench-unlimited`、3 次取 p50，同机还有别的 agent 在跑）：
+
+| | proc | sync | draw | frame | fps p50 |
+|---|---|---|---|---|---|
+| 改前 | 0.57 | 0.90 | 0.28 | 2.02 | 436 |
+| 改后 | 0.44 | 0.89 | 0.28 | 1.91 | 456 |
+
+`sync`/`draw` 不变是预期：这次只减少 `_process` 里的几何生成，不减绘制提交。
+上一节记录的 1.73ms 是安静机器上的数字，和这里的 2.02ms 不能直接相减。
+
+1029 音符真实谱（静态环）**没有变化**：`proc` 0.43 → 0.43，帧时间 1.72 → 1.73ms。
+环不形变、镜头不动时 ribbon 本来就不重建，Path 也命中缓存，原生层没有活干。
+原生几何的收益只在「每帧重建」时兑现：单独测形状过渡段（12.0→13.0 拍逐帧推进，4 条可见 path，
+60 帧 ×3 次）`path` 0.44 → 0.38ms、`mesh` 0.28 → 0.13ms。
+
+一致性：`test_native_ribbon_diff` / `test_native_path_geometry_diff` 把原生输出与 GDScript
+实现逐元素比较（普通环、带 gap、宽度变化、零长度退化段、全 gap、开/闭条带、重复点、
+箭头 offset/间距/过短轨迹），全部 `==` 相等，没有容差。同拍点冻结截图 A/B 逐像素差异 0。
+
+回退：`core/native_draw.gd` 的 `NativeDraw.available()` 探测单例；库没加载、符号缺失或
+平台没有预编译库时自动走原 GDScript 实现。`bin/` 里的四个库（Linux/Windows × debug/release）
+必须提交，因为 CI 不编译原生库。
+
+**不要**在 GDScript 里直接写 `TamakiDraw.xxx`：扩展缺失时那是解析错误，回退代码根本跑不到。
+
 **不要**再按「小节线只在拍线上变化」去缓存它的几何：`TimingMap.approach()` 按毫秒连续推进，
 小节线每帧都在从圆心往外飞，能缓存的只有环的设计坐标采样。
 `MultiMesh.buffer` 整缓冲提交在本项目实测比逐实例写入慢约 23%（见下节），也不要用。

@@ -58,6 +58,8 @@ func _initialize() -> void:
 		"test_path_paste_chain",
 		"test_path_chain_judgement",
 		"test_ribbon_arrays",
+		"test_native_ribbon_diff",
+		"test_native_path_geometry_diff",
 		"test_red_region_approach_window",
 		"test_path_preview_visibility",
 		"test_path_stroke_cache",
@@ -1406,6 +1408,155 @@ func test_ribbon_arrays() -> bool:
 	eq(surface.mesh.get_surface_count(), 1, "the surface is reused instead of rebuilt")
 	eq(surface.mesh.surface_get_array_len(0), 36, "the vertex count is unchanged")
 	eq(surface.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX], first, "in-place refresh keeps the same surface")
+	return true
+
+
+## 原生 ribbon 与原 GDScript 实现必须逐元素相同：这是“画面不变”的唯一保证。
+## 普通环、带断口、宽度变化、零长度退化段、全断口都覆盖。
+func test_native_ribbon_diff() -> bool:
+	ok(NativeDraw.available(), "native draw extension is loaded")
+	var circle := _ribbon_diff_ring(192, 300.0)
+	var gaps := PackedByteArray()
+	gaps.resize(192)
+	for i in 192:
+		gaps[i] = 1 if i % 13 == 0 or (i >= 60 and i < 65) else 0
+	var degenerate := _ribbon_diff_ring(12, 140.0)
+	degenerate[3] = degenerate[2]
+	degenerate[9] = degenerate[8]
+	var all_gaps := PackedByteArray()
+	all_gaps.resize(192)
+	all_gaps.fill(1)
+	var cases := [
+		{"name": "plain ring", "ring": circle, "gaps": PackedByteArray(), "width": 8.0},
+		{"name": "gapped ring", "ring": circle, "gaps": gaps, "width": 8.0},
+		{"name": "wide ribbon", "ring": circle, "gaps": gaps, "width": 30.0},
+		{"name": "thin ribbon", "ring": circle, "gaps": PackedByteArray(), "width": 0.75},
+		{"name": "zero-length segments", "ring": degenerate, "gaps": PackedByteArray(), "width": 6.0},
+		{"name": "all gaps", "ring": circle, "gaps": all_gaps, "width": 8.0},
+		{"name": "triangle ring", "ring": _ribbon_diff_ring(3, 100.0), "gaps": PackedByteArray(), "width": 5.0},
+	]
+	for item in cases:
+		var ring: PackedVector2Array = item["ring"]
+		var cut: PackedByteArray = item["gaps"]
+		var normals := Preview3D.ribbon_normals(ring)
+		var expected_vertices := Preview3D.ribbon_vertices(ring, normals, cut, float(item["width"]))
+		var expected_uvs := Preview3D.ribbon_uvs(ring.size(), cut)
+		var native := NativeDraw.ribbon(ring, normals, cut, float(item["width"]))
+		eq(native.size(), 2, "%s: native returns vertices and uvs" % item["name"])
+		if native.size() != 2:
+			continue
+		var got_vertices: PackedVector3Array = native[0]
+		var got_uvs: PackedVector2Array = native[1]
+		eq(got_vertices.size(), expected_vertices.size(), "%s: same vertex count" % item["name"])
+		eq(got_uvs.size(), expected_uvs.size(), "%s: same uv count" % item["name"])
+		var mismatches := 0
+		var worst := 0.0
+		for i in mini(got_vertices.size(), expected_vertices.size()):
+			var a: Vector3 = got_vertices[i]
+			var b: Vector3 = expected_vertices[i]
+			if a == b:
+				continue
+			mismatches += 1
+			worst = maxf(worst, maxf(absf(a.x - b.x), maxf(absf(a.y - b.y), absf(a.z - b.z))))
+		for i in mini(got_uvs.size(), expected_uvs.size()):
+			var a: Vector2 = got_uvs[i]
+			var b: Vector2 = expected_uvs[i]
+			if a == b:
+				continue
+			mismatches += 1
+			worst = maxf(worst, maxf(absf(a.x - b.x), absf(a.y - b.y)))
+		# 两边都是 float32 运算，逐元素完全相等（实测 0 差异），不需要容差。
+		if mismatches > 0:
+			push_error("%s: native ribbon differs, %d elements, worst %.9f" % [item["name"], mismatches, worst])
+			failed += 1
+		else:
+			passed += 1
+	# 库不可用时必须返回空数组，调用点据此回退到 GDScript 实现。
+	eq(NativeDraw.ribbon(circle, Preview3D.ribbon_normals(circle), PackedByteArray(), 8.0, 0.0, false)[1].size(), 0,
+		"vertices-only refresh skips the uv array")
+	var backend: Object = NativeDraw._backend
+	var probed: bool = NativeDraw._probed
+	NativeDraw._backend = null
+	NativeDraw._probed = true
+	eq(NativeDraw.ribbon(circle, Preview3D.ribbon_normals(circle), PackedByteArray(), 8.0).size(), 0,
+		"missing backend falls back to an empty array")
+	NativeDraw._backend = backend
+	NativeDraw._probed = probed
+	return true
+
+
+func _ribbon_diff_ring(count: int, radius: float) -> PackedVector2Array:
+	var ring := PackedVector2Array()
+	ring.resize(count)
+	for i in count:
+		var angle := TAU * float(i) / float(count)
+		ring[i] = Vector2(cos(angle), sin(angle)) * radius
+	return ring
+
+
+## Path 条带/箭头采样也必须与 GDScript 版逐元素相同。
+func test_native_path_geometry_diff() -> bool:
+	ok(NativeDraw.available(), "native draw extension is loaded for path geometry")
+	var open_points := PackedVector2Array()
+	var wavy := PackedVector2Array()
+	for i in 96:
+		var s := float(i) / 95.0
+		open_points.append(Vector2(80.0 + s * 620.0, 240.0 + 90.0 * sin(s * 5.0)))
+		if i < 40:
+			wavy.append(Vector2(100.0 + float(i) * 12.0, 500.0 + 60.0 * sin(float(i) * 0.7)))
+	var closed_points := PackedVector2Array()
+	for i in 24:
+		var angle := TAU * float(i) / 24.0
+		closed_points.append(Vector2(cos(angle), sin(angle)) * 260.0)
+	var duplicate := PackedVector2Array([Vector2(10, 10), Vector2(10, 10), Vector2(40, 10), Vector2(70, 20)])
+	var strips := [
+		{"name": "open strip", "points": open_points, "half": 7.5, "closed": false},
+		{"name": "closed strip", "points": closed_points, "half": 12.0, "closed": true},
+		{"name": "two point strip", "points": PackedVector2Array([Vector2(0, 0), Vector2(30, 40)]), "half": 4.0, "closed": false},
+		{"name": "single point strip", "points": PackedVector2Array([Vector2(0, 0)]), "half": 4.0, "closed": false},
+		{"name": "duplicate point strip", "points": duplicate, "half": 3.0, "closed": false},
+	]
+	for item in strips:
+		var native := NativeDraw.strip(item["points"], float(item["half"]), bool(item["closed"]))
+		var expected := NoteBand.build_strip(item["points"], float(item["half"]), bool(item["closed"]))
+		eq(native.get("points", PackedVector2Array()), expected["points"], "%s: same vertices" % item["name"])
+		eq(native.get("uvs", PackedVector2Array()), expected["uvs"], "%s: same uvs" % item["name"])
+		eq(native.get("indices", PackedInt32Array()), expected["indices"], "%s: same indices" % item["name"])
+	var chevron_cases := [
+		{"name": "default spacing", "points": open_points, "spacing": 24.0, "gap": 19.2, "offset": 0.0, "total": 0.0},
+		{"name": "offset grid", "points": open_points, "spacing": 24.0, "gap": 19.2, "offset": 120.0, "total": 700.0},
+		{"name": "wavy short", "points": wavy, "spacing": 18.0, "gap": 14.4, "offset": 0.0, "total": 0.0},
+		{"name": "too short", "points": PackedVector2Array([Vector2(0, 0), Vector2(0.2, 0)]), "spacing": 24.0, "gap": 19.2, "offset": 0.0, "total": 0.0},
+		{"name": "zero spacing", "points": open_points, "spacing": 0.05, "gap": 0.0, "offset": 0.0, "total": 0.0},
+	]
+	for item in chevron_cases:
+		var native := NativeDraw.chevrons(item["points"], float(item["spacing"]), float(item["gap"]),
+			float(item["offset"]), float(item["total"]))
+		var expected: Array[Preview3D.PathChevron] = Preview3D._chevron_samples_gdscript(item["points"],
+			float(item["spacing"]), float(item["gap"]), float(item["offset"]), float(item["total"]))
+		var native_points: PackedVector2Array = native.get("points", PackedVector2Array())
+		var native_directions: PackedVector2Array = native.get("directions", PackedVector2Array())
+		var native_fractions: PackedFloat64Array = native.get("fractions", PackedFloat64Array())
+		eq(native_points.size(), expected.size(), "%s: same sample count" % item["name"])
+		var bad := 0
+		for i in mini(native_points.size(), expected.size()):
+			if native_points[i] != expected[i].point or native_directions[i] != expected[i].direction \
+					or native_fractions[i] != expected[i].fraction:
+				bad += 1
+		eq(bad, 0, "%s: every sample matches" % item["name"])
+		# 调用点拿到的对象封装也要与旧实现一致。
+		var wrapped: Array[Preview3D.PathChevron] = Preview3D._chevron_samples(item["points"],
+			float(item["spacing"]), float(item["gap"]), float(item["offset"]), float(item["total"]))
+		eq(wrapped.size(), expected.size(), "%s: wrapper keeps the sample count" % item["name"])
+	# 后端不可用时两条路径都回退到 GDScript。
+	var backend: Object = NativeDraw._backend
+	var probed: bool = NativeDraw._probed
+	NativeDraw._backend = null
+	NativeDraw._probed = true
+	eq(NativeDraw.strip(open_points, 7.5).size(), 0, "missing backend falls back for strips")
+	eq(NativeDraw.chevrons(open_points, 24.0, 19.2).size(), 0, "missing backend falls back for chevrons")
+	NativeDraw._backend = backend
+	NativeDraw._probed = probed
 	return true
 
 
