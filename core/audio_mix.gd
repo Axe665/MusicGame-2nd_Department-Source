@@ -104,8 +104,9 @@ static func has_native() -> bool:
 
 
 ## audio/engine 项目设置 + `--audio-engine=legacy|unified` 命令行覆盖。
+## 默认 unified；legacy 保留一版作为回退开关。
 static func engine_setting() -> String:
-	var value := String(ProjectSettings.get_setting("audio/engine", "legacy"))
+	var value := String(ProjectSettings.get_setting("audio/engine", "unified"))
 	for arg in OS.get_cmdline_user_args():
 		if arg.begins_with("--audio-engine="):
 			value = String(arg).trim_prefix("--audio-engine=")
@@ -113,8 +114,9 @@ static func engine_setting() -> String:
 
 
 ## audio/export_engine 项目设置 + `--audio-export=legacy|engine` 命令行覆盖。
+## 默认 engine：导出和试玩走同一个 _mix()；legacy 保留一版作为回退开关。
 static func export_setting() -> String:
-	var value := String(ProjectSettings.get_setting("audio/export_engine", "legacy"))
+	var value := String(ProjectSettings.get_setting("audio/export_engine", "engine"))
 	for arg in OS.get_cmdline_user_args():
 		if arg.begins_with("--audio-export="):
 			value = String(arg).trim_prefix("--audio-export=")

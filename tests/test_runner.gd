@@ -355,6 +355,7 @@ func _initialize() -> void:
 		"test_audio_device_pick",
 		"test_audio_device_poll",
 		"test_audio_clock_reset_latency",
+		"test_audio_engine_defaults",
 		"test_editor_audio_clock",
 		"test_bell_center_merges",
 		"test_cursor_trail_is_time_based",
@@ -8685,6 +8686,20 @@ func test_audio_device_poll() -> bool:
 		"no preference means follow the system default")
 	eq(String(app_script.audio_device_state("Default", PackedStringArray(["Default"]))), "",
 		"explicit Default is not treated as a lost device")
+	return true
+
+
+func test_audio_engine_defaults() -> bool:
+	eq(AudioMix.engine_setting(), "unified", "audio/engine defaults to the unified mixer")
+	eq(AudioMix.export_setting(), "engine", "audio/export_engine defaults to the unified mixer")
+	var previous_engine := String(ProjectSettings.get_setting("audio/engine", "unified"))
+	var previous_export := String(ProjectSettings.get_setting("audio/export_engine", "engine"))
+	ProjectSettings.set_setting("audio/engine", "legacy")
+	ProjectSettings.set_setting("audio/export_engine", "legacy")
+	eq(AudioMix.engine_setting(), "legacy", "legacy playback stays available as a one-version fallback")
+	eq(AudioMix.export_setting(), "legacy", "legacy export stays available as a one-version fallback")
+	ProjectSettings.set_setting("audio/engine", previous_engine)
+	ProjectSettings.set_setting("audio/export_engine", previous_export)
 	return true
 
 
