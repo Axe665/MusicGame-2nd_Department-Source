@@ -10,6 +10,14 @@ var t_hud: int = 0
 var t_cursor: int = 0
 var t_track: int = 0
 var t_other: int = 0
+## 每帧一次的分母：各层不是同频重绘，_perf_frames 还会被调试打印清零；
+## 这里按引擎帧累计，sections 才是“每帧成本”。
+var bench_frames: int = 0
+
+
+func _process(delta: float) -> void:
+	bench_frames += 1
+	super._process(delta)
 
 
 func draw_overlay(canvas: Control) -> void:
@@ -62,9 +70,23 @@ func _draw_track_hover(canvas: Control, chart: Chart, t: float) -> void:
 	t_track += Time.get_ticks_usec() - s
 
 
+## 采样开始前清空，避免 warmup 帧稀释每帧成本。
+func reset_bench() -> void:
+	t_paths = 0
+	t_holds = 0
+	t_notes = 0
+	t_hud = 0
+	t_cursor = 0
+	t_track = 0
+	t_other = 0
+	draw_us = 0
+	draw_count = 0
+	total_us = 0
+	bench_frames = 0
+
+
 func summary() -> String:
-	# 走分层路径时 draw_overlay 不会被调用，帧数只能用 _perf_frames。
-	var f := float(maxi(1, _perf_frames)) * 1000.0
+	var f := float(maxi(1, bench_frames)) * 1000.0
 	return "paths=%.2f holds=%.2f notes=%.2f hud=%.2f cursor=%.2f track=%.2f" % [
 		float(t_paths) / f, float(t_holds) / f,
 		float(t_notes) / f, float(t_hud) / f, float(t_cursor) / f, float(t_track) / f,

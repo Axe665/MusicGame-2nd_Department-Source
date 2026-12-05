@@ -29,12 +29,14 @@ func _run() -> void:
 	if app != null:
 		app.playtest_offset_ms = 0.0
 	await _test_playtest()
+	await _test_input_coalescing()
 	await _test_tap_like_path()
 	await _test_bell_judgement()
 	await _test_bell_chain()
 	await _test_seek_wysiwyg()
 	await _test_press_interval()
 	await _test_real_motion()
+	await _test_catchup_beat_sync()
 	print("Path judgement: %d passed, %d failed" % [passed, failed])
 	quit(1 if failed else 0)
 
@@ -507,6 +509,66 @@ func _test_playtest() -> void:
 	await process_frame
 
 
+## 高频鼠标：同一帧的 motion 只保留最后一个位置；按键事件不被合并、顺序不变。
+func _test_input_coalescing() -> void:
+	var chart := _chart()
+	var run := Playtest.new()
+	run.path_input_logging = false
+	root.add_child(run)
+	await process_frame
+	_reset(run, chart)
+	var to_screen := run._preview.get_global_transform_with_canvas()
+	var wanted := Vector2(420, 260)
+	for i in 100:
+		var motion := InputEventMouseMotion.new()
+		motion.position = to_screen * (wanted + Vector2(float(i), 0.0))
+		run._input(motion)
+	check(run._path_motion_samples.size() == 1,
+		"100 same-frame motions collapse to one path sample (got %d)" % run._path_motion_samples.size())
+	var merged: Vector2 = run._path_motion_samples[0]["point"]
+	var last := wanted + Vector2(99, 0)
+	check(merged.distance_to(last) < 0.01, "coalescing keeps the last position")
+
+	# 中间夹按键：按键样本用它自己的位置，后面的移动不能覆盖它。
+	run._path_motion_samples.clear()
+	run._live_motion_pending = false
+	var app := root.get_node_or_null("App")
+	var mouse_keys_before := bool(app.mouse_keys) if app != null else true
+	if app != null:
+		app.mouse_keys = true
+	var before := Vector2(200, 180)
+	var press_at := Vector2(260, 210)
+	var after := Vector2(320, 240)
+	for p in [before, before + Vector2(4, 0)]:
+		var move := InputEventMouseMotion.new()
+		move.position = to_screen * p
+		run._input(move)
+	var click := InputEventMouseButton.new()
+	click.button_index = MOUSE_BUTTON_LEFT
+	click.pressed = true
+	click.position = to_screen * press_at
+	run._input(click)
+	var tail_move := InputEventMouseMotion.new()
+	tail_move.position = to_screen * after
+	run._input(tail_move)
+	check(run._path_motion_samples.size() == 3,
+		"a press splits the merged motion (got %d)" % run._path_motion_samples.size())
+	check((run._path_motion_samples[0]["point"] as Vector2).distance_to(before + Vector2(4, 0)) < 0.01,
+		"motion before the press keeps its last position")
+	check((run._path_motion_samples[1]["point"] as Vector2).distance_to(press_at) < 0.01,
+		"the press sample keeps the click position")
+	check((run._path_motion_samples[2]["point"] as Vector2).distance_to(after) < 0.01,
+		"motion after the press is not merged backwards")
+	var presses: Array = run._key_presses
+	check(not presses.is_empty() and (presses[-1]["mouse"] as Vector2).distance_to(press_at) < 0.01,
+		"press judgement uses the click-time position")
+	check(merged.is_equal_approx(last), "merged final path position matches the raw event stream")
+	if app != null:
+		app.mouse_keys = mouse_keys_before
+	run.queue_free()
+	await process_frame
+
+
 ## 金键：窗口内光标在场只预备，到判定线才结算；越界才是 MISS，且不进 BIA。
 func _test_tap_like_path() -> void:
 	var chart := _chart()
@@ -817,3 +879,61 @@ func _test_real_motion() -> void:
 	run.queue_free()
 	await process_frame
 	app.playtest_offset_ms = 0.0
+
+
+## 画面追赶期：判定几何必须用这一帧画出来的拍号（不能画 visual、判 audio），
+## 单帧不瞬移，追上后自动回到音频拍。
+func _test_catchup_beat_sync() -> void:
+	var chart := _chart()
+	var run := Playtest.new()
+	run.path_input_logging = false
+	root.add_child(run)
+	await process_frame
+	run.setup(chart, 0.0, "")
+	run.set_process(false)
+	run._preview.mouse_tilt = false
+	# Path 身体第 2 拍起手：音频钟落后 500ms 后这颗 Path 仍在判定范围内。
+	var base_ms := chart.timing.beat_to_chart_ms(2.0)
+	run._visual_ms = base_ms
+	run._last_chart_ms = -INF
+	run._clock.start(base_ms, Time.get_ticks_usec())
+	run._process(1.0 / 60.0)
+	check(is_equal_approx(run._preview.time_beat, run._judge_beat_now),
+		"a normal frame judges at the drawn beat")
+	# 卡顿 500ms：音频钟一次跳 500ms，画面从原处逐帧追。
+	run._clock.start(base_ms + 500.0, Time.get_ticks_usec())
+	run._process(0.5)
+	var hitched_gap := run._last_chart_ms - run._visual_ms
+	check(hitched_gap > 200.0, "a 500ms hitch leaves the display behind the audio clock")
+	var synced := is_equal_approx(run._preview.time_beat, run._judge_beat_now)
+	var close := true
+	var max_jump := 0.0
+	var prev_visual := run._visual_ms
+	var prev_gap := hitched_gap
+	var frames := 0
+	while frames < 240:
+		frames += 1
+		var audio_ms := run._last_chart_ms + 1000.0 / 60.0
+		run._clock.start(audio_ms, Time.get_ticks_usec())
+		run._process(1.0 / 60.0)
+		synced = synced and is_equal_approx(run._preview.time_beat, run._judge_beat_now)
+		max_jump = maxf(max_jump, run._visual_ms - prev_visual)
+		prev_visual = run._visual_ms
+		var gap := run._last_chart_ms - run._visual_ms
+		close = close and gap >= -0.01 and gap <= prev_gap + 0.01
+		prev_gap = gap
+		if gap <= 0.001:
+			break
+	check(synced, "every catch-up frame judges at the drawn beat")
+	check(close, "the catch-up gap only shrinks, the display never leads the audio clock")
+	check(max_jump <= VisualClock.MAX_STEP_MS + VisualClock.CATCHUP_MS + 0.01,
+		"no frame advances the display faster than the catch-up step")
+	check(frames > 1, "the hitch takes more than one frame to catch up")
+	check(frames < 120, "a 500ms hitch converges in about a second")
+	var audio_beat := chart.timing.chart_ms_to_beat(run._last_chart_ms)
+	check(is_equal_approx(run._judge_beat_now, audio_beat),
+		"judgement geometry rejoins the audio beat after catch-up")
+	check(absf(run._last_chart_ms - run._visual_ms) <= VisualClock.SNAP_MS,
+		"the display clock rejoins the audio clock")
+	run.queue_free()
+	await process_frame

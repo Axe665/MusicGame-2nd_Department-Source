@@ -56,6 +56,7 @@ godot --path .
 | [故事板与回放导出](docs/storyboard-and-replay.md) | osu! storyboard、故事板编辑器、回放视频导出 |
 | [谱面格式](docs/chart-format.md) | 谱面文件夹、紧凑代码、难度套组、存档 |
 | [媒体与音频](docs/media-and-audio.md) | 支持的格式、ffmpeg、BPM 检测、打击音效 |
+| [音频后端重做方案](docs/audio-backend.md) | BGM/打击音单时钟、候选库、迁移与测量 |
 | [测试与性能](docs/testing.md) | 测试命令、覆盖范围、性能基准 |
 | [已知限制](docs/limitations.md) | 未实现的功能和已知问题 |
 | [路线图](docs/roadmap.md) | 早期开发的工作记录 |

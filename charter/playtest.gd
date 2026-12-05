@@ -104,11 +104,23 @@ var start_beat: float = 0.0
 
 var _preview: Preview3D
 var _audio: AudioStreamPlayer
+var _hit_player: AudioStreamPlayer
+## 统一混音（audio/engine=unified）：一个播放器同时混 BGM 和打击音。
+var _unified := false
+## 实际交给解码器的音频路径（统一混音要自己解 PCM）。
+var _loaded_audio_path := ""
+## 统一模式没有总线信号可接：每 250ms 对一次 Music/SFX 滑杆，拖音量能实时听到。
+var _gain_check_ms := 0
 var _running: bool = false
 var _finished: bool = false
 var _audio_available: bool = false
 var _start_chart_ms: float = 0.0
 var _last_chart_ms: float = -INF
+## 谱面自身音频从这一时刻开始出声（普通模式是 offset）。
+var _audio_start_chart_ms: float = 0.0
+## 画面时间：喂预览/HUD 和判定几何（投影用哪一拍），判定时刻仍用 _chart_ms()。
+## 长卡顿后逐帧追赶，避免整段谱面瞬移。
+var _visual_ms: float = 0.0
 var _clock := AudioClock.new()
 ## 本局倍速（setup 时从 next_playback_rate 取，跑起来后不再变）。
 var playback_rate: float = 1.0
@@ -193,6 +205,8 @@ var _auto_key_phase: int = 0
 ## One bounded batch is shared by all active paths; consuming one never steals
 ## a real movement from another path that overlaps it.
 var _path_motion_samples: Array[Dictionary] = []
+## 高频鼠标帧内合并：最后一条样本还是“本帧实时移动”时，下一条直接覆盖它。
+var _live_motion_pending := false
 ## Diagnostic capture for the current input investigation; F9 toggles capture.
 var path_input_logging := false
 var _path_input_log: FileAccess
@@ -203,6 +217,8 @@ var _recording: bool = false
 var replay_source: Replay = null
 var replay_mode: bool = false
 var _replay_events: Array = []
+## 回放自带的命中音效表（老回放为空 → 沿用命中时即时排队）。
+var _replay_hits: Array = []
 var _replay_index: int = 0
 var _replay_ms: float = 0.0
 var _replay_cursor: Vector2 = Vector2.INF
@@ -236,6 +252,20 @@ const AUTO_RELEASE_MS := 60.0          # Hold 尾判之后再松手，避免被�
 const AUTO_PREVIEW_MS := 900.0         # 光标提前多久开始预判下一个要点
 const AUTO_KEY_A := 65                 # 'A'
 const AUTO_KEY_B := 66                 # 'B'
+## AUTO 预排窗口：只排 1 秒内的事件，seek/暂停时清掉重来。
+const SFX_PREROLL_MS := 1000.0
+const SFX_PREROLL_MAX := 600
+## 统一混音起播前先读进环的源秒数。ffmpeg 启动/管道首包要几十毫秒，
+## 这期间混音器只能输出静音；不先垫满，音乐就会整体晚于谱面。
+const UNIFIED_PREFILL_SEC := 0.25
+const UNIFIED_PREFILL_TIMEOUT_MS := 1000
+const SFX_PRE_KINDS := ["don", "bell", "slide", "tail"]
+var _sfx_events: Array[Dictionary] = []
+var _sfx_event_cursor: int = 0
+var _sfx_pre_scheduled: bool = false
+var _sfx_anchor_ms: float = 0.0
+var _sfx_anchor_sec: float = 0.0
+var _sfx_pump_cooldown: int = 0
 var _judge_from: int = 0
 ## One frame-wide press assignment: a press belongs to the note it fits best,
 ## not to whichever note happens to be judged first.
@@ -257,6 +287,8 @@ var _results: ResultsView
 var _scatter: Array[Dictionary] = []
 ## 当前帧的判定时刻（_record_error 没显式给时间时用它）。
 var _judge_ms_now: float = 0.0
+## 本帧判定几何用的拍号：必须等于 _preview 画出来的那一拍（追赶期自测用）。
+var _judge_beat_now: float = 0.0
 ## 当前难度星级：复用难度组里的 stars，-1 = 未设置。
 var level: float = -1.0
 ## 结算页数据与出场倒计时：先冻结画面停 1 秒，再显示结算。
@@ -294,18 +326,28 @@ var _paused: bool = false
 var _resume_buffer_left: float = 0.0
 ## 「鼠标左右键算 Tap」关掉时，第一次点击提示一次，避免看起来像试玩没响应。
 var _mouse_keys_hint_shown: bool = false
+## --audio-debug：把 BGM/打击音两个播放头的采样帧差写进 user://audio_debug.csv。
+var _audio_debug: bool = false
+var _audio_debug_file: FileAccess = null
+var _audio_debug_last_ms: int = 0
+var _audio_debug_start_ms: int = 0
+## 统一混音的流式 BGM 解码线程（ffmpeg → 原生 ring）。
+var _music_decoder := AudioMix.StreamDecoder.new()
 
 
 func _ready() -> void:
 	_app = get_node_or_null("/root/App")
+	_audio_debug = "--audio-debug" in OS.get_cmdline_user_args()
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_sfx = HitSfx.new()
 	_sfx.name = "PlaytestHitSfx"
 	add_child(_sfx)
+	_sfx.set_native_enabled(DisplayServer.get_name() != "headless" and not ("--no-native-hitmix" in OS.get_cmdline_user_args()))
 	_sync_sfx_settings()
 	if _app != null:
 		_app.appearance_changed.connect(_sync_sfx_settings)
+		_app.audio_device_changed.connect(_on_audio_device_changed)
 	_build_ui()
 	_build_ready_layer()
 	_build_pause_overlay()
@@ -315,6 +357,33 @@ func _sync_sfx_settings() -> void:
 	_sfx.set_muted(_app != null and bool(_app.mute_hit_sfx))
 	_sfx.set_custom_head(String(_app.hit_sfx_custom_head) if _app != null else "")
 	_sfx.set_custom_slide(String(_app.path_sfx_custom) if _app != null else "")
+	_apply_unified_gains()
+
+
+## 设备切换后驱动延迟会变；下次 update 重新采样，不重置播放位置。
+func _on_audio_device_changed(_device: String) -> void:
+	if _clock == null or not _running or _audio == null:
+		return
+	_clock.reset_latency()
+	# 统一流只有一个播放头，但设备重启可能把播放器整个停掉：按最后听到的位置重锚，
+	# 不相信旧播放头。legacy 两个播放器不做隐式重排（原行为）。
+	if _unified and not _paused and not _finished:
+		call_deferred("_reanchor_unified")
+
+
+func _reanchor_unified() -> void:
+	if not _unified or _audio == null or _clock == null or _paused or _finished:
+		return
+	var at_ms := maxf(_start_chart_ms, _clock.clock_ms) if is_finite(_clock.clock_ms) else _start_chart_ms
+	var from_sec := maxf(0.0, (at_ms - float(chart.offset_ms)) / 1000.0 \
+		/ maxf(0.01, _audio_stream_rate))
+	_sfx.reset_native(from_sec)
+	if _restart_music_stream(from_sec):
+		_wait_music_prefill(from_sec)
+	_audio.play(from_sec)
+	_set_sfx_anchor(at_ms, from_sec)
+	_audio_delay_ms = 0.0
+	_apply_unified_gains()
 
 
 ## 回放倍速：优先用录制时记下的；老回放没有 rate 字段就按 1×。
@@ -346,6 +415,8 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String, p_level: f
 	# 重开时旧的音轨不能继续响过加载/倒计时这一段。
 	if _audio != null:
 		_audio.stop()
+	if _hit_player != null:
+		_hit_player.stop()
 	_setup_token += 1
 	var token := _setup_token
 	_pending_results = {}
@@ -357,12 +428,14 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String, p_level: f
 	var flow := float(_app.flow_scale if _app != null else 1.0)
 	var pre_ms := chart.note_fall_ms() / maxf(0.05, flow)
 	# 从读头起手时也先退一个预读 + 0.5s；倒计时结束后第一颗音符不会贴脸。
-	_timeline_start_beat = timeline_start_beat(chart, start_beat, pre_ms)
+	var timeline := timeline_start_beat(chart, start_beat, pre_ms)
+	_timeline_start_beat = timeline
 	_timeline_start_ms = chart.timing.beat_to_chart_ms(_timeline_start_beat)
 	_init_states()
 	print("[playtest] start beat=%.2f timeline=%.2f auto=%s notes=%d from=%d" % [
 		start_beat, _timeline_start_beat, str(auto_play), _ordered_notes.size(), _judge_from])
 	_last_chart_ms = -INF
+	_visual_ms = _timeline_start_ms
 	_preview.chart_override = chart
 	_preview.reset_path_cuts()
 	_preview.follow_app = false
@@ -523,7 +596,7 @@ func _start_play() -> void:
 
 func _start_countdown() -> void:
 	# 用开始拍所在小节的拍号与 BPM：4/4 就是 4 拍，滴答和歌曲同一拍速。
-	_countdown_beats = maxi(2, chart.timing.beats_per_bar_at(start_beat))
+	_countdown_beats = maxi(2, int(ceilf(chart.timing.bar_length_at(start_beat))))
 	_countdown_bpm = maxf(20.0, chart.timing.bpm_at(start_beat))
 	# 最后一拍就是开始提示音：GO 本身算第 N 拍，所以只数 N-1 个间隔；画面从 N-1 开始。
 	_countdown_sec = float(_countdown_beats - 1) * 60.0 / _countdown_bpm
@@ -893,10 +966,26 @@ func _set_path_judgement_visible(value: bool) -> void:
 	_write_path_input_log({"kind": "judgement_overlay", "enabled": value})
 
 
+## 暂停菜单/设置弹窗打开时压低 BGM：音量 0.25 + 300Hz 低通，离开时 500ms 恢复
+## （对齐 lazer MusicController.Duck 的默认值）。只有统一混音有这条效果链。
+func set_audio_ducked(value: bool) -> void:
+	if _app != null and not bool(_app.audio_duck):
+		value = false
+	if not _unified or _audio == null:
+		return
+	if value:
+		AudioMix.duck_playback(_audio)
+	else:
+		AudioMix.unduck_playback(_audio)
+
+
 func _set_paused(value: bool) -> void:
 	if _finished:
 		return
 	_paused = value
+	# 暂停/恢复不带着追赶差距走：画面直接停在音频当前时刻。
+	if value and is_finite(_last_chart_ms):
+		_visual_ms = _last_chart_ms
 	if not replay_mode:
 		# 回放里清空队列会丢掉「已分派、还没被判定消费」的按键，判定就漂了。
 		_key_presses.clear()
@@ -913,8 +1002,11 @@ func _set_paused(value: bool) -> void:
 		_pause_overlay.visible = value
 	if value:
 		_cancel_resume_buffer()
+		set_audio_ducked(true)
 		if _audio_available and _audio != null:
 			_audio.stream_paused = true
+		if _hit_player != null and _hit_player != _audio:
+			_hit_player.stream_paused = true
 		_preview.set_video_paused(true)
 		# 暂停时 3D 子视口以前还停在 UPDATE_ALWAYS：整场景每帧照渲，GPU 白烧。
 		_preview.freeze_ring_3d(true)
@@ -952,8 +1044,12 @@ func _cancel_resume_buffer() -> void:
 ## 倒计时结束：恢复音频、BGA、3D 和鼠标，时钟从这里继续。
 func _finish_resume() -> void:
 	_cancel_resume_buffer()
+	# 先撤 duck 再放声：恢复后的第一块不再带 duck 目标，避免开头一小段被压低。
+	set_audio_ducked(false)
 	if _audio_available and _audio != null:
 		_audio.stream_paused = false
+	if _hit_player != null and _hit_player != _audio:
+		_hit_player.stream_paused = false
 	_preview.set_video_paused(false)
 	_preview.freeze_ring_3d(false)
 	_clock.resume(Time.get_ticks_usec())
@@ -996,9 +1092,8 @@ func _build_ui() -> void:
 			_sfx.play_tick(pitch))
 	_results.badge_landed.connect(func() -> void:
 		if _sfx != null:
-			_sfx.play("bell", 1.18, -12.0))
-
-
+			# 结算时音乐已经结束，打击音的原生流不再混音，必须走播放器池。
+			_sfx.play_ui("bell", 1.18, -12.0))
 
 
 func _init_states() -> void:
@@ -1135,6 +1230,7 @@ func _init_states() -> void:
 	_auto_cursor = Vector2.ZERO
 	_auto_hold_keys.clear()
 	_path_motion_samples.clear()
+	_live_motion_pending = false
 	# 扫键串：连续 Bell（≤45ms、角度在动）共用整条链的提前量。一次扫过去时
 	# 先经过的铃能提前锁上，到各自判定线再结算，不会因为“扫得太快”漏掉后半段。
 	var previous_bell: Note = null
@@ -1154,6 +1250,98 @@ func _init_states() -> void:
 		previous_bell = note
 	for region in chart.regions:
 		_red_states[region.id] = {"time": 0.0, "broken": false, "last_ms": -INF}
+	if auto_play and not replay_mode and not offline_mode:
+		_build_sfx_events()
+	elif _replay_hits.is_empty():
+		# 回放自带命中表时不在这里清：那张表与判定状态无关，seek 只重排游标。
+		_sfx_events.clear()
+		_sfx_event_cursor = 0
+
+
+## AUTO 预排表：只放“时间已知”的打击音，anchor 仍由判定即时播。
+## 必须按 ms 升序，原生 sched 环遇到第一个未来事件就会停住。
+func _build_sfx_events() -> void:
+	_sfx_events.clear()
+	for note in _ordered_notes:
+		var state: Dictionary = _states.get(note.id, {})
+		if state.is_empty() or bool(state.get("done", false)):
+			continue
+		var target := float(state["target_ms"])
+		match note.type:
+			"tap", "hold":
+				_sfx_events.append({"ms": target, "kind": "don", "pitch": 1.0})
+			"path":
+				_sfx_events.append({"ms": target, "kind": "don", "pitch": 1.0})
+				if note.show_trail:
+					_sfx_events.append({"ms": slide_start_ms(chart, note, _active_offset()),
+						"kind": "slide", "pitch": 1.0})
+					_sfx_events.append({"ms": float(state["end_ms"]), "kind": "tail", "pitch": 1.0})
+			"bell", "seek":
+				_sfx_events.append({"ms": target, "kind": "bell", "pitch": 1.0})
+	_sfx_events.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		return float(a["ms"]) < float(b["ms"]))
+	_rebase_sfx_events(_timeline_start_ms)
+
+
+## 回放预排表：录制时已经知道每一颗命中，整张表按谱面时间升序提前交给原生层。
+## 没有命中表的老回放保持空表，命中发生时仍走 _queue_replay_sfx。
+func _build_replay_sfx_events() -> void:
+	_sfx_events.clear()
+	for hit in _replay_hits:
+		var kind := String(hit.get("k", ""))
+		# 未知 kind 会让 play_at 一直返回 false，卡住整条预排队列。
+		if not HitSfx.PATHS.has(kind):
+			continue
+		_sfx_events.append({"ms": float(hit.get("t", 0.0)), "kind": kind,
+			"pitch": float(hit.get("p", 1.0))})
+	_sfx_events.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		return float(a["ms"]) < float(b["ms"]))
+	_rebase_sfx_events(_timeline_start_ms)
+
+
+func _rebase_sfx_events(from_ms: float) -> void:
+	_sfx_event_cursor = 0
+	while _sfx_event_cursor < _sfx_events.size() \
+			and float(_sfx_events[_sfx_event_cursor]["ms"]) < from_ms - 1.0:
+		_sfx_event_cursor += 1
+
+
+## 预排时刻：`at_sec` 是混音播放头的输出时间（帧 / mix_rate），不是谱面秒。
+## 播放头每个输出帧前进一帧，谱面则按 playback_rate 前进，所以除数是 playback_rate。
+## 预先拉伸过音频的旧路径里 _audio_stream_rate 恰好等于 playback_rate；不要再用它。
+static func sfx_sec_for(anchor_ms: float, anchor_sec: float, chart_ms: float, rate: float) -> float:
+	return maxf(0.0, anchor_sec + (chart_ms - anchor_ms) / 1000.0 / maxf(0.01, rate))
+
+
+func _set_sfx_anchor(chart_ms: float, stream_sec: float, settle_frames: int = 2) -> void:
+	_sfx_anchor_ms = chart_ms
+	_sfx_anchor_sec = stream_sec
+	_rebase_sfx_events(chart_ms)
+	_sfx_pump_cooldown = settle_frames
+
+
+## 每帧只把 1 秒内的事件按升序送进原生层；at_sec 必须单调递增。
+func _pump_sfx(chart_ms: float) -> void:
+	if not _sfx_pre_scheduled or _hit_player == null or not _hit_player.playing:
+		return
+	if _sfx_pump_cooldown > 0:
+		_sfx_pump_cooldown -= 1
+		return
+	var now_sec := sfx_sec_for(_sfx_anchor_ms, _sfx_anchor_sec, chart_ms, playback_rate)
+	var horizon := now_sec + SFX_PREROLL_MS / 1000.0
+	var pushed := 0
+	while _sfx_event_cursor < _sfx_events.size() and pushed < SFX_PREROLL_MAX:
+		var event: Dictionary = _sfx_events[_sfx_event_cursor]
+		var at := sfx_sec_for(_sfx_anchor_ms, _sfx_anchor_sec,
+			float(event["ms"]), playback_rate)
+		if at > horizon:
+			break
+		_sfx_event_cursor += 1
+		if at < now_sec - 0.02:
+			continue
+		if not _sfx.play_at(String(event["kind"]), at, float(event["pitch"])):
+			return
+		pushed += 1
 
 
 ## Chains are drawn as one Path (one head, one guide ball, one tail), so they
@@ -1203,10 +1391,20 @@ func _load_playtest_stream(path: String) -> AudioStream:
 ## 音频解码放在准备层后面；_start_audio() 到 GO 时才真正起播。
 func _prepare_audio(token: int) -> void:
 	_loaded_audio = null
+	_loaded_audio_path = ""
 	_audio_available = false
 	_audio_stream_rate = 1.0
+	_unified = AudioMix.engine_setting() == "unified" and AudioMix.has_native()
 	var bench_audio := bench_mode and "--bench-audio" in OS.get_cmdline_user_args()
 	if bench_mode and not bench_audio:
+		return
+	# 原生打击音层在后台解 PCM；和音乐加载并行，GO 之前基本已经就绪。
+	if _sfx != null:
+		var native_ready: bool = await _sfx.ensure_native_ready()
+		if not native_ready:
+			# 超时/扩展不可用：本局彻底走回退，避免后台稍后完成后切到未同步的独立播放器。
+			_sfx.set_native_enabled(false)
+	if token != _setup_token or not is_inside_tree():
 		return
 	var path := chart.audio_path
 	if not path.begins_with("res://") and not path.begins_with("user://") and not path.is_absolute_path() and not chart_path.is_empty():
@@ -1216,10 +1414,12 @@ func _prepare_audio(token: int) -> void:
 		return
 	if base_path.is_empty():
 		base_path = path
+	_loaded_audio_path = base_path
 	var base: AudioStream = await _load_playtest_stream(base_path)
 	if token != _setup_token or not is_inside_tree():
 		return
-	if absf(playback_rate - 1.0) >= 0.001:
+	# 统一混音自己按 p_rate_scale 变速不变调（WSOLA），不再需要预先拉伸的文件（也省一次转码）。
+	if absf(playback_rate - 1.0) >= 0.001 and not _unified:
 		if not MediaIO.has_ffmpeg():
 			_add_log("变速不变调需要 ffmpeg；回退变调。")
 		else:
@@ -1259,18 +1459,30 @@ func _prepare_audio(token: int) -> void:
 
 
 func _start_audio() -> void:
+	_sfx_pre_scheduled = false
 	_last_chart_ms = -INF
 	_clock = AudioClock.new()
 	_audio_delay_ms = 0.0
 	var bench_audio := bench_mode and "--bench-audio" in OS.get_cmdline_user_args()
 	# 回放从录制起点开始，不加预读：否则音频会比判定早一大截。
 	_start_chart_ms = _replay_start_ms if replay_mode else chart.timing.beat_to_chart_ms(_timeline_start_beat)
-	# 重开/重进时先停掉旧播放器，避免音频叠加。
+	_visual_ms = _start_chart_ms
+	_audio_start_chart_ms = chart.offset_ms
+	# 重开/重进时先停掉旧播放器，避免音频叠加。统一模式下两个变量指向同一个节点。
+	_music_decoder.stop()
+	var previous_player := _audio
 	if _audio != null:
 		_audio.stop()
 		remove_child(_audio)
 		_audio.queue_free()
 		_audio = null
+	if _hit_player != null and _hit_player != previous_player:
+		_hit_player.stop()
+		remove_child(_hit_player)
+		_hit_player.queue_free()
+	_hit_player = null
+	if _sfx != null:
+		_sfx.set_external_playback(false)
 	if bench_mode and not bench_audio:
 		_audio_available = false
 		_clock.start(_start_chart_ms, Time.get_ticks_usec())
@@ -1281,6 +1493,12 @@ func _start_audio() -> void:
 		_add_log("音频不可用，使用系统时钟继续试玩。")
 		return
 	_audio_available = true
+	if _unified and _start_unified_audio():
+		_clock.start(_start_chart_ms, Time.get_ticks_usec())
+		return
+	# 回退：上一局可能把 BGM 交给了打击音层，先摘掉。
+	if _sfx != null:
+		_sfx.clear_music()
 	_audio = AudioStreamPlayer.new()
 	_audio.name = "PlaytestAudio"
 	_audio.bus = "Music"
@@ -1293,12 +1511,147 @@ func _start_audio() -> void:
 	var lead_sec := (_start_chart_ms - chart.offset_ms) / 1000.0 / maxf(0.01, _audio_stream_rate)
 	if lead_sec >= 0.0:
 		_audio.play(lead_sec)
+		_start_hit_player(lead_sec)
+		_set_sfx_anchor(_start_chart_ms, lead_sec)
 	else:
 		# 时间轴比音频更长：先跑前奏静音，等时间轴走到音频 0 秒再起播。
 		_audio_delay_ms = audio_delay_ms(_start_chart_ms, chart.offset_ms)
+		_start_hit_player(0.0, false)
+		_set_sfx_anchor(chart.offset_ms, 0.0)
 	# 起播时刻交给 AudioClock：等音频真的出声后，用它自己的播放位置锚定，
 	# 不再预测「下一次 mix + 驱动延迟」（那个值一次采样就能偏 40ms）。
 	_clock.start(_start_chart_ms, Time.get_ticks_usec())
+
+
+## 统一混音：一个播放器、一次 _mix()、一个 mix_frames。BGM 由同一个原生层解码后的
+## PCM 混出，打击音仍按原速；时钟读的是同一个播放头。失败返回 false 交给旧路径。
+func _start_unified_audio() -> bool:
+	if _sfx == null or _loaded_audio_path.is_empty() or _loaded_audio == null:
+		_unified = false
+		return false
+	if not MediaIO.has_ffmpeg():
+		_unified = false
+		_add_log("统一混音需要 ffmpeg 解码音频；本局回退到两播放器。")
+		return false
+	var rate := int(AudioServer.get_mix_rate())
+	# 流式解码：常驻 PCM 只有环大小（≤2s），曲长 10 分钟也不涨。
+	_music_decoder.stop()
+	if not _sfx.start_music_stream(_loaded_audio.get_length()):
+		_unified = false
+		_add_log("统一混音需要原生扩展；本局回退到两播放器。")
+		return false
+	var native := _sfx.get_native_stream(_loaded_audio.get_length())
+	if native == null:
+		_unified = false
+		return false
+	_sfx.set_external_playback(true)
+	_audio = AudioStreamPlayer.new()
+	_audio.name = "PlaytestAudio"
+	# 交替总线：音乐/打击音增益由混音器换算，Master 仍保留全局效果。
+	_audio.bus = "Master"
+	add_child(_audio)
+	_audio.stream = native
+	_audio.pitch_scale = playback_rate / maxf(0.01, _audio_stream_rate)
+	_audio.finished.connect(_finish)
+	# 统一流里 BGM 与打击音同一个播放头；非 1× 只是 BGM 按 p_rate_scale 变速不变调，
+	# 预排的 at_sec 仍然落在同一个播放头上，所以倍速不再关闭预排。
+	_sfx_pre_scheduled = (auto_play or replay_mode) and not offline_mode
+	if _sfx_pre_scheduled and not replay_mode and _sfx_events.is_empty():
+		_build_sfx_events()
+	# 同一个节点同时是音乐与打击音播放器：只有一个播放头，不可能互相对不上。
+	_hit_player = _audio
+	var lead_sec := (_start_chart_ms - chart.offset_ms) / 1000.0 / maxf(0.01, _audio_stream_rate)
+	if lead_sec >= 0.0:
+		if _restart_music_stream(lead_sec, rate):
+			_wait_music_prefill(lead_sec)
+		_audio.play(lead_sec)
+		_set_sfx_anchor(_start_chart_ms, lead_sec)
+	else:
+		_audio_delay_ms = audio_delay_ms(_start_chart_ms, chart.offset_ms)
+		if _restart_music_stream(0.0, rate):
+			_wait_music_prefill(0.0)
+		_set_sfx_anchor(chart.offset_ms, 0.0)
+	_apply_unified_gains()
+	return true
+
+
+## 解码器从 from_sec 重开；先让原生层丢掉旧位置的数据（generation 自增使旧线程的推送失效）。
+func _restart_music_stream(from_sec: float, rate: int = 0) -> bool:
+	if not _unified or _sfx == null or _loaded_audio_path.is_empty():
+		return false
+	_sfx.reset_music_stream()
+	var mix_rate := rate if rate > 0 else int(AudioServer.get_mix_rate())
+	if not _music_decoder.start(_sfx.get_native_stream(), _loaded_audio_path, mix_rate, maxf(0.0, from_sec)):
+		_add_log("流式解码启动失败；BGM 将静音，打击音仍按同一播放头。")
+		return false
+	return true
+
+
+## 起播前先让解码线程把环读够。ffmpeg 启动/管道首包要几十毫秒，这段时间混音器
+## 已经按播放头输出静音；不垫满，音乐就整首晚于谱面，倍速下偏差还会按倍率放大。
+func _wait_music_prefill(from_sec: float = 0.0) -> void:
+	var need_sec := UNIFIED_PREFILL_SEC
+	var source_sec := _loaded_audio.get_length() if _loaded_audio != null else 0.0
+	if source_sec > 0.0:
+		need_sec = minf(need_sec, maxf(0.0, source_sec - maxf(0.0, from_sec)))
+	if need_sec <= 0.0:
+		return
+	var need := maxi(1, roundi(need_sec * float(AudioServer.get_mix_rate())))
+	var deadline := Time.get_ticks_msec() + UNIFIED_PREFILL_TIMEOUT_MS
+	while _music_decoder.pushed_frames < need and Time.get_ticks_msec() < deadline:
+		OS.delay_msec(2)
+	if _music_decoder.pushed_frames < need:
+		_add_log("统一混音起播前预读不足 %d/%d 帧；开头可能偏晚。" % [
+			_music_decoder.pushed_frames, need])
+
+
+## 总线滑杆在统一模式下不再经过 AudioServer 的 Music/SFX 总线，换算成引擎增益。
+## play() 之后 playback 可能还没挂上，退一帧再试，避免音量停在默认值。
+func _apply_unified_gains(retry: int = 2) -> void:
+	if not _unified or _audio == null:
+		return
+	var playback := _audio.get_stream_playback() if _audio.playing else null
+	if playback == null or not playback.has_method("set_gains"):
+		if retry > 0:
+			call_deferred("_apply_unified_gains", retry - 1)
+		return
+	var sfx_gain := 0.0 if (_sfx == null or _sfx.muted) else AudioMix.bus_gain("SFX")
+	playback.call("set_gains", AudioMix.bus_gain("Music"), sfx_gain)
+
+
+## 原生打击音单独走 SFX 总线（AudioStreamSynchronized 没有按成员分 bus 的能力，
+## 会把音符并进 Music）。两个播放器同帧 play，共享音频服务器的块边界和 lookahead。
+func _start_hit_player(from_sec: float, autoplay: bool = true) -> void:
+	if _sfx == null:
+		return
+	var music_length := _loaded_audio.get_length() if _loaded_audio != null else 0.0
+	if chart != null:
+		music_length = maxf(music_length, chart.timing.beat_to_chart_ms(chart.duration_beats())
+			/ 1000.0 / maxf(0.01, _audio_stream_rate) + 5.0)
+	var native := _sfx.get_native_stream(maxf(1.0, music_length))
+	if native == null:
+		_sfx.set_external_playback(false)
+		return
+	_sfx.set_external_playback(true)
+	# AUTO 和新回放的整张预排表都已知；老回放（没有命中表）仍按命中即时排队。
+	# legacy 回退层按流时间走，只有预拉伸过（rate == stream_rate）时预排才对得上。
+	_sfx_pre_scheduled = (auto_play or replay_mode) and not offline_mode \
+		and is_equal_approx(playback_rate, _audio_stream_rate)
+	if _sfx_pre_scheduled and not replay_mode and _sfx_events.is_empty():
+		_build_sfx_events()
+	if _hit_player != null:
+		_hit_player.stop()
+		remove_child(_hit_player)
+		_hit_player.queue_free()
+	_hit_player = AudioStreamPlayer.new()
+	_hit_player.name = "PlaytestHitLayer"
+	_hit_player.bus = "SFX"
+	_hit_player.stream = native
+	add_child(_hit_player)
+	# 新 playback 的 _start() 只清声部、不清环；先 reset_at 把上一局残留的 sched 事件清掉。
+	native.call("reset_at", maxf(0.0, from_sec))
+	if autoplay:
+		_hit_player.play(maxf(0.0, from_sec))
 
 
 func _process(delta: float) -> void:
@@ -1317,25 +1670,41 @@ func _process(delta: float) -> void:
 	if not _running or chart == null or _paused:
 		return
 	var chart_ms := _chart_ms()
-	if _audio_delay_ms > 0.0 and _audio != null and chart_ms >= chart.offset_ms:
+	if _audio_delay_ms > 0.0 and _audio != null and chart_ms >= _audio_start_chart_ms:
 		_audio_delay_ms = 0.0
 		_audio.play(0.0)
+		if _hit_player != null and _hit_player != _audio:
+			_hit_player.play(0.0)
+		_apply_unified_gains()
 	_last_frame_ms = clampf(delta * 1000.0, 1.0, 200.0)
+	if _sfx_pre_scheduled:
+		_pump_sfx(chart_ms)
+	if _unified and _audio != null and Time.get_ticks_msec() - _gain_check_ms > 250:
+		_gain_check_ms = Time.get_ticks_msec()
+		_apply_unified_gains()
+	if _audio_debug and not offline_mode:
+		_debug_audio_tick()
 	var judge_ms := chart_ms + _active_offset()
 	_judge_ms_now = judge_ms
+	# 判定/输入的时刻用真实音频时钟；画面只追它，卡顿时单帧最多走一帧。
+	_visual_ms = chart_ms if offline_mode else VisualClock.advance(_visual_ms, chart_ms, _last_frame_ms)
 	var beat := chart.timing.chart_ms_to_beat(chart_ms)
+	var visual_beat := chart.timing.chart_ms_to_beat(_visual_ms)
 	_preview.playing = true
-	_preview.prepare_playtest_frame(beat, delta)
+	_preview.prepare_playtest_frame(visual_beat, delta)
 	if replay_mode:
 		_apply_replay_input(judge_ms)
 	elif auto_play:
-		_auto_step(judge_ms, beat, delta)
+		_auto_step(judge_ms, visual_beat, delta)
 		_preview.mouse_screen = _auto_cursor
 		_preview._update_cursor()
-	_judge_all(judge_ms, beat)
+	# 几何投影必须和这一帧画出来的拍号一致，否则追赶期间画的是 visual、
+	# 判的是 audio，Path 的角度和鼠标位置就对不上。
+	_judge_all(judge_ms, visual_beat)
 	_path_motion_samples.clear()
+	_live_motion_pending = false
 	if bench_mode:
-		_bench_tick(judge_ms, beat)
+		_bench_tick(judge_ms, visual_beat)
 		_bench_mouse(beat)
 		if "--bench-tilt" in OS.get_cmdline_user_args():
 			# 模拟鼠标持续移动带来的镜头视差（get_local_mouse_position 无法在基准里伪造）。
@@ -1369,6 +1738,7 @@ func _start_recording() -> void:
 	# AUTO 也录合成输入（_auto_step 会写进同一份 Replay）：
 	# 不录的话结算页的「回放本局 / 导出回放」对 AUTO 局完全没有反应。
 	_record = Replay.new()
+	_replay_hits.clear()
 	_record.coords = Replay.COORDS_UNIT
 	_record.chart_path = chart_path
 	# hash 按原谱算：镜像只是本局的副本，拿镜像后的音符算会让回放永远匹配不上原谱。
@@ -1415,10 +1785,12 @@ func _enter_replay(data: Replay) -> void:
 	_key_presses.clear()
 	_seek_presses.clear()
 	_path_motion_samples.clear()
+	_live_motion_pending = false
 	_seek_scroll_dir = -1
 	_seek_scroll = 0.0
 	_seek_scroll_ms = -INF
 	_replay_events = data.events
+	_replay_hits = data.hits
 	_replay_coords = data.coords
 	var recorded_size: Array = data.settings.get("cursor_size", [])
 	if recorded_size.size() >= 2:
@@ -1430,6 +1802,7 @@ func _enter_replay(data: Replay) -> void:
 	_replay_start_offset = _offset_override
 	# 回放跨度 = 谱面长度（和对局一致；片尾音乐照常放，但不占进度条）。
 	_replay_total_ms = chart.timing.beat_to_chart_ms(chart.duration_beats())
+	_build_replay_sfx_events()
 	_timeline_start_beat = start_beat
 	_replay_cursor = Vector2.INF
 	_preview.flow_scale = float(data.settings.get("flow", _preview.flow_scale))
@@ -1566,6 +1939,7 @@ func _seek_replay(fraction: float) -> void:
 		_apply_replay_input(judge_ms)
 		_judge_all(judge_ms, chart.timing.chart_ms_to_beat(_replay_ms))
 		_path_motion_samples.clear()
+		_live_motion_pending = false
 		_prune_input_queues(judge_ms)
 	_sim_silent = false
 	# 先重锚时钟，再刷新 HUD/画面：_update_hud_state() 会经过 _chart_ms()，
@@ -1579,6 +1953,7 @@ func _seek_replay(fraction: float) -> void:
 	_judge_ms_now = target_ms + _active_offset()
 	# 暂停中拖动时 _process 不跑，这里手动把画面刷新到目标时刻。
 	_preview.playing = true
+	_visual_ms = target_ms
 	_preview.time_beat = beat_now
 	_preview.prepare_playtest_frame(beat_now, 0.0)
 	_update_hud_state()
@@ -1586,6 +1961,7 @@ func _seek_replay(fraction: float) -> void:
 	# HUD 刷新可能经过 _chart_ms() 把时钟往前带 0.1–0.3ms；落点要以目标为准。
 	_replay_ms = target_ms
 	_last_chart_ms = target_ms
+	_visual_ms = target_ms
 	_judge_ms_now = target_ms + _active_offset()
 	_seek_audio_to(target_ms)
 	if target >= _replay_total_ms - 1.0:
@@ -1594,9 +1970,23 @@ func _seek_replay(fraction: float) -> void:
 
 ## 快进后把音频也挪到同一位置，否则画面对了、声音还在原地。
 func _seek_audio_to(ms: float) -> void:
-	if not _audio_available or _audio == null or _paused:
+	if not _audio_available or _audio == null:
 		return
-	_audio.play(maxf(0.0, (ms - float(chart.offset_ms)) / 1000.0))
+	var from_sec := maxf(0.0, (ms - float(chart.offset_ms)) / 1000.0 / maxf(0.01, _audio_stream_rate))
+	if _sfx != null:
+		_sfx.reset_native(from_sec)
+		_set_sfx_anchor(ms, from_sec)
+	if _unified:
+		_restart_music_stream(from_sec)
+	if _paused:
+		# 暂停中快进：不要在暂停时重新 play，只把流位置挪过去，恢复时从新位置继续。
+		_audio.seek(from_sec)
+		if _hit_player != null and _hit_player != _audio:
+			_hit_player.seek(from_sec)
+		return
+	_audio.play(from_sec)
+	if _hit_player != null and _hit_player != _audio:
+		_hit_player.play(from_sec)
 
 
 ## 快进模拟时静音：seek 会重跑几千步，不能把音效全放出来。
@@ -1609,7 +1999,30 @@ func _play_hit(kind: String, pitch: float = 1.0) -> void:
 		return
 	if _sim_silent:
 		return
+	# 录制实际命中：回放时整张表提前进原生调度环，不再等命中发生才补排。
+	if _recording and _record != null:
+		_record.add_hit(_chart_ms(), kind, pitch)
+	# AUTO 的整张预排表已知；回放自带命中表时整张表也已知，两者都不再即时出声。
+	if _sfx_pre_scheduled:
+		if replay_mode:
+			if not _replay_hits.is_empty():
+				# 表里已经有这一声（含 anchor），这里再响就是双声。
+				return
+			if kind in SFX_PRE_KINDS:
+				_queue_replay_sfx(kind, pitch)
+				return
+		elif kind in SFX_PRE_KINDS:
+			return
 	_sfx.play(kind, pitch)
+
+
+## 老回放没有命中表：press 只带按键/坐标，不带 kind，无法提前映射成音符命中；
+## 所以这里在命中真正发生时把音效排到当前音频时间。复用 AUTO 的锚点、1 秒窗口
+## 和游标，但这是“当前音频时间”的排程，不是对原始 press 的采样级还原。
+func _queue_replay_sfx(kind: String, pitch: float) -> void:
+	var ms := _chart_ms()
+	_sfx_events.append({"ms": ms, "kind": kind, "pitch": pitch})
+	_pump_sfx(ms)
 
 
 ## 回放时用录制里的 offset，不去改用户设置。
@@ -1716,10 +2129,60 @@ func _request_replay() -> void:
 
 
 ## 驱动报告 0 的平台上用设置里的回退值（Android/Web 常见）。
+## 统一混音的输出比 playhead 晚一个限幅 lookahead，必须算进“听到的时间”。
 func _effective_latency() -> float:
+	var base := 0.0
 	if _app != null:
-		return _app.effective_latency_sec()
-	return maxf(0.0, AudioServer.get_output_latency())
+		base = _app.effective_latency_sec()
+	else:
+		base = maxf(0.0, AudioServer.get_output_latency())
+	if _unified:
+		base += AudioMix.LIMITER_LOOKAHEAD_MS / 1000.0
+	return base
+
+
+## --audio-debug：每帧记一行 BGM 与打击音播放头的帧数，用来验证两者是否稳定。
+## 只写 user://audio_debug.csv，不参与判定；没有原生层时整段跳过。
+## 每帧而不是每 250ms：250ms 的采样间隔看不到 512 帧（10.7ms）的块边界，
+## 块周期和回调抖动就没法从 CSV 反推。
+func _debug_audio_tick() -> void:
+	if _hit_player == null or _audio == null:
+		return
+	if _audio_debug_file == null:
+		_audio_debug_file = FileAccess.open("user://audio_debug.csv", FileAccess.WRITE)
+		if _audio_debug_file == null:
+			return
+		_audio_debug_start_ms = Time.get_ticks_msec()
+		_audio_debug_last_ms = -1
+		_audio_debug_file.store_line(
+			"t_ms,hit_frames,bgm_frames,clock_ms,latency_ms,tslm_ms,mix_rate,playing,"
+			+ "mix_blocks,block_frames,max_gap_ms")
+	var now := Time.get_ticks_msec()
+	if now == _audio_debug_last_ms or not _hit_player.playing:
+		return
+	var playback := _hit_player.get_stream_playback()
+	if playback == null or not playback.has_method("get_playhead_frames"):
+		return
+	_audio_debug_last_ms = now
+	var rate: float = AudioServer.get_mix_rate()
+	var blocks := 0
+	var block_frames := 0
+	var max_gap := 0.0
+	if playback.has_method("get_mix_blocks"):
+		blocks = int(playback.call("get_mix_blocks"))
+		block_frames = int(playback.call("get_last_block_frames"))
+		max_gap = float(playback.call("get_max_block_gap_ms"))
+	_audio_debug_file.store_line("%d,%d,%d,%.1f,%.4f,%.3f,%d,%d,%d,%d,%.3f" % [
+		now - _audio_debug_start_ms,
+		int(playback.call("get_playhead_frames")),
+		int(round(_audio.get_playback_position() * rate)),
+		_clock.clock_ms if _clock != null else 0.0,
+		AudioServer.get_output_latency() * 1000.0,
+		AudioServer.get_time_since_last_mix() * 1000.0,
+		int(rate),
+		1 if _audio.playing else 0,
+		blocks, block_frames, max_gap])
+	_audio_debug_file.flush()
 
 
 func _chart_ms() -> float:
@@ -1743,7 +2206,16 @@ func _chart_ms_inner() -> float:
 	var playback := _audio.get_playback_position() if playing else 0.0
 	var mix := AudioServer.get_time_since_last_mix() if playing else 0.0
 	var latency := _effective_latency() if playing else 0.0
-	var ms := _clock.update(now_usec, playing, playback, chart.offset_ms, latency, mix, playback_rate, _audio_stream_rate)
+	# 统一流的播放头是输出帧：1 输出秒 = 1/playback_rate 谱面秒，锚点位置是源秒数。
+	# 换算回谱面时间要按 playback_rate 拉伸，并扣掉锚点那一段源秒数。
+	# 1× 时两者都退化成原值；legacy 的播放头本来就是流时间，保持 stream_rate。
+	var clock_offset := chart.offset_ms
+	var clock_rate := _audio_stream_rate
+	var clock_playback := playback
+	if _unified and not is_equal_approx(playback_rate, 1.0):
+		clock_rate = playback_rate
+		clock_offset = _sfx_anchor_ms - _sfx_anchor_sec * 1000.0 * playback_rate
+	var ms := _clock.update(now_usec, playing, clock_playback, clock_offset, latency, mix, playback_rate, clock_rate)
 	# 起播锚定要把驱动延迟减掉，是一次真实的回跳；只允许这一帧不单调。
 	if _clock.consume_anchor_jump():
 		_last_chart_ms = -INF
@@ -1793,6 +2265,7 @@ static func hold_release_grace_alive(released_ms: float, now_ms: float) -> bool:
 	return now_ms - released_ms < HOLD_RELEASE_GRACE_MS
 
 
+## `beat` 是画面拍号：AUTO 光标要贴着画出来的星星走；按键时刻仍用 `ms`。
 func _auto_step(ms: float, beat: float, _delta: float) -> void:
 	if chart == null or _preview == null:
 		return
@@ -1974,6 +2447,15 @@ func _inside_red(point: Vector2, beat: float) -> bool:
 
 func _toggle_auto() -> void:
 	auto_play = not auto_play
+	# AUTO 预排跟随开关；中途打开时从当前时间重建事件表，关闭时立刻恢复即时出声。
+	if auto_play and not replay_mode and not offline_mode and _hit_player != null \
+			and (_unified or is_equal_approx(playback_rate, _audio_stream_rate)):
+		_build_sfx_events()
+		var now_ms := _last_chart_ms if is_finite(_last_chart_ms) else _timeline_start_ms
+		_set_sfx_anchor(now_ms, sfx_sec_for(_sfx_anchor_ms, _sfx_anchor_sec, now_ms, playback_rate))
+		_sfx_pre_scheduled = true
+	else:
+		_sfx_pre_scheduled = false
 	# 和设置里的勾选保持一致：现在 F8 关掉后，下一次试玩不会又自动打开。
 	if _app != null:
 		_app.playtest_auto = auto_play
@@ -2011,7 +2493,10 @@ func _take_over_from_auto(source: String) -> void:
 	_show_toast("%s输入已接管，AUTO 已关闭" % source)
 
 
+## `beat` 是这一帧的**画面拍号**（VisualClock），只用来投影屏幕位置和放特效；
+## 所有时间判定走 `ms`（音频时钟）。两者在追赶期间会差几百毫秒，不能混用。
 func _judge_all(ms: float, beat: float) -> void:
+	_judge_beat_now = beat
 	_judge_anchor_pairs(ms, beat)
 	_assign_presses(ms, beat)
 	var mouse: Vector2 = _preview.mouse_screen
@@ -2124,7 +2609,6 @@ func _judge_tap(note: Note, ms: float, beat: float) -> void:
 		state["done"] = true
 		_preview.set_note_state(note.id, "hit")
 		_preview.add_note_pop("tap", note, beat)
-		_preview.add_ring_light(note, tier == "PERFECT")
 		_preview.add_track_hit(note.angle, _tier_color(tier), note.arc_width())
 		_register_hit(tier)
 		_pulse_at(note.angle, beat, _tier_color(tier), tier, note.arc_width(), "tap", _timing_detail(error, tier))
@@ -2158,7 +2642,6 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 			state["head_tier"] = head_tier
 			_preview.set_note_state(note.id, "holding")
 			_preview.add_note_pop("hold", note, beat)
-			_preview.add_ring_light(note, head_tier == "PERFECT")
 			_preview.add_track_hit(note.angle, _tier_color(head_tier), note.arc_width())
 			_pulse_at(note.angle, beat, _tier_color(head_tier), head_tier, note.arc_width(), "hold", _timing_detail(head_error, head_tier))
 			_play_hit("don")
@@ -2441,6 +2924,7 @@ func _feed_path_sample(state: Dictionary, tracker: PathProgress, point: Vector2,
 func _reset_path_motion() -> void:
 	_write_path_input_log({"kind": "motion_reset", "paused": _paused, "auto": auto_play})
 	_path_motion_samples.clear()
+	_live_motion_pending = false
 	for state in _states.values():
 		var tracker: PathProgress = state.get("path_tracker")
 		if tracker != null:
@@ -2448,11 +2932,25 @@ func _reset_path_motion() -> void:
 
 
 func _queue_path_motion(point: Vector2, ms: float) -> void:
+	_live_motion_pending = false
 	var discontinuity := _path_motion_samples.size() >= PATH_INPUT_CAPACITY
 	if discontinuity:
 		# Bound stalled-frame memory without joining across discarded movements.
 		_path_motion_samples.clear()
 	_path_motion_samples.append({"point": point, "time": ms, "break": discontinuity})
+
+
+## 实时鼠标的帧内合并：1000Hz 鼠标一帧能来十几个 motion，判定只需要最后一个
+## 位置（Estella 同样只保留帧内最后的采样）。按键/滚轮/回放仍走 _queue_path_motion，
+## 顺序和位置都不动。
+func _queue_live_motion(point: Vector2, ms: float) -> void:
+	if _live_motion_pending and not _path_motion_samples.is_empty():
+		var last: Dictionary = _path_motion_samples[-1]
+		last["point"] = point
+		last["time"] = ms
+		return
+	_queue_path_motion(point, ms)
+	_live_motion_pending = true
 
 
 func _open_path_input_log() -> void:
@@ -2556,7 +3054,6 @@ func _judge_bell(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 		state["done"] = true
 		_preview.set_note_state(note.id, "hit")
 		_preview.add_note_pop("bell", note, beat)
-		_preview.add_ring_light(note, true)
 		_preview.add_track_hit(note.angle, _tier_color("PERFECT"), note.bell_width())
 		_register_hit("PERFECT")
 		var bell: Dictionary = _preview.bell_screen(note, beat)
@@ -2642,8 +3139,6 @@ func _judge_anchor_pairs(ms: float, beat: float) -> void:
 			_preview.set_note_state(partner_id, "hit")
 			_preview.add_note_pop("anchor", owner_note, beat)
 			_preview.add_note_pop("anchor", partner_note, beat)
-			_preview.add_ring_light(owner_note, tier == "PERFECT")
-			_preview.add_ring_light(partner_note, tier == "PERFECT")
 			_preview.add_track_hit(owner_note.angle, _tier_color(tier), owner_note.anchor_width())
 			_preview.add_track_hit(partner_note.angle, _tier_color(tier), partner_note.anchor_width())
 			# 两颗都算完整命中：连击 +2、准确率两个样本、档位计数 +2。
@@ -3113,7 +3608,7 @@ func _update_hud_state() -> void:
 	_preview.hud_max_combo = _max_combo
 	_preview.hud_tiers = _tier_counts.duplicate()
 	_preview.hud_auto = auto_play
-	_preview.hud_ms = _chart_ms()
+	_preview.hud_ms = _visual_ms
 	_preview.hud_total_ms = chart.timing.beat_to_chart_ms(chart.duration_beats())
 
 
@@ -3341,7 +3836,9 @@ func _format_ms(ms: float) -> String:
 ## 判定时用这个区间取对玩家最有利的落点：帧越长（低帧率、卡顿帧）不确定度越大，
 ## 但最多只放宽 INPUT_SPAN_MAX_MS，不会变成白送。
 func _input_interval(now_ms: float) -> Vector2:
-	var span := minf(_last_frame_ms, INPUT_SPAN_MAX_MS)
+	# _last_frame_ms 是墙钟时长，now_ms 是谱面时间：倍速下同一帧覆盖的谱面跨度
+	# 按 playback_rate 放大，否则 2× 的按键不确定度会缩成一半。
+	var span := minf(_last_frame_ms * maxf(0.01, playback_rate), INPUT_SPAN_MAX_MS)
 	return Vector2(now_ms - span, now_ms)
 
 
@@ -3427,7 +3924,7 @@ func _input(event: InputEvent) -> void:
 		if _running and not _paused and not _finished and not auto_play and not replay_mode:
 			var point: Vector2 = _preview.get_global_transform_with_canvas().affine_inverse() * event.position
 			var move_ms := _chart_ms() + _active_offset()
-			_queue_path_motion(point, move_ms)
+			_queue_live_motion(point, move_ms)
 			if _recording and _record != null:
 				_record.add_move(move_ms, _unit_point(point))
 		return
@@ -3876,8 +4373,6 @@ const VIDEO_READBACK_FPS := [[1280, 720, 186], [1920, 1080, 130], [2560, 1440, 9
 func _export_video() -> void:
 	if _video_options == null:
 		_video_options = AcceptDialog.new()
-		_video_options.title = "导出设置"
-		_video_options.ok_button_text = "选保存位置…"
 		var box := VBoxContainer.new()
 		box.custom_minimum_size = Vector2(360, 0)
 		box.add_theme_constant_override("separation", 6)
@@ -3910,6 +4405,8 @@ func _export_video() -> void:
 		_video_size_option.item_selected.connect(func(_i: int) -> void: _update_video_warning())
 		_video_fps_option.item_selected.connect(func(_i: int) -> void: _update_video_warning())
 		add_child(_video_options)
+		_video_options.title = "导出设置"
+		_video_options.ok_button_text = "选保存位置…"
 	_update_video_warning()
 	_video_options.popup_centered()
 
@@ -3972,6 +4469,8 @@ func _start_video_export(path: String) -> void:
 		)
 		add_child(_video_export)
 	_video_export.encoder_pref = String(_app.video_encoder if _app != null else "auto")
+	# 导出期间会解除帧率/垂直同步；结束后让编辑器按用户设置重设，而不是硬编码回 60。
+	_video_export.restore_frame_cap = Callable(_app, "apply_frame_cap") if _app != null else Callable()
 	_video_export.background_brightness = float(_app.background_brightness) / 100.0 if _app != null else 1.0
 	_video_export.size = _selected_video_size()
 	_video_export.fps = _selected_video_fps()
@@ -4084,6 +4583,7 @@ func _exit_tree() -> void:
 	for job in _audio_load_jobs:
 		job.wait_to_finish()
 	_audio_load_jobs.clear()
+	_music_decoder.stop()
 
 
 func _notification(what: int) -> void:

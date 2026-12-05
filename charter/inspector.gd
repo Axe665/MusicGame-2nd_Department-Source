@@ -30,11 +30,14 @@ var _note_single_host: VBoxContainer = null
 var _note_multi_host: VBoxContainer = null
 var _note_multi_count: Label = null
 var _note_multi_types: Label = null
+var _note_multi_convert: OptionButton = null
+var _note_multi_apply: Button = null
 var _video_dialog: FileDialog
 var _video_progress: AcceptDialog
 var _video_progress_bar: ProgressBar
 var _video_progress_label: Label
 var _selected_timing: int = 0
+var _selected_signature: int = 0
 var _selected_visual: int = 0
 var _note_page_ready: bool = false
 var _active_note: Note = null
@@ -49,6 +52,9 @@ var _offset_spin: SpinBox
 var _offset_strip: Control
 var _offset_peaks: PackedFloat32Array = PackedFloat32Array()
 var _offset_peaks_path: String = ""
+## 时间页的波形在后台解码（非 WAV 要 ffmpeg），不要卡住第一次打开。
+var _offset_wave_job: WaveformJob = null
+var _offset_wave_pending: String = ""
 
 
 func _ready() -> void:
@@ -61,6 +67,7 @@ func _ready() -> void:
 		_app.selection_changed.connect(_on_selection_changed)
 		_app.chart_changed.connect(_on_chart_changed)
 		_app.tool_changed.connect(_on_tool_changed)
+		_app.validation_changed.connect(_on_validation_changed)
 		tab_changed.connect(_on_tab_changed)
 	_rebuild()
 	if _app != null:
@@ -124,6 +131,14 @@ func _on_selection_changed() -> void:
 	_rebuild()
 
 
+func _on_validation_changed(_issues: Array) -> void:
+	if _app == null or current_tab != 6:
+		return
+	_page_keys.erase(6)
+	refresh_tab_titles()
+	_rebuild()
+
+
 func _on_chart_changed() -> void:
 	if _app != null and _app.ring_editor_open:
 		return
@@ -174,6 +189,8 @@ func _rebuild() -> void:
 			_build_group_page(host)
 		5:
 			_build_chart_page(host)
+	# 中文控件带着 text 进树会同步排版整页（实测视图页 760ms）；先清空、进树后还原。
+	UITheme.defer_tree_text(host)
 	current_page.add_child(host)
 	if current_tab != 0:
 		_page_keys[current_tab] = _page_key(current_tab)
@@ -242,7 +259,7 @@ func _page_key(tab: int) -> String:
 		1:
 			return "%s|region:%d" % [chart_id, _app.selected_region_id]
 		3:
-			return "%s|timing:%d" % [chart_id, _app.chart.timing.points.size()]
+			return "%s|timing:%d|signatures:%d" % [chart_id, _app.chart.timing.points.size(), _app.chart.timing.signatures.size()]
 		4:
 			return "%s|palette:%d|shapes:%d|groups:%d|notes:%d|group:%d" % [
 				chart_id, _app.chart.palette.size(), _app.chart.shapes.size(),
@@ -472,6 +489,13 @@ func _build_multi_page(page: VBoxContainer) -> void:
 	_note_multi_count = _label(page, "", 12, UITheme.INK)
 	_note_multi_types = _label(page, "", 12, UITheme.MUTED)
 	_label(page, "快捷键：批量复制 Ctrl+C ｜ 批量粘贴 Ctrl+V ｜ 批量镜像粘贴 Ctrl+A", 11, UITheme.CYAN)
+	var targets: Array[String] = []
+	targets.assign(Note.CONVERT_TYPES)
+	_note_multi_convert = _setting_option(page, "目标类型", targets, 0, func(_index: int) -> void: pass)
+	_note_multi_apply = Button.new()
+	_note_multi_apply.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_note_multi_apply.pressed.connect(_apply_multi_type)
+	page.add_child(_note_multi_apply)
 	_buttons(page, [
 		{"text": "删除选中", "callback": _delete_selected},
 		{"text": "解锁", "callback": _unlock_selected},
@@ -487,6 +511,31 @@ func _update_multi_labels() -> void:
 	for item in _app.get_selected_notes():
 		types[item.type] = true
 	_note_multi_types.text = "类型：%s" % ",".join(types.keys())
+	if _note_multi_apply != null and is_instance_valid(_note_multi_apply):
+		_note_multi_apply.text = "应用到选中的 %d 个" % _app.selected_notes.size()
+
+
+## 一批只走一次 mutate：一次撤销就能整批回退。Anchor 会拆散配对，跳过并提示。
+func _apply_multi_type() -> void:
+	if _app == null or _note_multi_convert == null:
+		return
+	var target: String = Note.CONVERT_TYPES[clampi(_note_multi_convert.selected, 0, Note.CONVERT_TYPES.size() - 1)]
+	var stats := {"changed": 0, "skipped": 0}
+	_apply(func() -> void:
+		for note in _app.get_selected_notes():
+			if note.type == "anchor":
+				stats["skipped"] += 1
+				continue
+			if Note.convert_type(note, target):
+				stats["changed"] += 1
+	)
+	_update_multi_labels()
+	var changed := int(stats["changed"])
+	var skipped := int(stats["skipped"])
+	if skipped > 0:
+		_app.notice.emit("已改为 %s：%d 个音符，跳过 %d 个 Anchor。" % [target, changed, skipped], "info")
+	else:
+		_app.notice.emit("已改为 %s：%d 个音符。" % [target, changed], "info")
 
 
 func _build_note_page_for(page: VBoxContainer, note: Note) -> void:
@@ -674,10 +723,11 @@ func _build_note_page_for(page: VBoxContainer, note: Note) -> void:
 			_active_note.samples_per_beat = value
 	)
 	_note_widgets["path_samples"] = samples
-	var speed := _spin(path_body, "滑动速度", note.path_speed, 0.5, 3.0, 0.05, func(value: float) -> void:
+	var speed := _spin(path_body, "缓动强度", note.path_speed, 0.5, 3.0, 0.05, func(value: float) -> void:
 		if _active_note != null:
 			_active_note.path_speed = value
 	)
+	speed.tooltip_text = "只改滑动进度曲线：1 = 匀速，越大越早快后慢。总时长与球速由起止拍决定。"
 	_note_widgets["path_speed"] = speed
 	var path_counts := _label(path_body, "", 11, UITheme.MUTED)
 	_note_widgets["path_counts"] = path_counts
@@ -1424,7 +1474,7 @@ func _build_group_page(page: VBoxContainer) -> void:
 		return
 	chart.ensure_groups()
 	_section(page, "组")
-	_label(page, "当前组：组 %d。编辑区只允许编辑当前组；其他组以 25% 标记显示。" % chart.current_group, 12, UITheme.MUTED)
+	_label(page, "当前组：组 %d。编辑区只允许编辑当前组；其他组以 25%% 标记显示。" % chart.current_group, 12, UITheme.MUTED)
 	for group in chart.groups:
 		var gid := int(group.get("id", 0))
 		var box := VBoxContainer.new()
@@ -1593,7 +1643,8 @@ func _timing_pos_text(chart: Chart, beat: float) -> String:
 
 func _timing_row_text(chart: Chart, index: int, point: TimingPoint) -> String:
 	var prefix := "● " if index == 0 else "  "
-	return "%s%-9s %7.1f  %d/4" % [prefix, _timing_pos_text(chart, point.beat), point.bpm, point.beats_per_bar]
+	return "%s%-9s %7.1f  %s" % [prefix, _timing_pos_text(chart, point.beat), point.bpm,
+		chart.timing.signature_at(point.beat).label()]
 
 
 func _build_timing_page(page: VBoxContainer) -> void:
@@ -1706,19 +1757,102 @@ func _build_timing_page(page: VBoxContainer) -> void:
 			{"text": "BPM ×2", "callback": func() -> void: _scale_timing_bpm(point, 2.0)},
 			{"text": "BPM ÷2", "callback": func() -> void: _scale_timing_bpm(point, 0.5)},
 		])
-		_spin(page, "每小节拍数 (x/4)", point.beats_per_bar, 1.0, 16.0, 1.0, func(value: float) -> void:
-			point.beats_per_bar = int(value)
-			points.sort_custom(func(a: TimingPoint, b: TimingPoint) -> bool: return a.beat < b.beat)
-			sync_points.call()
-			refresh_item.call()
-		)
+		_label(page, "拍号在下方「拍号关键帧」里编辑；旧谱的每小节拍数会作为 x/4 拍号读入。", 11, UITheme.MUTED)
 		_buttons(page, [
 			{"text": "生效位置 = 播放头", "callback": func() -> void: _set_timing_beat(point)},
 			{"text": "定位到该点", "callback": func() -> void: _app.set_playhead(point.beat)},
 		])
 	else:
-		_label(page, "点一行 BPM 点来编辑位置、BPM、拍号。", 11, UITheme.MUTED)
+		_label(page, "点一行 BPM 点来编辑位置和 BPM。", 11, UITheme.MUTED)
 	_label(page, "列表按拍排序；双击一行跳到该点。逐点改 BPM 不会移动已放置的音符（音符存的是拍位）。", 11, UITheme.MUTED)
+
+	_section(page, "拍号关键帧")
+	_label(page, "分子 / 分母决定小节长度和拍线细分：4/4、3/4、6/8 … 拍号变化处自动从小节线重新开始。旧谱没有这个字段时沿用 BPM 点的 x/4。", 11, UITheme.MUTED)
+	var signatures: Array[TimeSignature] = chart.timing.signatures
+	var signature_header := Label.new()
+	signature_header.text = "  位置        拍号"
+	signature_header.add_theme_font_override("font", UITheme.mono_font())
+	signature_header.add_theme_font_size_override("font_size", 11)
+	signature_header.add_theme_color_override("font_color", UITheme.MUTED)
+	page.add_child(signature_header)
+	var signature_list := ItemList.new()
+	signature_list.custom_minimum_size = Vector2(0, 96)
+	signature_list.add_theme_font_override("font", UITheme.mono_font())
+	signature_list.add_theme_font_size_override("font_size", 11)
+	for i in signatures.size():
+		signature_list.add_item("  %-9s %s" % [chart.timing.format_beat(signatures[i].beat), signatures[i].label()])
+	_selected_signature = clampi(_selected_signature, 0, maxi(0, signatures.size() - 1))
+	if _selected_signature < signature_list.item_count:
+		signature_list.select(_selected_signature)
+	signature_list.item_selected.connect(func(index: int) -> void:
+		_selected_signature = index
+		_rebuild()
+	)
+	signature_list.item_activated.connect(func(index: int) -> void:
+		if index >= 0 and index < signatures.size():
+			_app.set_playhead(signatures[index].beat)
+	)
+	page.add_child(signature_list)
+	_buttons(page, [
+		{"text": "在播放头添加拍号", "callback": func() -> void: _add_signature()},
+		{"text": "删除选中", "callback": func() -> void: _delete_signature()},
+	])
+	if not signatures.is_empty() and _selected_signature >= 0 and _selected_signature < signatures.size():
+		var signature: TimeSignature = signatures[_selected_signature]
+		_spin(page, "分子（每小节拍数）", signature.numerator, 1.0, float(TimeSignature.MAX_NUMERATOR), 1.0,
+			func(value: float) -> void:
+				_apply(func() -> void: signature.numerator = int(value))
+				_rebuild())
+		var denominators: Array[String] = ["1", "2", "4", "8", "16", "32", "64"]
+		_option(page, "分母（拍线单位）", denominators, denominators.find(str(signature.denominator)),
+			func(index: int) -> void:
+				var value := int(denominators[clampi(index, 0, denominators.size() - 1)])
+				_apply(func() -> void: signature.denominator = value)
+				_rebuild())
+		_buttons(page, [
+			{"text": "生效位置 = 播放头", "callback": func() -> void:
+				var beat: float = _app.snap_beat(_app.playhead_beat)
+				_apply(func() -> void:
+					signature.beat = beat
+					chart.timing.sort_signatures())
+				_selected_signature = _signature_index_at(beat)
+				_rebuild()},
+			{"text": "定位到该点", "callback": func() -> void: _app.set_playhead(signature.beat)},
+		])
+	else:
+		_label(page, "还没有显式拍号：当前按旧谱的每小节拍数（x/4）计算。点「在播放头添加拍号」开始编辑。", 11, UITheme.MUTED)
+
+
+func _signature_index_at(beat: float) -> int:
+	var chart: Chart = _app.chart if _app != null else null
+	if chart == null:
+		return 0
+	for i in chart.timing.signatures.size():
+		if absf(chart.timing.signatures[i].beat - beat) <= 0.001:
+			return i
+	return 0
+
+
+func _add_signature() -> void:
+	var chart: Chart = _app.chart if _app != null else null
+	if chart == null:
+		return
+	var beat: float = _app.snap_beat(_app.playhead_beat)
+	var current := chart.timing.signature_at(beat)
+	_apply(func() -> void:
+		chart.timing.set_signature(beat, current.numerator, current.denominator))
+	_selected_signature = _signature_index_at(beat)
+	_rebuild()
+
+
+func _delete_signature() -> void:
+	var chart: Chart = _app.chart if _app != null else null
+	if chart == null or _selected_signature < 0 or _selected_signature >= chart.timing.signatures.size():
+		return
+	var beat := chart.timing.signatures[_selected_signature].beat
+	_apply(func() -> void: chart.timing.remove_signature_at(beat))
+	_selected_signature = clampi(_selected_signature, 0, maxi(0, chart.timing.signatures.size() - 1))
+	_rebuild()
 
 
 func _set_offset(value: float) -> void:
@@ -1736,9 +1870,10 @@ func _set_offset(value: float) -> void:
 func _build_offset_strip(page: VBoxContainer, chart: Chart) -> void:
 	if chart.audio_path.is_empty():
 		return
-	if _offset_peaks.is_empty() or _offset_peaks_path != chart.audio_path:
-		_offset_peaks = _offset_peaks_for(chart.audio_path)
+	if _offset_peaks_path != chart.audio_path:
+		_offset_peaks = PackedFloat32Array()
 		_offset_peaks_path = chart.audio_path
+		_start_offset_wave(chart.audio_path)
 	var strip := Control.new()
 	strip.custom_minimum_size = Vector2(0, 64)
 	strip.clip_contents = true
@@ -1775,19 +1910,49 @@ func _offset_redraw() -> void:
 
 
 ## 波形峰值（0..1），按 OFFSET_STRIP_SEC 秒窗口取；解码走 AudioPCM 的缓存。
-func _offset_peaks_for(path: String) -> PackedFloat32Array:
-	var samples := AudioPCM.load_mono(path)
-	if samples.is_empty():
+## 在后台算：非 WAV 的第一次打开要 ffmpeg 转码，同步做会卡 0.3–0.5 秒。
+func _start_offset_wave(path: String) -> void:
+	if path.is_empty():
+		return
+	if _offset_wave_job == null:
+		_offset_wave_job = WaveformJob.new()
+	_offset_wave_pending = path
+	_offset_wave_job.begin(path)
+	set_process(true)
+
+
+func _process(_delta: float) -> void:
+	if _offset_wave_job == null:
+		set_process(false)
+		return
+	var state := _offset_wave_job.poll()
+	if state == 0:
+		return
+	if _offset_wave_job.path != _offset_wave_pending:
+		if not _offset_wave_pending.is_empty():
+			_offset_wave_job.begin(_offset_wave_pending)
+		return
+	if state == 1:
+		_offset_peaks = _offset_bins(_offset_wave_job.peaks)
+		_offset_redraw()
+	_offset_wave_pending = ""
+	set_process(false)
+
+
+## 20ms 一桶 → 时间条 20 秒窗口的 320 段，每段取最大。
+func _offset_bins(peaks: PackedFloat32Array) -> PackedFloat32Array:
+	var count := mini(peaks.size(),
+		int(OFFSET_STRIP_SEC * 1000.0 / float(AudioPCM.PEAK_BUCKET_MS)))
+	if count <= 0:
 		return PackedFloat32Array()
-	var rate := float(AudioPCM.DEFAULT_RATE)
-	var limit := mini(samples.size(), int(rate * OFFSET_STRIP_SEC))
 	var bins := 320
-	var step := maxi(1, limit / bins)
 	var out := PackedFloat32Array()
-	for i in range(0, limit, step):
+	for i in bins:
+		var start := int(float(i) / bins * count)
+		var finish := maxi(start + 1, int(float(i + 1) / bins * count))
 		var peak := 0.0
-		for j in range(i, mini(limit, i + step)):
-			peak = maxf(peak, absf(samples[j]))
+		for j in range(start, mini(finish, count)):
+			peak = maxf(peak, peaks[j])
 		out.append(peak)
 	return out
 

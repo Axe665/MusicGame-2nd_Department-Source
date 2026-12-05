@@ -24,6 +24,8 @@ signal flow_changed(down: bool)
 signal stretch_changed(value: float)
 signal audio_import_requested
 signal audio_detect_requested(path: String)
+## 输出设备在运行中发生变化（丢失回退/重新接入/手动切换）。
+signal audio_device_changed(device: String)
 
 var chart: Chart = null
 var chart_path: String = ""
@@ -36,6 +38,8 @@ var audio_latency_ms: float = 0.0
 ## Music / SFX 总线音量（0–100），编辑器「音频」弹窗和试玩设置共用。
 var music_volume: float = 100.0
 var sfx_volume: float = 100.0
+## 暂停菜单/设置弹窗打开时压低 BGM（音量 0.25 + 300Hz 低通）；只对统一混音生效。
+var audio_duck: bool = true
 ## 音符速度倍率：飞行时长 = Chart.NOTE_FALL_MS / flow_scale（和 BPM 无关）。
 var flow_scale: float = 1.0
 var ffmpeg_path: String = "ffmpeg"
@@ -128,7 +132,8 @@ var cursor_scale: float = 1.0
 var frame_cap: String = "120"
 ## 视频导出编码器：auto 按 nvenc → qsv → videotoolbox → vaapi → libx264 探测。
 var video_encoder: String = "auto"
-## 音频缓冲（ms）。Godot 只在启动时读它，改动写进 override.cfg，重启生效。
+## 音频缓冲，按引擎要的毫秒存；设置页按采样数（period）选，旧配置继续读毫秒。
+## Godot 只在启动时读它，改动写进 override.cfg，重启生效。
 var audio_buffer_ms: int = 3
 ## 输出设备名；空 = 跟随系统默认。运行时可切，下次启动恢复。
 var audio_device: String = ""
@@ -189,6 +194,8 @@ var _live_change_pending: bool = false
 var _ring_live_pending: bool = false
 ## 环工作区打开时，被盖住的检查器不用跟着重建。
 var ring_editor_open: bool = false
+## 拖音符时 preview 不重建 1 万音符排序缓存，改用线性窗口扫描；松手后一次重建。
+var note_drag_active: bool = false
 var _validation_pending: bool = false
 var _validation_timer: float = 0.0
 var _validated_chart: Chart
@@ -202,6 +209,11 @@ var _job_version: int = -1
 var _commands_since_autosave: int = 0
 var _autosave_timer: Timer
 var _settings_save_timer: Timer
+## 运行时设备轮询：设备丢失时自动退回 Default，保存的设备重新出现时自动恢复。
+var _audio_poll: Timer = null
+var _audio_device_list: PackedStringArray = PackedStringArray()
+var _audio_device_lost: bool = false
+var _audio_device_attempt: String = ""
 
 ## ── 转谱窗口 ─────────────────────────────────────────────────────────────
 ## 导入（osu / 舞萌）不再覆盖当前谱面：另开一个窗口，窗口顶部能切难度。
@@ -231,6 +243,7 @@ var active_tab: int = -1
 func _ready() -> void:
 	_load_settings()
 	_apply_saved_audio_device()
+	_start_audio_device_poll()
 	_autosave_timer = Timer.new()
 	_autosave_timer.wait_time = 60.0
 	_autosave_timer.autostart = true
@@ -426,7 +439,11 @@ func import_set_target(source: String) -> String:
 
 ## 打开一个谱面工程文件夹（包含 main.json / chartN.json）。
 func open_project(path: String) -> bool:
-	var loaded := ChartIO.load_project(path)
+	return apply_project(path, ChartIO.load_project(path))
+
+
+## 应用已经解析好的工程结果；主线程只做切换与素材准备。
+func apply_project(path: String, loaded: Dictionary) -> bool:
 	if not bool(loaded.get("ok", false)):
 		notice.emit("打开谱面工程失败：%s" % String(loaded.get("error", "")), "error")
 		return false
@@ -442,7 +459,11 @@ func open_project(path: String) -> bool:
 
 ## 打开一个难度套组文件（.set.json）。
 func open_set_file(path: String) -> bool:
-	var loaded := ChartIO.load_set(path)
+	return apply_set_file(path, ChartIO.load_set(path))
+
+
+## 应用已经解析好的套组结果。
+func apply_set_file(path: String, loaded: Dictionary) -> bool:
 	if not bool(loaded.get("ok", false)):
 		notice.emit("打开难度套组失败：%s" % String(loaded.get("error", "")), "error")
 		return false
@@ -768,6 +789,7 @@ func _load_settings() -> void:
 			audio_latency_ms = clampf(float(data.get("audio_latency_ms", audio_latency_ms)), 0.0, 250.0)
 			music_volume = clampf(float(data.get("music_volume", music_volume)), 0.0, 100.0)
 			sfx_volume = clampf(float(data.get("sfx_volume", sfx_volume)), 0.0, 100.0)
+			audio_duck = bool(data.get("audio_duck", audio_duck))
 			dynamic_offset = bool(data.get("dynamic_offset", dynamic_offset))
 			reduce_motion = bool(data.get("reduce_motion", reduce_motion))
 			# 视图状态：方向 / 纵向拉伸 / HUD 开关以前只活在内存里，重启就回默认。
@@ -960,14 +982,43 @@ static func write_buffer_override(path: String, ms: int, backend: String = "") -
 	return config.save(path) == OK
 
 
-func set_audio_buffer(ms: int) -> void:
-	audio_buffer_ms = clampi(ms, 1, 40)
+## 引擎把 output_latency(ms) 量化成 2 的幂的采样数当 device period，平局取大。
+## 旧配置只存毫秒，也要用这个函数换算成用户能看到的采样数。
+static func period_frames(ms: int, rate: int) -> int:
+	var target := maxf(1.0, float(ms) * float(maxi(rate, 1)) / 1000.0)
+	var lower := 1
+	while lower * 2 <= target:
+		lower *= 2
+	var upper := lower * 2
+	return upper if target - float(lower) >= float(upper) - target else lower
+
+
+## 采样数 → 引擎要的 output_latency 毫秒；引擎下限 1ms，仓库上限 40ms。
+static func buffer_ms_for_frames(frames: int, rate: int) -> int:
+	return clampi(int(round(float(frames) * 1000.0 / float(maxi(rate, 1)))), 1, 40)
+
+
+## playback buffer 是 period 的固定倍数（引擎硬编码）：PulseAudio 4、ALSA 2、其余 1。
+static func buffer_queue_multiplier(driver: String) -> int:
+	match driver:
+		"PulseAudio":
+			return 4
+		"ALSA":
+			return 2
+	return 1
+
+
+## 设置里按采样数选；写盘仍是毫秒，重启生效。
+func set_audio_buffer_frames(frames: int) -> void:
+	var rate := maxi(AudioServer.get_mix_rate(), 8000)
+	audio_buffer_ms = buffer_ms_for_frames(frames, rate)
 	save_settings()
 	if not write_buffer_override(audio_override_path(), audio_buffer_ms, audio_backend):
 		notice.emit("写入 override.cfg 失败，音频缓冲没改", "error")
 		return
-	var running := int(ProjectSettings.get_setting("audio/driver/output_latency", 15))
-	notice.emit("音频缓冲 %dms（重启后生效，当前 %dms）" % [audio_buffer_ms, running], "info")
+	var effective := period_frames(audio_buffer_ms, rate)
+	var running := period_frames(int(ProjectSettings.get_setting("audio/driver/output_latency", 15)), rate)
+	notice.emit("音频缓冲 %d 帧（%dms，重启后生效；当前 %d 帧）" % [effective, audio_buffer_ms, running], "info")
 
 
 ## Linux 换后端：PulseAudio（PipeWire 兼容层）或 ALSA 直连；写入 override.cfg 后重启。
@@ -985,10 +1036,66 @@ static func pick_audio_device(saved: String, devices: PackedStringArray) -> Stri
 	return saved if saved != "" and devices.has(saved) else "Default"
 
 
+## 设备轮询的纯判定："" = 跟随系统默认/未知，present = 保存的设备还在，missing = 已断开。
+static func audio_device_state(saved: String, devices: PackedStringArray) -> String:
+	if saved.is_empty() or saved == "Default" or devices.is_empty():
+		return ""
+	return "present" if devices.has(saved) else "missing"
+
+
+func _start_audio_device_poll() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	_audio_device_list = AudioServer.get_output_device_list()
+	_audio_poll = Timer.new()
+	_audio_poll.wait_time = 1.5
+	_audio_poll.autostart = true
+	_audio_poll.timeout.connect(_poll_audio_device)
+	add_child(_audio_poll)
+
+
+func _poll_audio_device() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	# 跟随系统默认时不需要枚举；驱动自己会跟随默认端点。
+	if audio_device.is_empty() or audio_device == "Default":
+		return
+	var devices := AudioServer.get_output_device_list()
+	if devices.is_empty():
+		return
+	_audio_device_list = devices
+	match audio_device_state(audio_device, devices):
+		"present":
+			var actual := AudioServer.get_output_device()
+			if _audio_device_lost:
+				# 恢复：就算后端已经自己切回来了，也要让 AudioClock 重新采样延迟。
+				_audio_device_lost = false
+				if actual != audio_device:
+					AudioServer.set_output_device(audio_device)
+				audio_device_changed.emit(audio_device)
+				notice.emit("音频设备已恢复：%s" % audio_device, "info")
+			elif actual != audio_device and _audio_device_attempt != audio_device:
+				_audio_device_attempt = audio_device
+				AudioServer.set_output_device(audio_device)
+				if AudioServer.get_output_device() == audio_device:
+					audio_device_changed.emit(audio_device)
+		"missing":
+			if not _audio_device_lost:
+				_audio_device_lost = true
+				_audio_device_attempt = ""
+				if AudioServer.get_output_device() != "Default":
+					AudioServer.set_output_device("Default")
+				audio_device_changed.emit("Default")
+				notice.emit("音频设备 %s 已断开，已切换到系统默认输出。" % audio_device, "warning")
+
+
 func apply_audio_device(name: String) -> void:
 	audio_device = name
+	_audio_device_lost = false
+	_audio_device_attempt = ""
 	save_settings()
 	AudioServer.set_output_device(pick_audio_device(name, AudioServer.get_output_device_list()))
+	audio_device_changed.emit(AudioServer.get_output_device())
 	notice.emit("音频输出：%s" % AudioServer.get_output_device(), "info")
 
 
@@ -1024,7 +1131,7 @@ func queue_save_settings() -> void:
 
 
 func save_settings() -> void:
-	var data := {"settings_version": 1, "path_wait_indicator": path_wait_indicator, "note_skin": note_skin, "show_perfect_fx": show_perfect_fx, "show_timing_detail": show_timing_detail, "show_track_particles": show_track_particles, "mute_hit_sfx": mute_hit_sfx, "hit_sfx_custom_head": hit_sfx_custom_head, "path_sfx_custom": path_sfx_custom, "ffmpeg": ffmpeg_path, "frame_cap": frame_cap, "video_encoder": video_encoder, "audio_buffer_ms": audio_buffer_ms, "audio_device": audio_device, "audio_backend": audio_backend, "playtest_offset_ms": playtest_offset_ms, "audio_latency_ms": audio_latency_ms, "music_volume": music_volume, "sfx_volume": sfx_volume, "dynamic_offset": dynamic_offset, "reduce_motion": reduce_motion, "playtest_auto": playtest_auto, "playtest_mirror": playtest_mirror, "playback_scroll": playback_scroll, "background_brightness": background_brightness, "mouse_tilt": mouse_tilt, "startup_tabs": startup_tabs, "osu_favorites": osu_favorites, "last_bias_ms": last_bias_ms, "cursor_scale": cursor_scale, "flow_scale": flow_scale, "aa_2d_level": aa_2d_level, "msaa_3d_level": msaa_3d_level, "ring_pad_rect": ring_pad_rect, "angle_divisions": angle_divisions, "note_detail_fine": note_detail_fine, "note_glow": note_glow, "track_glow": track_glow, "path_style": path_style, "bpm_lock_ms": bpm_lock_ms, "cursor_trail": cursor_trail, "fx_budget": fx_budget, "ring_3d_scale": ring_3d_scale, "bar_lines": bar_lines, "quality_preset": quality_preset, "auto_quality_preset": auto_quality_preset, "auto_quality_measured": auto_quality_measured, "renderer_mode": renderer_mode,
+	var data := {"settings_version": 1, "path_wait_indicator": path_wait_indicator, "note_skin": note_skin, "show_perfect_fx": show_perfect_fx, "show_timing_detail": show_timing_detail, "show_track_particles": show_track_particles, "mute_hit_sfx": mute_hit_sfx, "hit_sfx_custom_head": hit_sfx_custom_head, "path_sfx_custom": path_sfx_custom, "ffmpeg": ffmpeg_path, "frame_cap": frame_cap, "video_encoder": video_encoder, "audio_buffer_ms": audio_buffer_ms, "audio_device": audio_device, "audio_backend": audio_backend, "playtest_offset_ms": playtest_offset_ms, "audio_latency_ms": audio_latency_ms, "music_volume": music_volume, "sfx_volume": sfx_volume, "audio_duck": audio_duck, "dynamic_offset": dynamic_offset, "reduce_motion": reduce_motion, "playtest_auto": playtest_auto, "playtest_mirror": playtest_mirror, "playback_scroll": playback_scroll, "background_brightness": background_brightness, "mouse_tilt": mouse_tilt, "startup_tabs": startup_tabs, "osu_favorites": osu_favorites, "last_bias_ms": last_bias_ms, "cursor_scale": cursor_scale, "flow_scale": flow_scale, "aa_2d_level": aa_2d_level, "msaa_3d_level": msaa_3d_level, "ring_pad_rect": ring_pad_rect, "angle_divisions": angle_divisions, "note_detail_fine": note_detail_fine, "note_glow": note_glow, "track_glow": track_glow, "path_style": path_style, "bpm_lock_ms": bpm_lock_ms, "cursor_trail": cursor_trail, "fx_budget": fx_budget, "ring_3d_scale": ring_3d_scale, "bar_lines": bar_lines, "quality_preset": quality_preset, "auto_quality_preset": auto_quality_preset, "auto_quality_measured": auto_quality_measured, "renderer_mode": renderer_mode,
 		"hud_scale": hud_scale, "hud_combo_mode": hud_combo_mode, "hud_progress_style": hud_progress_style,
 		"hud_judge_position": hud_judge_position, "hud_judge_filter": hud_judge_filter, "hud_opacity": hud_opacity,
 		"hud_show_title": hud_show_title, "hud_show_difficulty": hud_show_difficulty,
@@ -1107,6 +1214,7 @@ func _store_custom_sfx(source: String, prefix: String = "") -> String:
 
 func set_chart(new_chart: Chart, path: String = "", mark_dirty: bool = false) -> void:
 	_live_change_pending = false
+	note_drag_active = false
 	# 打开别的谱面（不是难度组内部切换）时，旧的难度组作废。
 	if not _switching_difficulty:
 		set_path = ""
@@ -1123,6 +1231,10 @@ func set_chart(new_chart: Chart, path: String = "", mark_dirty: bool = false) ->
 	playhead_beat = 0.0
 	undo.clear()
 	selected_notes.clear()
+	# 打开/切换难度时旧结果不属于新谱面，先清空，等后台校验回来再填检查页。
+	_validated_chart = null
+	_validated_version = -1
+	_validation_result = []
 	selected_region_id = -1
 	selected_event_id = ""
 	selected_shape_id = chart.default_shape_id if chart != null else "S0"
@@ -1413,7 +1525,7 @@ func _begin_chart_work(validate: bool, save: bool) -> void:
 		if validate:
 			# Thread creation can fail under system pressure. Keep validation
 			# available for the explicit playtest request.
-			_accept_chart_validation(source, version, Validator.validate(detached))
+			_accept_chart_validation(source, version, Validator.validate(detached, true))
 
 
 func _copy_chart_for_worker(source: Chart, version: int) -> Chart:
@@ -1439,6 +1551,9 @@ func _copy_chart_for_worker(source: Chart, version: int) -> Chart:
 	copy.regions = []
 	for point in source.timing.points:
 		copy.timing.points.append(TimingPoint.new(point.beat, point.bpm, point.beats_per_bar))
+	copy.timing.signatures.clear()
+	for signature in source.timing.signatures:
+		copy.timing.signatures.append(TimeSignature.new(signature.beat, signature.numerator, signature.denominator))
 	for key: Variant in source.shapes:
 		var shape: BoundaryShape = source.shapes[key] as BoundaryShape
 		if shape == null:
@@ -1477,7 +1592,7 @@ static func _run_chart_work(input: Array[Chart], validate: bool, target: String)
 	if not target.is_empty():
 		result["save"] = ChartIO.write_chart_text(target, ChartIO.to_json(detached))
 	if validate:
-		result["validation"] = Validator.validate(detached)
+		result["validation"] = Validator.validate(detached, true)
 	return result
 
 
@@ -1617,7 +1732,11 @@ func load_chart(path: String) -> bool:
 
 ## .tmc / .lbp 包：单个 zip（谱面 JSON + 音频/曲绘/视频/故事板）；导出自难度组时带回整组。
 func _open_package(path: String) -> bool:
-	var pack := LBPIO.read_package(path)
+	return apply_package(path, LBPIO.read_package(path))
+
+
+## 应用已经解析好的包结果；素材已由调用方在主线程解包。
+func apply_package(path: String, pack: Dictionary) -> bool:
 	if pack.is_empty():
 		notice.emit("打开失败：%s" % LBPIO.last_error, "error")
 		return false
@@ -1800,14 +1919,7 @@ func restore_active_tab() -> void:
 
 
 func _is_set_file(path: String) -> bool:
-	if not FileAccess.file_exists(path):
-		return false
-	var file := FileAccess.open(path, FileAccess.READ)
-	if file == null:
-		return false
-	var head := file.get_as_text()
-	file.close()
-	return head.contains("\"tamaki3-set\"")
+	return ChartIO.is_set_file(path)
 
 
 func new_chart(meta: Dictionary) -> void:

@@ -1,6 +1,11 @@
 class_name UITheme
 extends RefCounted
 
+## 校验提示浮层宽度：画布的 30%，夹在 [180, 260]；窄画布也不会超过可用宽度。
+static func validation_popup_width(canvas_width: float) -> float:
+	return minf(260.0, maxf(180.0, canvas_width * 0.3))
+
+
 const BG := Color("#0B0C10")
 const PANEL := Color("#12141A")
 const RAISED := Color("#191C24")
@@ -208,6 +213,57 @@ static func mono_font() -> Font:
 
 static func bold_font() -> Font:
 	return FONT_BOLD
+
+
+## 中文文本在 Button / CheckBox / OptionButton 进树时会同步量一次最小尺寸
+## （实测 50–70ms/条，整页能到秒级）。延迟到本帧末、控件已在树里再赋，代价消失。
+## 控件若在延迟执行前被释放，Godot 会安全跳过。
+static func defer_text(control: Control, text: String) -> void:
+	control.set_deferred("text", text)
+
+
+## 同上：带中文的 OptionButton 选项也要等控件进树后再 add_item。
+static func defer_item(option: OptionButton, text: String) -> void:
+	option.call_deferred("add_item", text)
+
+
+## 整棵已经建好（通常还不在树里）的子控件统一处理：先把 text 清空，
+## 进树后一次回调里全部还原。逐条 set_deferred 实测要 1s（每个都触发一轮重排），
+## 批量还原只付一轮（约 140ms）。
+## 只碰 Label / Button 系 / RichTextLabel，不动 LineEdit 的用户输入。
+static func defer_tree_text(root: Node) -> void:
+	var pending: Array = []
+	_collect_tree_text(root, pending)
+	if pending.is_empty():
+		return
+	var apply := func() -> void:
+		for entry in pending:
+			if is_instance_valid(entry[0]):
+				entry[0].text = entry[1]
+	apply.call_deferred()
+
+
+## 同上，但不清空后立刻还原：返回一个“恢复文本”的回调，调用方自己挑时机
+## （例如隐藏的全屏工作区：先让它在空文本下完成第一次排版，打开时再还原）。
+static func stash_tree_text(root: Node) -> Callable:
+	var pending: Array = []
+	_collect_tree_text(root, pending)
+	if pending.is_empty():
+		return Callable()
+	return func() -> void:
+		for entry in pending:
+			if is_instance_valid(entry[0]):
+				entry[0].text = entry[1]
+
+
+static func _collect_tree_text(node: Node, pending: Array) -> void:
+	for child in node.get_children():
+		if child is Label or child is Button or child is RichTextLabel:
+			var text := String(child.get("text"))
+			if not text.is_empty():
+				child.set("text", "")
+				pending.append([child, text])
+		_collect_tree_text(child, pending)
 
 
 static func style_label(label: Label, size: int = 14, color: Color = INK) -> Label:

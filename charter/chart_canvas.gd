@@ -9,7 +9,8 @@ const LEFT_MARGIN := 58.0
 const TOP_MARGIN := 24.0
 const BOTTOM_MARGIN := 12.0
 const RIGHT_MARGIN := 58.0
-const WAVE_WIDTH := 24.0
+## 波形解码失败后的重试冷却：ffmpeg 可能还没就绪，或文件正被别的进程占用。
+const WAVE_RETRY_MS := 15000
 const NOTE_TOOLS := ["tap", "hold", "path", "seek", "anchor", "bell"]
 const PATH_HIT_RADIUS := 12.0
 const PATH_CHAIN_BLUE := Color("#4D8DFF")
@@ -70,12 +71,11 @@ var _pending_hold: Note = null
 var _waveform_peaks: PackedFloat32Array = PackedFloat32Array()
 var _waveform_duration: float = 0.0
 var _waveform_audio_path: String = ""
-var _wave_key: String = ""
-## 波形按「音频位置 → 拍」采样一次（与滚动无关），每帧只做拍→y 映射。
-var _wave_beats: PackedFloat32Array = PackedFloat32Array()
-var _wave_vals: PackedFloat32Array = PackedFloat32Array()
-var _wave_right: PackedVector2Array = PackedVector2Array()
-var _wave_left: PackedVector2Array = PackedVector2Array()
+## 非 WAV 的峰值在后台算（解码要几百毫秒）；WAV 仍走 AudioStreamWAV 的快速路径。
+var _wave_job: WaveformJob = null
+var _wave_pending_path: String = ""
+## > 0 表示上一次解码失败，到这个时刻之后再试同一条路径。
+var _wave_retry_at: int = -1
 var _last_playhead_redraw: int = 0
 var _overlay: Control
 var _sorted_notes: Array[Note] = []
@@ -136,6 +136,7 @@ func _ready() -> void:
 
 
 func _process(_delta: float) -> void:
+	_poll_waveform()
 	if not _clipboard_active or _ghost_layer == null:
 		return
 	var stretch: float = float(_app.vertical_stretch) if _app != null else 0.0
@@ -573,48 +574,99 @@ func _refresh_waveform() -> void:
 		return
 	var chart: Chart = _app.chart
 	var path := chart.audio_path
-	if path == _waveform_audio_path:
-		return
-	_waveform_audio_path = path
-	_waveform_peaks.clear()
-	_waveform_duration = 0.0
-	_wave_key = ""
-	if path.is_empty() or not path.to_lower().ends_with(".wav"):
-		return
 	var resolved := path
-	if not path.begins_with("res://") and not path.begins_with("user://") and not path.is_absolute_path():
+	if not path.is_empty() and not path.begins_with("res://") and not path.begins_with("user://") and not path.is_absolute_path():
 		if _app.chart_path != "":
 			resolved = ChartIO.resolve_path(_app.chart_path, path)
+	# 同路径重新导入时文件内容会变：键里带 mtime，波形才会跟着重算。
+	var stamp := "%s|%d" % [path, FileAccess.get_modified_time(resolved)]
+	if stamp == _waveform_audio_path:
+		# 上次解码失败（ffmpeg 未就绪 / 文件被占用）：冷却后重试同一条路径。
+		if _wave_retry_at < 0 or Time.get_ticks_msec() < _wave_retry_at:
+			return
+		_wave_retry_at = -1
+	_waveform_audio_path = stamp
+	_waveform_peaks.clear()
+	_waveform_duration = 0.0
+	_wave_pending_path = ""
+	if path.is_empty():
+		return
 	# 导出后的 res:// 里只有导入资源，raw .wav 不在包内；统一走 load() 那条路。
 	var stream: AudioStream = ChartIO.audio_stream_from_path(resolved)
-	if stream is AudioStreamWAV:
-		var wav := stream as AudioStreamWAV
-		if wav.format != AudioStreamWAV.FORMAT_16_BITS:
-			return
+	var wav := stream as AudioStreamWAV
+	if wav != null and wav.format == AudioStreamWAV.FORMAT_16_BITS:
 		var data := wav.data
 		var channels := 2 if wav.stereo else 1
 		var frame_bytes := 2 * channels
 		var frames := data.size() / frame_bytes
 		if frames <= 0:
 			return
-		var peak_count := 512
-		for i in peak_count:
-			var start := int(float(i) / peak_count * frames)
-			var finish := int(float(i + 1) / peak_count * frames)
-			finish = maxi(finish, start + 1)
+		# 与 AudioPCM 用同一个 20ms 桶宽，两条路径的波形分辨率一致。
+		var frames_per_bucket := maxi(1, int(float(wav.mix_rate) * float(AudioPCM.PEAK_BUCKET_MS) / 1000.0))
+		var buckets := int(ceil(float(frames) / float(frames_per_bucket)))
+		for i in buckets:
+			var start := i * frames_per_bucket
+			var finish := mini(frames, start + frames_per_bucket)
 			var peak := 0.0
 			var step := maxi(1, (finish - start) / 32)
-			for frame in range(start, mini(finish, frames), step):
+			for frame in range(start, finish, step):
 				var offset := frame * frame_bytes
-				var value := absf(float(data.decode_s16(offset)))
-				peak = maxf(peak, value)
+				for channel in channels:
+					peak = maxf(peak, absf(float(data.decode_s16(offset + channel * 2))))
 			_waveform_peaks.append(clampf(peak / 32768.0, 0.0, 1.0))
 		_waveform_duration = wav.get_length()
+	if _waveform_peaks.is_empty():
+		# OGG/MP3/FLAC/M4A，ADPCM 等非 16-bit WAV，以及 Godot 根本载不进来的容器：
+		# AudioPCM 自己解码（WAV 直读，其余走 ffmpeg），不依赖 stream 是否存在。
+		if stream != null:
+			_waveform_duration = stream.get_length()
+		var real := AudioPCM.resolve(resolved)
+		if real.is_empty():
+			_wave_retry_at = Time.get_ticks_msec() + WAVE_RETRY_MS
+		else:
+			if _wave_job == null:
+				_wave_job = WaveformJob.new()
+			_wave_pending_path = real
+			_wave_job.begin(real)
 	# 没有存过音频长度时顺手补上：老谱面打开就能滚到正确的终点。
 	if stream != null and stream.get_length() > 0.0:
 		var length_ms := stream.get_length() * 1000.0
 		if absf(chart.audio_length_ms() - length_ms) > 1.0:
 			chart.editor["audio_length_ms"] = length_ms
+
+
+## 后台峰值算完就换成完整峰值数组；换谱时丢掉旧结果、接着算新的。
+func _poll_waveform() -> void:
+	if _wave_job == null:
+		if _wave_retry_at >= 0 and Time.get_ticks_msec() >= _wave_retry_at:
+			_wave_retry_at = -1
+			_refresh_waveform()
+		return
+	var state := _wave_job.poll()
+	if state == 0:
+		return
+	# 旧谱面的任务：丢弃结果，接着算当前路径的。
+	if _wave_job.path != _wave_pending_path:
+		if not _wave_pending_path.is_empty():
+			_wave_job.begin(_wave_pending_path)
+		return
+	_wave_pending_path = ""
+	if state == 1:
+		_apply_waveform_peaks(_wave_job.peaks)
+	else:
+		_wave_retry_at = Time.get_ticks_msec() + WAVE_RETRY_MS
+
+
+func _apply_waveform_peaks(peaks: PackedFloat32Array) -> void:
+	# 保留全分辨率（20ms 一桶）：再压成 512 段的话，放大后两小节里只剩几个采样点，
+	# 波形就变成一块实心方块。绘制时按可见区间采样（见 _draw_waveform）。
+	_waveform_peaks = peaks
+	if peaks.is_empty():
+		return
+	# stream 载不进来（FLAC/M4A）或没报长度时，用 20ms 一个桶反推时长，否则波形画不出来。
+	if _waveform_duration <= 0.0:
+		_waveform_duration = float(peaks.size()) * float(AudioPCM.PEAK_BUCKET_MS) / 1000.0
+	queue_redraw()
 
 
 func _draw() -> void:
@@ -630,51 +682,85 @@ func _draw() -> void:
 	_draw_legend(plot)
 
 
+## 可见拍区间内的波形包络（0..1，每行一个值）。
+## 一行对应一段音频，取这段里峰值的最大值：缩到全曲时短促的鼓点也不会被抽掉。
+func _wave_envelope(chart: Chart, top_beat: float, bottom_beat: float, rows: int) -> PackedFloat32Array:
+	var out := PackedFloat32Array()
+	if _waveform_peaks.is_empty() or rows <= 0:
+		return out
+	var timing := chart.timing
+	timing.sort_points()
+	var bucket_ms := float(AudioPCM.PEAK_BUCKET_MS)
+	var last := _waveform_peaks.size() - 1
+	# 音频首尾之外没有采样：不封顶的话尾部会把最后一桶的峰值拉成一条长线。
+	# 流长度可能比峰值长（AudioPCM 只解前 10 分钟），所以以实际峰值为准。
+	var duration_ms := minf(_waveform_duration * 1000.0 if _waveform_duration > 0.0 else INF,
+		float(_waveform_peaks.size()) * bucket_ms)
+	var ms := timing.beat_to_ms_sorted(top_beat) - chart.offset_ms
+	for row in range(1, rows + 1):
+		var beat := lerpf(top_beat, bottom_beat, float(row) / float(rows))
+		var next_ms := timing.beat_to_ms_sorted(beat) - chart.offset_ms
+		var peak := 0.0
+		if ms >= 0.0 and ms < duration_ms:
+			var from := clampi(int(ms / bucket_ms), 0, last)
+			var to := clampi(int(next_ms / bucket_ms), from, last)
+			if from == to and from < last:
+				# 一行比一桶还窄：在相邻两桶间插值，边缘才不是一级级台阶。
+				var frac := clampf(ms / bucket_ms - float(from), 0.0, 1.0)
+				peak = lerpf(_waveform_peaks[from], _waveform_peaks[from + 1], frac)
+			else:
+				for i in range(from, to + 1):
+					peak = maxf(peak, _waveform_peaks[i])
+		out.append(peak)
+		ms = next_ms
+	return out
+
+
+## 波形横线的半幅（绘图区中线到左右尖端的距离）。
+## 绘图区窄到放不下时返回 <= 0，调用方就不画。
+static func wave_half_width(plot: Rect2) -> float:
+	return plot.size.x * 0.5 - 8.0
+
+
+## 峰值到横线半幅的映射：按平方压低弱信号（对齐 Visual Maimai 的 pow(sample, 2)）。
+## peak 按 0..1 夹紧；half <= 0 时照算，结果 <= 0 由调用方跳过。
+static func wave_span(peak: float, half: float) -> float:
+	var p := clampf(peak, 0.0, 1.0)
+	return p * p * half
+
+
+## 网格内的音频振幅：每个可见时间行画一条以绘图区中线为轴的横线。
+## 画在网格之前，网格线、区域和音符都压在它上面。
 func _draw_waveform(plot: Rect2) -> void:
-	if _app == null or _app.chart == null:
+	if _app == null or _app.chart == null or _waveform_peaks.is_empty():
 		return
-	var strip := Rect2(plot.position.x - WAVE_WIDTH - 6.0, plot.position.y, WAVE_WIDTH, plot.size.y)
-	draw_rect(strip, Color("#0A0C11"))
-	draw_line(Vector2(strip.end.x, strip.position.y), Vector2(strip.end.x, strip.end.y), Color(1, 1, 1, 0.08), 1.0)
-	if _waveform_peaks.is_empty() or _waveform_duration <= 0.0:
-		draw_line(Vector2(strip.position.x, strip.get_center().y), Vector2(strip.end.x, strip.get_center().y), Color(1, 1, 1, 0.10), 1.0)
-		draw_string(UITheme.mono_font(), Vector2(strip.position.x - 2, plot.position.y + 12), "WAVE", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.22))
+	var half := wave_half_width(plot)
+	if half <= 0.0:
 		return
 	var chart: Chart = _app.chart
-	var timing_sig := "%.3f|%d" % [chart.offset_ms, chart.timing.points.size()]
-	for point in chart.timing.points:
-		timing_sig += "|%.4f" % point.bpm
-	# 采样只依赖音频与 BPM 表：滚动/缩放不再让它每帧重建。
-	var key := "%s|%.4f|%d|%s" % [
-		_waveform_audio_path, _waveform_duration, _waveform_peaks.size(), timing_sig,
-	]
-	if key != _wave_key:
-		_wave_key = key
-		_wave_beats = PackedFloat32Array()
-		_wave_vals = PackedFloat32Array()
-		chart.timing.sort_points()
-		var count := mini(800, _waveform_peaks.size())
-		for i in count:
-			var frac := float(i) / float(maxi(1, count - 1))
-			var audio_ms := frac * _waveform_duration * 1000.0
-			_wave_beats.append(chart.timing.chart_ms_to_beat(audio_ms + chart.offset_ms))
-			_wave_vals.append(_waveform_peaks[mini(_waveform_peaks.size() - 1,
-				int(frac * float(_waveform_peaks.size())))])
-	var center_x := strip.position.x + strip.size.x * 0.5
-	var half := strip.size.x * 0.5 - 2.0
-	_wave_right = PackedVector2Array()
-	_wave_left = PackedVector2Array()
-	for i in _wave_beats.size():
-		var y := _beat_to_y(_wave_beats[i])
-		if y < plot.position.y or y > plot.end.y:
+	var center_x := plot.get_center().x
+	draw_line(Vector2(center_x, plot.position.y), Vector2(center_x, plot.end.y),
+		Color(UITheme.MUTED.r, UITheme.MUTED.g, UITheme.MUTED.b, 0.25), 1.0)
+	var top_beat := minf(_y_to_beat(plot.position.y), _y_to_beat(plot.end.y))
+	var bottom_beat := maxf(_y_to_beat(plot.position.y), _y_to_beat(plot.end.y))
+	# 一行一像素：再稀就是一条条横杠，填不出包络。
+	var rows := maxi(1, int(plot.size.y))
+	var envelope := _wave_envelope(chart, top_beat, bottom_beat, rows)
+	var lines := PackedVector2Array()
+	lines.resize(envelope.size() * 2)
+	var count := 0
+	for i in envelope.size():
+		var span := wave_span(envelope[i], half)
+		if span < 0.5:
 			continue
-		var peak := _wave_vals[i]
-		_wave_right.append(Vector2(center_x + peak * half, y))
-		_wave_left.append(Vector2(center_x - peak * half, y))
-	if _wave_right.size() > 1:
-		draw_polyline(_wave_right, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.42), 1.0, true)
-	if _wave_left.size() > 1:
-		draw_polyline(_wave_left, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.26), 1.0, true)
+		var y := _beat_to_y(lerpf(top_beat, bottom_beat, float(i + 1) / float(rows)))
+		lines[count] = Vector2(center_x - span, y)
+		lines[count + 1] = Vector2(center_x + span, y)
+		count += 2
+	if count == 0:
+		return
+	lines.resize(count)
+	draw_multiline(lines, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.14), 1.0)
 
 
 ## 全谱 4/4 时的拍线粗细：小节线 2.5、四分线 2.0；其余谱面维持 1.5 / 1.0。
@@ -691,10 +777,8 @@ static func is_eighth_offset(offset: float) -> bool:
 
 ## 每条拍号都是 4/4 才算；中途换拍号就整体退回普通拍线。
 static func is_uniform_four_four(timing: TimingMap) -> bool:
-	for point in timing.points:
-		if point.beats_per_bar != 4:
-			return false
-	return true
+	return timing.uniform_bar_length() == 4.0 and timing.beat_unit_at(0.0) == 1.0 \
+		and timing.uniform_beats_per_bar() == 4
 
 
 ## 每几小节强调一次（小节底色与加粗线）。
@@ -722,20 +806,20 @@ func _draw_grid(plot: Rect2) -> void:
 			draw_string(font, Vector2(x - 12, plot.position.y - 7), label, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.52))
 	# 全谱 4/4 时：四条四分线一起加粗，每拍中点（小节八分位）画红线。
 	var emphasize := is_uniform_four_four(chart.timing)
-	var uniform_bpb := chart.timing.uniform_beats_per_bar()
+	var uniform_bar := chart.timing.uniform_bar_length()
 	var top_beat := scroll_beat
 	var bottom_beat := scroll_beat + _plot_visible_beats()
 	var limit_beat := chart.end_limit_beat()
 	var audio_end := chart.audio_end_beat()
 	# 每 4 小节交替一块极淡底色：段落起止不用数拍就能看出来。
-	if uniform_bpb > 0 and absf(_effective_px_per_beat() * uniform_bpb) >= 6.0:
-		var first_bar := floori(top_beat / uniform_bpb)
-		var last_bar := ceili(bottom_beat / uniform_bpb)
+	if uniform_bar > 0.0 and absf(_effective_px_per_beat() * uniform_bar) >= 6.0:
+		var first_bar := floori(top_beat / uniform_bar)
+		var last_bar := ceili(bottom_beat / uniform_bar)
 		for bar in range(first_bar, last_bar + 1):
 			if posmod(int(bar / BAR_ACCENT_EVERY), 2) == 0:
 				continue
-			var y0 := _beat_to_y(float(bar * uniform_bpb))
-			var y1 := _beat_to_y(float((bar + 1) * uniform_bpb))
+			var y0 := _beat_to_y(float(bar) * uniform_bar)
+			var y1 := _beat_to_y(float(bar + 1) * uniform_bar)
 			draw_rect(Rect2(plot.position.x, minf(y0, y1), plot.size.x, absf(y1 - y0)), Color(1, 1, 1, 0.028))
 	# 音频结束后的 4 小节余量压暗：告诉作者再往后没有声音。
 	if audio_end > 0.0 and audio_end < limit_beat:
@@ -745,25 +829,23 @@ func _draw_grid(plot: Rect2) -> void:
 			draw_rect(Rect2(plot.position.x, minf(y0, y1), plot.size.x, absf(y1 - y0)), Color(0, 0, 0, 0.22))
 	var beat_px := _effective_px_per_beat()
 	var label_step := 1
-	if uniform_bpb > 0:
-		var bar_px := beat_px * float(uniform_bpb)
+	if uniform_bar > 0.0:
+		var bar_px := beat_px * uniform_bar
 		if bar_px > 0.0:
 			while float(label_step) * bar_px < 26.0 and label_step < 64:
 				label_step *= 2
-	var first_beat := maxi(0, floori(top_beat) - 1)
-	var last_beat := ceili(bottom_beat) + 1
 	# 缩到 4px/拍 以下时拍线已经糊成一片，只留小节线，省掉成百上千条线。
 	var hide_beat_lines := beat_px < 4.0
-	for beat in range(first_beat, last_beat + 1):
-		var bpb := chart.timing.beats_per_bar_at(float(beat))
-		var is_bar := beat % bpb == 0
+	for entry in chart.timing.beat_lines(top_beat, bottom_beat):
+		var is_bar: bool = entry["bar_line"]
 		if hide_beat_lines and not is_bar:
 			continue
-		var y := _beat_to_y(float(beat))
+		var beat := float(entry["beat"])
+		var y := _beat_to_y(beat)
 		if y < plot.position.y - 2.0 or y > plot.end.y + 2.0:
 			continue
-		var bar_index := int(beat / bpb) if bpb > 0 else 0
-		var accent := is_bar and uniform_bpb > 0 and bar_index % BAR_ACCENT_EVERY == 0
+		var bar_index: int = entry["bar"]
+		var accent := is_bar and uniform_bar > 0.0 and bar_index % BAR_ACCENT_EVERY == 0
 		var width := 3.2 if accent else beat_line_width(is_bar, emphasize)
 		# 4/4 谱把拍线提到和红线同一观感，普通谱面维持原来的淡线。
 		var beat_alpha := (0.55 if accent else (0.38 if is_bar else 0.30)) if emphasize else (0.17 if is_bar else 0.075)
@@ -774,8 +856,7 @@ func _draw_grid(plot: Rect2) -> void:
 			if bar_index % label_step == 0:
 				draw_string(font, Vector2(1, y + 4), str(bar_index + 1), HORIZONTAL_ALIGNMENT_RIGHT, 24, 11, Color(1, 1, 1, label_alpha))
 		elif beat_px >= 11.0:
-			var within := beat % bpb + 1
-			draw_string(font, Vector2(6, y + 3), str(within), HORIZONTAL_ALIGNMENT_RIGHT, 19, 9, Color(1, 1, 1, label_alpha * 0.8))
+			draw_string(font, Vector2(6, y + 3), str(int(entry["unit"])), HORIZONTAL_ALIGNMENT_RIGHT, 19, 9, Color(1, 1, 1, label_alpha * 0.8))
 	draw_string(font, Vector2(2, plot.position.y - 8), "小节", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.45))
 	if audio_end > 0.0:
 		var ay := _beat_to_y(audio_end)
@@ -810,8 +891,12 @@ func _draw_beat_subdivisions(plot: Rect2, emphasize: bool) -> void:
 	var last_beat := ceili(scroll_beat + _visible_beats() + 1.0)
 	var points := PackedVector2Array()
 	var eighths := PackedVector2Array()
+	var timing: TimingMap = _app.chart.timing if _app.chart != null else null
 	for beat in range(first_beat, last_beat + 1):
 		for offset in offsets:
+			# 分母拍线（6/8 的每个八分）已经由主网格画出，细分线不要叠上去。
+			if timing != null and timing.is_signature_line(float(beat) + offset):
+				continue
 			var y := _beat_to_y(float(beat) + offset)
 			if y < plot.position.y - 0.5 or y > plot.end.y + 0.5:
 				continue
@@ -835,16 +920,24 @@ func _draw_vertical_lines(plot: Rect2) -> void:
 	if offsets.is_empty():
 		return
 	var color := Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.09)
+	var segments := PackedVector2Array()
 	for u in offsets:
 		var x := _u_to_x(u)
-		draw_line(Vector2(x, plot.position.y), Vector2(x, plot.end.y), color, 1.0)
+		segments.append(Vector2(x, plot.position.y))
+		segments.append(Vector2(x, plot.end.y))
+	if not segments.is_empty():
+		draw_multiline(segments, color, 1.0)
 
 
 func _draw_dashed_vertical(x: float, y0: float, y1: float, color: Color) -> void:
+	var segments := PackedVector2Array()
 	var y := y0
 	while y < y1:
-		draw_line(Vector2(x, y), Vector2(x, minf(y + 5.0, y1)), color, 1.0)
+		segments.append(Vector2(x, y))
+		segments.append(Vector2(x, minf(y + 5.0, y1)))
 		y += 10.0
+	if not segments.is_empty():
+		draw_multiline(segments, color, 1.0)
 
 
 func _draw_regions(plot: Rect2) -> void:
@@ -1005,10 +1098,14 @@ func _draw_tap(note: Note) -> void:
 		draw_line(Vector2(x0, y), Vector2(x1, y), Color(UITheme.CORAL.r, UITheme.CORAL.g, UITheme.CORAL.b, 0.92), 10.0, true)
 		_draw_dot(Vector2(x0, y), 5.0, UITheme.CORAL)
 		_draw_dot(Vector2(x1, y), 5.0, UITheme.CORAL)
+		var tick_points := PackedVector2Array()
 		var tick_x := x0 + 5.0
 		while tick_x < x1 - 4.0:
-			draw_line(Vector2(tick_x, y - 4.0), Vector2(tick_x, y + 4.0), Color(0, 0, 0, 0.24), 1.0)
+			tick_points.append(Vector2(tick_x, y - 4.0))
+			tick_points.append(Vector2(tick_x, y + 4.0))
 			tick_x += 7.0
+		if not tick_points.is_empty():
+			draw_multiline(tick_points, Color(0, 0, 0, 0.24), 1.0)
 		if selected:
 			draw_line(Vector2(x0, y - 7.0), Vector2(x1, y - 7.0), UITheme.INK, 1.0)
 			draw_line(Vector2(x0, y + 7.0), Vector2(x1, y + 7.0), UITheme.INK, 1.0)
@@ -1459,6 +1556,8 @@ func _gui_input(event: InputEvent) -> void:
 			var end_beat := _snap_beat_to_subdivision(_y_to_beat(event.position.y), _snap_bypass(event))
 			_pending_hold.end_beat = maxf(_pending_hold.beat, end_beat)
 			_app.touch_chart()
+		if _drag_mode in ["note", "width", "hold_end", "path_tail", "path_head", "region_body", "region_width"] and _app != null:
+			_app.note_drag_active = true
 		if _drag_mode == "note":
 			_drag_notes_update(event.position, event)
 		elif _drag_mode == "width":
@@ -1832,6 +1931,7 @@ func _on_left_release(event: InputEventMouseButton) -> void:
 		_snap_dragged_region(_snap_bypass(event))
 	if _drag_mode in ["note", "width", "limit", "hold_end", "path_tail", "path_head", "region_body", "region_width"]:
 		_app.finish_edit()
+	_app.note_drag_active = false
 	if _drag_mode == "marquee":
 		_finish_marquee()
 		_marquee = Rect2()
@@ -2146,6 +2246,8 @@ func _note_positions(note: Note) -> Array[Dictionary]:
 
 func _begin_note_drag(screen: Vector2) -> void:
 	_drag_mode = "note"
+	if _app != null:
+		_app.note_drag_active = true
 	_drag_start = screen
 	_drag_start_beat = _y_to_beat(screen.y)
 	_drag_start_u = _x_to_u(screen.x)
@@ -2813,6 +2915,7 @@ func _cancel_pending() -> void:
 		if _drag_mode == "marquee":
 			_marquee = Rect2()
 		_drag_mode = ""
+		_app.note_drag_active = false
 		_app.finish_edit()
 	queue_redraw()
 	if _overlay != null:

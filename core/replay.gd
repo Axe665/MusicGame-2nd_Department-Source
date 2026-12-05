@@ -27,6 +27,9 @@ var chart_hash: String = ""
 var start_beat: float = 0.0
 var settings: Dictionary = {}
 var events: Array[Dictionary] = []
+## 命中音效：{t: 谱面 ms, k: kind, p: 音高}。录制时按「实际命中」写入，
+## 回放时整张表提前交给原生调度环，不必等命中发生。老回放没有这个字段（空表）。
+var hits: Array[Dictionary] = []
 var result: Dictionary = {}
 
 
@@ -87,6 +90,11 @@ func add_offset(time_ms: float, value_ms: float) -> void:
 	events.append({"t": snappedf(time_ms, 1.0), "k": "offset", "v": snappedf(value_ms, 0.01)})
 
 
+## 谱面时间（不是判定时间）：回放的打击音表按谱面时间预排。
+func add_hit(time_ms: float, kind: String, pitch: float = 1.0) -> void:
+	hits.append({"t": snappedf(time_ms, 0.01), "k": kind, "p": snappedf(pitch, 0.001)})
+
+
 func event_count() -> int:
 	return events.size()
 
@@ -102,6 +110,8 @@ func to_dict() -> Dictionary:
 		"settings": settings.duplicate(true),
 		"result": result.duplicate(true),
 		"events": events.duplicate(true),
+		# 纯增量字段：老版本读到会忽略，旧回放文件读进来就是空表。
+		"hits": hits.duplicate(true),
 	}
 
 
@@ -127,6 +137,11 @@ static func from_dict(data: Dictionary) -> Replay:
 		for raw in raw_events:
 			if raw is Dictionary:
 				replay.events.append((raw as Dictionary).duplicate())
+	var raw_hits: Variant = data.get("hits", [])
+	if raw_hits is Array:
+		for raw in raw_hits:
+			if raw is Dictionary:
+				replay.hits.append((raw as Dictionary).duplicate())
 	return replay
 
 

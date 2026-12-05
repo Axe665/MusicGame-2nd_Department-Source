@@ -1,37 +1,126 @@
 # 性能对照：Estella / WACCA
 
-这份笔记记录 2026-12 对 Estella（同引擎的商业参考）和 WACCA（Lily 开源重实现）的对照结果，以及对我们自己热路径的实测。结论先行：**我们的试玩 CPU 没有一处 ≥0.5ms 的低风险改动可拿**；真正的差异在渲染架构，照搬不划算。
+这份笔记记录 2026-12 对 Estella（同引擎的商业参考）和 WACCA（Lily 开源重实现）的对照结果，以及对我们自己热路径的实测。结论先行：**核心判定/逻辑 CPU 没有一处 ≥0.5ms 的低风险改动可拿**；渲染/特效侧的合批（PERFECT 光扇采样表、火花单次提交）是已落地的例外。真正的架构差异在 3D MultiMesh，照搬不划算。
 
 ## Estella（已用 REA 验证出货文件）
 
 对象：`Estella Demo/data_ESTELLA_windows_x86_64/ESTELLA.dll`，sha256 `ffc1c90925d41f7b6daa7093a6fc961101f6a95f44d8767411c442b6070f2d3a`，.NET 8，引擎 Godot 4.7.2（和我们同版本）。
 
-- **音符渲染**：每种材质一个 `MultiMeshInstance3D`。`NoteRenderer` 持有预分配的 `float[]`，容量按 16 → 翻倍增长；每帧只写可见音符的 16 个 float，再用 `RenderingServer.MultimeshSetBuffer` 上传，`VisibleInstanceCount` 控制实例数。全场景约 8 个 draw call。
-- **可见性**：`NoteVisualManager` 把音符按 1 秒分桶（`NoteChunks`），`ScanRange` 只给当前时间窗内的桶算可见性；`ActiveNotesList` 在插入时保持有序，**不每帧排序**；热路径基本零分配。
-- **预热**：`GameplayPipelineWarmup` / `PrewarmProbe` 在进谱前把 MultiMesh 和管线跑一遍，避免第一颗音符的编译抖动。
+- **音符渲染**：每种材质一个 `MultiMeshInstance3D`。`NoteRenderer` 持有预分配的 `float[]`，容量按 16 → 翻倍增长；每帧把整个 `Capacity * stride` 缓冲用 `RenderingServer.MultimeshSetBuffer` 提交一次（**没有 dirty 检查**，未用槽位也照传），`VisibleInstanceCount` 只在数量变化时写。draw call 等于音符场景里的网格层数，与音符数无关。
+- **可见性**：`NoteVisualManager` 把音符按 1 秒分桶（`NoteChunks`），`ScanRange` 只给当前时间窗内的桶算可见性；`ActiveNotesList` 在插入时二分保持有序，**不每帧排序**；热路径复用 `List`/`HashSet`，基本零分配。
+- **生成与预热**：`LoadChartSystem` 每帧最多花 3ms 生成音符，并用 `SpawnScanWindowNow` 先铺当前窗口；`GameplayPipelineWarmup` / `PrewarmProbe` 在进谱前把 MultiMesh 和管线跑一遍；`GameScenePreprocessor` 还在 `Task.Run` 里预实例化游戏场景，主线程只做粒子缓冲重同步。
+- **质量档**：0–4 档的 3D 缩放为 1.0/0.8/0.72/0.62/0.55（forward_plus 非 Apple 时用 FSR1）；≥3 关音符阴影、环境粒子降到 50%；=4 再降到 25%、关辉光并丢 HDR2D；≥3 的 Screenlight 改单环。
 
 ## 我们的试玩（10k 音符 / 200 关键帧压力谱）
 
-测量方式：`tests/perf_harness.tscn --scenario=playtest --notes=10000 --keys=200`，用 `xvfb-run` 跑（headless 不会真正调用 `_draw`）。分层耗时：
+测量方式：`godot --headless --path . res://tests/perf_harness.tscn -- --scenario=playtest_fx --notes=10000 --keys=200 --frames=40 --warmup=15`。headless 仍会录制 `_draw` 命令（不做 GPU 光栅化），所以 `sections` 可用；需要 `draw_calls_2d` 时才用 `xvfb-run`/真机。当前分层耗时：
 
 | 层 | ms/场景帧 |
 |---|---|
-| path | 2.8 |
-| notes | 0.74 |
-| hud | 0.40 |
-| hold | 0.32 |
-| track | 0.12 |
-| cursor | 0.05 |
+| path | 1.54 |
+| notes | 0.99 |
+| hud | 0.16 |
+| hold | 0.20 |
+| track | 2.13 |
+| cursor | 0.02 |
 
-单条 Path 的 0.41ms 拆分：`_path_stroke_runs`（缓存命中）0.12、两条 `NoteBand` 条带 0.08、履带纹 0.05、箭头 0.04、星头/尾环/等待环约 0.11。也就是说 2.8ms 是**几条 Path 的几何录制**之和，不是某一处浪费。
+这张表是修正采样时间推进后的真实每帧平均。之前 `perf_harness` 的采样 lambda 按值捕获 `beat`，`beat += 1/60` 每次调用都从 400.0 重算，画面实际停在 400.0167；120 帧只重绘一两次，`sections` 被分母稀释。现在用 `index` 驱动时间，所有场景层每帧重绘。
+
+单条 Path 的 0.41ms 拆分是旧测量：`_path_stroke_runs`（缓存命中）0.12、两条 `NoteBand` 条带 0.08、履带纹 0.05、箭头 0.04、星头/尾环/等待环约 0.11。路径仍是几何录制成本，不是某一处浪费。
+
+## 不限帧下的主线程提交成本（2026-12）
+
+试玩真实谱、1920×1080、`--bench-unlimited`（vsync off）时 GPU 只占 0.28–0.44ms，
+帧率由主线程决定。用 `frame_pre_draw`/`frame_post_draw` 把一帧拆成
+`_process` / `RenderingServer.sync()`（canvas `_draw`）/ `draw`（提交+present）三段测出：
+
+| 项 | 改法 | 前 | 后 |
+|---|---|---|---|
+| 环形 ribbon 网格 | 三个环带不再每帧 `ImmediateMesh.new()` + 逐顶点 `surface_add_vertex`；顶点写进复用的 Packed 数组，拓扑不变时 `surface_update_vertex_region` 原地刷新 | mesh 0.77ms | 0.38ms |
+| 环上采样 | `BoundaryFrame`/`BoundaryShape` 的 `sample_ring()` 直接给 `PackedVector2Array` + `PackedByteArray`，热路径不再每帧造 192×3 个 `Dictionary` | sync 1.67ms | 1.56ms |
+| 红区预读窗口 | `_draw_red_regions` 先在拍号上挡掉还没进预读窗口的区域，不再为全部 350 个红区每帧算一次 `approach` | limit 0.95ms | 0.02ms |
+| Path 轨迹几何 | `NoteBand.build_strip` 的三角网格与箭头/履带纹采样按 run 缓存到 `PathStroke`，重新投影/裁切才作废 | path 0.34ms（静态环段） | 0.21ms |
+| 小节线 | 144 点设计坐标采样按形状键缓存，键不变就跳过 | bar 0.16ms | 0.05ms |
+
+示例谱（环在形变）`proc` p50 **1.00 → 0.66ms**，帧时间 p50 **2.57 → 2.27ms**；
+1029 音符真实谱（静态环）`sync` p50 **1.67 → 1.44ms**，帧时间 p50 **2.79 → 2.31ms**。
+
+环上采样这行在 HUD/FX 恢复同帧重画（`91acb34`）之后重测：1029 音符真实谱
+（1920×1080、`--bench-unlimited`、3 次取 p50）`sync` **1.67 → 1.56ms**，
+帧时间 **2.56 → 2.44ms**，`proc`/`draw` 不变。`pair_at()` 在不形变时也返回
+`from == to`，所以这 192 点以前每帧都要走一遍「字典→lerp→字典」；现在只走 Packed 数组。
+字典版 `sample_points()` 保留给判定/校验/测试，内部改为由 `sample_ring()` 生成。
+
+> HUD / FX 层**不做**降频或按输入签名跳过重画：游戏内元素必须和场景保持同一刷新节奏。
+> 实测该项能省 0.16ms，但会让 HUD 与音符不同步，已按此约定回退。
+
+红区这行是 `91acb34` 之后最大的一笔：真实谱有 350 个 `red(...)` 区域，但每一帧只有
+1–3 个真的在判定窗口里；旧实现每帧对全部 350 个区域算一次 `approach`（343 个还离得
+很远、`state.z == 0` 什么都没画），`limit` 层 0.95ms 全花在这上面。现在先按拍号
+（`t >= end_beat` 结束、`start_ms > now_ms + travel_ms` 还没进窗口）挡掉，
+进度公式和 `TimingMap.approach` 逐点一致（`test_red_region_approach_window` 守着）。
+改后 1029 音符真实谱（1920×1080、`--bench-unlimited`、3 次取 p50）帧时间 p50
+**2.44 → 1.73ms**，`sync` **1.56 → 0.88ms**，`proc`/`draw` 不变；`limit` 层 0.95 → 0.02ms。
+同一拍号（28.1 拍，红区激活）冻结截图 A/B：改前/改后逐像素差异 0.29–0.59%，
+与同代码重跑两次的 0.21–0.46% 同量级。
+
+**Path 跨条合批没有做**：这份真实谱只有 4 条 path（67–79 拍），`path` 层实测
+0.15–0.25ms（不是 1.14ms 的压力谱）；条带本身已按 run 缓存，跨条合批要把不同贴图的
+提交拆成两遍、并改变多条 path 重叠时的绘制次序，收益 <0.1ms 而像素一致性无法保证，
+所以按「收益不足就回退」处理。同理未做：整帧一次 `add_surface_from_arrays` 需要贴图图集，
+现在 edge/core 是两张不同的贴图。
+
+## 原生几何模块（2026-12）
+
+`addons/tamaki_draw/` 是一个 C++ GDExtension 单例，把环带和 Path 的**纯几何**搬出 GDScript。
+一次跨语言调用返回整段 Packed 数组，替代原来的逐顶点 `surface_add_vertex`（一帧 3456 次、
+约 0.25µs/次）。材质、颜色、透明度、绘制顺序不动；边界/相机数学仍只在 `core/` 里实现一次。
+
+| 项 | 改法 | 前 | 后 |
+|---|---|---|---|
+| 环形 ribbon 顶点/UV | `TamakiDraw.ribbon()` 一次算完三个环带，`surface_update_vertex_region` 原地写 | `[perf] mesh` 0.24–0.28ms | 0.09–0.13ms |
+| Path 条带三角网格 | `TamakiDraw.strip()` 替代 `NoteBand.build_strip`（只在重投影时调用） | 每条 96 点 0.058ms | 0.013ms |
+| Path 箭头/履带采样 | `TamakiDraw.chevrons()` 替代 `_chevron_samples`（只在重投影时调用） | 每条 0.082ms | 0.019ms |
+
+示例谱（环在形变，1920×1080、Vulkan、`--bench-unlimited`、3 次取 p50，同机还有别的 agent 在跑）：
+
+| | proc | sync | draw | frame | fps p50 |
+|---|---|---|---|---|---|
+| 改前 | 0.57 | 0.90 | 0.28 | 2.02 | 436 |
+| 改后 | 0.44 | 0.89 | 0.28 | 1.91 | 456 |
+
+`sync`/`draw` 不变是预期：这次只减少 `_process` 里的几何生成，不减绘制提交。
+上一节记录的 1.73ms 是安静机器上的数字，和这里的 2.02ms 不能直接相减。
+
+1029 音符真实谱（静态环）**没有变化**：`proc` 0.43 → 0.43，帧时间 1.72 → 1.73ms。
+环不形变、镜头不动时 ribbon 本来就不重建，Path 也命中缓存，原生层没有活干。
+原生几何的收益只在「每帧重建」时兑现：单独测形状过渡段（12.0→13.0 拍逐帧推进，4 条可见 path，
+60 帧 ×3 次）`path` 0.44 → 0.38ms、`mesh` 0.28 → 0.13ms。
+
+一致性：`test_native_ribbon_diff` / `test_native_path_geometry_diff` 把原生输出与 GDScript
+实现逐元素比较（普通环、带 gap、宽度变化、零长度退化段、全 gap、开/闭条带、重复点、
+箭头 offset/间距/过短轨迹），全部 `==` 相等，没有容差。同拍点冻结截图 A/B 逐像素差异 0。
+
+回退：`core/native_draw.gd` 的 `NativeDraw.available()` 探测单例；库没加载、符号缺失或
+平台没有预编译库时自动走原 GDScript 实现。`bin/` 里的四个库（Linux/Windows × debug/release）
+必须提交，因为 CI 不编译原生库。
+
+**不要**在 GDScript 里直接写 `TamakiDraw.xxx`：扩展缺失时那是解析错误，回退代码根本跑不到。
+
+**不要**再按「小节线只在拍线上变化」去缓存它的几何：`TimingMap.approach()` 按毫秒连续推进，
+小节线每帧都在从圆心往外飞，能缓存的只有环的设计坐标采样。
+`MultiMesh.buffer` 整缓冲提交在本项目实测比逐实例写入慢约 23%（见下节），也不要用。
+`ArrayMesh.surface_update_*` 只写 GPU 缓冲，`surface_get_arrays()` 回读仍是旧数据，
+所以 `tests/test_runner.gd` 的 `test_ribbon_arrays` 只校验几何，像素一致性靠同拍点截图 A/B。
 
 ## 差异与可借鉴性
 
-- **MultiMesh 不平移**：我们的音符和 Path 是 2D 条带，已经按贴图合批（1k / 10k 音符都是 120 个 2D draw call）。再上 MultiMesh 在 #202 失败过，实测也没有收益。
+- **MultiMesh 不平移**：我们的音符和 Path 是 2D 条带，已经按贴图合批（1k / 10k 音符都是 120 个 2D draw call）。再上 MultiMesh 在 #202 失败过，实测也没有收益。4096 实例微基准里，逐实例写入 0.402ms，整缓冲构建 + `set_buffer` 0.493ms，GDScript 反而慢约 23%。
 - **扫描窗口已有等价物**：`_notes_in_range` 对按拍排序的数组二分，`_visible_paths` 用前缀表 + 二分；不需要 Estella 的 1 秒分桶。
 - **可借鉴但收益不够**：
-  - 每帧排序/分配：`_draw_notes`、`_draw_holds` 每帧 `sort_custom`，可以改成 Estella 式的有序活动列表；但 notes + holds 合计约 1ms，改动面大，收益远低于 0.5ms。
+  - 排序缓存：`_notes_in_range` 按 `chart._note_stamp()` 失效；拖动音符时不再整谱过滤 + 排序，而是拿拍号快照逐颗比对，只把拍号变了的几颗从缓存里摘出来插回正确位置（1 万音符、每帧 5 次窗口：约 7ms → 约 1.1ms），松手后一次性重建。`_draw_notes`/`_draw_holds` 改成反向遍历这份排序缓存，不再每帧对窗口 `sort_custom`；同拍叠放次序仍是 Anchor 压底、Bell 最上，逐像素对比一致。notes + holds 合计约 0.8ms，所以 `perf_harness` 的 playtest 场景里这些改动低于噪声（<0.05ms），收益在拖动那条路径上。
   - 条带法线复用：同一条 Path 的黑边和色芯各跑一次 `NoteBand.build_strip`，共享法线/斜接可以省约 0.04ms/条；不够阈值。
+  - 轨道光每条光带原来要建 outer/inner/两个颜色数组再拼一次；现在只建一个多边形（外缘正向 + 内缘反向），火花索引也写进预分配数组。顶点顺序不变，逐像素对比一致；`playtest_fx` 的 track 层从 2.17–2.21ms 降到 2.12–2.14ms（40 帧 A/B，约 2%）。
   - 采样数 96 → 64：能省约 0.1ms/条，但会牺牲长 Path 的圆滑度。
   - 进试玩预热一帧：只影响第一帧，不是每帧成本。
 - **不值得做**：把 2D 条带改成 3D 实例网格；我们的环边界是可变形的，Path 几何必须逐帧重建，Estella 的“固定网格 + 实例变换”前提不成立。
@@ -42,7 +131,7 @@
 
 我们的轨道光现在按 WACCA 的连续传感器模型走：悬停弱光、按住强光都直接跟随光标角度，不再吸附轨道或做 100ms 换轨缓动；每次判定输入单独闪一下并爆一簇火花。线处最亮、向内到 0.45、悬停 0.10、按住 0.30、固定 30°；实验粒子层默认关。
 
-快速划动基准：`tests/perf_harness.tscn --scenario=playtest_swipe --notes=2000 --keys=200`，RX 7600M XT / OpenGL3。按住 + 粒子全开、每帧约 12°：
+快速划动基准：`godot --headless --path . res://tests/perf_harness.tscn -- --scenario=playtest_swipe --notes=2000 --keys=200`，RX 7600M XT / OpenGL3。按住 + 粒子全开、每帧约 12°：
 
 | | frame p95 | track 层 |
 |---|---|---|
@@ -65,13 +154,41 @@ headless 只能量 CPU（引擎地板约 6.9ms）：
 
 | | frame p50 | frame p95 | frame max | 火花绘制 | 命中光扇 | track 层 |
 |---|---|---|---|---|---|---|
-| 改前 | 12.50ms | 13.83ms | 14.99ms | 1.44ms | 1.46ms | 1.96ms |
-| 改后 | 10.05ms | 11.37ms | 11.87ms | 0.96ms | 1.10ms | 1.39ms |
+| 改前（旧基线） | 12.50ms | 13.83ms | 14.99ms | 1.44ms | 1.46ms | 1.96ms |
+| 改后（旧基线） | 10.05ms | 11.37ms | 11.87ms | 0.96ms | 1.10ms | 1.39ms |
 
-扣掉引擎地板后，每帧特效开销 p50 从 5.6ms 降到 3.2ms、p95 从 6.9ms 降到 4.5ms。
+这组是 2026-11 的历史测量，引擎版本/场景已变；当前 HEAD 的 `playtest_fx` 是 **p50 8.66–9.01ms / p95 9.99–10.40ms**（40 帧，headless，含引擎地板），不要和上表直接相减。
 
 ## 度量注意
 
-- `PERF playtest.sections` 在 **headless** 下没有意义：没有渲染帧就不会调用 `_draw`，只能测到 3 次左右的初始化帧。要看分层耗时必须用 `xvfb-run`。
-- `_perf_frames` 会被 `_process` 里每 2 秒一次的调试打印清零，`summary()` 的分母会跟着变；不要把它的绝对值当基准。
+- `PERF playtest.sections` 在 headless 下仍有意义：`_draw` 会录制绘制命令，只是不做 GPU 光栅化；`draw_calls_2d` 才是 0。要看真实 GPU/绘制调用必须用 `xvfb-run` 或真机。
+- `bench_preview` 现在按引擎帧（`bench_frames`）做分母，并在采样前 `reset_bench()` 清掉 warmup；之前用 `_perf_frames`，它每 2 秒会被调试打印清零，慢场景会变成累计值。
 - CI 的 `perf` job 只比 `work_p50/p95` 的帧间隔，不跑 GPU；它不阻塞合并。
+
+## Path 几何缓存（2026-12）
+
+1294 音符谱（`chart.lbp`）的 path 段实测：`path` 层 1.0–1.3ms，其中大部分是 GDScript
+每帧重建轨迹几何和装饰，不是 draw call。图集/合批已验证无收益：Godot 4.7 的
+`TYPE_POLYGON` 本身不参与合批，纹理换成图集 draw call 不会减少；把多条三角带合成一次
+`triangle_array` 的收益也被额外的 Packed 数组拼接抵消。本次只保留纯 CPU 的缓存/减少中间数组：
+
+| 项 | 改法 | 前 | 后 |
+|---|---|---|---|
+| 轨迹端点 | `_path_screen_point(0/total)` 每帧各算一次，改为复用 `PathStroke.points` 的首尾采样 | 0.09ms | ~0 |
+| Path 静态设置 | 组透明度、BPM、spawn/fall 拍每帧重算 `beat_to_chart_ms`；改为按 `chart.version + flow_scale` 缓存到 `PathStroke` | 0.06ms | 0.02ms |
+| BoundaryFrame | 形状不变时（`from == to`）仍每拍新建；改为按 `_mesh_key` 复用 frame 和 `point_at` 缓存 | 0.03ms | ~0 |
+| 箭头/履带四边形 | 每帧每只重新 `normalize` + 写 4 个角点；采样重建时烘成扁平 `PackedVector2Array`，每帧只重填颜色 | 0.10ms | 0.03ms |
+| 箭头颜色 | 每只 4 次 `colors.append`；改为按颜色分段，用 `PackedColorArray.fill`/缓存段拼接 | 0.08ms | 0.02ms |
+| 箭头采样 | `miter`/避让逻辑不变，仍按 run 缓存（投影不变时不重算） | — | — |
+| 贝塞尔/圆头装饰 | 圆头已是 MultiMesh；`draw_circle`/`draw_arc` 保留原样（换贴图会改变 AA 且高 DPI 会糊） | — | — |
+
+受控基准（`Preview3D.draw_layer("path")` 连跑 240 帧，1294 音符谱 74.0→78.0 拍，
+headless，同一台机器同负载）：`path` p50 **1.56ms → 0.82ms**（约 −47%）。
+真机 `--bench` 的 path 活跃帧同一段从 0.49–0.59ms 降到 0.34–0.38ms（约 −35%，机器负载会放大波动）。
+
+逐像素一致性：1294 音符谱在 76.5 / 77.5 / 79.0 / 80.5 拍冻结截图，改前改后差异 **0**（3D 环、
+path、hold、notes 全开，关闭鼠标倾斜与 HUD 动画）。示例谱同样的封顶测试差异 0。
+
+未采用：通用纹理图集、跨 run/跨 Path 的一次 `canvas_item_add_triangle_array`。前者不减少
+Polygon 批次，后者在 4 个可见 Path 的实测里因为 GDScript 逐顶点拼接比原绘制更慢。
+装饰层的 `draw_arc`/`draw_circle` 也没有换成三角形：几何能省，但 AA 边缘会变，达不到逐像素一致。
