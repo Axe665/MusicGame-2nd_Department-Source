@@ -237,9 +237,12 @@ var _validation_target: String = ""
 var _validation_popup_layer: Control = null
 var _validation_popups: Array[Dictionary] = []
 var _validation_popup_key: String = ""
-const VALIDATION_POPUP_WIDTH := 360.0
-const VALIDATION_POPUP_GAP := 8.0
-const VALIDATION_POPUP_LIFETIME := 5.0
+## 校验提示是画布上的浮层，不是对话框：宽度按画布比例收，最多 260，
+## 否则窄窗口下会盖掉半张谱。同时最多叠两条，旧消息自动让位。
+const VALIDATION_POPUP_WIDTH := 260.0
+const VALIDATION_POPUP_GAP := 6.0
+const VALIDATION_POPUP_LIFETIME := 4.0
+const VALIDATION_POPUP_MAX_COUNT := 2
 ## 编辑器播放：提前 1 秒把未来事件交给原生层；单帧上限防止超密谱卡住主线程。
 const SFX_PREROLL_MS := 1000.0
 const SFX_PREROLL_MAX := 600
@@ -2718,8 +2721,8 @@ func _show_validation_popup(message: String, level: String, target: String) -> v
 	var rect: Rect2 = _canvas.get_global_rect()
 	# Control 没有 to_local：用画布变换的逆把全局坐标换回弹窗层的局部坐标。
 	var base: Vector2 = _validation_popup_layer.get_global_transform_with_canvas().affine_inverse() * rect.position
-	base.x += maxf(12.0, rect.size.x - VALIDATION_POPUP_WIDTH - 16.0)
-	base.y += 16.0
+	base.x += maxf(8.0, rect.size.x - UITheme.validation_popup_width(rect.size.x) - 12.0)
+	base.y += 12.0
 	var y: float = base.y
 	for item in _validation_popups:
 		var old_panel: PanelContainer = item.get("panel", null)
@@ -2727,7 +2730,7 @@ func _show_validation_popup(message: String, level: String, target: String) -> v
 			y += old_panel.size.y + VALIDATION_POPUP_GAP
 	var panel := PanelContainer.new()
 	panel.name = "ValidationMessage"
-	panel.custom_minimum_size = Vector2(minf(VALIDATION_POPUP_WIDTH, maxf(220.0, rect.size.x - 40.0)), 0)
+	panel.custom_minimum_size = Vector2(UITheme.validation_popup_width(rect.size.x), 0)
 	panel.mouse_filter = Control.MOUSE_FILTER_STOP
 	panel.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	panel.z_index = 100
@@ -2736,15 +2739,17 @@ func _show_validation_popup(message: String, level: String, target: String) -> v
 	style.border_color = color
 	style.set_border_width_all(1)
 	style.set_corner_radius_all(6)
-	style.content_margin_left = 10.0
-	style.content_margin_right = 10.0
-	style.content_margin_top = 7.0
-	style.content_margin_bottom = 7.0
+	style.content_margin_left = 8.0
+	style.content_margin_right = 8.0
+	style.content_margin_top = 5.0
+	style.content_margin_bottom = 5.0
 	panel.add_theme_stylebox_override("panel", style)
 	var label := Label.new()
 	label.text = message
 	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	label.add_theme_font_size_override("font_size", 11)
+	label.max_lines_visible = 3
+	label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	label.add_theme_font_size_override("font_size", 10)
 	label.add_theme_color_override("font_color", color)
 	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	panel.add_child(label)
@@ -2752,6 +2757,13 @@ func _show_validation_popup(message: String, level: String, target: String) -> v
 		if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
 			_jump_to_validation_target(target)
 	)
+	# 旧消息先让位：浮层最多两条，避免连续编辑时把画布铺满。
+	while _validation_popups.size() >= VALIDATION_POPUP_MAX_COUNT:
+		var oldest: Dictionary = _validation_popups[0]
+		var oldest_panel: PanelContainer = oldest.get("panel", null)
+		if is_instance_valid(oldest_panel):
+			oldest_panel.queue_free()
+		_validation_popups.remove_at(0)
 	_validation_popup_layer.add_child(panel)
 	panel.reset_size()
 	var h := maxf(46.0, panel.get_combined_minimum_size().y)
@@ -2785,8 +2797,8 @@ func _reflow_validation_popups() -> void:
 	var rect: Rect2 = _canvas.get_global_rect()
 	# Control 没有 to_local：用画布变换的逆把全局坐标换回弹窗层的局部坐标。
 	var base: Vector2 = _validation_popup_layer.get_global_transform_with_canvas().affine_inverse() * rect.position
-	base.x += maxf(12.0, rect.size.x - VALIDATION_POPUP_WIDTH - 16.0)
-	base.y += 16.0
+	base.x += maxf(8.0, rect.size.x - UITheme.validation_popup_width(rect.size.x) - 12.0)
+	base.y += 12.0
 	var y: float = base.y
 	for item in _validation_popups:
 		var panel: PanelContainer = item.get("panel", null)

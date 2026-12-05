@@ -1,6 +1,11 @@
 class_name UITheme
 extends RefCounted
 
+## 校验提示浮层宽度：画布的 30%，夹在 [180, 260]；窄画布也不会超过可用宽度。
+static func validation_popup_width(canvas_width: float) -> float:
+	return minf(260.0, maxf(180.0, canvas_width * 0.3))
+
+
 const BG := Color("#0B0C10")
 const PANEL := Color("#12141A")
 const RAISED := Color("#191C24")

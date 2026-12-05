@@ -64,6 +64,7 @@ func _initialize() -> void:
 		"test_native_path_geometry_diff",
 		"test_red_region_approach_window",
 		"test_path_preview_visibility",
+		"test_validation_popup_width",
 		"test_path_stroke_cache",
 		"test_path_static_cache",
 		"test_path_erase_overlap",
@@ -1629,6 +1630,14 @@ func test_native_path_geometry_diff() -> bool:
 
 
 ## HUD 只在输入变化时重画：键不变就不能再 queue_redraw 整层。
+func test_validation_popup_width() -> bool:
+	eq(UITheme.validation_popup_width(1600.0), 260.0, "wide canvas caps the toast at 260")
+	eq(UITheme.validation_popup_width(600.0), 180.0, "narrow canvas floors the toast at 180")
+	near(UITheme.validation_popup_width(800.0), 240.0, 0.01, "30% of the canvas in between")
+	ok(UITheme.validation_popup_width(400.0) <= 180.0, "tiny canvas still fits")
+	return true
+
+
 func test_path_stroke_cache() -> bool:
 	var preview := PathStrokeProbe.new()
 	var chart := Chart.new()
