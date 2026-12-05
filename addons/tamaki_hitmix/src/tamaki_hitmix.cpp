@@ -148,6 +148,7 @@ void TamakiHitStream::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_length", "seconds"), &TamakiHitStream::set_length);
 	ClassDB::bind_method(D_METHOD("set_sample", "sample_id", "pcm", "rate"), &TamakiHitStream::set_sample);
 	ClassDB::bind_method(D_METHOD("cut_sample", "sample_id"), &TamakiHitStream::cut_sample);
+	ClassDB::bind_method(D_METHOD("clear_scheduled_hits"), &TamakiHitStream::clear_scheduled_hits);
 	ClassDB::bind_method(D_METHOD("push_hit", "sample_id", "pitch", "gain", "pan"), &TamakiHitStream::push_hit, DEFVAL(0.0f));
 	ClassDB::bind_method(D_METHOD("push_hit_at", "sample_id", "at_sec", "pitch", "gain", "pan"), &TamakiHitStream::push_hit_at, DEFVAL(0.0f));
 	ClassDB::bind_method(D_METHOD("reset_at", "sec"), &TamakiHitStream::reset_at);
@@ -392,6 +393,11 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 		reset_analysis();
 		reset_effects();
 		reset_wsola();
+	}
+	// 停播/切谱只丢未来的预排事件，保留 now 环：下一次即时打击音不能被吞掉。
+	if (l.clear_sched.exchange(false, std::memory_order_acq_rel)) {
+		l.sched_tail.store(l.sched_head.load(std::memory_order_acquire),
+			std::memory_order_release);
 	}
 
 	const int64_t seek = pending_seek.exchange(-1);
@@ -1281,6 +1287,10 @@ void TamakiHitStream::cut_sample(int p_sample_id) {
 	e.target = -1;
 	e.cut = true;
 	ring_push(layer->now_head, layer->now_tail, layer->now, NOW_RING, e);
+}
+
+void TamakiHitStream::clear_scheduled_hits() {
+	layer->clear_sched.store(true, std::memory_order_release);
 }
 
 void TamakiHitStream::push_hit(int p_sample_id, float p_pitch, float p_gain, float p_pan) {

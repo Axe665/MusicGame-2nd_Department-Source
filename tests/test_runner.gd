@@ -348,6 +348,7 @@ func _initialize() -> void:
 		"test_audio_clock",
 		"test_audio_clock_far_error_reanchor",
 		"test_audio_clock_rate",
+		"test_playtest_input_interval",
 		"test_calibration_offset",
 		"test_chart_offset_for_bias",
 		"test_audio_buffer_override",
@@ -8626,6 +8627,23 @@ func test_audio_clock_rate() -> bool:
 	stretched.start(900.0, 0)
 	near(stretched.update(16000, true, 0.5, 0.0, 0.05, 0.0, 2.0, 2.0), 900.0, 0.01,
 		"a pre-stretched stream maps stream time and latency back to chart time")
+	return true
+
+
+## 按键不确定度按谱面时间算：_last_frame_ms 是墙钟，倍速下要乘回 playback_rate。
+func test_playtest_input_interval() -> bool:
+	var p := Playtest.new()
+	p._last_frame_ms = 16.0
+	p.playback_rate = 1.0
+	near(p._input_interval(1000.0).x, 984.0, 0.001, "1× keeps the frame span")
+	p.playback_rate = 2.0
+	near(p._input_interval(1000.0).x, 968.0, 0.001, "2× doubles the span in chart time")
+	p.playback_rate = 0.5
+	near(p._input_interval(1000.0).x, 992.0, 0.001, "0.5× halves the span in chart time")
+	p._last_frame_ms = 100.0
+	p.playback_rate = 2.0
+	near(p._input_interval(1000.0).x, 940.0, 0.001, "a long frame is still capped at 60ms")
+	p.free()
 	return true
 
 

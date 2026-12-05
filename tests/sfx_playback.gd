@@ -1019,6 +1019,10 @@ func _run() -> void:
 				# 时间轴从负拍起跑：前奏静音要等谱面走到音频 0 秒才 play()。
 				await create_timer(2.4).timeout
 				_check(playtest._unified, "unified engine engages when enabled")
+				var need_prefill := int(round(Playtest.UNIFIED_PREFILL_SEC * float(AudioServer.get_mix_rate())))
+				_check(playtest._music_decoder.pushed_frames >= need_prefill,
+					"unified start prefills the stream ring (%d/%d frames)" % [
+						playtest._music_decoder.pushed_frames, need_prefill])
 				_check(playtest._audio != null and playtest._audio == playtest._hit_player,
 					"unified mode has a single playback head")
 				_check(playtest._audio != null and playtest._audio.stream != null
@@ -1124,6 +1128,23 @@ func _run() -> void:
 			capture.clear_buffer()
 			await create_timer(0.6).timeout
 			_check(_capture_peak(capture) < 0.001, "editor seek drops stale pre-scheduled hits")
+			# 停播（切谱/切难度）也必须清 sched 环：下一次 play() 会从 0 重拉同一个播放器。
+			editor._sfx.play_at("don", 0.5)
+			editor._sfx.stop_native()
+			await create_timer(0.1).timeout
+			capture.clear_buffer()
+			# 用很短的 slide 重新拉起播放器；0.2s 后清的 buffer 里只可能剩 0.5s 的旧事件。
+			editor._sfx.play("slide")
+			await create_timer(0.25).timeout
+			capture.clear_buffer()
+			await create_timer(0.45).timeout
+			_check(_capture_peak(capture) < 0.001, "stopping playback drops stale pre-scheduled hits")
+			# 只清预排、不 reset_at：切谱后第一下即时打击音必须还能响。
+			editor._sfx.stop_native()
+			capture.clear_buffer()
+			editor._sfx.play("don")
+			_check(await _await_peak(capture) > 0.001,
+				"stopping playback keeps the next immediate hit audible")
 			editor._sfx.stop_native()
 			editor._sfx.set_native_enabled(false)
 		else:

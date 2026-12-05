@@ -28,10 +28,14 @@ class StreamDecoder:
 	var _pid: int = -1
 	var _stream: Object = null
 	var _stopped := true
+	## 已经推进原生环的源帧数（解码线程写、主线程只读）。起播前用它等环读够，
+	## 否则 ffmpeg 启动的几十毫秒会被听成音画偏移，倍速下还会被放大。
+	var pushed_frames: int = 0
 
 	## 重新起一条解码流；先停掉上一条（seek 也走这里）。
 	func start(stream: Object, path: String, rate: int, offset_sec: float = 0.0) -> bool:
 		stop()
+		pushed_frames = 0
 		if stream == null or rate <= 0 or not MediaIO.has_ffmpeg():
 			return false
 		var resolved := AudioPCM.resolve(path)
@@ -75,6 +79,7 @@ class StreamDecoder:
 					OS.delay_msec(2)
 				else:
 					offset += frames * 4
+					pushed_frames += frames
 			if _stopped:
 				return
 		stream.call("end_music_stream", generation)

@@ -237,6 +237,10 @@ now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix
   已按“输出秒 × playback_rate = 谱面秒”换算，tempo 只改变源内容的时间伸缩，
   不改变输出播放头与谱面的关系。非统一（legacy）路径继续用 ffmpeg `atempo`
   预拉伸文件，`rate==1` 时两者都退化成原值。
+- **起播预读**：`_wait_music_prefill()` 在 `play()` 前等解码线程把
+  `UNIFIED_PREFILL_SEC`（0.25s）源帧推进环。ffmpeg 启动/管道首包期间混音器
+  已经按播放头输出静音，不预读就会变成整首曲子的固定音画偏移；从中段起播
+  （或负 offset 很大的谱）同样受影响，倍速下偏差按倍率放大。
 - 测试（`tests/sfx_playback.gd`）：
   - 440Hz 正弦在 0.75× / 1.5× 下 DFT 峰值仍为 440Hz（±2%），0.5×/2× 并入音质对照；
   - rate=1 与改动前旧库逐字节相同；512/800/4096 帧块渲染结果一致；
@@ -786,6 +790,7 @@ get_music_resident_bytes() -> int
 clear_music() -> void
 get_music_seconds() -> float
 # 原有：set_sample / push_hit / push_hit_at / cut_sample / reset_at（push_hit* 多一个 pan）
+# 新增：clear_scheduled_hits() 只清 sched 预排，保留 now 环（停播/切谱）
 
 # TamakiHitPlayback（get_stream_playback() 拿到）
 get_mix_frames() -> int          # 唯一采样计数；只有 _mix() 递增

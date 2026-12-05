@@ -300,6 +300,7 @@ func _ready() -> void:
 	call_deferred("_maybe_check_updates")
 	if _app != null:
 		_app.chart_changed.connect(_on_chart_changed)
+		_app.chart_replaced.connect(_on_chart_replaced)
 		_app.chart_live_changed.connect(_on_chart_live_changed)
 		_app.ring_changed.connect(_on_ring_changed)
 		_app.playhead_changed.connect(_on_playhead_changed)
@@ -2042,8 +2043,9 @@ func _ensure_audio() -> void:
 	_audio_token += 1
 	var token := _audio_token
 	_audio_loading = true
-	_audio.stop()
-	_playing = false
+	# 换曲/换谱先完整停掉播放：只停 BGM 会把原生层里未来 1s 的预排打击音留在
+	# 新谱上，播放按钮和预览也会停在“正在播放”。
+	_stop_play()
 	var resolved := path
 	if not path.begins_with("res://") and not path.begins_with("user://") and not path.is_absolute_path() and not _app.chart_path.is_empty():
 		resolved = ChartIO.resolve_path(_app.chart_path, path)
@@ -2083,6 +2085,12 @@ func _ensure_audio() -> void:
 func _sync_tools() -> void:
 	for key in _tool_buttons.keys():
 		_tool_buttons[key].button_pressed = (_app.tool == key)
+
+
+## 打开别的谱面 / 切难度 / 切标签是换文档，不是编辑：先停播放，再让新的
+## chart_changed 去重建音效表。旧的原生预排音由 _stop_play → stop_all 清掉。
+func _on_chart_replaced() -> void:
+	_stop_play()
 
 
 func _on_chart_changed() -> void:
@@ -2277,7 +2285,7 @@ func _stop_play() -> void:
 	if _audio != null:
 		_audio.stop()
 	if _sfx != null:
-		_sfx.stop_native()
+		_sfx.stop_all()
 	_playing = false
 	if _preview != null:
 		_preview.playing = false

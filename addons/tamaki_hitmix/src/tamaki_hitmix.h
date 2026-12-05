@@ -128,6 +128,9 @@ struct Layer {
 	std::atomic<uint32_t> sched_head{ 0 };
 	std::atomic<uint32_t> sched_tail{ 0 };
 	Event sched[1024];
+	// 主线程请求丢弃已排进 sched 的未来事件；音频线程在块开始清 tail，只清预排，
+	// 不动 now 环（否则停播后第一下即时打击音会被一起吞掉）。
+	std::atomic<bool> clear_sched{ false };
 	std::atomic<uint32_t> reset_generation{ 1 };
 	std::atomic<int64_t> reset_seek{ -1 };
 };
@@ -282,6 +285,8 @@ public:
 	void set_length(double p_seconds);
 	void set_sample(int p_sample_id, const PackedByteArray &p_pcm, int p_rate);
 	void cut_sample(int p_sample_id);
+	// 丢弃已预排的未来打击音，保留 now 环里的即时命中（停播/切谱用）。
+	void clear_scheduled_hits();
 	void push_hit(int p_sample_id, float p_pitch, float p_gain, float p_pan = 0.0f);
 	void push_hit_at(int p_sample_id, double p_at_sec, float p_pitch, float p_gain, float p_pan = 0.0f);
 	void reset_at(double p_sec);

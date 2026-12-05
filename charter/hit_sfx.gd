@@ -263,7 +263,27 @@ func seek_native(sec: float) -> bool:
 func stop_native() -> void:
 	if _native_player != null:
 		_native_player.stop()
+	# 停播后 sched 环里可能还排着未来 1s 的打击音；下一次 play() 会从 0 重新拉起
+	# 同一个播放器，不丢掉它们，切谱/切难度后会突然响上一张谱的声音。
+	# 只清预排、不 reset_at：reset 会把随后第一下即时打击音一起吞掉（切谱后无声）。
+	if _native_stream != null and not _native_external:
+		if _native_stream.has_method("clear_scheduled_hits"):
+			_native_stream.call("clear_scheduled_hits")
 	native_resets += 1
+
+
+## 切谱/切难度/停播时彻底清场：原生层、回退播放器池和结算 tick 都停掉，
+## 不然上一张谱的尾巴、已经排进未来 1s 的预排音会留到新谱上。
+func stop_all() -> void:
+	for player in _players:
+		player.stop()
+	if _tick_player != null:
+		_tick_player.stop()
+	_last_head_player = null
+	_last_head_native_id = -1
+	_last_slide_player = null
+	_last_slide_native_id = -1
+	stop_native()
 
 
 func _ensure_native_player() -> void:

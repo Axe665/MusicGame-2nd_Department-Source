@@ -255,6 +255,10 @@ const AUTO_KEY_B := 66                 # 'B'
 ## AUTO 预排窗口：只排 1 秒内的事件，seek/暂停时清掉重来。
 const SFX_PREROLL_MS := 1000.0
 const SFX_PREROLL_MAX := 600
+## 统一混音起播前先读进环的源秒数。ffmpeg 启动/管道首包要几十毫秒，
+## 这期间混音器只能输出静音；不先垫满，音乐就会整体晚于谱面。
+const UNIFIED_PREFILL_SEC := 0.25
+const UNIFIED_PREFILL_TIMEOUT_MS := 1000
 const SFX_PRE_KINDS := ["don", "bell", "slide", "tail"]
 var _sfx_events: Array[Dictionary] = []
 var _sfx_event_cursor: int = 0
@@ -374,7 +378,8 @@ func _reanchor_unified() -> void:
 	var from_sec := maxf(0.0, (at_ms - float(chart.offset_ms)) / 1000.0 \
 		/ maxf(0.01, _audio_stream_rate))
 	_sfx.reset_native(from_sec)
-	_restart_music_stream(from_sec)
+	if _restart_music_stream(from_sec):
+		_wait_music_prefill(from_sec)
 	_audio.play(from_sec)
 	_set_sfx_anchor(at_ms, from_sec)
 	_audio_delay_ms = 0.0
@@ -1557,25 +1562,47 @@ func _start_unified_audio() -> bool:
 	_hit_player = _audio
 	var lead_sec := (_start_chart_ms - chart.offset_ms) / 1000.0 / maxf(0.01, _audio_stream_rate)
 	if lead_sec >= 0.0:
-		_restart_music_stream(lead_sec, rate)
+		if _restart_music_stream(lead_sec, rate):
+			_wait_music_prefill(lead_sec)
 		_audio.play(lead_sec)
 		_set_sfx_anchor(_start_chart_ms, lead_sec)
 	else:
 		_audio_delay_ms = audio_delay_ms(_start_chart_ms, chart.offset_ms)
-		_restart_music_stream(0.0, rate)
+		if _restart_music_stream(0.0, rate):
+			_wait_music_prefill(0.0)
 		_set_sfx_anchor(chart.offset_ms, 0.0)
 	_apply_unified_gains()
 	return true
 
 
 ## 解码器从 from_sec 重开；先让原生层丢掉旧位置的数据（generation 自增使旧线程的推送失效）。
-func _restart_music_stream(from_sec: float, rate: int = 0) -> void:
+func _restart_music_stream(from_sec: float, rate: int = 0) -> bool:
 	if not _unified or _sfx == null or _loaded_audio_path.is_empty():
-		return
+		return false
 	_sfx.reset_music_stream()
 	var mix_rate := rate if rate > 0 else int(AudioServer.get_mix_rate())
 	if not _music_decoder.start(_sfx.get_native_stream(), _loaded_audio_path, mix_rate, maxf(0.0, from_sec)):
 		_add_log("流式解码启动失败；BGM 将静音，打击音仍按同一播放头。")
+		return false
+	return true
+
+
+## 起播前先让解码线程把环读够。ffmpeg 启动/管道首包要几十毫秒，这段时间混音器
+## 已经按播放头输出静音；不垫满，音乐就整首晚于谱面，倍速下偏差还会按倍率放大。
+func _wait_music_prefill(from_sec: float = 0.0) -> void:
+	var need_sec := UNIFIED_PREFILL_SEC
+	var source_sec := _loaded_audio.get_length() if _loaded_audio != null else 0.0
+	if source_sec > 0.0:
+		need_sec = minf(need_sec, maxf(0.0, source_sec - maxf(0.0, from_sec)))
+	if need_sec <= 0.0:
+		return
+	var need := maxi(1, roundi(need_sec * float(AudioServer.get_mix_rate())))
+	var deadline := Time.get_ticks_msec() + UNIFIED_PREFILL_TIMEOUT_MS
+	while _music_decoder.pushed_frames < need and Time.get_ticks_msec() < deadline:
+		OS.delay_msec(2)
+	if _music_decoder.pushed_frames < need:
+		_add_log("统一混音起播前预读不足 %d/%d 帧；开头可能偏晚。" % [
+			_music_decoder.pushed_frames, need])
 
 
 ## 总线滑杆在统一模式下不再经过 AudioServer 的 Music/SFX 总线，换算成引擎增益。
@@ -3809,7 +3836,9 @@ func _format_ms(ms: float) -> String:
 ## 判定时用这个区间取对玩家最有利的落点：帧越长（低帧率、卡顿帧）不确定度越大，
 ## 但最多只放宽 INPUT_SPAN_MAX_MS，不会变成白送。
 func _input_interval(now_ms: float) -> Vector2:
-	var span := minf(_last_frame_ms, INPUT_SPAN_MAX_MS)
+	# _last_frame_ms 是墙钟时长，now_ms 是谱面时间：倍速下同一帧覆盖的谱面跨度
+	# 按 playback_rate 放大，否则 2× 的按键不确定度会缩成一半。
+	var span := minf(_last_frame_ms * maxf(0.01, playback_rate), INPUT_SPAN_MAX_MS)
 	return Vector2(now_ms - span, now_ms)
 
 

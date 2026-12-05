@@ -100,6 +100,7 @@ var pcm: PackedByteArray = playback.call("render_offline", frames)  # s16le 立�
 - 预排的 `push_hit_at(sample, at_sec, ...)` 是采样精确的；AUTO 和编辑器 transport 已接入，回放只在命中时按当前音频时间排队（不是采样级还原）。预排必须按时间递增提交。
 - `AudioStreamPlayback._mix()` 不得分配或长时间加锁；这里用固定数组、SPSC 环和不可变 Bank。换采样时整 bank 拷贝在锁外做，`_mix` 只在每个 block 开头取一次 `shared_ptr` 引用（持锁时间以纳秒计）；旧 bank 由仍引用它的声部持有，最后一个引用释放时回收。声部停用/播完都在混音线程放掉引用，所以换采样时如果还有旧声部在响，那一个旧 bank 的最后一次释放会落在音频线程（一次换采样至多一个）。
 - `push_hit`/`cut_sample` 只能从主线程调用（单生产者 SPSC）；`push_hit_at` 的目标时间按 `AudioServer` mix rate 计算，且必须按时间递增顺序提交（乱序事件会等前一个事件之后才处理）。
+- `clear_scheduled_hits()` 只丢弃已 `push_hit_at` 预排的未来事件，保留 `push_hit` 的即时命中；编辑器停播/切谱用它清旧谱预排，不能用 `reset_at`（那会把切谱后第一下即时打击音一起清掉）。
 - 打击音层固定按原速混音，`AudioStreamPlayer.pitch_scale` 不参与；倍速由音乐流自身的
   WSOLA（统一混音）或 ffmpeg atempo（legacy 回退）处理。
 - tempo 的已知限制：0.5× 时 35–40Hz 的持续次低音能量纯度会下降（≈0.80–0.94），
