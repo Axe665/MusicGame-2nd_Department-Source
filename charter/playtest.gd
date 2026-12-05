@@ -325,6 +325,8 @@ var _audio_debug: bool = false
 var _audio_debug_file: FileAccess = null
 var _audio_debug_last_ms: int = 0
 var _audio_debug_start_ms: int = 0
+## 统一混音的流式 BGM 解码线程（ffmpeg → 原生 ring）。
+var _music_decoder := AudioMix.StreamDecoder.new()
 
 
 func _ready() -> void:
@@ -370,6 +372,7 @@ func _reanchor_unified() -> void:
 	var from_sec := maxf(0.0, (at_ms - float(chart.offset_ms)) / 1000.0 \
 		/ maxf(0.01, _audio_stream_rate))
 	_sfx.reset_native(from_sec)
+	_restart_music_stream(from_sec)
 	_audio.play(from_sec)
 	_set_sfx_anchor(at_ms, from_sec)
 	_audio_delay_ms = 0.0
@@ -1440,6 +1443,7 @@ func _start_audio() -> void:
 	_start_chart_ms = _replay_start_ms if replay_mode else chart.timing.beat_to_chart_ms(_timeline_start_beat)
 	_visual_ms = _start_chart_ms
 	# 重开/重进时先停掉旧播放器，避免音频叠加。统一模式下两个变量指向同一个节点。
+	_music_decoder.stop()
 	var previous_player := _audio
 	if _audio != null:
 		_audio.stop()
@@ -1496,18 +1500,22 @@ func _start_audio() -> void:
 ## 统一混音：一个播放器、一次 _mix()、一个 mix_frames。BGM 由同一个原生层解码后的
 ## PCM 混出，打击音仍按原速；时钟读的是同一个播放头。失败返回 false 交给旧路径。
 func _start_unified_audio() -> bool:
-	if _sfx == null or _loaded_audio_path.is_empty():
+	if _sfx == null or _loaded_audio_path.is_empty() or _loaded_audio == null:
 		_unified = false
 		return false
-	var rate := int(AudioServer.get_mix_rate())
-	var pcm := AudioMix.decode_stereo(_loaded_audio_path, rate)
-	if pcm.size() < 4:
+	if not MediaIO.has_ffmpeg():
 		_unified = false
 		_add_log("统一混音需要 ffmpeg 解码音频；本局回退到两播放器。")
 		return false
-	var length_sec := float(pcm.size() / 4) / float(rate)
-	var native := _sfx.get_native_stream(length_sec)
-	if native == null or not _sfx.set_music(pcm, rate):
+	var rate := int(AudioServer.get_mix_rate())
+	# 流式解码：常驻 PCM 只有环大小（≤2s），曲长 10 分钟也不涨。
+	_music_decoder.stop()
+	if not _sfx.start_music_stream(_loaded_audio.get_length()):
+		_unified = false
+		_add_log("统一混音需要原生扩展；本局回退到两播放器。")
+		return false
+	var native := _sfx.get_native_stream(_loaded_audio.get_length())
+	if native == null:
 		_unified = false
 		return false
 	_sfx.set_external_playback(true)
@@ -1527,13 +1535,25 @@ func _start_unified_audio() -> bool:
 	_hit_player = _audio
 	var lead_sec := (_start_chart_ms - chart.offset_ms) / 1000.0 / maxf(0.01, _audio_stream_rate)
 	if lead_sec >= 0.0:
+		_restart_music_stream(lead_sec, rate)
 		_audio.play(lead_sec)
 		_set_sfx_anchor(_start_chart_ms, lead_sec)
 	else:
 		_audio_delay_ms = audio_delay_ms(_start_chart_ms, chart.offset_ms)
+		_restart_music_stream(0.0, rate)
 		_set_sfx_anchor(chart.offset_ms, 0.0)
 	_apply_unified_gains()
 	return true
+
+
+## 解码器从 from_sec 重开；先让原生层丢掉旧位置的数据（generation 自增使旧线程的推送失效）。
+func _restart_music_stream(from_sec: float, rate: int = 0) -> void:
+	if not _unified or _sfx == null or _loaded_audio_path.is_empty():
+		return
+	_sfx.reset_music_stream()
+	var mix_rate := rate if rate > 0 else int(AudioServer.get_mix_rate())
+	if not _music_decoder.start(_sfx.get_native_stream(), _loaded_audio_path, mix_rate, maxf(0.0, from_sec)):
+		_add_log("流式解码启动失败；BGM 将静音，打击音仍按同一播放头。")
 
 
 ## 总线滑杆在统一模式下不再经过 AudioServer 的 Music/SFX 总线，换算成引擎增益。
@@ -1906,6 +1926,8 @@ func _seek_audio_to(ms: float) -> void:
 	if _sfx != null:
 		_sfx.reset_native(from_sec)
 		_set_sfx_anchor(ms, from_sec)
+	if _unified:
+		_restart_music_stream(from_sec)
 	if _paused:
 		# 暂停中快进：不要在暂停时重新 play，只把流位置挪过去，恢复时从新位置继续。
 		_audio.seek(from_sec)
@@ -2057,10 +2079,16 @@ func _request_replay() -> void:
 
 
 ## 驱动报告 0 的平台上用设置里的回退值（Android/Web 常见）。
+## 统一混音的输出比 playhead 晚一个限幅 lookahead，必须算进“听到的时间”。
 func _effective_latency() -> float:
+	var base := 0.0
 	if _app != null:
-		return _app.effective_latency_sec()
-	return maxf(0.0, AudioServer.get_output_latency())
+		base = _app.effective_latency_sec()
+	else:
+		base = maxf(0.0, AudioServer.get_output_latency())
+	if _unified:
+		base += AudioMix.LIMITER_LOOKAHEAD_MS / 1000.0
+	return base
 
 
 ## --audio-debug：每帧记一行 BGM 与打击音播放头的帧数，用来验证两者是否稳定。
@@ -4499,6 +4527,7 @@ func _exit_tree() -> void:
 	for job in _audio_load_jobs:
 		job.wait_to_finish()
 	_audio_load_jobs.clear()
+	_music_decoder.stop()
 
 
 func _notification(what: int) -> void:

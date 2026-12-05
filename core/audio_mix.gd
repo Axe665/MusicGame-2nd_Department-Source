@@ -1,18 +1,94 @@
 class_name AudioMix
 extends RefCounted
 
-## 统一 BGM+打击音混音的 GDScript 侧：解码、离线渲染、WAV 封装。
+## 统一 BGM+打击音混音的 GDScript 侧：流式解码、离线渲染、WAV 封装。
 ##
 ## 混音本身在 addons/tamaki_hitmix 的同一个 AudioStreamPlayback::_mix() 里：
 ## 起播后只有它递增 mix_frames，BGM、打击音、时钟、导出都读这一个计数器。
 ##
-## 已知边界（下一轮）：整曲解码成 s16 立体声常驻内存，2 分钟约 23MB，10 分钟约 115MB。
-## 后续换成解码线程 + SPSC ring 后这里只负责喂 ring，不改变调用方。
+## 实时统一模式用 StreamDecoder 把 ffmpeg 的解码结果喂进原生 0.25–2 秒 SPSC ring，
+## 常驻 PCM 与曲长无关；离线导出仍整曲解码（set_music），保证同一输入逐字节可复现。
 
 const CACHE_DIR := "user://mix_cache"
 ## 导出固定 48k：不受设备采样率影响，同一份回放两次渲染字节一致。
 const RENDER_RATE := 48000
 const PREROLL_SEC := 1.0
+## Master 前瞻限幅的延迟；与 addons/tamaki_hitmix/src/tamaki_hitmix.cpp 的
+## LIMITER_LOOKAHEAD_SEC 一致。统一模式下要算进 latency_ms。
+const LIMITER_LOOKAHEAD_MS := 5.0
+
+
+## 流式解码线程：ffmpeg stdout → 原生环。生产者每条流只有一个。
+class StreamDecoder:
+	extends RefCounted
+
+	const CHUNK := 65536 # 16k 帧 @ 立体声 s16
+
+	var _thread: Thread = null
+	var _pid: int = -1
+	var _stream: Object = null
+	var _stopped := true
+
+	## 重新起一条解码流；先停掉上一条（seek 也走这里）。
+	func start(stream: Object, path: String, rate: int, offset_sec: float = 0.0) -> bool:
+		stop()
+		if stream == null or rate <= 0 or not MediaIO.has_ffmpeg():
+			return false
+		var resolved := AudioPCM.resolve(path)
+		if resolved.is_empty():
+			return false
+		var generation := int(stream.call("get_music_stream_generation"))
+		if generation == 0:
+			return false
+		var args := ["-hide_banner", "-nostdin", "-loglevel", "error"]
+		if offset_sec > 0.0:
+			args.append_array(["-ss", "%.6f" % offset_sec])
+		args.append_array(["-i", resolved, "-vn", "-f", "s16le", "-ac", "2",
+			"-ar", str(rate), "pipe:1"])
+		var proc := OS.execute_with_pipe(MediaIO.exe(), args, false)
+		var pipe: FileAccess = proc.get("stdio")
+		if pipe == null:
+			return false
+		_stream = stream
+		_pid = int(proc.get("pid", -1))
+		_stopped = false
+		_thread = Thread.new()
+		if _thread.start(_pump.bind(stream, generation, pipe)) != OK:
+			stop()
+			return false
+		return true
+
+	func _pump(stream: Object, generation: int, pipe: FileAccess) -> void:
+		while true:
+			var data := pipe.get_buffer(CHUNK)
+			if data.is_empty():
+				# 管道是非阻塞的：空读只说明“暂时没数据”，只有进程退出才是 EOF。
+				if _stopped or _pid <= 0 or not OS.is_process_running(_pid):
+					break
+				OS.delay_msec(5)
+				continue
+			var offset := 0
+			while offset < data.size() and not _stopped:
+				var frames := int(stream.call("push_music_pcm", data.slice(offset), generation))
+				if frames <= 0:
+					# 环满：让音频线程先消费；不阻塞混音回调，也不用锁。
+					OS.delay_msec(2)
+				else:
+					offset += frames * 4
+			if _stopped:
+				return
+		stream.call("end_music_stream", generation)
+
+	## 杀掉 ffmpeg（管道 EOF），等线程退出。seek/重开/退出都先调它。
+	func stop() -> void:
+		_stopped = true
+		if _pid > 0:
+			OS.kill(_pid)
+			_pid = -1
+		if _thread != null:
+			_thread.wait_to_finish()
+			_thread = null
+		_stream = null
 
 
 ## 第 index 个视频帧要渲染的采样数。逐帧取样加累加器，长视频不会累积舍入漂移。

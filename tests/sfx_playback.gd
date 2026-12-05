@@ -593,6 +593,130 @@ func _run() -> void:
 		var alt = _render_offline_chunks(alt_stream, [480])
 		_check((alt["bytes"] as PackedByteArray).size() == 480 * 4
 			and int(alt["frames"]) == 480, "mixer survives a sample-rate change")
+		# 流式解码：固定容量 ring 的常驻 PCM 与曲长无关；10 分钟的数据走一遍仍是环大小。
+		var mem = ClassDB.instantiate("TamakiHitStream")
+		_check(bool(mem.call("set_music_stream", 48000, 600.0)), "streaming BGM allocates its ring")
+		var ring_bytes := int(mem.call("get_music_resident_bytes"))
+		_check(ring_bytes <= 2 * 1024 * 1024 and ring_bytes > 0,
+			"streaming BGM resident PCM is bounded by the ring (%d bytes)" % ring_bytes)
+		var mem_pb = mem.instantiate_playback()
+		mem_pb.call("start_offline", 0.0)
+		var stream_gen := int(mem.call("get_music_stream_generation"))
+		var stream_chunk := _write_stereo_pcm(0.25, 48000, 440.0, 0.5)
+		var streamed_frames := 0
+		for i in 2400: # 600 秒，每步 0.25 秒
+			var off := 0
+			while off < stream_chunk.size():
+				var accepted := int(mem.call("push_music_pcm", stream_chunk.slice(off), stream_gen))
+				if accepted <= 0:
+					break
+				off += accepted * 4
+			streamed_frames += (mem_pb.call("render_offline", 12000) as PackedByteArray).size() / 4
+		_check(streamed_frames == 600 * 48000, "streaming BGM renders the full 10 minutes")
+		_check(int(mem.call("get_music_resident_bytes")) == ring_bytes,
+			"10 minutes of streaming does not grow resident PCM (%d bytes)" % ring_bytes)
+		_check(int(mem_pb.call("get_music_underruns")) == 0,
+			"producer staying ahead leaves no underrun (%d)" % int(mem_pb.call("get_music_underruns")))
+		var starved = ClassDB.instantiate("TamakiHitStream")
+		starved.call("set_music_stream", 48000, 1.0)
+		var starved_pb = starved.instantiate_playback()
+		starved_pb.call("start_offline", 0.0)
+		starved_pb.call("render_offline", 4800)
+		_check(int(starved_pb.call("get_music_underruns")) > 0,
+			"an empty ring fills silence and counts an underrun")
+		# Master 前瞻限幅：正常音量只延迟 lookahead，满幅叠加不越过 1.0。
+		var quiet = ClassDB.instantiate("TamakiHitStream")
+		quiet.call("set_music", _write_stereo_pcm(1.0, 48000, 220.0), 48000)
+		var quiet_pb = quiet.instantiate_playback()
+		quiet_pb.call("start_offline", 0.0)
+		var lookahead := int(round(float(quiet_pb.call("get_limiter_lookahead_ms")) * 0.001 * 48000.0))
+		var quiet_pcm := PackedByteArray()
+		for i in 8:
+			quiet_pcm.append_array(quiet_pb.call("render_offline", 800))
+		var quiet_diff := 0.0
+		for n in range(lookahead, 6000):
+			var expect := sin(TAU * 220.0 * float(n - lookahead) / 48000.0) * 0.25
+			quiet_diff = maxf(quiet_diff,
+				absf(float(quiet_pcm.decode_s16(n * 4)) / 32768.0 - expect))
+		_check(lookahead > 0, "limiter reports a non-zero lookahead (%d frames)" % lookahead)
+		_check(quiet_diff < 0.01, "quiet mix is unchanged apart from lookahead (diff=%.4f)" % quiet_diff)
+		var loud = ClassDB.instantiate("TamakiHitStream")
+		loud.call("set_music", _write_stereo_pcm(1.0, 48000, 220.0, 1.0), 48000)
+		loud.call("set_sample", 0, _write_tone_pcm(1.0, 1.0), 48000)
+		var loud_pb = loud.instantiate_playback()
+		loud_pb.call("start_offline", 0.0)
+		loud.call("push_hit_at", 0, 0.0, 1.0, 1.0)
+		var loud_pcm: PackedByteArray = loud_pb.call("render_offline", 9600)
+		var loud_peak := 0.0
+		var i2 := 0
+		while i2 + 3 < loud_pcm.size():
+			loud_peak = maxf(loud_peak, absf(float(loud_pcm.decode_s16(i2)) / 32768.0))
+			loud_peak = maxf(loud_peak, absf(float(loud_pcm.decode_s16(i2 + 2)) / 32768.0))
+			i2 += 4
+		_check(loud_peak <= 1.0 and loud_peak > 0.9,
+			"full-scale music plus hit never exceeds 1.0 (peak=%.3f)" % loud_peak)
+		# 采样声像：等功率，pan=0 与旧四参数调用逐字节相同。
+		var pan_modes := [-1.0, 1.0, 0.0]
+		for pan in pan_modes:
+			var panned = ClassDB.instantiate("TamakiHitStream")
+			panned.call("set_sample", 0, _write_tone_pcm(0.2, 0.8), 48000)
+			var panned_pb = panned.instantiate_playback()
+			panned_pb.call("start_offline", 0.0)
+			panned.call("push_hit_at", 0, 0.0, 1.0, 1.0, pan)
+			var panned_pcm: PackedByteArray = panned_pb.call("render_offline", 4800)
+			var peak_l := 0.0
+			var peak_r := 0.0
+			var pi := 0
+			while pi + 3 < panned_pcm.size():
+				peak_l = maxf(peak_l, absf(float(panned_pcm.decode_s16(pi)) / 32768.0))
+				peak_r = maxf(peak_r, absf(float(panned_pcm.decode_s16(pi + 2)) / 32768.0))
+				pi += 4
+			if pan < 0.0:
+				_check(peak_r < 1e-5 and peak_l > 0.1, "pan=-1 silences the right channel")
+			elif pan > 0.0:
+				_check(peak_l < 1e-5 and peak_r > 0.1, "pan=+1 silences the left channel")
+			else:
+				_check(absf(peak_l - peak_r) < 1e-6 and peak_l > 0.1, "pan=0 keeps both channels")
+				var legacy_pan = ClassDB.instantiate("TamakiHitStream")
+				legacy_pan.call("set_sample", 0, _write_tone_pcm(0.2, 0.8), 48000)
+				var legacy_pb = legacy_pan.instantiate_playback()
+				legacy_pb.call("start_offline", 0.0)
+				legacy_pan.call("push_hit_at", 0, 0.0, 1.0, 1.0)
+				var legacy_pcm: PackedByteArray = legacy_pb.call("render_offline", 4800)
+				_check(panned_pcm == legacy_pcm, "pan=0 is byte-identical to the 4-argument call")
+		# FFT 振幅/频谱（对齐 lazer 的每块电平 + 256 频段语义）。
+		var spectrum = ClassDB.instantiate("TamakiHitStream")
+		spectrum.call("set_music", _write_stereo_pcm(1.0, 48000, 1000.0, 0.5), 48000)
+		var spectrum_pb = spectrum.instantiate_playback()
+		spectrum_pb.call("start_offline", 0.0)
+		spectrum_pb.call("render_offline", 2048)
+		var amps: PackedFloat32Array = spectrum_pb.call("get_amplitudes")
+		var best_band := 0
+		for band in range(2, amps.size()):
+			if amps[band] > amps[2 + best_band]:
+				best_band = band - 2
+		_check(amps.size() == 258, "amplitudes expose L/R plus 256 bands (got %d)" % amps.size())
+		_check(absf(amps[0] - 0.5) < 0.05 and absf(amps[1] - 0.5) < 0.05,
+			"L/R peaks follow the 1 kHz tone (%.3f/%.3f)" % [amps[0], amps[1]])
+		_check(absi(best_band - 10) <= 1,
+			"1 kHz lands in the matching band %d/256" % best_band)
+		var half_spectrum = ClassDB.instantiate("TamakiHitStream")
+		half_spectrum.call("set_music", _write_stereo_pcm(1.0, 48000, 1000.0, 0.25), 48000)
+		var half_pb = half_spectrum.instantiate_playback()
+		half_pb.call("start_offline", 0.0)
+		half_pb.call("render_offline", 2048)
+		var half_amps: PackedFloat32Array = half_pb.call("get_amplitudes")
+		_check(absf(half_amps[2 + best_band] / maxf(1e-6, amps[2 + best_band]) - 0.5) < 0.06,
+			"half amplitude halves the band magnitude")
+		var silent_spectrum = ClassDB.instantiate("TamakiHitStream")
+		var silent_pb = silent_spectrum.instantiate_playback()
+		silent_pb.call("start_offline", 0.0)
+		silent_pb.call("render_offline", 2048)
+		var silent_amps: PackedFloat32Array = silent_pb.call("get_amplitudes")
+		var silent_sum := 0.0
+		for value in silent_amps:
+			silent_sum += absf(value)
+		_check(silent_sum < 1e-6, "silence reports zero level and zero bands")
 		if MediaIO.has_ffmpeg():
 			# 导出路径：同一份回放两次导出字节相同，长度恰好覆盖视频时长。
 			var music_path := ProjectSettings.globalize_path("user://mix_test_music.wav")
@@ -683,6 +807,14 @@ func _run() -> void:
 					var f1 := int(live_pb2.call("get_mix_frames")) if live_pb2 != null else -1
 					_check(f0 >= 0 and f1 > f0,
 						"unified live mix advances one frame counter (%d -> %d)" % [f0, f1])
+					if playtest._sfx._native_stream != null:
+						var resident := int(playtest._sfx._native_stream.call("get_music_resident_bytes"))
+						var underruns := int(live_pb2.call("get_music_underruns")) if live_pb2 != null else -1
+						print("unified streaming: resident=%d underruns=%d" % [resident, underruns])
+						_check(resident > 0 and resident <= 2 * 1024 * 1024,
+							"unified live BGM streams through a bounded ring (%d bytes)" % resident)
+						_check(underruns >= 0 and underruns <= 2,
+							"unified live BGM keeps up with the ring (underruns=%d)" % underruns)
 					playtest._on_audio_device_changed("Default")
 					await create_timer(0.3).timeout
 					_check(playtest._audio != null and playtest._audio.playing,
@@ -842,12 +974,12 @@ func _pcm_peak(bytes: PackedByteArray) -> float:
 
 
 ## 单声道正弦 → s16le 立体声交错，给统一混音的 BGM 用。
-func _write_stereo_pcm(seconds: float, rate: int, freq: float) -> PackedByteArray:
+func _write_stereo_pcm(seconds: float, rate: int, freq: float, amp: float = 0.25) -> PackedByteArray:
 	var frames := int(float(rate) * seconds)
 	var data := PackedByteArray()
 	data.resize(frames * 4)
 	for i in frames:
-		var sample := int(sin(TAU * freq * float(i) / float(rate)) * 0.25 * 32767.0)
+		var sample := int(sin(TAU * freq * float(i) / float(rate)) * amp * 32767.0)
 		data.encode_s16(i * 4, sample)
 		data.encode_s16(i * 4 + 2, sample)
 	return data
