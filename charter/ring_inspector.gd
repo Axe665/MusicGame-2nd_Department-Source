@@ -448,7 +448,7 @@ func _sync_segment() -> void:
 	var target := _segment_target_beat()
 	var previous := target - _segment_span
 	_set_label("seg_dir", "%.2f 拍 → %.2f 拍（目标帧）" % [previous, target])
-	_set_label("seg_len", RingWorkspace.span_label(_segment_span, maxf(1.0, chart.timing.beats_per_bar_at(previous))))
+	_set_label("seg_len", RingWorkspace.span_label(_segment_span, maxf(1.0, chart.timing.bar_length_at(previous))))
 	var has_span := _segment_span > 0.0001
 	_set_visible("seg_morph:box", has_span)
 	_set_visible("seg_morph_row", has_span)
@@ -853,7 +853,7 @@ func _build_segment(chart: Chart) -> void:
 	var previous := _segment_target_beat() - span
 	_add_title("过渡段")
 	_add_info("方向", "%.2f 拍 → %.2f 拍（目标帧）" % [previous, _segment_target_beat()], "seg_dir")
-	_add_info("段长", RingWorkspace.span_label(span, maxf(1.0, chart.timing.beats_per_bar_at(previous))), "seg_len")
+	_add_info("段长", RingWorkspace.span_label(span, maxf(1.0, chart.timing.bar_length_at(previous))), "seg_len")
 	_add_sep()
 	_add_slider("过渡时长（拍）", morph, 0.0, maxf(span, 0.001), 0.05, func(value: float) -> void:
 		_set_segment_morph(value)

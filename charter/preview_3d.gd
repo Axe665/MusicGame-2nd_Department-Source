@@ -3233,9 +3233,9 @@ static func bar_line_beats(timing: TimingMap, beat: float, pre: float) -> Array[
 	var result: Array[float] = []
 	if pre <= 0.0:
 		return result
-	for index in range(maxi(0, ceili(beat)), floori(beat + pre) + 1):
-		if index % timing.beats_per_bar_at(float(index)) == 0:
-			result.append(float(index))
+	for entry in timing.beat_lines(beat, beat + pre):
+		if bool(entry["bar_line"]):
+			result.append(float(entry["beat"]))
 	return result
 
 
@@ -5869,7 +5869,7 @@ func _seek_previews(chart: Chart, beat: float) -> Array[Dictionary]:
 		if alpha <= 0.0 or note_is_retired(note_state(note.id)):
 			continue
 		var spawn_beat: float = _spawn_beat(chart, note.beat, note.group_id)
-		var preview_start: float = spawn_beat - float(chart.timing.beats_per_bar_at(note.beat))
+		var preview_start: float = spawn_beat - chart.timing.bar_length_at(note.beat)
 		if beat < preview_start or beat >= spawn_beat:
 			continue
 		var phase: float = fmod(beat - preview_start, SEEK_PREVIEW_FLASH_BEATS) / SEEK_PREVIEW_FLASH_BEATS

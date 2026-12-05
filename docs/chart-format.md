@@ -40,6 +40,27 @@ group_bpm_points, current_group, editor, note_extras
 
 JSON 往返（保存 → 加载 → 保存）是字节稳定的。
 
+### 拍号 `timing.signatures`
+
+拍号关键帧是可选的：
+
+```json
+"timing": {
+  "offset_ms": 0.0,
+  "points": [{"beat": 0.0, "bpm": 120.0, "beats_per_bar": 4}],
+  "signatures": [
+    {"beat": 0.0, "numerator": 4, "denominator": 4},
+    {"beat": 8.0, "numerator": 3, "denominator": 4},
+    {"beat": 16.0, "numerator": 6, "denominator": 8}
+  ]
+}
+```
+
+- `beat` 是新拍号的第一个拍，同时是新的小节线。拍号变化处小节编号继续累加，不从 1 重来。
+- 一小节 = `numerator × 4 / denominator` 个四分音符：6/8 = 6 × 1/2 = 3 拍。拍线按 `denominator` 细分（6/8 每个八分一条）。
+- 分母只接受 1/2/4/8/16/32/64。
+- 没有 `signatures` 键的旧谱按每个 BPM 点的 `beats_per_bar` 当作 x/4 读入，行为与旧版本一致；保存时也不会凭空写出这个键。显式编辑拍号后才开始写 `signatures`。
+
 ## 紧凑代码
 
 notes 和 shapes 使用紧凑代码。`timing` 位于 `notes` 之前。

@@ -31,6 +31,9 @@ class EditorClockFakeApp extends Node:
 func _initialize() -> void:
 	var tests := [
 		"test_timing",
+		"test_impossible_check",
+		"test_time_signatures",
+		"test_time_signature_io",
 		"test_boundary_circle",
 		"test_boundary_vertices",
 		"test_boundary_keys_io",
@@ -476,6 +479,168 @@ func test_timing() -> bool:
 	near(TimingMap.normalize_offset_ms(500.0206), 500.021, 0.0001, "offset keeps three decimals")
 	near(TimingMap.normalize_offset_ms(-18.0004), -18.0, 0.0001, "offset negative rounds to three decimals")
 	near(TimingMap.normalize_offset_ms(0.0004), 0.0, 0.0001, "offset zero is normalized")
+	return true
+
+
+func _impossible_counts(chart: Chart) -> Dictionary:
+	var counts := {}
+	for issue in Validator.validate(chart, false, true):
+		var code := String(issue.get("code", ""))
+		if not code.is_empty():
+			counts[code] = int(counts.get(code, 0)) + 1
+	return counts
+
+
+func test_impossible_check() -> bool:
+	# 1. 同一拍同角度重叠：正例 / 反例（不同角度）。
+	var chart := Chart.new()
+	chart.shapes["S0"] = BoundaryShape.circle("S0", 330.0, 8)
+	var first := Note.new("tap", 4.0, 0.0, 60.0)
+	first.id = 1
+	var second := Note.new("tap", 4.0, 0.0, 60.0)
+	second.id = 2
+	chart.notes = [first, second]
+	chart.mark_dirty()
+	ok(int(_impossible_counts(chart).get("impossible.duplicate", 0)) >= 1, "same beat + same angle taps are impossible")
+	second.angle = 180.0
+	chart.mark_dirty()
+	eq(int(_impossible_counts(chart).get("impossible.duplicate", 0)), 0, "same beat + opposite angle is a legal double")
+
+	# 2. 同角度时间重叠：hold×hold 正例 / 反例。
+	chart = Chart.new()
+	chart.shapes["S0"] = BoundaryShape.circle("S0", 330.0, 8)
+	var hold_a := Note.new("hold", 0.0, 0.0)
+	hold_a.id = 1
+	hold_a.end_beat = 4.0
+	var hold_b := Note.new("hold", 1.0, 0.0)
+	hold_b.id = 2
+	hold_b.end_beat = 5.0
+	chart.notes = [hold_a, hold_b]
+	chart.mark_dirty()
+	ok(int(_impossible_counts(chart).get("impossible.overlap", 0)) >= 1, "overlapping holds on one angle are impossible")
+	hold_b.angle = 180.0
+	chart.mark_dirty()
+	eq(int(_impossible_counts(chart).get("impossible.overlap", 0)), 0, "holds on opposite angles may overlap in time")
+
+	# 3. Path 轨迹经过同角度音符：120ms 内错误、200ms 内警告、更远忽略。
+	chart = Chart.new()
+	chart.shapes["S0"] = BoundaryShape.circle("S0", 330.0, 8)
+	var path := Note.new("path", 0.0, 0.0, 60.0)
+	path.id = 1
+	path.end_beat = 1.0
+	path.tail_angle = 180.0
+	path.wait_beat = 0.0
+	chart.notes = [path]
+	chart.mark_dirty()
+	eq(int(_impossible_counts(chart).get("impossible.splash", 0)), 0, "a path alone has no splash conflicts")
+	var late := Note.new("tap", 0.7, 270.0, 60.0)
+	late.id = 2
+	chart.notes.append(late)
+	chart.mark_dirty()
+	var levels := {}
+	for issue in Validator.validate(chart, false, true):
+		if String(issue.get("code", "")) == "impossible.splash":
+			levels[String(issue.get("level", ""))] = true
+	ok(levels.has("error"), "a tap 100ms behind the path is an error")
+	late.beat = 0.9
+	chart.mark_dirty()
+	levels = {}
+	for issue in Validator.validate(chart, false, true):
+		if String(issue.get("code", "")) == "impossible.splash":
+			levels[String(issue.get("level", ""))] = true
+	ok(levels.has("warning") and not levels.has("error"), "a tap 200ms behind the path is a warning")
+	late.beat = 0.9
+	late.angle = 60.0
+	chart.mark_dirty()
+	eq(int(_impossible_counts(chart).get("impossible.splash", 0)), 0, "an unrelated angle produces no splash issue")
+
+	# 4. 负数拍位 / Path 等待超过总时长。
+	chart = Chart.new()
+	chart.shapes["S0"] = BoundaryShape.circle("S0", 330.0, 8)
+	var negative := Note.new("tap", -1.0, 0.0)
+	negative.id = 1
+	var normal := Note.new("tap", 2.0, 90.0)
+	normal.id = 2
+	chart.notes = [negative, normal]
+	chart.mark_dirty()
+	var counts := _impossible_counts(chart)
+	ok(int(counts.get("impossible.bounds", 0)) >= 1, "negative beats are rejected")
+	eq(int(counts.get("impossible.wait", 0)), 0, "a normal tap has no path-wait warning")
+	# Path 等待超过总时长：正例 / 反例。
+	chart = Chart.new()
+	chart.shapes["S0"] = BoundaryShape.circle("S0", 330.0, 8)
+	var long_wait := Note.new("path", 2.0, 0.0)
+	long_wait.id = 3
+	long_wait.end_beat = 3.0
+	long_wait.wait_beat = 2.0
+	chart.notes = [long_wait]
+	chart.mark_dirty()
+	ok(int(_impossible_counts(chart).get("impossible.wait", 0)) >= 1, "path wait longer than the note is a warning")
+	long_wait.wait_beat = 0.5
+	chart.mark_dirty()
+	eq(int(_impossible_counts(chart).get("impossible.wait", 0)), 0, "a wait inside the duration is accepted")
+	return true
+
+
+func test_time_signatures() -> bool:
+	var timing := TimingMap.new()
+	timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	timing.signatures = [
+		TimeSignature.new(0.0, 4, 4),
+		TimeSignature.new(8.0, 3, 4),
+		TimeSignature.new(16.0, 6, 8),
+	]
+	timing.sort_signatures()
+	near(timing.bar_length_at(0.0), 4.0, 0.001, "4/4 bar is four beats")
+	near(timing.bar_length_at(8.0), 3.0, 0.001, "3/4 bar is three beats")
+	near(timing.bar_length_at(16.0), 3.0, 0.001, "6/8 bar is six eighths = three beats")
+	near(timing.beat_unit_at(16.0), 0.5, 0.001, "6/8 beat line is an eighth")
+	eq(timing.beats_per_bar_at(16.0), 6, "6/8 numerator is six")
+	eq(timing.bar_index_at(16.0), 5, "a signature change starts a new measure")
+	eq(timing.format_beat(16.0), "6:0:8", "6/8 formats with the eighth denominator")
+	eq(timing.format_beat(9.0), "3:1:4", "3/4 keeps quarter-bar numbering")
+	near(timing.bar_start_for_index(4), 14.0, 0.001, "the partial bar before 6/8 is still a bar")
+	near(timing.parse_beat("6:0:8"), 16.0, 0.001, "bar parsing follows signature changes")
+	near(timing.parse_beat("5:2:8"), 15.0, 0.001, "bar parsing keeps the typed denominator")
+	var entries := timing.beat_lines(0.0, 24.0)
+	var bars: Array[float] = []
+	var has_eighth := false
+	for entry in entries:
+		if bool(entry["bar_line"]):
+			bars.append(roundf(float(entry["beat"]) * 1000.0) / 1000.0)
+		if absf(float(entry["beat"]) - 17.5) < 0.001:
+			has_eighth = true
+	eq(bars, [0.0, 4.0, 8.0, 11.0, 14.0, 16.0, 19.0, 22.0], "bar lines follow 4/4 → 3/4 → 6/8")
+	ok(has_eighth, "6/8 draws eighth-note beat lines")
+	eq(Preview3D.bar_line_beats(timing, 16.0, 6.0), [16.0, 19.0, 22.0], "preview bar lines use the same 6/8 grid")
+	return true
+
+
+func test_time_signature_io() -> bool:
+	# 旧谱：没有 signatures，只有 BPM 点的 x/4。
+	var legacy := ChartIO.chart_from_dict({
+		"format": "tamaki3-chart",
+		"version": 4,
+		"timing": {"offset_ms": 0.0, "points": [
+			{"beat": 0.0, "bpm": 120.0, "beats_per_bar": 3},
+			{"beat": 8.0, "bpm": 140.0, "beats_per_bar": 4},
+		]},
+	})
+	ok(legacy != null, "legacy chart without signatures opens")
+	ok(legacy.timing.signatures.is_empty(), "legacy chart stays on the implicit meter")
+	near(legacy.timing.bar_length_at(0.0), 3.0, 0.001, "legacy 3/4 is read from beats_per_bar")
+	ok(not ChartIO.chart_to_dict(legacy)["timing"].has("signatures"), "legacy save does not invent a signatures key")
+
+	# 新谱：显式 3/4 → 6/8 往返。
+	var chart := Chart.new()
+	chart.timing.signatures = [TimeSignature.new(0.0, 3, 4), TimeSignature.new(8.0, 6, 8)]
+	var data := ChartIO.chart_to_dict(chart)
+	var reloaded := ChartIO.chart_from_dict(data)
+	ok(reloaded != null, "chart with signatures round-trips")
+	eq(reloaded.timing.signatures.size(), 2, "both signature keyframes survive save/load")
+	eq(reloaded.timing.signatures[1].label(), "6/8", "denominator survives save/load")
+	near(reloaded.timing.bar_length_at(8.0), 3.0, 0.001, "reloaded 6/8 keeps its bar length")
+	near(reloaded.timing.beat_unit_at(8.0), 0.5, 0.001, "reloaded 6/8 keeps eighth-note lines")
 	return true
 
 
@@ -1795,7 +1960,7 @@ func test_bar_lines() -> bool:
 	eq(Preview3D.bar_line_beats(timing, -2.0, 4.0), [0.0], "count-in includes first measure")
 	eq(Preview3D.bar_line_beats(timing, 1.0, 0.0), [], "zero pre-read produces no bar lines")
 	timing.points.append(TimingPoint.new(8.0, 180.0, 3))
-	eq(Preview3D.bar_line_beats(timing, 4.0, 8.0), [4.0, 9.0, 12.0], "meter change matches timeline bar grid")
+	eq(Preview3D.bar_line_beats(timing, 4.0, 8.0), [4.0, 8.0, 11.0], "meter change starts a new bar grid")
 	timing.points = [TimingPoint.new(0.0, 120.0, 1), TimingPoint.new(4.0, 240.0, 1)]
 	var before := Preview3D.bar_pre_beats(timing, 3.99, 1000.0)
 	var after := Preview3D.bar_pre_beats(timing, 4.01, 1000.0)

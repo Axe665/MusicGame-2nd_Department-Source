@@ -35,6 +35,12 @@ var _video_progress: AcceptDialog
 var _video_progress_bar: ProgressBar
 var _video_progress_label: Label
 var _selected_timing: int = 0
+var _selected_signature: int = 0
+## 从「检查」页跳转时不要被 selection_changed 切回音符页。
+var _check_jump: bool = false
+var _check_list: ItemList = null
+var _selected_check: int = 0
+var _check_issues: Array = []
 var _selected_visual: int = 0
 var _note_page_ready: bool = false
 var _active_note: Note = null
@@ -64,6 +70,7 @@ func _ready() -> void:
 		_app.selection_changed.connect(_on_selection_changed)
 		_app.chart_changed.connect(_on_chart_changed)
 		_app.tool_changed.connect(_on_tool_changed)
+		_app.validation_changed.connect(_on_validation_changed)
 		tab_changed.connect(_on_tab_changed)
 	_rebuild()
 	if _app != null:
@@ -71,7 +78,7 @@ func _ready() -> void:
 
 
 func _build_tabs() -> void:
-	for title in ["音符", "区域", "视图", "时间", "组", "谱面"]:
+	for title in ["音符", "区域", "视图", "时间", "组", "谱面", "检查"]:
 		var scroll := ScrollContainer.new()
 		scroll.name = title
 		scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -120,10 +127,21 @@ func _on_selection_changed() -> void:
 	queue_redraw()
 	if _app == null or _applying:
 		return
+	if _check_jump:
+		_check_jump = false
+		return
 	if not _app.selected_notes.is_empty():
 		current_tab = 0
 	elif _app.selected_region_id >= 0:
 		current_tab = 1
+	_rebuild()
+
+
+func _on_validation_changed(_issues: Array) -> void:
+	if _app == null or current_tab != 6:
+		return
+	_page_keys.erase(6)
+	refresh_tab_titles()
 	_rebuild()
 
 
@@ -177,6 +195,8 @@ func _rebuild() -> void:
 			_build_group_page(host)
 		5:
 			_build_chart_page(host)
+		6:
+			_build_check_page(host)
 	# 中文控件带着 text 进树会同步排版整页（实测视图页 760ms）；先清空、进树后还原。
 	UITheme.defer_tree_text(host)
 	current_page.add_child(host)
@@ -247,11 +267,14 @@ func _page_key(tab: int) -> String:
 		1:
 			return "%s|region:%d" % [chart_id, _app.selected_region_id]
 		3:
-			return "%s|timing:%d" % [chart_id, _app.chart.timing.points.size()]
+			return "%s|timing:%d|signatures:%d" % [chart_id, _app.chart.timing.points.size(), _app.chart.timing.signatures.size()]
 		4:
 			return "%s|palette:%d|shapes:%d|groups:%d|notes:%d|group:%d" % [
 				chart_id, _app.chart.palette.size(), _app.chart.shapes.size(),
 				_app.chart.groups.size(), _app.chart.notes.size(), _app.chart.current_group]
+		6:
+			return "%s|check:%d|%d|%s" % [chart_id, _app.chart.version,
+				_app.cached_validation_issues().size(), str(_app.check_impossible)]
 	return chart_id
 
 
@@ -266,6 +289,10 @@ func refresh_tab_titles() -> void:
 	set_tab_title(3, "时间")
 	set_tab_title(4, "组")
 	set_tab_title(5, "谱面")
+	var issues: Array = _app.cached_validation_issues() if _app != null else []
+	var errors := issues.filter(func(item: Dictionary) -> bool: return item.get("level", "") == "error")
+	var warnings := issues.filter(func(item: Dictionary) -> bool: return item.get("level", "") == "warning")
+	set_tab_title(6, "检查 %d" % (errors.size() + warnings.size()) if not issues.is_empty() else "检查")
 	if note_count > 0:
 		set_tab_title(0, "音符 %d" % note_count)
 
@@ -1598,7 +1625,116 @@ func _timing_pos_text(chart: Chart, beat: float) -> String:
 
 func _timing_row_text(chart: Chart, index: int, point: TimingPoint) -> String:
 	var prefix := "● " if index == 0 else "  "
-	return "%s%-9s %7.1f  %d/4" % [prefix, _timing_pos_text(chart, point.beat), point.bpm, point.beats_per_bar]
+	return "%s%-9s %7.1f  %s" % [prefix, _timing_pos_text(chart, point.beat), point.bpm,
+		chart.timing.signature_at(point.beat).label()]
+
+
+## 「检查」页：展示最近一次异步校验结果，点条目跳到音符/拍点，可开关。
+func _build_check_page(page: VBoxContainer) -> void:
+	if _app == null or _app.chart == null:
+		return
+	_section(page, "检查结果")
+	_label(page, "基础校验与无理检测都在这里；每次编辑后后台重算，不阻塞拖动。", 11, UITheme.MUTED)
+	var toggle := CheckButton.new()
+	toggle.text = "编辑后检测（关掉只保留基础校验）"
+	toggle.button_pressed = bool(_app.check_impossible)
+	toggle.toggled.connect(func(on: bool) -> void:
+		_app.set_check_impossible(on)
+		_page_keys.erase(6)
+		_rebuild()
+	)
+	page.add_child(toggle)
+	var raw: Array = _app.cached_validation_issues()
+	var rows: Array = raw.duplicate()
+	rows.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		var ar := 0 if String(a.get("level", "")) == "error" else 1
+		var br := 0 if String(b.get("level", "")) == "error" else 1
+		if ar != br:
+			return ar < br
+		var ab := float(a.get("beat", -1000000.0))
+		var bb := float(b.get("beat", -1000000.0))
+		if not is_equal_approx(ab, bb):
+			return ab < bb
+		return String(a.get("message", "")) < String(b.get("message", "")))
+	_check_issues = rows
+	var errors := rows.filter(func(item: Dictionary) -> bool: return item.get("level", "") == "error")
+	var warnings := rows.filter(func(item: Dictionary) -> bool: return item.get("level", "") == "warning")
+	_label(page, "错误 %d 条，警告 %d 条" % [errors.size(), warnings.size()], 11,
+		UITheme.RED if not errors.is_empty() else (UITheme.GOLD if not warnings.is_empty() else UITheme.GREEN))
+	var list := ItemList.new()
+	_check_list = list
+	list.custom_minimum_size = Vector2(0, 220)
+	list.add_theme_font_size_override("font_size", 11)
+	for issue in rows:
+		var level := String(issue.get("level", "warning"))
+		var mark := "✖" if level == "error" else "⚠"
+		var beat := float(issue.get("beat", -1.0))
+		var where := ""
+		var message := String(issue.get("message", ""))
+		if beat >= 0.0:
+			where = _app.chart.timing.format_beat(beat) + "  "
+			# 无理规则的说明本身以「第 x 拍」开头，列表左侧已有拍位，去掉重复。
+			if message.begins_with("第 ") and message.find(" 拍") > 0:
+				message = message.substr(message.find(" 拍") + 2)
+		var item := list.add_item("%s %s%s" % [mark, where, message])
+		list.set_item_custom_fg_color(item, UITheme.RED if level == "error" else UITheme.GOLD)
+	_selected_check = clampi(_selected_check, 0, maxi(0, rows.size() - 1))
+	if not rows.is_empty():
+		list.select(_selected_check)
+	list.item_selected.connect(func(index: int) -> void: _selected_check = index)
+	list.item_activated.connect(func(index: int) -> void: _navigate_check(index))
+	page.add_child(list)
+	if rows.is_empty():
+		_label(page, "没有发现问题。", 11, UITheme.GREEN)
+	_buttons(page, [
+		{"text": "上一条", "callback": func() -> void: _step_check(-1)},
+		{"text": "下一条", "callback": func() -> void: _step_check(1)},
+	])
+	_label(page, "双击条目跳到对应音符；上一条/下一条会循环。", 11, UITheme.MUTED)
+
+
+func _step_check(delta: int) -> void:
+	if _check_issues.is_empty():
+		return
+	_selected_check = posmod(_selected_check + delta, _check_issues.size())
+	if _check_list != null and is_instance_valid(_check_list):
+		_check_list.select(_selected_check)
+		_check_list.ensure_current_is_visible()
+	_navigate_check(_selected_check)
+
+
+func _navigate_check(index: int) -> void:
+	if _app == null or _app.chart == null or index < 0 or index >= _check_issues.size():
+		return
+	var issue: Dictionary = _check_issues[index]
+	_selected_check = index
+	var target := String(issue.get("target", ""))
+	_check_jump = true
+	if target.begins_with("note:"):
+		var note_id := int(target.substr(5))
+		for note in _app.chart.notes:
+			if note.id == note_id:
+				_app.select_note(note.id)
+				_app.seek(note.beat)
+				return
+	elif target.begins_with("event:"):
+		var event_id := target.substr(6)
+		for event in _app.chart.events:
+			if event.id == event_id:
+				_app.select_event(event.id)
+				_app.seek(event.start_beat)
+				return
+	elif target.begins_with("region:"):
+		var region_id := int(target.substr(7))
+		for region in _app.chart.regions:
+			if region.id == region_id:
+				_app.select_region(region.id)
+				_app.seek(region.start_beat)
+				return
+	var beat := float(issue.get("beat", -1.0))
+	if beat >= 0.0:
+		_app.seek(beat)
+	_check_jump = false
 
 
 func _build_timing_page(page: VBoxContainer) -> void:
@@ -1711,19 +1847,102 @@ func _build_timing_page(page: VBoxContainer) -> void:
 			{"text": "BPM ×2", "callback": func() -> void: _scale_timing_bpm(point, 2.0)},
 			{"text": "BPM ÷2", "callback": func() -> void: _scale_timing_bpm(point, 0.5)},
 		])
-		_spin(page, "每小节拍数 (x/4)", point.beats_per_bar, 1.0, 16.0, 1.0, func(value: float) -> void:
-			point.beats_per_bar = int(value)
-			points.sort_custom(func(a: TimingPoint, b: TimingPoint) -> bool: return a.beat < b.beat)
-			sync_points.call()
-			refresh_item.call()
-		)
+		_label(page, "拍号在下方「拍号关键帧」里编辑；旧谱的每小节拍数会作为 x/4 拍号读入。", 11, UITheme.MUTED)
 		_buttons(page, [
 			{"text": "生效位置 = 播放头", "callback": func() -> void: _set_timing_beat(point)},
 			{"text": "定位到该点", "callback": func() -> void: _app.set_playhead(point.beat)},
 		])
 	else:
-		_label(page, "点一行 BPM 点来编辑位置、BPM、拍号。", 11, UITheme.MUTED)
+		_label(page, "点一行 BPM 点来编辑位置和 BPM。", 11, UITheme.MUTED)
 	_label(page, "列表按拍排序；双击一行跳到该点。逐点改 BPM 不会移动已放置的音符（音符存的是拍位）。", 11, UITheme.MUTED)
+
+	_section(page, "拍号关键帧")
+	_label(page, "分子 / 分母决定小节长度和拍线细分：4/4、3/4、6/8 … 拍号变化处自动从小节线重新开始。旧谱没有这个字段时沿用 BPM 点的 x/4。", 11, UITheme.MUTED)
+	var signatures: Array[TimeSignature] = chart.timing.signatures
+	var signature_header := Label.new()
+	signature_header.text = "  位置        拍号"
+	signature_header.add_theme_font_override("font", UITheme.mono_font())
+	signature_header.add_theme_font_size_override("font_size", 11)
+	signature_header.add_theme_color_override("font_color", UITheme.MUTED)
+	page.add_child(signature_header)
+	var signature_list := ItemList.new()
+	signature_list.custom_minimum_size = Vector2(0, 96)
+	signature_list.add_theme_font_override("font", UITheme.mono_font())
+	signature_list.add_theme_font_size_override("font_size", 11)
+	for i in signatures.size():
+		signature_list.add_item("  %-9s %s" % [chart.timing.format_beat(signatures[i].beat), signatures[i].label()])
+	_selected_signature = clampi(_selected_signature, 0, maxi(0, signatures.size() - 1))
+	if _selected_signature < signature_list.item_count:
+		signature_list.select(_selected_signature)
+	signature_list.item_selected.connect(func(index: int) -> void:
+		_selected_signature = index
+		_rebuild()
+	)
+	signature_list.item_activated.connect(func(index: int) -> void:
+		if index >= 0 and index < signatures.size():
+			_app.set_playhead(signatures[index].beat)
+	)
+	page.add_child(signature_list)
+	_buttons(page, [
+		{"text": "在播放头添加拍号", "callback": func() -> void: _add_signature()},
+		{"text": "删除选中", "callback": func() -> void: _delete_signature()},
+	])
+	if not signatures.is_empty() and _selected_signature >= 0 and _selected_signature < signatures.size():
+		var signature: TimeSignature = signatures[_selected_signature]
+		_spin(page, "分子（每小节拍数）", signature.numerator, 1.0, float(TimeSignature.MAX_NUMERATOR), 1.0,
+			func(value: float) -> void:
+				_apply(func() -> void: signature.numerator = int(value))
+				_rebuild())
+		var denominators: Array[String] = ["1", "2", "4", "8", "16", "32", "64"]
+		_option(page, "分母（拍线单位）", denominators, denominators.find(str(signature.denominator)),
+			func(index: int) -> void:
+				var value := int(denominators[clampi(index, 0, denominators.size() - 1)])
+				_apply(func() -> void: signature.denominator = value)
+				_rebuild())
+		_buttons(page, [
+			{"text": "生效位置 = 播放头", "callback": func() -> void:
+				var beat: float = _app.snap_beat(_app.playhead_beat)
+				_apply(func() -> void:
+					signature.beat = beat
+					chart.timing.sort_signatures())
+				_selected_signature = _signature_index_at(beat)
+				_rebuild()},
+			{"text": "定位到该点", "callback": func() -> void: _app.set_playhead(signature.beat)},
+		])
+	else:
+		_label(page, "还没有显式拍号：当前按旧谱的每小节拍数（x/4）计算。点「在播放头添加拍号」开始编辑。", 11, UITheme.MUTED)
+
+
+func _signature_index_at(beat: float) -> int:
+	var chart: Chart = _app.chart if _app != null else null
+	if chart == null:
+		return 0
+	for i in chart.timing.signatures.size():
+		if absf(chart.timing.signatures[i].beat - beat) <= 0.001:
+			return i
+	return 0
+
+
+func _add_signature() -> void:
+	var chart: Chart = _app.chart if _app != null else null
+	if chart == null:
+		return
+	var beat: float = _app.snap_beat(_app.playhead_beat)
+	var current := chart.timing.signature_at(beat)
+	_apply(func() -> void:
+		chart.timing.set_signature(beat, current.numerator, current.denominator))
+	_selected_signature = _signature_index_at(beat)
+	_rebuild()
+
+
+func _delete_signature() -> void:
+	var chart: Chart = _app.chart if _app != null else null
+	if chart == null or _selected_signature < 0 or _selected_signature >= chart.timing.signatures.size():
+		return
+	var beat := chart.timing.signatures[_selected_signature].beat
+	_apply(func() -> void: chart.timing.remove_signature_at(beat))
+	_selected_signature = clampi(_selected_signature, 0, maxi(0, chart.timing.signatures.size() - 1))
+	_rebuild()
 
 
 func _set_offset(value: float) -> void:
