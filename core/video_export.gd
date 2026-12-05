@@ -263,6 +263,9 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 	preview.set_background_brightness(background_brightness)
 	preview.show_storyboard = show_storyboard
 	preview.show_storyboard_background = show_storyboard
+	# 导出期间没有真实鼠标：倾斜归零，同一份回放两次导出才能逐帧一致。
+	preview.mouse_tilt = false
+	preview.clear_mouse_tilt()
 	preview.set_process(false)
 	# 导出按目标 fps 逐帧采样，不要被主界面的帧率上限节流。
 	preview.storyboard_sample_hz = fps

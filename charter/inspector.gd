@@ -689,10 +689,11 @@ func _build_note_page_for(page: VBoxContainer, note: Note) -> void:
 			_active_note.samples_per_beat = value
 	)
 	_note_widgets["path_samples"] = samples
-	var speed := _spin(path_body, "滑动速度", note.path_speed, 0.5, 3.0, 0.05, func(value: float) -> void:
+	var speed := _spin(path_body, "缓动强度", note.path_speed, 0.5, 3.0, 0.05, func(value: float) -> void:
 		if _active_note != null:
 			_active_note.path_speed = value
 	)
+	speed.tooltip_text = "只改滑动进度曲线：1 = 匀速，越大越早快后慢。总时长与球速由起止拍决定。"
 	_note_widgets["path_speed"] = speed
 	var path_counts := _label(path_body, "", 11, UITheme.MUTED)
 	_note_widgets["path_counts"] = path_counts

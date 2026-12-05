@@ -45,6 +45,8 @@ func _initialize() -> void:
 		"test_self_intersection",
 		"test_plane_path",
 		"test_path_axis_centrifuge",
+		"test_time_ruler_geometry",
+		"test_export_clears_mouse_tilt",
 		"test_demo_path_migration",
 		"test_legacy_path_chart_migration",
 		"test_seek_and_limit_code",
@@ -899,6 +901,35 @@ func test_plane_path() -> bool:
 	eq(restored.trace_pts.size(), 3, "plane path points survive json")
 	near(restored.path_speed, 1.35, 0.001, "path slide speed survives json")
 	eq(restored.path_gaps.size(), 1, "path gaps survive json")
+	return true
+
+
+## 时间尺的几何：范围给足上下留白，短星星也至少 6 拍；y 映射端点对齐。
+## 导出确定性：起导前必须把鼠标倾斜清零，否则每帧都带着当时的鼠标位置。
+func test_export_clears_mouse_tilt() -> bool:
+	var preview: Preview3D = Preview3D.new()
+	preview._tilt = Vector2(0.3, -0.2)
+	preview._tilt_target = Vector2(0.3, -0.2)
+	preview.clear_mouse_tilt()
+	eq(preview._tilt, Vector2.ZERO, "export clears the frozen tilt")
+	eq(preview._tilt_target, Vector2.ZERO, "export clears the tilt target too")
+	preview.free()
+	return true
+
+
+func test_time_ruler_geometry() -> bool:
+	var note := Note.new("path", 4.0, 0.0, 60.0)
+	note.end_beat = 6.0
+	var range := Preview3D.time_ruler_range(note)
+	near(range.x, 2.0, 0.0001, "ruler starts two beats above the head")
+	near(range.y, 10.0, 0.0001, "ruler ends four beats below the tail")
+	var rect := Rect2(0.0, 10.0, 52.0, 400.0)
+	near(Preview3D.time_ruler_y(rect, Vector2(0.0, 10.0), 0.0), 10.0, 0.0001,
+		"top beat maps to the top edge")
+	near(Preview3D.time_ruler_y(rect, Vector2(0.0, 10.0), 10.0), 410.0, 0.0001,
+		"bottom beat maps to the bottom edge")
+	near(Preview3D.time_ruler_y(rect, Vector2(0.0, 10.0), 5.0), 210.0, 0.0001,
+		"middle beat maps to the middle")
 	return true
 
 
@@ -9114,8 +9145,8 @@ func test_track_particles() -> bool:
 	for i in Preview3D.TRACK_PARTICLE_BUDGET + 32:
 		preview._spawn_track_spark(0.0, 30.0, Color.WHITE)
 	eq(preview._track_sparks.size(), Preview3D.TRACK_PARTICLE_BUDGET, "the particle layer keeps a fixed budget")
-	var spark: Dictionary = preview._track_sparks[0]
-	ok(float(spark["radius"]) > 0.05 and float(spark["life"]) > 0.0,
+	var spark: Preview3D.TrackSpark = preview._track_sparks[0]
+	ok(spark.radius > 0.05 and spark.life > 0.0,
 		"a spark starts above the inner edge with a lifetime")
 	preview.free()
 	return true
