@@ -222,6 +222,9 @@ func _initialize() -> void:
 		"test_note_span_defaults",
 		"test_judgement_text_font",
 		"test_playtest_countdown",
+		"test_playtest_loop_cycle",
+		"test_playtest_loop_sfx_anchor",
+		"test_playtest_loop_seek",
 		"test_background_layering",
 		"test_video_direct_decode",
 		"test_osu_browser_alignment",
@@ -5205,6 +5208,159 @@ func test_playtest_countdown() -> bool:
 		"the chart start now keeps the lead-in as negative beats")
 	eq(Playtest.audio_delay_ms(-3000.0, -500.0), 2500.0, "negative beats delay the audio")
 	eq(Playtest.audio_delay_ms(0.0, -500.0), 0.0, "audio ahead of the timeline starts at once")
+	return true
+
+
+func test_playtest_loop_cycle() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	chart.notes = [
+		Note.new("tap", 1.0, 0.0, 60.0),
+		Note.new("tap", 2.0, 90.0, 60.0),
+		Note.new("tap", 3.0, 180.0, 60.0),
+	]
+	chart.refresh_ids()
+	chart.editor = {"loop": {"start": 1.0, "end": 3.0}}
+	var run := Playtest.new()
+	run._preview = Preview3D.new()
+	run.chart = chart
+	run._loop_enabled = true
+	run._loop_start_beat = 1.0
+	run._loop_end_beat = 3.0
+	run._loop_start_ms = chart.timing.beat_to_chart_ms(1.0)
+	run._loop_end_ms = chart.timing.beat_to_chart_ms(3.0)
+	run._loop_len_ms = run._loop_end_ms - run._loop_start_ms
+	run._timeline_start_beat = 1.0
+	run._timeline_start_ms = run._loop_start_ms
+	run._init_states()
+	var first_id := chart.notes[0].id
+	run._states[first_id]["done"] = true
+	run._hit_count = 5
+	run._miss_count = 2
+	run._accuracy_sum = 4.6
+	run._judged_total = 8
+	run._tier_counts = {"PERFECT": 4, "GREAT": 1, "GOOD": 0, "BAD": 0, "MISS": 3}
+	run._errors = [12.0, -8.0]
+	run._scatter = [{"offset": 12.0, "tier": "PERFECT", "time": 100.0}]
+	run._path_full = 2
+	run._red_breaks = 1
+	run._combo = 4
+	run._max_combo = 6
+	run._preview.set_note_state(first_id, "hit")
+	run._preview.add_hit_pulse(Vector2.ZERO, Color.WHITE, "PERFECT", "tap")
+	run._preview.add_ring_light(chart.notes[1], true)
+	# 同一圈里反复采样不重置；越过圈边界才重置一次。
+	eq(run._maybe_enter_loop_cycle(0.5), false, "the first cycle does not reset")
+	eq(run._states[first_id]["done"], true, "same-cycle sampling keeps the note retired")
+	eq(run._maybe_enter_loop_cycle(1.0), true, "crossing the loop boundary resets exactly once")
+	eq(run._loop_cycle, 1, "the cycle counter advances")
+	eq(run._maybe_enter_loop_cycle(1.1), false, "the same boundary is not handled twice")
+	ok(not run._states[first_id]["done"], "notes inside the loop are armed again")
+	eq(run._hit_count, 5, "cycle reset keeps cumulative hits")
+	eq(run._miss_count, 2, "cycle reset keeps cumulative misses")
+	eq(run._judged_total, 8, "cycle reset keeps the judged total")
+	near(run._accuracy_sum, 4.6, 0.001, "cycle reset keeps the accuracy sum")
+	eq(run._tier_counts, {"PERFECT": 4, "GREAT": 1, "GOOD": 0, "BAD": 0, "MISS": 3},
+		"cycle reset keeps tier counts")
+	eq(run._path_full, 2, "cycle reset keeps path results")
+	eq(run._red_breaks, 1, "cycle reset keeps limit breaks")
+	eq(run._combo, 0, "cycle reset clears the current combo")
+	eq(run._max_combo, 0, "cycle reset clears the per-cycle max combo")
+	eq(run._errors.size(), 2, "cycle reset keeps timing samples")
+	eq(run._scatter.size(), 1, "cycle reset keeps the scatter plot")
+	eq(run._start_chart_ms, run._loop_start_ms, "the next cycle re-anchors at the loop start")
+	eq(run._timeline_start_ms, run._loop_start_ms, "the timeline restarts at the loop start")
+	eq(run._preview._pulses.size(), 0, "cycle reset clears hit pulses")
+	eq(run._preview.note_state(first_id), "", "cycle reset clears note visuals")
+	eq(run._preview._ring_lights.size(), 0, "cycle reset clears ring lights")
+	var preview: Preview3D = run._preview
+	run._preview = null
+	run.free()
+	preview.free()
+	return true
+
+
+func test_playtest_loop_sfx_anchor() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	var run := Playtest.new()
+	run.chart = chart
+	run._loop_enabled = true
+	run._loop_start_beat = 1.0
+	run._loop_end_beat = 3.0
+	run._loop_start_ms = chart.timing.beat_to_chart_ms(1.0)
+	run._loop_end_ms = chart.timing.beat_to_chart_ms(3.0)
+	run._loop_len_ms = run._loop_end_ms - run._loop_start_ms
+	run._timeline_start_beat = 1.0
+	run._timeline_start_ms = run._loop_start_ms
+	run._init_states()
+	run._set_sfx_anchor(run._loop_start_ms, 0.0, 0)
+	var first_at := Playtest.sfx_sec_for(run._sfx_anchor_ms, run._sfx_anchor_sec,
+		run._loop_start_ms + 250.0, run.playback_rate)
+	near(first_at, 0.25, 0.0001, "first-cycle sfx uses the loop-relative position")
+	eq(run._maybe_enter_loop_cycle(1.0), true, "the second cycle starts at one loop length")
+	eq(run._loop_cycle, 1, "the second cycle index is tracked")
+	near(run._sfx_anchor_sec, 1.0, 0.0001, "the sfx anchor accumulates one loop of output time")
+	var second_at := Playtest.sfx_sec_for(run._sfx_anchor_ms, run._sfx_anchor_sec,
+		run._loop_start_ms + 250.0, run.playback_rate)
+	near(second_at, 1.25, 0.0001, "second-cycle sfx keeps a monotonic at_sec")
+	ok(second_at > first_at, "at_sec never goes backwards across a loop boundary")
+	# 离线原生渲染：第 2 圈的 at_sec 必须落在目标采样帧上。
+	if ClassDB.class_exists("TamakiHitStream"):
+		var pcm := PackedByteArray()
+		pcm.resize(2400 * 2)
+		for i in 2400:
+			pcm.encode_s16(i * 2, 16384)
+		var stream = ClassDB.instantiate("TamakiHitStream")
+		stream.call("set_sample", 0, pcm, 48000)
+		var playback = stream.instantiate_playback()
+		playback.call("start_offline", 0.0)
+		stream.call("push_hit_at", 0, second_at, 1.0, 1.0)
+		var target_frame := int(round(second_at * 48000.0))
+		var rendered: PackedByteArray = playback.call("render_offline", target_frame + 600)
+		var onset := -1
+		var k := 0
+		while k + 3 < rendered.size():
+			if absi(rendered.decode_s16(k)) > 100:
+				onset = k / 4
+				break
+			k += 4
+		ok(onset >= 0 and absi(onset - target_frame) <= 1,
+			"second-cycle prescheduled hit starts at the expected frame (onset=%d target=%d)" % [
+				onset, target_frame])
+	run.free()
+	return true
+
+
+func test_playtest_loop_seek() -> bool:
+	# 圈外时间按所在圈折回：第 2 圈 = 起点 + 1 圈 + 圈内偏移。
+	near(Playtest.loop_local_ms(2500.0, 500.0, 1000.0), 500.0, 0.001,
+		"an exact second-cycle boundary folds back to the loop start")
+	near(Playtest.loop_local_ms(2600.0, 500.0, 1000.0), 600.0, 0.001,
+		"a second-cycle target keeps its local offset")
+	near(Playtest.loop_local_ms(400.0, 500.0, 1000.0), 1400.0, 0.001,
+		"a target before the loop folds into the previous cycle")
+	eq(Playtest.loop_cycle_index(0.0, 0.0, 1.0), 0, "playhead zero is cycle zero")
+	eq(Playtest.loop_cycle_index(1.0, 0.0, 1.0), 1, "one loop length is cycle one")
+	eq(Playtest.loop_cycle_index(0.5, 0.75, 1.0), 1, "the seek phase participates in the cycle index")
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	var run := Playtest.new()
+	run.chart = chart
+	run._loop_enabled = true
+	run._loop_start_beat = 1.0
+	run._loop_end_beat = 3.0
+	run._loop_start_ms = 500.0
+	run._loop_end_ms = 1500.0
+	run._loop_len_ms = 1000.0
+	run._timeline_start_beat = 1.0
+	run._timeline_start_ms = 500.0
+	run._init_states()
+	run._maybe_enter_loop_cycle(2.0)
+	eq(run._loop_cycle, 2, "seeking two loops ahead re-anchors the cycle index")
+	eq(run._start_chart_ms, 500.0, "the second cycle re-anchors chart time at the loop start")
+	near(run._sfx_anchor_sec, 2.0, 0.0001, "the second cycle re-anchors sfx at two loop lengths")
+	run.free()
 	return true
 
 

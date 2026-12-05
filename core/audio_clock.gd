@@ -66,6 +66,17 @@ func resume(now_usec: int) -> void:
 	_last_usec = now_usec
 
 
+## 循环换圈/seek 时把位置挪到新圈起点：保留已经冻结的驱动延迟，不重新测一轮。
+func rebase(at_ms: float, now_usec: int) -> void:
+	clock_ms = at_ms
+	_last_usec = now_usec
+	_started = true
+	anchored = false
+	_anchor_jump = false
+	far_error_frames = 0
+	_last_far_frame = -1
+
+
 ## 设备切换后重新采样驱动延迟，不重置时钟位置。
 func reset_latency() -> void:
 	_latency = 0.0
