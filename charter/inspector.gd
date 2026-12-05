@@ -30,6 +30,8 @@ var _note_single_host: VBoxContainer = null
 var _note_multi_host: VBoxContainer = null
 var _note_multi_count: Label = null
 var _note_multi_types: Label = null
+var _note_multi_convert: OptionButton = null
+var _note_multi_apply: Button = null
 var _video_dialog: FileDialog
 var _video_progress: AcceptDialog
 var _video_progress_bar: ProgressBar
@@ -487,6 +489,13 @@ func _build_multi_page(page: VBoxContainer) -> void:
 	_note_multi_count = _label(page, "", 12, UITheme.INK)
 	_note_multi_types = _label(page, "", 12, UITheme.MUTED)
 	_label(page, "快捷键：批量复制 Ctrl+C ｜ 批量粘贴 Ctrl+V ｜ 批量镜像粘贴 Ctrl+A", 11, UITheme.CYAN)
+	var targets: Array[String] = []
+	targets.assign(Note.CONVERT_TYPES)
+	_note_multi_convert = _setting_option(page, "目标类型", targets, 0, func(_index: int) -> void: pass)
+	_note_multi_apply = Button.new()
+	_note_multi_apply.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_note_multi_apply.pressed.connect(_apply_multi_type)
+	page.add_child(_note_multi_apply)
 	_buttons(page, [
 		{"text": "删除选中", "callback": _delete_selected},
 		{"text": "解锁", "callback": _unlock_selected},
@@ -502,6 +511,31 @@ func _update_multi_labels() -> void:
 	for item in _app.get_selected_notes():
 		types[item.type] = true
 	_note_multi_types.text = "类型：%s" % ",".join(types.keys())
+	if _note_multi_apply != null and is_instance_valid(_note_multi_apply):
+		_note_multi_apply.text = "应用到选中的 %d 个" % _app.selected_notes.size()
+
+
+## 一批只走一次 mutate：一次撤销就能整批回退。Anchor 会拆散配对，跳过并提示。
+func _apply_multi_type() -> void:
+	if _app == null or _note_multi_convert == null:
+		return
+	var target: String = Note.CONVERT_TYPES[clampi(_note_multi_convert.selected, 0, Note.CONVERT_TYPES.size() - 1)]
+	var stats := {"changed": 0, "skipped": 0}
+	_apply(func() -> void:
+		for note in _app.get_selected_notes():
+			if note.type == "anchor":
+				stats["skipped"] += 1
+				continue
+			if Note.convert_type(note, target):
+				stats["changed"] += 1
+	)
+	_update_multi_labels()
+	var changed := int(stats["changed"])
+	var skipped := int(stats["skipped"])
+	if skipped > 0:
+		_app.notice.emit("已改为 %s：%d 个音符，跳过 %d 个 Anchor。" % [target, changed, skipped], "info")
+	else:
+		_app.notice.emit("已改为 %s：%d 个音符。" % [target, changed], "info")
 
 
 func _build_note_page_for(page: VBoxContainer, note: Note) -> void:
