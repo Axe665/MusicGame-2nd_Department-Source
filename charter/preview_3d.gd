@@ -61,6 +61,11 @@ const HOLD_SLIP_DIM := 0.35
 ## 从音符落在环上的实际大小起步，不再额外放大基座。
 const NOTE_POP_SEC := 0.28
 const NOTE_POP_SCALE := 1.5
+## 选中 Path 时的起止拍时间尺：宽度、右边距。
+const TIME_RULER_W := 52.0
+const TIME_RULER_MARGIN := 26.0
+## 预览球循环一次后停几拍再从头走，免得终点和起点糊在一起。
+const PATH_PREVIEW_GAP := 0.5
 ## 轨道光效：光标处一条连续跟随的 30° 柔光，只铺判定环外侧一段；没有常驻底光，也没有描边。
 ## 不再按轨道吸附：WACCA 的触摸板是连续传感器，扫过哪里就亮哪里。
 const TRACK_GLOW_SPAN := 30.0
@@ -267,9 +272,9 @@ var _overlay: Control
 var _cursor_layer: Control
 ## 分层 overlay：每层一个 CanvasItem，只有内容变化的层才 queue_redraw。
 ## 顺序就是绘制顺序（下 → 上），和 draw_overlay() 的历史顺序一致。
-const OVERLAY_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes", "fx", "hud_live", "hud_static"]
+const OVERLAY_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes", "preview", "fx", "hud_live", "hud_static"]
 ## 时间/镜头/几何变化时，这些层都要重画（含 FX 与 HUD：游戏内元素同帧）。
-const OVERLAY_SCENE_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes", "fx"]
+const OVERLAY_SCENE_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes", "preview", "fx"]
 
 ## HUD 拆两层只为绘制顺序（连击要压在轨迹下面），和场景层同帧重画。
 ## 早先按 16.7ms/50ms 门限限频：60Hz 屏上 16.7ms 门限会隔帧通过，HUD 实际只有 30Hz；
@@ -376,6 +381,18 @@ class PathChevron:
 	var fraction: float
 	var point: Vector2
 	var direction: Vector2
+
+
+## 轨道粒子：每次生成不再建 Dictionary，绘制时也不做 7 次哈希取值。
+## 密集段一帧几百个火花，这一层是 track 层的主要开销。
+class TrackSpark:
+	var angle: float = 0.0
+	var radius: float = 0.0
+	var drift: float = 0.0
+	var size: float = 0.0
+	var age: float = 0.0
+	var life: float = 0.0
+	var color: Color = Color.WHITE
 
 
 ## 环带网格的复用缓冲：ImmediateMesh 每帧 new 一次 + 逐顶点 surface_add_vertex，
@@ -508,6 +525,15 @@ var _drag_note: Note = null
 var _drag_note_angle: float = 0.0
 var _drag_note_tail: float = 0.0
 var _drag_note_cursor: float = NAN
+## 起止拍时间尺：0 = 没在拖，1 = 拖起划拍，2 = 拖结束拍。
+var _time_drag: int = 0
+## 拖动期间冻结显示范围，否则范围随 end_beat 变化会让手柄追不上鼠标。
+var _time_drag_range: Vector2 = Vector2.ZERO
+## 预览球：只在编辑器里选中单段 Path 时循环；换选中对象就从头播。
+var _path_preview_note_id: int = -1
+var _path_preview_phase: float = 0.0
+## 长条/音符条带的采样缓冲：每次 _draw_length_band 不再新建 PackedVector2Array。
+var _band_points: PackedVector2Array = PackedVector2Array()
 ## Anchor 是刚体：按下时把整对记下来，拖动与松手回吸都按同一个角度增量走。
 var _drag_group: Array[Note] = []
 var _drag_group_starts: Array[float] = []
@@ -637,7 +663,7 @@ var _track_press_flashes: Array[Dictionary] = []
 var _track_hover_fade: float = 0.0
 var _track_last_angle: float = NAN
 ## 粒子层的火花：pos 用环平面 (angle, radius)，每帧再投影。
-var _track_sparks: Array[Dictionary] = []
+var _track_sparks: Array[TrackSpark] = []
 var _track_spark_carry: float = 0.0
 var _track_rng := RandomNumberGenerator.new()
 ## 爆点分层：按判定档位逐层减（借 Estella 的 full/mid/dynamic 结构，形状仍是舞萌式）。
@@ -1167,6 +1193,19 @@ func _process(_delta: float) -> void:
 		if float(_note_pops[i]["age"]) > NOTE_POP_SEC:
 			_note_pops.remove_at(i)
 	var t := get_time_beat()
+	# 预览球：选中单段 Path 时按真实时长循环；改起止拍后下一帧就按新速度走。
+	var preview_note := _selected_path_note()
+	var preview_id := preview_note.id if preview_note != null else -1
+	if preview_id != _path_preview_note_id:
+		_path_preview_note_id = preview_id
+		_path_preview_phase = 0.0
+		_invalidate_layers(["preview"])
+	if preview_note != null and not playtest_mode and interactive:
+		var preview_beats_per_sec := chart.timing.bpm_at(preview_note.beat) / 60.0
+		var preview_total := maxf(0.001, preview_note.duration())
+		_path_preview_phase = fmod(_path_preview_phase + _delta * preview_beats_per_sec,
+			preview_total + PATH_PREVIEW_GAP)
+		_invalidate_layers(["preview"])
 	# 显隐必须在绘制之前定下来（在 _draw 里改 visible 会晚一帧），所以放在 _process。
 	_update_filter_visibility(chart, t)
 	# 残影历史帧必须在主视口这一帧画完之前抓上一帧；用 UPDATE_ONCE 每帧抓一次。
@@ -1319,6 +1358,13 @@ func _update_3d_mode(animate: bool, changed: bool) -> void:
 	if desired != _render_mode:
 		_subviewport.render_target_update_mode = desired
 		_render_mode = desired
+
+
+## 离线导出：没有真实鼠标输入，倾斜必须归零。导出时 _process 被停掉，
+## 不归零就会把起导瞬间的鼠标位置冻进每一帧，同一份回放两次导出像素不同。
+func clear_mouse_tilt() -> void:
+	_tilt = Vector2.ZERO
+	_tilt_target = Vector2.ZERO
 
 
 func _update_mouse_tilt(delta: float) -> void:
@@ -2058,6 +2104,12 @@ func _gui_input(event: InputEvent) -> void:
 			return
 	if event is InputEventMouseMotion:
 		mouse_screen = event.position
+		if _time_drag != 0:
+			var path_note := _selected_path_note()
+			if path_note != null:
+				_time_ruler_drag(path_note, event.position, event.alt_pressed)
+			accept_event()
+			return
 		if _text_drag != null:
 			_drag_text(event.position)
 			accept_event()
@@ -2105,6 +2157,15 @@ func _on_left_press(event: InputEventMouseButton) -> void:
 		return
 	if _app == null:
 		return
+	if _app.tool == "select":
+		var ruler_note := _selected_path_note()
+		if ruler_note != null:
+			var ruler_hit := _time_ruler_hit(event.position, ruler_note)
+			if ruler_hit != 0:
+				_time_drag = ruler_hit
+				_time_drag_range = time_ruler_range(ruler_note)
+				_app.begin_edit()
+				return
 	if ring_edit_mode:
 		var text_hit := _text_command_at(event.position)
 		if text_hit != null:
@@ -2215,6 +2276,10 @@ func _on_left_press(event: InputEventMouseButton) -> void:
 
 
 func _on_left_release(_event: InputEventMouseButton) -> void:
+	if _time_drag != 0:
+		_time_drag = 0
+		if _app != null:
+			_app.finish_edit()
 	if _text_drag != null:
 		_text_drag = null
 		if _app != null:
@@ -3067,6 +3132,11 @@ func draw_layer(layer: String, canvas: Control) -> void:
 				_draw_notes(canvas, chart, t, pre)
 			# 端点/中心点的实例缓冲在这里一次性提交，子节点随后绘制。
 			_flush_caps()
+		"preview":
+			# 编辑器的起止拍时间尺和预览球：只在选中单段 Path 时出现。
+			if draw_note_layers and not playtest_mode:
+				_draw_path_preview(canvas, chart, t)
+				_draw_time_ruler(canvas, chart)
 		"fx":
 			# 全屏色调与编辑引导要盖住音符（包括实例化的圆头）。
 			_draw_alpha_commands(canvas, chart, t)
@@ -3131,7 +3201,7 @@ func _invalidate_layers(layers: Array) -> void:
 ## ── 着色器管线预热 ────────────────────────────────────────────────
 ## Godot 在某个材质/混合模式第一次被绘制时才编译管线。Estella 用
 ## GameplayPipelineWarmup + PrewarmProbe 在载入时分帧把材质"演"一遍，并用
-## RENDERING_INFO_PIPELINE_COMPILATIONS_* 确认编译归零；这里同样分 4 组、
+## RENDERING_INFO_PIPELINE_COMPILATIONS_* 确认编译归零；这里同样分 3 组、
 ## 每帧一组，最后等计数器连续两帧不变（最多 12 帧）。
 ## READY 层不透明，预热用 1% alpha 绘制（alpha=0 会被整层剔除）。
 var _warmup_state: Dictionary = {}
@@ -4240,10 +4310,10 @@ func pulse_track_press(angle_deg: float) -> void:
 ## 粒子层：火花按环平面角度/半径存，每帧只推进和淘汰，投影在绘制时做。
 func _update_track_particles(chart: Chart, delta: float) -> void:
 	for i in range(_track_sparks.size() - 1, -1, -1):
-		var spark: Dictionary = _track_sparks[i]
-		spark["age"] = float(spark["age"]) + delta
-		spark["radius"] = float(spark["radius"]) - float(spark["drift"]) * delta
-		if float(spark["age"]) >= float(spark["life"]) or float(spark["radius"]) < 0.05:
+		var spark := _track_sparks[i]
+		spark.age += delta
+		spark.radius -= spark.drift * delta
+		if spark.age >= spark.life or spark.radius < 0.05:
 			_track_sparks.remove_at(i)
 	if not track_pressed:
 		return
@@ -4262,15 +4332,14 @@ func _spawn_track_spark(angle: float, width: float, color: Color) -> void:
 	if _track_sparks.size() >= TRACK_PARTICLE_BUDGET:
 		_track_sparks.pop_front()
 	var spread := clampf(width, 4.0, 60.0) * 0.5
-	_track_sparks.append({
-		"angle": fposmod(angle + _track_rng.randf_range(-spread, spread), 360.0),
-		"radius": _track_rng.randf_range(0.55, 0.98),
-		"drift": _track_rng.randf_range(0.25, 0.7),
-		"size": _track_rng.randf_range(1.2, 3.2),
-		"age": 0.0,
-		"life": TRACK_PARTICLE_LIFE * _track_rng.randf_range(0.6, 1.0),
-		"color": color,
-	})
+	var spark := TrackSpark.new()
+	spark.angle = fposmod(angle + _track_rng.randf_range(-spread, spread), 360.0)
+	spark.radius = _track_rng.randf_range(0.55, 0.98)
+	spark.drift = _track_rng.randf_range(0.25, 0.7)
+	spark.size = _track_rng.randf_range(1.2, 3.2)
+	spark.life = TRACK_PARTICLE_LIFE * _track_rng.randf_range(0.6, 1.0)
+	spark.color = color
+	_track_sparks.append(spark)
 
 
 ## 粒子层只画火花；轨道光带统一由 _draw_track_hover 画，避免重复。
@@ -4289,16 +4358,15 @@ func _draw_track_sparks(canvas: Control, chart: Chart, t: float) -> void:
 	var v := 0
 	var idx := 0
 	for spark in _track_sparks:
-		var design := _fx_ring_point(chart, float(spark["angle"]), t)
+		var design := _fx_ring_point(chart, spark.angle, t)
 		if design == Vector2.INF:
 			continue
-		var p := project_design(design * float(spark["radius"]))
+		var p := project_design(design * spark.radius)
 		if not _valid_point(p):
 			continue
-		var fade := 1.0 - float(spark["age"]) / maxf(0.001, float(spark["life"]))
-		var c: Color = spark["color"]
-		var tint := Color(c.r, c.g, c.b, fade * 0.85)
-		var r := float(spark["size"])
+		var fade := 1.0 - spark.age / maxf(0.001, spark.life)
+		var tint := Color(spark.color.r, spark.color.g, spark.color.b, fade * 0.85)
+		var r := spark.size
 		var base := v
 		for corner in SPARK_OCTAGON:
 			verts[v] = p + corner * r
@@ -4722,6 +4790,141 @@ func _draw_paths(canvas: Control, chart: Chart, t: float, _pre: float) -> void:
 			var selected: bool = selected_note != null and selected_note.id == note.id
 			_draw_one_path(canvas, chart, note, t, projection_key, visible.size(), tint, trail_tint, dim, active, selected)
 
+
+
+## 选中单段 Path 才出时间尺/预览球：多段链路由各段自己的时长决定，不在这里改。
+func _selected_path_note() -> Note:
+	if _app == null or playtest_mode:
+		return null
+	var note: Note = _app.get_selected_note()
+	if note == null or note.type != "path":
+		return null
+	if note.path_part != 0 or note.path_next_id >= 0 or note.path_chain:
+		return null
+	return note
+
+
+## 起止拍时间尺的矩形：贴在视口右侧，高度随窗口，但永远留出上下边距。
+static func time_ruler_rect(canvas_size: Vector2) -> Rect2:
+	var height := clampf(canvas_size.y * 0.56, 260.0, 560.0)
+	return Rect2(canvas_size.x - TIME_RULER_MARGIN - TIME_RULER_W,
+		(canvas_size.y - height) * 0.5, TIME_RULER_W, height)
+
+
+## 显示范围：头拍上方 2 拍、尾拍下方 4 拍；范围跟着 end_beat 走，拖长不需要滚屏。
+static func time_ruler_range(note: Note) -> Vector2:
+	return Vector2(note.beat - 2.0, note.end_beat + 4.0)
+
+
+static func time_ruler_y(rect: Rect2, beats: Vector2, beat: float) -> float:
+	return lerpf(rect.position.y, rect.end.y,
+		(beat - beats.x) / maxf(0.001, beats.y - beats.x))
+
+
+## 命中哪个手柄：2 = 结束拍，1 = 起划拍，0 = 没点到。
+func _time_ruler_hit(point: Vector2, note: Note) -> int:
+	var rect := time_ruler_rect(size)
+	if not rect.grow(6.0).has_point(point):
+		return 0
+	var beats := time_ruler_range(note)
+	var center_x := rect.get_center().x
+	if point.distance_to(Vector2(center_x, time_ruler_y(rect, beats, note.end_beat))) <= 11.0:
+		return 2
+	if point.distance_to(Vector2(center_x, time_ruler_y(rect, beats, note.slide_start_beat()))) <= 11.0:
+		return 1
+	return 0
+
+
+## 拖动只改时间，不重算几何：起划手柄写 wait_beat，结束手柄按比例缩放轨迹。
+func _time_ruler_drag(note: Note, point: Vector2, bypass: bool) -> void:
+	if _app == null:
+		return
+	var rect := time_ruler_rect(size)
+	# 用拖动开始时冻结的范围：手柄跟着鼠标走；拖出面板也继续延长，松手后再重新适配。
+	var k := (point.y - rect.position.y) / maxf(0.001, rect.size.y)
+	var raw := lerpf(_time_drag_range.x, _time_drag_range.y, k)
+	var beat: float = raw if bypass else _app.snap_grid_beat(raw)
+	if _time_drag == 1:
+		note.wait_beat = clampf(beat - note.beat, 0.0,
+			maxf(0.0, note.duration() - 0.001))
+	else:
+		note.rescale_path_end(maxf(beat, note.beat + note.wait_beat + 0.001))
+	_app.touch_chart()
+	_redraw_all()
+
+
+## 时间尺：头拍是固定标记，青色手柄 = 起划拍（wait_beat），
+## 橙色手柄 = 结束拍。拖手柄时整条轨迹按新时长整体调速。
+func _draw_time_ruler(canvas: Control, chart: Chart) -> void:
+	if _app == null:
+		return
+	var note := _selected_path_note()
+	if note == null:
+		return
+	var rect := time_ruler_rect(canvas.size)
+	var beats := _time_drag_range if _time_drag != 0 else time_ruler_range(note)
+	canvas.draw_rect(rect, Color(0.02, 0.03, 0.05, 0.58))
+	canvas.draw_rect(rect, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.30), false, 1.0)
+	var step := 1.0 / float(maxi(1, _app.beat_subdivisions))
+	var beat := ceilf(beats.x / step) * step
+	var guard := 0
+	while beat <= beats.y + 0.0001 and guard < 400:
+		var y := time_ruler_y(rect, beats, beat)
+		var whole := absf(beat - roundf(beat)) < 0.0005
+		canvas.draw_line(Vector2(rect.position.x, y), Vector2(rect.end.x, y),
+			Color(1, 1, 1, 0.26 if whole else 0.10), 1.0)
+		if whole:
+			canvas.draw_string(UITheme.mono_font(), Vector2(rect.position.x + 3.0, y - 2.0),
+				"%d" % roundi(beat), HORIZONTAL_ALIGNMENT_LEFT, -1, 9,
+				Color(1, 1, 1, 0.45))
+		beat += step
+		guard += 1
+	var head_y := time_ruler_y(rect, beats, note.beat)
+	canvas.draw_line(Vector2(rect.position.x - 4.0, head_y), Vector2(rect.end.x, head_y),
+		Color(1, 1, 1, 0.55), 1.0)
+	var center_x := rect.get_center().x
+	var start_y := time_ruler_y(rect, beats, note.slide_start_beat())
+	var end_y := time_ruler_y(rect, beats, note.end_beat)
+	canvas.draw_line(Vector2(center_x, start_y), Vector2(center_x, end_y),
+		Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.35), 2.0)
+	for pair in [[start_y, UITheme.CYAN, "起"], [end_y, UITheme.CORAL, "止"]]:
+		var y: float = pair[0]
+		var tint: Color = pair[1]
+		canvas.draw_circle(Vector2(center_x, y), 8.0, Color(0, 0, 0, 0.65))
+		canvas.draw_circle(Vector2(center_x, y), 6.5, tint)
+		canvas.draw_string(UITheme.bold_font(), Vector2(center_x - 5.0, y + 3.5),
+			pair[2], HORIZONTAL_ALIGNMENT_LEFT, -1, 8, UITheme.BG)
+
+
+## 预览球：按真实时长循环（先等 wait_beat 再沿弧长走），拖手柄时下一帧就变速。
+## 画在独立层里，避免为了一个球每帧重画整条 Path 层。
+func _draw_path_preview(canvas: Control, chart: Chart, t: float) -> void:
+	var note := _selected_path_note()
+	if note == null:
+		return
+	var total := maxf(0.001, note.duration())
+	var phase := _path_preview_phase
+	if phase >= total:
+		return
+	var wait := note.slide_wait()
+	var moving := phase > wait
+	var rel := 0.0
+	if moving:
+		var q := clampf((phase - wait) / maxf(0.001, total - wait), 0.0, 1.0)
+		var progress := 1.0 - pow(1.0 - q, maxf(0.05, note.path_speed))
+		rel = note.path_motion_beat(progress)
+	var point := _path_screen_point(chart, note, rel, t, false)
+	if not _valid_point(point):
+		return
+	var width := path_head_ball_width()
+	var tint := note.resolved_color(chart, Note.DEFAULT_PATH_COLOR)
+	var alpha := 0.90 if moving else 0.60
+	var pulse := 0.5 + 0.5 * sin(float(Time.get_ticks_msec()) * 0.008)
+	canvas.draw_circle(point, width * 0.34, Color(0, 0, 0, 0.55 * alpha))
+	canvas.draw_circle(point, width * 0.26 * (1.0 + 0.12 * pulse if not moving else 1.0),
+		Color(tint.r, tint.g, tint.b, alpha))
+	canvas.draw_arc(point, width * 0.42 * (1.0 + 0.18 * pulse if not moving else 1.0),
+		0.0, TAU, 24, Color(1, 1, 1, 0.85 * alpha), 2.0, false)
 
 
 ## One synthetic Path for a part chain: one head, one guide ball, one tail.
@@ -5898,7 +6101,8 @@ func _draw_length_band(canvas: Control, chart: Chart, angle: float, width: float
 		return dot
 	# 省电档也只是降采样，不能再低到把长条画成折线。
 	var steps := clampi(int(width / (4.0 if note_detail_fine else 6.0)), 16, 96)
-	var points := PackedVector2Array()
+	var points := _band_points
+	points.clear()
 	for i in steps + 1:
 		var sample_angle := angle - width * 0.5 + width * float(i) / float(steps)
 		var data := _boundary_point(chart, fposmod(sample_angle, 360.0) / 360.0, t)
