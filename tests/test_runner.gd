@@ -684,9 +684,18 @@ func test_boundary_frame() -> bool:
 	for beat in [0.0, 7.999, 8.0, 9.0, 10.0, 12.0, 12.125, 12.25, 12.5, 13.0, 20.0, 21.0, 24.25, 25.0]:
 		var frame := BoundaryFrame.new(chart, beat, previous)
 		var points := frame.sample_points(128)
+		# 打包版采样（环带/特效表热路径）必须和字典版、精确点求值逐位一致。
+		var ring := frame.sample_ring(128)
+		var ring_points: PackedVector2Array = ring[0]
+		var ring_gaps: PackedByteArray = ring[1]
+		eq(ring_points.size(), 128, "packed ring samples keep the requested count")
 		for i in points.size():
 			var expected := BoundaryRuntime.eval_point(chart, float(i) / 128.0, beat)
 			if (points[i].point as Vector2).distance_to(expected.point) > 0.00001 or points[i].gap != expected.gap:
+				matches = false
+			if ring_points[i].distance_to(expected.point) > 0.00001 \
+					or (ring_gaps[i] != 0) != expected.gap \
+					or ring_points[i] != (points[i].point as Vector2):
 				matches = false
 		for u in [-0.25, 0.0, 0.03125, 0.12345, 0.50789, 1.0]:
 			var actual := frame.point_at(u)

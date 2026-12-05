@@ -37,11 +37,18 @@
 | 项 | 改法 | 前 | 后 |
 |---|---|---|---|
 | 环形 ribbon 网格 | 三个环带不再每帧 `ImmediateMesh.new()` + 逐顶点 `surface_add_vertex`；顶点写进复用的 Packed 数组，拓扑不变时 `surface_update_vertex_region` 原地刷新 | mesh 0.77ms | 0.38ms |
+| 环上采样 | `BoundaryFrame`/`BoundaryShape` 的 `sample_ring()` 直接给 `PackedVector2Array` + `PackedByteArray`，热路径不再每帧造 192×3 个 `Dictionary` | sync 1.67ms | 1.56ms |
 | Path 轨迹几何 | `NoteBand.build_strip` 的三角网格与箭头/履带纹采样按 run 缓存到 `PathStroke`，重新投影/裁切才作废 | path 0.34ms（静态环段） | 0.21ms |
 | 小节线 | 144 点设计坐标采样按形状键缓存，键不变就跳过 | bar 0.16ms | 0.05ms |
 
 示例谱（环在形变）`proc` p50 **1.00 → 0.66ms**，帧时间 p50 **2.57 → 2.27ms**；
 1029 音符真实谱（静态环）`sync` p50 **1.67 → 1.44ms**，帧时间 p50 **2.79 → 2.31ms**。
+
+环上采样这行在 HUD/FX 恢复同帧重画（`91acb34`）之后重测：1029 音符真实谱
+（1920×1080、`--bench-unlimited`、3 次取 p50）`sync` **1.67 → 1.56ms**，
+帧时间 **2.56 → 2.44ms**，`proc`/`draw` 不变。`pair_at()` 在不形变时也返回
+`from == to`，所以这 192 点以前每帧都要走一遍「字典→lerp→字典」；现在只走 Packed 数组。
+字典版 `sample_points()` 保留给判定/校验/测试，内部改为由 `sample_ring()` 生成。
 
 > HUD / FX 层**不做**降频或按输入签名跳过重画：游戏内元素必须和场景保持同一刷新节奏。
 > 实测该项能省 0.16ms，但会让 HUD 与音符不同步，已按此约定回退。

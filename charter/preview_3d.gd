@@ -1386,7 +1386,7 @@ func _update_camera_fit(chart: Chart, zoom: float, ellipse: float, dolly: float 
 
 
 func _update_ring_mesh(chart: Chart, beat: float) -> void:
-	var split := ring_points(_frame_for(chart, beat).sample_points(192))
+	var split := _frame_for(chart, beat).sample_ring(192)
 	var ring: PackedVector2Array = split[0]
 	var gaps: PackedByteArray = split[1]
 	var normals := ribbon_normals(ring)
@@ -2929,14 +2929,12 @@ func _fx_ring_table(chart: Chart, beat: float) -> void:
 	if frame == _fx_table_frame:
 		return
 	_fx_table_frame = frame
-	var samples := frame.sample_points(FX_RING_SAMPLES)
-	_fx_table_points.resize(samples.size())
-	_fx_table_gaps.resize(samples.size())
-	for i in samples.size():
-		var item: Dictionary = samples[i]
-		var gap := bool(item.get("gap", false))
-		_fx_table_gaps[i] = 1 if gap else 0
-		_fx_table_points[i] = Vector2.ZERO if gap else item["point"]
+	var ring := frame.sample_ring(FX_RING_SAMPLES)
+	_fx_table_points = (ring[0] as PackedVector2Array).duplicate()
+	_fx_table_gaps = ring[1]
+	for i in _fx_table_gaps.size():
+		if _fx_table_gaps[i] != 0:
+			_fx_table_points[i] = Vector2.ZERO
 
 
 ## 角度（度）→ 环上设计坐标；落在缺口里返回 Vector2.INF（绘制时跳过）。
@@ -4040,7 +4038,9 @@ func _draw_flat_stage(canvas: Control, chart: Chart, t: float) -> void:
 
 
 func _draw_flat_ring(canvas: Control, chart: Chart, t: float) -> void:
-	var points := _frame_for(chart, t).sample_points(192)
+	var ring := _frame_for(chart, t).sample_ring(192)
+	var points: PackedVector2Array = ring[0]
+	var gaps: PackedByteArray = ring[1]
 	var jline := jline_state(chart, t)
 	var main_color := Color(0.55, 0.60, 0.70, 0.95)
 	var glow_color := Color(0.37, 0.85, 0.81, 0.10)
@@ -4054,13 +4054,13 @@ func _draw_flat_ring(canvas: Control, chart: Chart, t: float) -> void:
 		main_width = clampf(float(jline.get("width", RING_WIDTH)), 0.5, 24.0)
 		glow_width = maxf(GLOW_WIDTH, main_width * 3.0 + float(jline.get("expand", 0.0)) * 24.0)
 	var run := PackedVector2Array()
-	for item in points:
-		if bool(item.get("gap", false)):
+	for i in points.size():
+		if gaps[i] != 0:
 			if run.size() > 1:
 				_draw_flat_ring_run(canvas, run, glow_color, glow_width, main_color, main_width)
 			run = PackedVector2Array()
 			continue
-		var p := project_design(item.point)
+		var p := project_design(points[i])
 		if _valid_point(p):
 			run.append(p)
 	if run.size() > 1:
@@ -8382,13 +8382,15 @@ func _apply_filters(chart: Chart, t: float) -> void:
 
 ## 环平面遮罩的半径基准：用边界采样点的平均半径，非圆形边界也不会除以 0。
 func _ring_radius_at(chart: Chart, beat: float) -> float:
-	var points := _frame_for(chart, beat).sample_points(64)
+	var ring := _frame_for(chart, beat).sample_ring(64)
+	var points: PackedVector2Array = ring[0]
+	var gaps: PackedByteArray = ring[1]
 	var total := 0.0
 	var count := 0
-	for item in points:
-		if bool(item.get("gap", false)):
+	for i in points.size():
+		if gaps[i] != 0:
 			continue
-		var point: Vector2 = item.get("point", Vector2.ZERO)
+		var point: Vector2 = points[i]
 		if not point.is_finite():
 			continue
 		total += point.length()
