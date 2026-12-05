@@ -203,6 +203,8 @@ var _playtest_latency: SpinBox = null
 ## 设置 → 音频：输出设备下拉和实测延迟读数（设置窗口只建一次，打开时刷新）。
 var _audio_device_option: OptionButton = null
 var _audio_backend_option: OptionButton = null
+var _audio_buffer_option: OptionButton = null
+var _audio_buffer_hint: Label = null
 var _audio_latency_label: Label = null
 var _playtest_mirror: OptionButton = null
 var _playtest_dynamic: CheckBox = null
@@ -3836,26 +3838,30 @@ func _build_audio_rows(parent: Control) -> void:
 		_app.save_settings()
 	)
 	grid.add_child(lat)
-	# 音频缓冲是启动期设置，写 override.cfg 后重启生效。
+	# 音频缓冲按采样数（device period）选；引擎只收毫秒，写盘时换算，重启生效。
 	var buf_label := Label.new()
 	buf_label.text = "音频缓冲"
 	buf_label.add_theme_font_size_override("font_size", 11)
+	buf_label.tooltip_text = "这是输出缓冲，不是校准延迟；写进 override.cfg，重启后生效"
 	grid.add_child(buf_label)
-	var buf_row := HBoxContainer.new()
-	buf_row.add_theme_constant_override("separation", 6)
-	var buf := SpinBox.new()
-	buf.min_value = 1
-	buf.max_value = 40
-	buf.step = 1
-	buf.suffix = "ms"
-	buf.value = float(_app.audio_buffer_ms)
-	buf.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	buf_row.add_child(buf)
-	var apply_buf := Button.new()
-	UITheme.defer_text(apply_buf, "应用（重启）")
-	apply_buf.pressed.connect(func() -> void: _app.set_audio_buffer(int(buf.value)))
-	buf_row.add_child(apply_buf)
-	grid.add_child(buf_row)
+	_audio_buffer_option = OptionButton.new()
+	_audio_buffer_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_audio_buffer_option.tooltip_text = "设备 period（采样数）。越小延迟越低，但可能爆音"
+	var option_rate := maxi(AudioServer.get_mix_rate(), 1)
+	for frames in [64, 128, 256, 512, 1024, 2048]:
+		_audio_buffer_option.add_item("%d 帧 (%.1fms)" % [frames, float(frames) * 1000.0 / option_rate])
+		_audio_buffer_option.set_item_metadata(_audio_buffer_option.item_count - 1, frames)
+	_audio_buffer_option.item_selected.connect(func(index: int) -> void:
+		_app.set_audio_buffer_frames(int(_audio_buffer_option.get_item_metadata(index)))
+		_refresh_audio_rows())
+	grid.add_child(_audio_buffer_option)
+	grid.add_child(Control.new())
+	_audio_buffer_hint = Label.new()
+	_audio_buffer_hint.add_theme_font_size_override("font_size", 11)
+	_audio_buffer_hint.add_theme_color_override("font_color", UITheme.MUTED)
+	_audio_buffer_hint.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_audio_buffer_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	grid.add_child(_audio_buffer_hint)
 	# Linux 才有第二个后端：PipeWire 兼容层（PulseAudio）或 ALSA 直连。
 	if OS.get_name() == "Linux":
 		var back_label := Label.new()
@@ -3910,18 +3916,42 @@ func _fill_audio_devices() -> void:
 
 
 func _audio_latency_text() -> String:
+	var rate := maxi(AudioServer.get_mix_rate(), 1)
+	var frames: int = _app.period_frames(_app.audio_buffer_ms, rate)
 	if _app.audio_latency_ms > 0.0:
 		return "手动 %dms（覆盖驱动）" % int(_app.audio_latency_ms)
 	var driver := AudioServer.get_output_latency() * 1000.0
 	if driver <= 0.0:
-		return "驱动未报告，按缓冲 %dms 补偿" % _app.audio_buffer_ms
-	return "%.1fms（请求 %dms）" % [driver, _app.audio_buffer_ms]
+		return "驱动未报告，按缓冲 %d 帧补偿" % frames
+	return "%.1fms（缓冲 %d 帧）" % [driver, frames]
+
+
+## 设置页的有效值：period / 平台倍数估算的队列 / mix_rate。校准延迟是另一个旋钮。
+func _audio_buffer_text(rate: int) -> String:
+	var frames: int = _app.period_frames(_app.audio_buffer_ms, rate)
+	var mult: int = _app.buffer_queue_multiplier(AudioServer.get_driver_name())
+	var queue := frames * mult
+	var text := "period %d 帧 (%.1fms) · 队列 ≈ %d× = %d 帧 (%.1fms) · mix_rate %dHz" % [
+			frames, float(frames) * 1000.0 / rate, mult, queue,
+			float(queue) * 1000.0 / rate, rate]
+	var running_ms := int(ProjectSettings.get_setting("audio/driver/output_latency", 15))
+	if running_ms != _app.audio_buffer_ms:
+		text += "\n当前运行 %d 帧，重启后生效" % _app.period_frames(running_ms, rate)
+	return text
 
 
 func _refresh_audio_rows() -> void:
 	_fill_audio_devices()
 	if _audio_latency_label != null:
 		_audio_latency_label.text = _audio_latency_text()
+	if _audio_buffer_option == null:
+		return
+	var rate := maxi(AudioServer.get_mix_rate(), 1)
+	var effective: int = _app.period_frames(_app.audio_buffer_ms, rate)
+	for i in _audio_buffer_option.item_count:
+		if int(_audio_buffer_option.get_item_metadata(i)) == effective:
+			_audio_buffer_option.select(i)
+	_audio_buffer_hint.text = _audio_buffer_text(rate)
 
 
 ## 设置窗口里一行「标签 + 当前文件名 + 选择… + 恢复默认」，返回显示文件名的 Label。

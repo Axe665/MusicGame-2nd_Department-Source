@@ -132,7 +132,8 @@ var cursor_scale: float = 1.0
 var frame_cap: String = "120"
 ## 视频导出编码器：auto 按 nvenc → qsv → videotoolbox → vaapi → libx264 探测。
 var video_encoder: String = "auto"
-## 音频缓冲（ms）。Godot 只在启动时读它，改动写进 override.cfg，重启生效。
+## 音频缓冲，按引擎要的毫秒存；设置页按采样数（period）选，旧配置继续读毫秒。
+## Godot 只在启动时读它，改动写进 override.cfg，重启生效。
 var audio_buffer_ms: int = 3
 ## 输出设备名；空 = 跟随系统默认。运行时可切，下次启动恢复。
 var audio_device: String = ""
@@ -981,14 +982,43 @@ static func write_buffer_override(path: String, ms: int, backend: String = "") -
 	return config.save(path) == OK
 
 
-func set_audio_buffer(ms: int) -> void:
-	audio_buffer_ms = clampi(ms, 1, 40)
+## 引擎把 output_latency(ms) 量化成 2 的幂的采样数当 device period，平局取大。
+## 旧配置只存毫秒，也要用这个函数换算成用户能看到的采样数。
+static func period_frames(ms: int, rate: int) -> int:
+	var target := maxf(1.0, float(ms) * float(maxi(rate, 1)) / 1000.0)
+	var lower := 1
+	while lower * 2 <= target:
+		lower *= 2
+	var upper := lower * 2
+	return upper if target - float(lower) >= float(upper) - target else lower
+
+
+## 采样数 → 引擎要的 output_latency 毫秒；引擎下限 1ms，仓库上限 40ms。
+static func buffer_ms_for_frames(frames: int, rate: int) -> int:
+	return clampi(int(round(float(frames) * 1000.0 / float(maxi(rate, 1)))), 1, 40)
+
+
+## playback buffer 是 period 的固定倍数（引擎硬编码）：PulseAudio 4、ALSA 2、其余 1。
+static func buffer_queue_multiplier(driver: String) -> int:
+	match driver:
+		"PulseAudio":
+			return 4
+		"ALSA":
+			return 2
+	return 1
+
+
+## 设置里按采样数选；写盘仍是毫秒，重启生效。
+func set_audio_buffer_frames(frames: int) -> void:
+	var rate := maxi(AudioServer.get_mix_rate(), 8000)
+	audio_buffer_ms = buffer_ms_for_frames(frames, rate)
 	save_settings()
 	if not write_buffer_override(audio_override_path(), audio_buffer_ms, audio_backend):
 		notice.emit("写入 override.cfg 失败，音频缓冲没改", "error")
 		return
-	var running := int(ProjectSettings.get_setting("audio/driver/output_latency", 15))
-	notice.emit("音频缓冲 %dms（重启后生效，当前 %dms）" % [audio_buffer_ms, running], "info")
+	var effective := period_frames(audio_buffer_ms, rate)
+	var running := period_frames(int(ProjectSettings.get_setting("audio/driver/output_latency", 15)), rate)
+	notice.emit("音频缓冲 %d 帧（%dms，重启后生效；当前 %d 帧）" % [effective, audio_buffer_ms, running], "info")
 
 
 ## Linux 换后端：PulseAudio（PipeWire 兼容层）或 ALSA 直连；写入 override.cfg 后重启。
