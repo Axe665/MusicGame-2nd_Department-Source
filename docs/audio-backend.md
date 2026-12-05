@@ -180,6 +180,41 @@ now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix
 - 离线导出同样经过限幅（同一段 `_mix()`），因此导出/回放也有这 5ms 固定延迟；
   同一输入逐字节一致的性质不变。
 
+### 2.4.4 循环点（对齐 lazer 的 `BassFlags.Loop` + `RestartPoint`）
+
+- 做法是 **生产者反复喂同一段 PCM**，不是 ring 回绕，也不是交叉淡化。环仍是线性字节流；
+  `_mix()` 只多一个原生开关：
+  - `TamakiHitStream.set_loop(on)` / `TamakiHitPlayback.set_loop(on)` / `is_looped()`；
+  - 打开后 `_mix()` 跳过「到曲长就停」，`_is_playing()` 也不再按长度返回 false；
+  - `playhead` 继续单调增长（它本来就是混音帧计数器），GDScript 侧需要圈内位置时
+    自己取模：`start + fmod(playhead - start, len)`。
+- 解码侧 `AudioMix.StreamDecoder.start_loop(stream, path, rate, start_sec, length_sec)`：
+  `AudioMix.decode_range()` 先 `-ss start -i src -t len` 把区间解进内存，再截断/补静音到
+  恰好 `round(len × rate)` 帧；随后线程反复 `push_music_pcm()` 同一份字节。
+  第 N 圈与第 N+1 圈逐字节相同，接缝没有 seek 间隙。长 loop 允许先整段进内存
+  （`len × rate × 4` 字节），短 loop 与整曲循环优先用原生流。
+- 采样对齐：长度按整数帧算；`-ss`/`-t` 对 PCM、OGG 实测 sample-exact
+  （`tests/sfx_playback.gd` 断言区间解码 == 整段解码的同一偏移切片）。MP3 实测
+  **采样对齐**（最佳 lag = 0），但 seek 后最初约 1ms 因解码器 bit reservoir/IMDCT
+  状态与整段解码不是逐位相同；这不影响接缝，因为每圈推的是同一份内存字节。
+  需要与整段解码逐位一致时，用 `decode_stereo()` 整段解码再切片（短文件兜底）。
+- 编辑器试听用 Godot 自己的循环点，不再重开播放器：
+  - `AudioStreamWAV`：`loop_mode = LOOP_FORWARD`，`loop_begin/loop_end` 是**帧**，
+    任意区间都无缝；`res://` 的流是共享资源，先 `duplicate()` 再改。
+  - `AudioStreamOggVorbis` / `AudioStreamMP3`：只有 `loop + loop_offset`（秒）。
+    区间终点在文件结尾（±2ms）时用 `loop_offset = 起点`；否则仍退回「到点
+    `_rebase_playback()` 重开」，`_native_loop_applied=false`。
+- 编辑器回绕时 `_process` 只重对 `AudioClock`、音效游标和 `_play_start_*`，
+  不再 `play()`；音频的接缝由引擎在采样级完成。`AudioClock` 在回绕帧看到
+  播放位置回退，整曲循环回到 0、区间循环回到区间起点后重新起锚。
+  统一混音的 `playhead` 是单调的，下一阶段试玩循环要在 GDScript 侧按
+  `开始秒 + fmod(playhead - 开始秒, len)` 取模，不能让 `AudioClock` 直接吃单调值。
+- **试玩只做了音频侧**：原生 loop 标志与 `StreamDecoder.start_loop()` 可用，但试玩的
+  时间轴（`_states`、`_sfx_anchor`、`_start_chart_ms`）还没有按圈重置，界面也还没有
+  循环入口，所以本阶段试玩不会开启循环。按圈重置留到下一阶段。
+- 非循环路径不变：没有循环点时 `duplicate()` 不会发生，`_audio.stream` 仍是原流；
+  导出仍用整曲 `set_music()`，默认不循环，渲染字节不变。
+
 ### 2.5 总线与限幅
 
 - 引擎内部三档增益：`music`、`sfx`（含打击音）、`hit`（可选，用于“打击音”复选框）。GDScript 的 `HitSfx.KIND_DB` 仍按事件传入线性增益，不搬进 C++。
@@ -583,6 +618,10 @@ godot --path . --script res://tests/audio_baseline.gd -- --seconds=60
 | R18 | 预排乱序/seek 残留 | 旧事件在新位置响 | `push_hit_at` 保持单调；seek 清 ring/voices/sched；复用现有 seek 测试（`tests/sfx_playback.gd:508-515`） |
 | R19 | 流式解码线程 | ffmpeg 起播慢/被杀/seek 竞态 | ring 空只补静音并计数；generation 让旧线程推送失效；seek 先 kill 再 join；测 10 分钟推送与空环 |
 | R20 | 解码线程与 `_mix` 的环指针 | 主线程换环时音频线程还在读旧环 | 环只换不删（keepalive）；`tail` 只增，主线程 flush 不会让消费者把旧数据写回去 |
+| R21 | 循环点落在非采样边界 | 每圈少/多一帧，越循环越偏 | 长度用整数帧 `round(sec × rate)`；解码后截断/补齐到恰好 len 帧；断言第 N/N+1 圈字节相同 |
+| R22 | 编辑器改了共享 WAV 的循环点 | 试玩用的 `res://` 资源被污染 | 设循环点前先 `duplicate()`；非循环时仍挂原始流 |
+| R23 | 循环回绕时重开播放器 | 接缝有间隙/爆音 | WAV 用原生 `loop_begin/loop_end`；回绕只重对时钟；OGG 区间终点不在文件尾时明确退回重开路径 |
+| R24 | 试玩循环只做了音频 | 第二圈判定状态/音效锚点没重置 | 本阶段不开放试玩循环；下一阶段按圈重建 `_states`、累加 `_sfx_anchor` 的流秒数 |
 
 ## 7. 不建议做的事
 
@@ -660,6 +699,8 @@ c++ -std=c++17 -O2 poc.cpp -o audio_poc -lpthread -ldl -lm
 # TamakiHitStream（资源）
 set_music(pcm: PackedByteArray, rate: int) -> void   # s16le 立体声，整曲（离线导出）
 set_music_stream(rate: int, seconds: float) -> bool  # 流式：固定 ring
+set_loop(on: bool) -> void                            # 原生循环：越过曲长不停
+is_looped() -> bool
 push_music_pcm(pcm: PackedByteArray, generation: int) -> int  # 解码线程唯一生产者
 end_music_stream(generation: int) -> void
 reset_music_stream() -> void                         # seek：丢旧数据 + generation++
@@ -677,6 +718,8 @@ get_mix_blocks() -> int          # 设备回调块数（基线用）
 get_last_block_frames() -> int
 get_max_block_gap_ms() -> float
 get_music_underruns() -> int     # 环空导致的补静音次数
+set_loop(on: bool) -> void       # 运行时切换原生循环
+is_looped() -> bool
 get_amplitudes() -> PackedFloat32Array  # [L, R, 256 bands]
 set_limiter_release(ms: float) -> void
 get_limiter_lookahead_ms() -> float
@@ -686,7 +729,9 @@ render_offline(frames: int) -> PackedByteArray   # s16le 立体声
 
 # GDScript 侧（core/audio_mix.gd）
 AudioMix.StreamDecoder.start(stream, path, rate, offset_sec) -> bool
+AudioMix.StreamDecoder.start_loop(stream, path, rate, start_sec, length_sec) -> bool
 AudioMix.StreamDecoder.stop() -> void
+AudioMix.decode_range(path, rate, start_sec, length_sec) -> PackedByteArray  # 恰好 len 帧
 AudioMix.frames_for_video_frame(index, rate, fps) -> int
 AudioMix.decode_stereo(path, rate) -> PackedByteArray      # 导出用，ffmpeg + 缓存
 AudioMix.render_wav(audio_path, events, start_ms, span_ms, offset_ms, fps, out_path,

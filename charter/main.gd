@@ -126,6 +126,14 @@ var _audio_seek_pending := false
 var _loop_enabled: bool = false
 var _loop_start: float = 0.0
 var _loop_end: float = 0.0
+## 当前流已经设好原生循环点：区间回绕时只重对时钟，不再重开播放器。
+var _native_loop_applied := false
+## 加载到的原始流（res:// 是共享资源，设循环点前必须 duplicate）。
+var _base_audio_stream: AudioStream = null
+## 已经同步过循环区间的谱面对象；换谱/撤销重建时才重新读 editor.loop。
+var _loop_synced_chart: Chart = null
+## 上一帧的音乐播放位置（秒）；变小说明原生循环回绕了。
+var _last_audio_sec := -1.0
 ## 试玩倍速：只传给 Playtest，编辑器试听固定 1×。
 var _rate: float = 1.0
 var _loop: bool = false
@@ -1081,7 +1089,13 @@ func _build_ui() -> void:
 	_editor_flow_spin = flow_spin
 	var loop_check := CheckBox.new()
 	loop_check.text = "循环"
-	loop_check.toggled.connect(func(pressed: bool) -> void: _loop = pressed)
+	loop_check.toggled.connect(func(pressed: bool) -> void:
+		_loop = pressed
+		if _playing:
+			_start_play(_app.playhead_beat)
+		else:
+			_apply_loop_to_stream()
+	)
 	transport_row.add_child(loop_check)
 	transport_row.add_child(VSeparator.new())
 	# 节拍器 / 打击音 / 音量收进一个音频弹出，底部只留一个入口。
@@ -2045,7 +2059,10 @@ func _ensure_audio() -> void:
 		_show_toast("音频不可用：%s" % MediaIO.last_error, "warning")
 		return
 	var base := ChartIO.audio_stream_from_path(prepared)
-	_audio.stream = base if base is AudioStream else null
+	_base_audio_stream = base if base is AudioStream else null
+	_audio.stream = _base_audio_stream
+	# res:// 的流来自 Godot 资源缓存，和试玩共用；循环点只写到副本上。
+	_apply_loop_to_stream(true)
 	_audio.pitch_scale = 1.0
 	_audio_loading = false
 	# 音频长度是「谱面终点」的唯一可信来源：加载到就写进谱面，
@@ -2068,6 +2085,7 @@ func _sync_tools() -> void:
 func _on_chart_changed() -> void:
 	_last_activity_ms = Time.get_ticks_msec()
 	_ensure_audio()
+	_sync_loop_from_chart()
 	# 小节线 N / 轨道吸附跟谱走：切标签页后顶栏要显示新谱的值。
 	if _app != null and _app.chart != null:
 		if _beat_subdiv_edit != null and not _beat_subdiv_edit.has_focus() \
@@ -2166,6 +2184,8 @@ func _start_play(beat: float) -> void:
 	await _ensure_audio()
 	if _app == null or _app.chart == null:
 		return
+	# 正在放的流不能原地改循环点：换一份带循环点的副本再起播。
+	_apply_loop_to_stream(true)
 	_last_beat_int = -1
 	_build_sfx_events()
 	_playing = true
@@ -2180,6 +2200,7 @@ func _start_play(beat: float) -> void:
 func _rebase_playback(beat: float) -> void:
 	if _app == null or _app.chart == null:
 		return
+	_last_audio_sec = -1.0
 	_play_start_chart_ms = _app.chart.timing.beat_to_chart_ms(beat)
 	_play_start_usec = Time.get_ticks_usec()
 	_sfx_event_index = _first_sfx_event(beat)
@@ -2256,11 +2277,120 @@ func _set_loop(start: float, end: float, enabled: bool) -> void:
 	_loop_enabled = enabled and end > start
 	_loop_start = start
 	_loop_end = end
+	_store_loop()
+	if _playing:
+		_start_play(_app.playhead_beat)
+	else:
+		_apply_loop_to_stream()
+
+
+## 循环区间写进谱面的 editor.loop（只在开启时写，老谱存盘字节不变）。
+## 走 mutate 是为了让撤销快照也包含这个键，避免下次撤销音符时把它丢掉。
+func _store_loop() -> void:
+	if _app == null or _app.chart == null:
+		return
+	if _loop_enabled:
+		var data := {
+			"start": snappedf(_loop_start, 0.001),
+			"end": snappedf(_loop_end, 0.001),
+		}
+		_app.mutate(func() -> void: _app.chart.editor["loop"] = data)
+	else:
+		_app.mutate(func() -> void: _app.chart.editor.erase("loop"))
+
+
+## 从谱面恢复循环区间（切难度/撤销会换 Chart 对象）。
+func _sync_loop_from_chart() -> void:
+	if _app == null or _app.chart == null or _app.chart == _loop_synced_chart:
+		return
+	_loop_synced_chart = _app.chart
+	var loop: Dictionary = _app.chart.editor.get("loop", {})
+	var start := float(loop.get("start", 0.0))
+	var end := float(loop.get("end", 0.0))
+	var enabled := end > start
+	var changed := enabled != _loop_enabled or start != _loop_start or end != _loop_end
+	_loop_start = start
+	_loop_end = end
+	_loop_enabled = enabled
+	if _ring_workspace != null:
+		_ring_workspace.set_loop_state(_loop_start, _loop_end, _loop_enabled)
+	if not changed:
+		return
+	if _playing:
+		_start_play(_app.playhead_beat)
+	else:
+		_apply_loop_to_stream()
+
+
+## 把循环区间设成流自己的循环点：WAV 可以是任意帧区间；OGG/MP3 只能循环到文件结尾。
+## 设不了原生循环点时退回原来的「到点重开播放器」，_native_loop_applied 保持 false。
+func _apply_loop_to_stream(force: bool = false) -> void:
+	_native_loop_applied = false
+	if _audio == null or _base_audio_stream == null or _app == null or _app.chart == null:
+		return
+	if _audio.playing and not force:
+		return
+	var region := _loop_enabled and _loop_end > _loop_start
+	var whole := _loop and not region
+	if not region and not whole:
+		if _audio.stream != _base_audio_stream:
+			_audio.stream = _base_audio_stream
+		return
+	var timing: TimingMap = _app.chart.timing
+	var offset_ms: float = _app.chart.offset_ms
+	var start_sec := 0.0
+	var end_sec := _base_audio_stream.get_length()
+	if region:
+		start_sec = maxf(0.0, (timing.beat_to_chart_ms(_loop_start) - offset_ms) / 1000.0)
+		end_sec = maxf(start_sec, (timing.beat_to_chart_ms(_loop_end) - offset_ms) / 1000.0)
+	var copy: AudioStream = _base_audio_stream.duplicate()
+	if copy is AudioStreamWAV:
+		var wav := copy as AudioStreamWAV
+		var total := _wav_frames(wav)
+		var rate := maxi(1, wav.mix_rate)
+		var begin := clampi(roundi(start_sec * rate), 0, maxi(0, total - 1))
+		var finish := clampi(roundi(end_sec * rate), begin + 1, total)
+		wav.loop_mode = AudioStreamWAV.LOOP_FORWARD
+		wav.loop_begin = begin
+		wav.loop_end = finish
+		_audio.stream = wav
+		_native_loop_applied = true
+	elif copy is AudioStreamOggVorbis or copy is AudioStreamMP3:
+		# 区间终点不在文件结尾时，loop_offset 只能回到开头却停不下来：交给重开路径。
+		if region and end_sec < _base_audio_stream.get_length() - 0.002:
+			if _audio.stream != _base_audio_stream:
+				_audio.stream = _base_audio_stream
+			return
+		if copy is AudioStreamOggVorbis:
+			var ogg := copy as AudioStreamOggVorbis
+			ogg.loop = true
+			ogg.loop_offset = start_sec
+		else:
+			var mp3 := copy as AudioStreamMP3
+			mp3.loop = true
+			mp3.loop_offset = start_sec
+		_audio.stream = copy
+		_native_loop_applied = true
+	else:
+		# 引擎不认识的流类型：不加循环点，保持原始流。
+		if _audio.stream != _base_audio_stream:
+			_audio.stream = _base_audio_stream
+
+
+## WAV 的总帧数（loop_begin/loop_end 单位是源文件采样帧，不是输出帧）。
+func _wav_frames(wav: AudioStreamWAV) -> int:
+	var channels := 2 if wav.stereo else 1
+	match wav.format:
+		AudioStreamWAV.FORMAT_8_BITS:
+			return wav.data.size() / channels
+		AudioStreamWAV.FORMAT_16_BITS:
+			return wav.data.size() / (channels * 2)
+	return maxi(1, roundi(wav.get_length() * float(wav.mix_rate)))
 
 
 func _stop_play() -> void:
-	_loop_enabled = false
 	_audio_seek_pending = false
+	_last_audio_sec = -1.0
 	if _audio != null:
 		_audio.stop()
 	if _sfx != null:
@@ -2355,6 +2485,9 @@ func _fire_editor_sfx(beat: float) -> void:
 	var horizon_ms := INF
 	if prescheduled:
 		horizon_ms = timing.beat_to_chart_ms(beat) + SFX_PREROLL_MS
+		# 区间循环时不要提前排到循环终点之后的音符，否则旧的一圈末尾会先响下一圈的音。
+		if _loop_enabled and _loop_end > _loop_start:
+			horizon_ms = minf(horizon_ms, timing.beat_to_chart_ms(_loop_end))
 	var pushed := 0
 	while _sfx_event_index < _sfx_events.size():
 		var event: Dictionary = _sfx_events[_sfx_event_index]
@@ -2401,6 +2534,16 @@ func _reanchor_editor_sfx(beat: float) -> void:
 		_sfx_seek_grace = 2
 
 
+## 原生循环回绕：音频已经自己接上，只重对时钟和音效游标，不再 seek 音乐。
+func _wrap_editor_loop(now_usec: int, beat: float) -> void:
+	_play_start_chart_ms = _app.chart.timing.beat_to_chart_ms(beat)
+	_play_start_usec = now_usec
+	_play_clock.start(_play_start_chart_ms, now_usec)
+	_reanchor_editor_sfx(beat)
+	_audio_seek_pending = false
+	_app.set_playhead(beat)
+
+
 ## 静止档：前台静置 3s 降到 60fps（操作手感不变，少烧 90% CPU），
 ## 后台 1.5s 降到 30fps。任何输入/播放/试玩都立刻恢复用户设置的帧率。
 func _update_idle_cap() -> void:
@@ -2433,12 +2576,27 @@ func _process(_delta: float) -> void:
 	if _playing:
 		var now_usec := Time.get_ticks_usec()
 		var audio_playing := _audio != null and _audio.stream != null and _audio.playing
-		var chart_ms := _playback_chart_ms(now_usec, audio_playing,
-			_audio.get_playback_position() if audio_playing else 0.0,
+		var playback_sec := _audio.get_playback_position() if audio_playing else 0.0
+		var chart_ms := _playback_chart_ms(now_usec, audio_playing, playback_sec,
 			AudioServer.get_time_since_last_mix() if audio_playing else 0.0)
 		var beat: float = _app.chart.timing.chart_ms_to_beat(chart_ms)
-		if _loop_enabled and _loop_end > _loop_start and beat >= _loop_end:
-			_rebase_playback(_loop_start)
+		var wrapped := false
+		if _native_loop_applied and audio_playing and _last_audio_sec >= 0.0 \
+				and playback_sec < _last_audio_sec - 0.1:
+			# 音频位置回退 = 原生循环已经回绕。整曲循环回到 0，区间循环回到起点。
+			var loop_beat := _loop_start if _loop_enabled and _loop_end > _loop_start else 0.0
+			_wrap_editor_loop(now_usec, loop_beat)
+			beat = loop_beat
+			wrapped = true
+		if audio_playing:
+			_last_audio_sec = playback_sec
+		if not wrapped and _loop_enabled and _loop_end > _loop_start and beat >= _loop_end:
+			# 原生循环点让音频自己回绕；这里只把时钟/音效游标重新对齐，
+			# 不再 play() 重开，接缝没有间隙。
+			if _native_loop_applied:
+				_wrap_editor_loop(now_usec, _loop_start)
+			else:
+				_rebase_playback(_loop_start)
 			beat = _loop_start
 		_app.set_playhead(beat)
 		_fire_editor_sfx(beat)
