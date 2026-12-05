@@ -208,13 +208,6 @@ static func chart_to_dict(chart: Chart) -> Dictionary:
 	# 只有真的用了拍号关键帧才写这个键：老谱存盘结果保持逐字节不变。
 	if not signature_rows.is_empty():
 		result["timing"]["signatures"] = signature_rows
-	# 循环区间只在设置过时写，老谱存盘结果保持逐字节不变。
-	var loop: Variant = chart.editor.get("loop", {})
-	if loop is Dictionary and float((loop as Dictionary).get("end", 0.0)) > float((loop as Dictionary).get("start", 0.0)):
-		result["editor"]["loop"] = {
-			"start": snappedf(float((loop as Dictionary).get("start", 0.0)), 0.001),
-			"end": snappedf(float((loop as Dictionary).get("end", 0.0)), 0.001),
-		}
 	# 只有真的用了配色才写这两个键：老谱存盘结果保持逐字节不变。
 	if not chart.palette.is_empty():
 		result["palette"] = _palette_rows(chart)
@@ -682,6 +675,8 @@ static func chart_from_dict(data: Dictionary, state = null) -> Chart:
 			note.path_legacy = false
 	chart.merge_center_bells()
 	chart.editor = data.get("editor", {}).duplicate(true)
+	# 旧的编辑器区间字段已废弃：读入时丢弃，保存也不再写回。
+	chart.editor.erase("loop")
 	chart.refresh_ids()
 	chart.ensure_key_ids()
 	return chart
