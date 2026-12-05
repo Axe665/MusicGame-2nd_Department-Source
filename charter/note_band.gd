@@ -88,24 +88,112 @@ static func draw_pairs(canvas: CanvasItem, inner: PackedVector2Array, outer: Pac
 
 
 ## 一组带各自颜色的旋转贴图片（箭头/履带纹），一次提交。
-## 每个 quad 是 4 个已旋转好的角点，uv 固定铺满整张贴图。
-static func draw_quads_tinted(canvas: CanvasItem, quads: Array, tints: PackedColorArray, texture: Texture2D) -> void:
-	var verts := PackedVector2Array()
-	var uvs := PackedVector2Array()
+## points 是已经摊平的 4N 个角点（每 4 个一张图），UV/索引只跟 N 有关，
+## 按 N 缓存复用；每帧只重填颜色。避开了每张图各建一个数组的开销。
+static func draw_quads_flat(canvas: CanvasItem, points: PackedVector2Array,
+		tints: PackedColorArray, texture: Texture2D) -> void:
+	var count := points.size() / 4
+	if count < 1:
+		return
 	var colors := PackedColorArray()
-	var indices := PackedInt32Array()
-	for i in quads.size():
-		var quad: PackedVector2Array = quads[i]
-		if quad.size() < 4:
-			continue
-		var base := verts.size()
-		verts.append_array(PackedVector2Array([quad[0], quad[1], quad[2], quad[3]]))
-		uvs.append_array(PackedVector2Array([Vector2(0, 0), Vector2(1, 0), Vector2(1, 1), Vector2(0, 1)]))
+	colors.resize(count * 4)
+	for i in count:
 		var tint := tints[i] if i < tints.size() else Color.WHITE
-		for k in 4:
-			colors.append(tint)
-		indices.append_array(PackedInt32Array([base, base + 1, base + 2, base, base + 2, base + 3]))
-	_submit_arrays(canvas, verts, uvs, colors, indices, texture)
+		var b := i * 4
+		colors[b] = tint
+		colors[b + 1] = tint
+		colors[b + 2] = tint
+		colors[b + 3] = tint
+	_submit_arrays(canvas, points, _quad_uvs(count), colors, _quad_indices(count), texture)
+
+
+static var _quad_uv_cache := {}
+static var _quad_index_cache := {}
+static var _solid_color_cache := {}
+
+
+## 一段同色四边形：按 (颜色, 数量) 缓存颜色数组，避免每帧逐顶点重填。
+static func _solid_colors(color: Color, count: int) -> PackedColorArray:
+	# 淡入淡出时颜色每帧都变；缓存超过上限就清空，避免整局累积。
+	if _solid_color_cache.size() > 512:
+		_solid_color_cache.clear()
+	var key := color.to_rgba32()
+	var by_count: Dictionary = _solid_color_cache.get(key, {})
+	if by_count.has(count):
+		return by_count[count]
+	var colors := PackedColorArray()
+	colors.resize(count * 4)
+	colors.fill(color)
+	by_count[count] = colors
+	_solid_color_cache[key] = by_count
+	return colors
+
+
+## 同上，但颜色按段给出：groups = [[start_quad, end_quad], ...]，
+## 每段一个颜色。段数少时比逐只箭头写 4 个颜色快得多。
+static func draw_quads_flat_groups(canvas: CanvasItem, points: PackedVector2Array,
+		groups: Array, colors_in: PackedColorArray, texture: Texture2D) -> void:
+	var count := points.size() / 4
+	if count < 1:
+		return
+	if groups.size() > 12:
+		var colors := PackedColorArray()
+		colors.resize(count * 4)
+		for i in count:
+			var tint := colors_in[mini(i, colors_in.size() - 1)] if not colors_in.is_empty() else Color.WHITE
+			var b := i * 4
+			colors[b] = tint
+			colors[b + 1] = tint
+			colors[b + 2] = tint
+			colors[b + 3] = tint
+		_submit_arrays(canvas, points, _quad_uvs(count), colors, _quad_indices(count), texture)
+		return
+	var colors := PackedColorArray()
+	for gi in groups.size():
+		var span: Vector2i = groups[gi]
+		var amount := maxi(0, span.y - span.x)
+		if amount == 0:
+			continue
+		var tint := colors_in[gi] if gi < colors_in.size() else Color.WHITE
+		colors.append_array(_solid_colors(tint, amount))
+	_submit_arrays(canvas, points, _quad_uvs(count), colors, _quad_indices(count), texture)
+
+
+static func _quad_uvs(count: int) -> PackedVector2Array:
+	if _quad_uv_cache.size() > 256:
+		_quad_uv_cache.clear()
+	if _quad_uv_cache.has(count):
+		return _quad_uv_cache[count]
+	var uvs := PackedVector2Array()
+	uvs.resize(count * 4)
+	for i in count:
+		var b := i * 4
+		uvs[b] = Vector2(0, 0)
+		uvs[b + 1] = Vector2(1, 0)
+		uvs[b + 2] = Vector2(1, 1)
+		uvs[b + 3] = Vector2(0, 1)
+	_quad_uv_cache[count] = uvs
+	return uvs
+
+
+static func _quad_indices(count: int) -> PackedInt32Array:
+	if _quad_index_cache.size() > 256:
+		_quad_index_cache.clear()
+	if _quad_index_cache.has(count):
+		return _quad_index_cache[count]
+	var indices := PackedInt32Array()
+	indices.resize(count * 6)
+	for i in count:
+		var b := i * 4
+		var at := i * 6
+		indices[at] = b
+		indices[at + 1] = b + 1
+		indices[at + 2] = b + 2
+		indices[at + 3] = b
+		indices[at + 4] = b + 2
+		indices[at + 5] = b + 3
+	_quad_index_cache[count] = indices
+	return indices
 
 
 ## 一组四边面片（Limit 警示条纹、箭头等），一次提交。
