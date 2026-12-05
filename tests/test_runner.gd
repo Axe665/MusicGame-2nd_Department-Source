@@ -266,6 +266,7 @@ func _initialize() -> void:
 		"test_waveform_peaks",
 		"test_canvas_waveform_apply",
 		"test_canvas_waveform_discards_stale_job",
+		"test_canvas_wave_span",
 		"test_resolve_audio_path",
 		"test_media_cache_key_tracks_file_changes",
 		"test_bpm_detect_128",
@@ -6380,6 +6381,19 @@ func test_canvas_waveform_apply() -> bool:
 	near(ChartCanvas.wave_half_width(plot), plot.size.x * 0.5 - 8.0, 0.001, "waveform spans the plot around its center")
 	ok(ChartCanvas.wave_half_width(Rect2(58.0, 24.0, 10.0, 400.0)) <= 0.0, "collapsed plot draws no waveform")
 	canvas.free()
+	return true
+
+
+## 平方映射：满幅不变，半幅只剩四分之一；弱信号被压短，绘制时的 < 0.5 跳过仍在。
+func test_canvas_wave_span() -> bool:
+	eq(ChartCanvas.wave_span(1.0, 100.0), 100.0, "full peak keeps the full half width")
+	near(ChartCanvas.wave_span(0.5, 100.0), 25.0, 0.001, "half peak maps to a quarter width")
+	eq(ChartCanvas.wave_span(0.0, 100.0), 0.0, "silence draws nothing")
+	# peak 按 0..1 夹紧：异常值不会把横线画出绘图区。
+	eq(ChartCanvas.wave_span(2.0, 100.0), 100.0, "peak above 1 clamps to full width")
+	eq(ChartCanvas.wave_span(-1.0, 100.0), 0.0, "negative peak clamps to silence")
+	# half 不单独处理：<= 0 照算，调用方用 span < 0.5 跳过。
+	ok(ChartCanvas.wave_span(0.5, -100.0) < 0.5, "negative half is skipped by the caller")
 	return true
 
 
