@@ -105,6 +105,12 @@ var start_beat: float = 0.0
 var _preview: Preview3D
 var _audio: AudioStreamPlayer
 var _hit_player: AudioStreamPlayer
+## 统一混音（audio/engine=unified）：一个播放器同时混 BGM 和打击音。
+var _unified := false
+## 实际交给解码器的音频路径（统一混音要自己解 PCM）。
+var _loaded_audio_path := ""
+## 统一模式没有总线信号可接：每 250ms 对一次 Music/SFX 滑杆，拖音量能实时听到。
+var _gain_check_ms := 0
 var _running: bool = false
 var _finished: bool = false
 var _audio_available: bool = false
@@ -343,12 +349,31 @@ func _sync_sfx_settings() -> void:
 	_sfx.set_muted(_app != null and bool(_app.mute_hit_sfx))
 	_sfx.set_custom_head(String(_app.hit_sfx_custom_head) if _app != null else "")
 	_sfx.set_custom_slide(String(_app.path_sfx_custom) if _app != null else "")
+	_apply_unified_gains()
 
 
 ## 设备切换后驱动延迟会变；下次 update 重新采样，不重置播放位置。
 func _on_audio_device_changed(_device: String) -> void:
-	if _clock != null and _running and _audio != null and _audio.playing:
-		_clock.reset_latency()
+	if _clock == null or not _running or _audio == null:
+		return
+	_clock.reset_latency()
+	# 统一流只有一个播放头，但设备重启可能把播放器整个停掉：按最后听到的位置重锚，
+	# 不相信旧播放头。legacy 两个播放器不做隐式重排（原行为）。
+	if _unified and not _paused and not _finished:
+		call_deferred("_reanchor_unified")
+
+
+func _reanchor_unified() -> void:
+	if not _unified or _audio == null or _clock == null or _paused or _finished:
+		return
+	var at_ms := maxf(_start_chart_ms, _clock.clock_ms) if is_finite(_clock.clock_ms) else _start_chart_ms
+	var from_sec := maxf(0.0, (at_ms - float(chart.offset_ms)) / 1000.0 \
+		/ maxf(0.01, _audio_stream_rate))
+	_sfx.reset_native(from_sec)
+	_audio.play(from_sec)
+	_set_sfx_anchor(at_ms, from_sec)
+	_audio_delay_ms = 0.0
+	_apply_unified_gains()
 
 
 ## 回放倍速：优先用录制时记下的；老回放没有 rate 字段就按 1×。
@@ -955,7 +980,7 @@ func _set_paused(value: bool) -> void:
 		_cancel_resume_buffer()
 		if _audio_available and _audio != null:
 			_audio.stream_paused = true
-		if _hit_player != null:
+		if _hit_player != null and _hit_player != _audio:
 			_hit_player.stream_paused = true
 		_preview.set_video_paused(true)
 		# 暂停时 3D 子视口以前还停在 UPDATE_ALWAYS：整场景每帧照渲，GPU 白烧。
@@ -996,7 +1021,7 @@ func _finish_resume() -> void:
 	_cancel_resume_buffer()
 	if _audio_available and _audio != null:
 		_audio.stream_paused = false
-	if _hit_player != null:
+	if _hit_player != null and _hit_player != _audio:
 		_hit_player.stream_paused = false
 	_preview.set_video_paused(false)
 	_preview.freeze_ring_3d(false)
@@ -1338,8 +1363,10 @@ func _load_playtest_stream(path: String) -> AudioStream:
 ## 音频解码放在准备层后面；_start_audio() 到 GO 时才真正起播。
 func _prepare_audio(token: int) -> void:
 	_loaded_audio = null
+	_loaded_audio_path = ""
 	_audio_available = false
 	_audio_stream_rate = 1.0
+	_unified = AudioMix.engine_setting() == "unified" and AudioMix.has_native()
 	var bench_audio := bench_mode and "--bench-audio" in OS.get_cmdline_user_args()
 	if bench_mode and not bench_audio:
 		return
@@ -1359,10 +1386,12 @@ func _prepare_audio(token: int) -> void:
 		return
 	if base_path.is_empty():
 		base_path = path
+	_loaded_audio_path = base_path
 	var base: AudioStream = await _load_playtest_stream(base_path)
 	if token != _setup_token or not is_inside_tree():
 		return
-	if absf(playback_rate - 1.0) >= 0.001:
+	# 统一混音自己按 p_rate_scale 变调，不再需要预先拉伸的文件（也省一次转码）。
+	if absf(playback_rate - 1.0) >= 0.001 and not _unified:
 		if not MediaIO.has_ffmpeg():
 			_add_log("变速不变调需要 ffmpeg；回退变调。")
 		else:
@@ -1410,17 +1439,18 @@ func _start_audio() -> void:
 	# 回放从录制起点开始，不加预读：否则音频会比判定早一大截。
 	_start_chart_ms = _replay_start_ms if replay_mode else chart.timing.beat_to_chart_ms(_timeline_start_beat)
 	_visual_ms = _start_chart_ms
-	# 重开/重进时先停掉旧播放器，避免音频叠加。
+	# 重开/重进时先停掉旧播放器，避免音频叠加。统一模式下两个变量指向同一个节点。
+	var previous_player := _audio
 	if _audio != null:
 		_audio.stop()
 		remove_child(_audio)
 		_audio.queue_free()
 		_audio = null
-	if _hit_player != null:
+	if _hit_player != null and _hit_player != previous_player:
 		_hit_player.stop()
 		remove_child(_hit_player)
 		_hit_player.queue_free()
-		_hit_player = null
+	_hit_player = null
 	if _sfx != null:
 		_sfx.set_external_playback(false)
 	if bench_mode and not bench_audio:
@@ -1433,6 +1463,12 @@ func _start_audio() -> void:
 		_add_log("音频不可用，使用系统时钟继续试玩。")
 		return
 	_audio_available = true
+	if _unified and _start_unified_audio():
+		_clock.start(_start_chart_ms, Time.get_ticks_usec())
+		return
+	# 回退：上一局可能把 BGM 交给了打击音层，先摘掉。
+	if _sfx != null:
+		_sfx.clear_music()
 	_audio = AudioStreamPlayer.new()
 	_audio.name = "PlaytestAudio"
 	_audio.bus = "Music"
@@ -1455,6 +1491,63 @@ func _start_audio() -> void:
 	# 起播时刻交给 AudioClock：等音频真的出声后，用它自己的播放位置锚定，
 	# 不再预测「下一次 mix + 驱动延迟」（那个值一次采样就能偏 40ms）。
 	_clock.start(_start_chart_ms, Time.get_ticks_usec())
+
+
+## 统一混音：一个播放器、一次 _mix()、一个 mix_frames。BGM 由同一个原生层解码后的
+## PCM 混出，打击音仍按原速；时钟读的是同一个播放头。失败返回 false 交给旧路径。
+func _start_unified_audio() -> bool:
+	if _sfx == null or _loaded_audio_path.is_empty():
+		_unified = false
+		return false
+	var rate := int(AudioServer.get_mix_rate())
+	var pcm := AudioMix.decode_stereo(_loaded_audio_path, rate)
+	if pcm.size() < 4:
+		_unified = false
+		_add_log("统一混音需要 ffmpeg 解码音频；本局回退到两播放器。")
+		return false
+	var length_sec := float(pcm.size() / 4) / float(rate)
+	var native := _sfx.get_native_stream(length_sec)
+	if native == null or not _sfx.set_music(pcm, rate):
+		_unified = false
+		return false
+	_sfx.set_external_playback(true)
+	_audio = AudioStreamPlayer.new()
+	_audio.name = "PlaytestAudio"
+	# 交替总线：音乐/打击音增益由混音器换算，Master 仍保留全局效果。
+	_audio.bus = "Master"
+	add_child(_audio)
+	_audio.stream = native
+	_audio.pitch_scale = playback_rate / maxf(0.01, _audio_stream_rate)
+	_audio.finished.connect(_finish)
+	_sfx_pre_scheduled = (auto_play or replay_mode) and not offline_mode \
+		and is_equal_approx(playback_rate, _audio_stream_rate)
+	if _sfx_pre_scheduled and not replay_mode and _sfx_events.is_empty():
+		_build_sfx_events()
+	# 同一个节点同时是音乐与打击音播放器：只有一个播放头，不可能互相对不上。
+	_hit_player = _audio
+	var lead_sec := (_start_chart_ms - chart.offset_ms) / 1000.0 / maxf(0.01, _audio_stream_rate)
+	if lead_sec >= 0.0:
+		_audio.play(lead_sec)
+		_set_sfx_anchor(_start_chart_ms, lead_sec)
+	else:
+		_audio_delay_ms = audio_delay_ms(_start_chart_ms, chart.offset_ms)
+		_set_sfx_anchor(chart.offset_ms, 0.0)
+	_apply_unified_gains()
+	return true
+
+
+## 总线滑杆在统一模式下不再经过 AudioServer 的 Music/SFX 总线，换算成引擎增益。
+## play() 之后 playback 可能还没挂上，退一帧再试，避免音量停在默认值。
+func _apply_unified_gains(retry: int = 2) -> void:
+	if not _unified or _audio == null:
+		return
+	var playback := _audio.get_stream_playback() if _audio.playing else null
+	if playback == null or not playback.has_method("set_gains"):
+		if retry > 0:
+			call_deferred("_apply_unified_gains", retry - 1)
+		return
+	var sfx_gain := 0.0 if (_sfx == null or _sfx.muted) else AudioMix.bus_gain("SFX")
+	playback.call("set_gains", AudioMix.bus_gain("Music"), sfx_gain)
 
 
 ## 原生打击音单独走 SFX 总线（AudioStreamSynchronized 没有按成员分 bus 的能力，
@@ -1510,11 +1603,15 @@ func _process(delta: float) -> void:
 	if _audio_delay_ms > 0.0 and _audio != null and chart_ms >= chart.offset_ms:
 		_audio_delay_ms = 0.0
 		_audio.play(0.0)
-		if _hit_player != null:
+		if _hit_player != null and _hit_player != _audio:
 			_hit_player.play(0.0)
+		_apply_unified_gains()
 	_last_frame_ms = clampf(delta * 1000.0, 1.0, 200.0)
 	if _sfx_pre_scheduled:
 		_pump_sfx(chart_ms)
+	if _unified and _audio != null and Time.get_ticks_msec() - _gain_check_ms > 250:
+		_gain_check_ms = Time.get_ticks_msec()
+		_apply_unified_gains()
 	if _audio_debug and not offline_mode:
 		_debug_audio_tick()
 	var judge_ms := chart_ms + _active_offset()
@@ -1812,11 +1909,11 @@ func _seek_audio_to(ms: float) -> void:
 	if _paused:
 		# 暂停中快进：不要在暂停时重新 play，只把流位置挪过去，恢复时从新位置继续。
 		_audio.seek(from_sec)
-		if _hit_player != null:
+		if _hit_player != null and _hit_player != _audio:
 			_hit_player.seek(from_sec)
 		return
 	_audio.play(from_sec)
-	if _hit_player != null:
+	if _hit_player != null and _hit_player != _audio:
 		_hit_player.play(from_sec)
 
 
@@ -1966,8 +2063,10 @@ func _effective_latency() -> float:
 	return maxf(0.0, AudioServer.get_output_latency())
 
 
-## --audio-debug：每 250ms 记一行 BGM 与打击音播放头的帧数，用来验证两者是否稳定。
+## --audio-debug：每帧记一行 BGM 与打击音播放头的帧数，用来验证两者是否稳定。
 ## 只写 user://audio_debug.csv，不参与判定；没有原生层时整段跳过。
+## 每帧而不是每 250ms：250ms 的采样间隔看不到 512 帧（10.7ms）的块边界，
+## 块周期和回调抖动就没法从 CSV 反推。
 func _debug_audio_tick() -> void:
 	if _hit_player == null or _audio == null:
 		return
@@ -1976,21 +2075,35 @@ func _debug_audio_tick() -> void:
 		if _audio_debug_file == null:
 			return
 		_audio_debug_start_ms = Time.get_ticks_msec()
-		_audio_debug_file.store_line("t_ms,hit_frames,bgm_frames,clock_ms,latency_ms")
+		_audio_debug_last_ms = -1
+		_audio_debug_file.store_line(
+			"t_ms,hit_frames,bgm_frames,clock_ms,latency_ms,tslm_ms,mix_rate,playing,"
+			+ "mix_blocks,block_frames,max_gap_ms")
 	var now := Time.get_ticks_msec()
-	if now - _audio_debug_last_ms < 250:
+	if now == _audio_debug_last_ms or not _hit_player.playing:
 		return
 	var playback := _hit_player.get_stream_playback()
 	if playback == null or not playback.has_method("get_playhead_frames"):
 		return
 	_audio_debug_last_ms = now
 	var rate: float = AudioServer.get_mix_rate()
-	_audio_debug_file.store_line("%d,%d,%d,%.1f,%.4f" % [
+	var blocks := 0
+	var block_frames := 0
+	var max_gap := 0.0
+	if playback.has_method("get_mix_blocks"):
+		blocks = int(playback.call("get_mix_blocks"))
+		block_frames = int(playback.call("get_last_block_frames"))
+		max_gap = float(playback.call("get_max_block_gap_ms"))
+	_audio_debug_file.store_line("%d,%d,%d,%.1f,%.4f,%.3f,%d,%d,%d,%d,%.3f" % [
 		now - _audio_debug_start_ms,
 		int(playback.call("get_playhead_frames")),
 		int(round(_audio.get_playback_position() * rate)),
 		_clock.clock_ms if _clock != null else 0.0,
-		AudioServer.get_output_latency()])
+		AudioServer.get_output_latency() * 1000.0,
+		AudioServer.get_time_since_last_mix() * 1000.0,
+		int(rate),
+		1 if _audio.playing else 0,
+		blocks, block_frames, max_gap])
 	_audio_debug_file.flush()
 
 

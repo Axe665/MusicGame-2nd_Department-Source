@@ -57,6 +57,25 @@ sfx.play("don")
 编辑器也会启用原生层。无扩展、headless、或命令行加 `-- --no-native-hitmix` 时回退到原来的 `AudioStreamPlayer` 池。
 AUTO 会用 `push_hit_at` 提前 1 秒预排打击音；编辑器播放也在 transport 窗口内预排；回放在命中发生时按当前音频时间排队；实时手打仍走即时 `push_hit`。
 
+## 统一混音（实验，默认关）
+
+`audio/engine=unified`（或 `-- --audio-engine=unified`）时，`Playtest` 只保留一个
+`AudioStreamPlayer`：`set_music(pcm_s16_stereo, rate)` 把 BGM 交给同一个 `TamakiHitStream`，
+BGM 与打击音在同一个 `TamakiHitPlayback::_mix()` 里相加，只有 `get_mix_frames()` 一个计数器。
+BGM 的 `rate` 与设备 `mix_rate` 不同时按 `rate/mix_rate` 线性重采样；`p_rate_scale` 只作用于
+BGM，打击音仍按原速。
+
+导出（`audio/export_engine=engine`）用同一个混音器离线渲染：
+
+```gdscript
+var playback = stream.instantiate_playback()
+playback.call("start_offline", from_sec)
+var pcm: PackedByteArray = playback.call("render_offline", frames)  # s16le 立体声
+```
+
+`start_offline` 会清空声部和预排环；同一份输入两次渲染字节一致。`render_offline` 不做设备 IO，
+也不依赖 `AudioServer`。整曲 PCM 由 ffmpeg 预解码后常驻内存（2 分钟约 23MB），流式解码是下一轮。
+
 ## 已知边界
 
 - 实时输入仍受主线程帧时间和 Godot 512-frame mix block（48k 下 10.67ms）限制；

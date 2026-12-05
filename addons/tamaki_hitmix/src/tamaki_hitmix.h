@@ -57,10 +57,21 @@ struct Event {
 	bool cut = false;
 };
 
+// 预解码的 BGM：s16le 立体声，采样率是解码时的 rate。统一混音时由同一个
+// AudioStreamPlayback::_mix() 和打击音相加，输出采样率变化时按 rate/mix_rate 重采样。
+struct Music {
+	int64_t frames = 0;
+	int rate = 48000;
+	std::vector<int16_t> pcm; // interleaved L,R
+};
+
 struct Layer {
 	// 只在每个 mix block 开始拷一次引用、主线程换 bank 时写一次；拷贝/赋值都在锁内，锁外做整 bank 拷贝。
 	std::mutex bank_mutex;
 	std::shared_ptr<const Bank> bank;
+	// BGM 和打击音共用这一层：起播/块开始拷引用，之后混音线程不再持锁。
+	std::mutex music_mutex;
+	std::shared_ptr<const Music> music;
 	std::atomic<uint32_t> now_head{ 0 };
 	std::atomic<uint32_t> now_tail{ 0 };
 	Event now[128];
@@ -85,6 +96,16 @@ class TamakiHitPlayback : public AudioStreamPlayback {
 	std::atomic<bool> active{ false };
 	std::atomic<bool> stop_requested{ false };
 	std::atomic<bool> drop_voices{ false };
+	std::shared_ptr<const hitmix::Music> music;
+	double music_pos = 0.0; // 音乐源帧（不是输出帧）
+	std::atomic<float> music_gain{ 1.0f };
+	std::atomic<float> sfx_gain{ 1.0f };
+	bool offline = false;
+	// 设备回调观测（--audio-debug 基线）：块数、块长、最大块间隔。
+	std::atomic<int64_t> mix_blocks{ 0 };
+	std::atomic<int32_t> last_block_frames{ 0 };
+	std::atomic<int64_t> last_block_ns{ 0 };
+	std::atomic<int64_t> max_block_gap_ns{ 0 };
 	uint32_t seen_generation = 1;
 	hitmix::Voice voices[hitmix::MAX_VOICES];
 
@@ -100,6 +121,15 @@ public:
 	int32_t _mix(AudioFrame *p_buffer, float p_rate_scale, int32_t p_frames) override;
 	void drop_voices_now();
 	int64_t get_playhead_frames() const;
+	// 唯一采样计数器：只有 _mix() 递增，seek 归零。
+	int64_t get_mix_frames() const;
+	int64_t get_mix_blocks() const;
+	int32_t get_last_block_frames() const;
+	double get_max_block_gap_ms() const;
+	void set_gains(float p_music, float p_sfx);
+	// 离线渲染用同一段 _mix()；不打开也不依赖 AudioServer/设备。
+	void start_offline(double p_from_sec);
+	godot::PackedByteArray render_offline(int32_t p_frames);
 
 	void set_layer(hitmix::Layer *p_layer, float p_mix_rate, double p_length);
 };
@@ -129,6 +159,10 @@ public:
 	void push_hit(int p_sample_id, float p_pitch, float p_gain);
 	void push_hit_at(int p_sample_id, double p_at_sec, float p_pitch, float p_gain);
 	void reset_at(double p_sec);
+	// 统一混音：把整段 BGM 交给同一个 playback 混。pcm 是 s16le 立体声交错。
+	void set_music(const PackedByteArray &p_pcm, int p_rate);
+	void clear_music();
+	double get_music_seconds() const;
 };
 
 } // namespace godot

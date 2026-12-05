@@ -1,6 +1,6 @@
 # 音频后端重做方案
 
-> 状态：设计 + 测量方案，不改变现有播放路径。本文所有“现状”判断都带 `file:line`；候选库的结论按本仓库的平台与需求打分，不是通用评测。
+> 状态：设计 + 测量方案 + 阶段 1/2 的首个实现。默认播放路径仍是原来的两播放器；统一混音用项目设置开关启用。本文所有“现状”判断都带 `file:line`；候选库的结论按本仓库的平台与需求打分，不是通用评测。
 >
 > 目标不是“换一个更高级的音频库”，而是让 **BGM 和打击音在同一个混音回调里、用同一个采样计数器** 前进；设备层是否替换是后话。
 
@@ -182,10 +182,12 @@ now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix
 
 ### 2.9 回退与平台
 
-- 新引擎只在扩展存在、非 headless、且设置开关打开时启用；否则完整走现有 `AudioStreamPlayer` + `AudioClock` 路径。
-- 设置项建议：`audio_engine = "legacy" | "unified"`，默认 `legacy`，Linux/Windows 稳定后再改默认。
-- 命令行 `-- --no-native-hitmix` 已有；再加 `-- --audio-engine=legacy` 便于 A/B。
-- macOS/Android/Web 没有原生库（`addons/tamaki_hitmix/tamaki_hitmix.gdextension:7-12`），继续用现有路径；不要把统一引擎做成硬依赖。
+- 新引擎只在扩展存在、且设置开关打开时启用；否则完整走现有 `AudioStreamPlayer` + `AudioClock` 路径。
+- 已实现的开关（`project.godot` 的 `[audio]`）：
+  - `engine = "legacy" | "unified"`（默认 `legacy`）
+  - `export_engine = "legacy" | "engine"`（默认 `legacy`）
+  - 命令行覆盖：`godot --path . -- --audio-engine=unified`、`-- --audio-export=engine`。
+- 统一模式要求 ffmpeg 能解码该音频；失败时自动退回 legacy，并写一条 `_add_log`。macOS/Android/Web 仍走现有路径，不把统一引擎做成硬依赖。
 
 ## 3. 候选对比
 
@@ -239,9 +241,17 @@ now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix
 | 0 | 建立基线 | 无 | 无 | loopback/录音，记录第 5 节数字 | 不需要 |
 | 1 | 暴露精确采样计数 | `--audio-debug` | 只多日志 | `tests/sfx_playback.gd` + 帧差日志 | 删 getter/日志 |
 | 2 | BGM 解码进扩展 | `audio_decoder=engine` | BGM 仍单独播放，但由我们的 decoder 喂 | 时长/seek/格式 A/B | 切回 `godot` |
-| 3 | 统一混音 | `audio_engine=unified` | 一个播放器混 BGM+打击音 | 采样对齐、32 声部、seek | 切回 `legacy` |
+| 3 | 统一混音 | `audio/engine=unified` | 一个播放器混 BGM+打击音 | 采样对齐、32 声部、seek | 切回 `legacy` |
 | 4 | 时钟/总线/设备/导出/BGA | 默认 Linux/Windows | 判定、音量、导出、BGA 全走新时钟 | 全套 + 导出确定性 | 分项开关 |
 | 5 | 可选换设备 | `audio_device=miniaudio` | 只有测量不达标才开 | loopback/热插拔/独占 | 切回 `godot` |
+
+> 阶段 1 已完成（`--audio-debug` 每帧 CSV，见 5.6）。阶段 2 本轮先做了**“单播放器 + 单一采样计数器 + 开关 + 确定性导出”**：
+>
+> - 原生层：`TamakiHitStream` 新增 `set_music(pcm, rate)`，BGM（s16 立体声）与打击音在同一个 `TamakiHitPlayback::_mix()` 相加，只有 `get_mix_frames()` 一个计数器；新增 `start_offline()` / `render_offline(frames)`，导出走同一段 `_mix()`。
+> - 开关：`audio/engine="legacy"|"unified"`（默认 `legacy`）、`audio/export_engine="legacy"|"engine"`（默认 `legacy`），命令行 `-- --audio-engine=unified` / `-- --audio-export=engine` 可临时 A/B。
+> - 未做：`ma_decoder`/`stb_vorbis` 流式解码。BGM 目前由 ffmpeg 整曲解成 s16 48k 常驻内存（2 分钟约 23MB，10 分钟约 115MB，R5）；解码线程 + SPSC ring 留到下一轮，调用方 API 不变。
+> - 未做：阶段 4 的时钟/总线/BGA 默认切换。统一模式里时钟仍读同一个 playback 的 `get_playback_position()`（即 `playhead/mix_rate`），但 `AudioClock` 本身没删中位数冻结。
+> - 设备：统一模式在 `audio_device_changed` 后按最后听到的位置重锚（2.6 的最小实现）；legacy 行为不变。
 
 ### 阶段 0：先测量，不改代码
 
@@ -431,11 +441,31 @@ idx = np.where(np.abs(mono) > peak * 0.1)[0]
 
 ### 5.6 基线记录表（写进 `docs/testing.md`）
 
-建议新增一节“音频延迟与时钟基线（手工）”，每次改音频后端/驱动/缓冲后追加一行：
+每次改音频后端/驱动/缓冲后追加一行。本轮用真实窗口 + 真实设备跑 60 秒 AUTO，
+`--audio-debug` 每帧写 `user://audio_debug.csv`（列：`t_ms,hit_frames,bgm_frames,clock_ms,
+latency_ms,tslm_ms,mix_rate,playing,mix_blocks,block_frames,max_gap_ms`）：
+
+```bash
+godot --path . --script res://tests/audio_baseline.gd -- --seconds=60
+```
+
+- `BGM-hit 偏移` = `bgm_frames - hit_frames` 的分布（两个播放头相对位置，不是录音 onset）。
+- `抖动` = 原生层记录的最大块间隔，对比名义块周期 `block_frames / mix_rate`。
+- `漂移` = `hit_frames` 对时间的线性拟合斜率 / mix_rate。
+- `中位延迟/P95` 是 `AudioServer.get_output_latency()` 的驱动报告值；**不是**端到端录音延迟（本轮没做 loopback）。
 
 | 日期 | OS/内核 | 音频服务器/后端 | 设备 | buffer ms | mix rate | 版本/commit | 中位延迟 | P95 | 抖动 | 漂移 ppm | BGM-hit 偏移 | 设备切换 gap | 导出 A/V 偏移 |
 |---|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 2026-12-05 | Linux 6.x / PipeWire 1.x | PulseAudio 兼容 | 内置 | 3 | 48000 | `docs/audio-backend-1205` | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 |
+| 2026-12-05 | Linux 7.2.15 / Pop!_OS | PipeWire 1.0.3（PulseAudio API 35） | USB Samsung USBC Headset analog-stereo | 3 | 48000 | `feat/audio-stage2-1205`（基于 a521181） | 12.35（驱动报告） | 14.90（驱动报告） | 最大块间隔 11.75ms / 周期 10.67ms（+1.09ms） | −1.2 | +128 帧 = +2.67ms（BGM 领先，57s 内恒定） | 未测 | 未测 |
+
+本轮实测补充（60 秒，57.26 秒有效数据、43011 行）：
+
+- `Δ = bgm_frames - hit_frames` 全程恒为 **+128 帧（2.67ms）**，min = median = max，没有随时间增大；两个播放头确实相差不到一个块，但**固定偏 2.67ms**（I1 的直接证据）。
+- 块周期 **512 帧 / 10.667ms @48k**（93.74 块/秒），最大块间隔 11.75ms，即回调抖动峰值约 1.09ms。
+- 音频帧对墙钟漂移 **−1.2 ppm**；`AudioClock` 斜率 999.9985 ms/s（−1.5 ppm）。
+- `AudioClock` 比 BGM 播放头慢 **中位 15.7ms**（`clock_ms - bgm_ms`，−21.6…−4.7ms）：这是“听到的位置 = 混音位置 − 延迟”的预期差值，不是漂移。
+- 同一台机器再跑 10 秒 `--audio-engine=unified`：`Δ ≡ 0`（2134 行全部为 0），默认 sink 的 monitor 录音峰值 0.888、RMS 0.049，说明统一流确实出了声。统一模式不再有“两个播放头”；剩下的只是混音位置与听到位置的固定延迟。
+- 设备切换 gap 与导出 A/V 偏移本轮未测：前者在统一模式的 headless 用例里只验证“重锚后仍在放、不崩”，后者只有离线 WAV 的字节确定性。
 
 初始回归阈值建议（先松后紧）：
 
@@ -548,23 +578,34 @@ c++ -std=c++17 -O2 poc.cpp -o audio_poc -lpthread -ldl -lm
 
 ### 8.2 目标 API 草图
 
+本轮实现的是“混进现有 `TamakiHitStream`”，不是单独的 `AudioEngine` 单例；调用方 API 先收敛到这几个：
+
 ```gdscript
-# 统一引擎（GDExtension 单例 / autoload）
-AudioEngine.play_music(path: String, start_sec: float, rate: float) -> bool
-AudioEngine.stop_music() -> void
-AudioEngine.seek(chart_ms: float) -> void
-AudioEngine.set_sample(id: int, pcm: PackedByteArray, rate: int) -> void
-AudioEngine.push_hit(id: int, pitch: float, gain: float) -> void
-AudioEngine.push_hit_at(id: int, at_sec: float, pitch: float, gain: float) -> void
-AudioEngine.cut_sample(id: int) -> void
-AudioEngine.set_bus_gain(bus: int, linear: float) -> void
-AudioEngine.get_mix_frames() -> int          # 唯一采样计数
-AudioEngine.get_heard_ms() -> float          # mix - latency，给判定/BGA
-AudioEngine.get_output_latency_frames() -> int
-AudioEngine.get_underruns() -> int
-AudioEngine.set_offline(value: bool) -> void
-AudioEngine.render_offline(start_ms: float, end_ms: float, path: String) -> bool
+# TamakiHitStream（资源）
+set_music(pcm: PackedByteArray, rate: int) -> void   # s16le 立体声
+clear_music() -> void
+get_music_seconds() -> float
+# 原有：set_sample / push_hit / push_hit_at / cut_sample / reset_at
+
+# TamakiHitPlayback（get_stream_playback() 拿到）
+get_mix_frames() -> int          # 唯一采样计数；只有 _mix() 递增
+get_playhead_frames() -> int     # 旧名字，等价
+get_mix_blocks() -> int          # 设备回调块数（基线用）
+get_last_block_frames() -> int
+get_max_block_gap_ms() -> float
+set_gains(music: float, sfx: float) -> void
+start_offline(from_sec: float) -> void
+render_offline(frames: int) -> PackedByteArray   # s16le 立体声
+
+# GDScript 侧（core/audio_mix.gd）
+AudioMix.frames_for_video_frame(index, rate, fps) -> int
+AudioMix.decode_stereo(path, rate) -> PackedByteArray      # ffmpeg + 缓存
+AudioMix.render_wav(audio_path, events, start_ms, span_ms, offset_ms, fps, out_path,
+        head_path, slide_path) -> bool
 ```
+
+还没实现、下一轮再收敛成单例的：`get_heard_ms()`、`get_output_latency_frames()`、`get_underruns()`、
+`set_offline()`（现在是 playback 上的 `start_offline`）、运行时的 `set_bus_gain()`（现在是 `set_gains`）。
 
 ### 8.3 参考
 

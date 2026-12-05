@@ -572,6 +572,48 @@ func _run() -> void:
 			print("native playhead frames do not advance on this audio driver; frame assertion skipped")
 			_check(true, "native playhead frame counter unavailable (skipped)")
 		probe_player.free()
+		# 统一混音：BGM+打击音在同一段 _mix() 里，只有一个采样计数器。
+		# 同一份输入离线渲染两次必须字节一致，导出的确定性才有依据。
+		var mix_stream = ClassDB.instantiate("TamakiHitStream")
+		mix_stream.call("set_sample", 0, _write_test_pcm(), 48000)
+		mix_stream.call("set_music", _write_stereo_pcm(1.0, 48000, 220.0), 48000)
+		var first := _render_offline_chunks(mix_stream, [800, 800, 400])
+		var second := _render_offline_chunks(mix_stream, [800, 800, 400])
+		var whole := _render_offline_chunks(mix_stream, [2000])
+		_check(int(first["frames"]) == 2000, "unified mixer counts every mixed frame (got %d)" % int(first["frames"]))
+		_check((first["bytes"] as PackedByteArray).size() == 2000 * 4,
+			"unified mixer renders s16 stereo for the requested frames")
+		_check(_pcm_peak(first["bytes"]) > 0.01, "unified mixer renders music and hits")
+		_check(first["bytes"] == second["bytes"], "same input renders byte-identical audio twice")
+		_check(first["bytes"] == whole["bytes"], "frame chunking does not change the mix")
+		# 采样率切换：音乐按自己的 rate 重采样到设备 mix rate，不能崩也不能停。
+		var alt_stream = ClassDB.instantiate("TamakiHitStream")
+		alt_stream.call("set_sample", 0, _write_test_pcm(), 48000)
+		alt_stream.call("set_music", _write_stereo_pcm(0.5, 44100, 220.0), 44100)
+		var alt = _render_offline_chunks(alt_stream, [480])
+		_check((alt["bytes"] as PackedByteArray).size() == 480 * 4
+			and int(alt["frames"]) == 480, "mixer survives a sample-rate change")
+		if MediaIO.has_ffmpeg():
+			# 导出路径：同一份回放两次导出字节相同，长度恰好覆盖视频时长。
+			var music_path := ProjectSettings.globalize_path("user://mix_test_music.wav")
+			var music_file := FileAccess.open(music_path, FileAccess.WRITE)
+			music_file.store_buffer(AudioMix.wav_bytes(_write_stereo_pcm(1.0, 48000, 220.0), 48000))
+			music_file.close()
+			var events := [{"t": 100.0, "k": "don", "p": 1.0},
+				{"t": 450.0, "k": "bell", "p": 1.0}]
+			var out_a := ProjectSettings.globalize_path("user://mix_a.wav")
+			var out_b := ProjectSettings.globalize_path("user://mix_b.wav")
+			var ok_a: bool = AudioMix.render_wav(music_path, events, 0.0, 1000.0, 0.0, 60, out_a)
+			var ok_b: bool = AudioMix.render_wav(music_path, events, 0.0, 1000.0, 0.0, 60, out_b)
+			_check(ok_a and ok_b, "engine export renders a wav")
+			if ok_a and ok_b:
+				var bytes_a := FileAccess.get_file_as_bytes(out_a)
+				var bytes_b := FileAccess.get_file_as_bytes(out_b)
+				_check(bytes_a.size() == 44 + 48000 * 4,
+					"exported wav covers exactly the video span (%d bytes)" % bytes_a.size())
+				_check(bytes_a == bytes_b, "same replay exports byte-identical wav")
+			for path in [music_path, out_a, out_b]:
+				DirAccess.remove_absolute(path)
 		# AUTO 预排走公共 play_at/_pump_sfx：0.5s 的目标必须在原生层响一次。
 		playtest._sfx.set_native_enabled(true)
 		if await playtest._sfx.ensure_native_ready():
@@ -611,6 +653,46 @@ func _run() -> void:
 			playtest._hit_player = null
 			playtest._sfx.set_external_playback(false)
 			auto_player.free()
+			# 统一混音的实机路径（无头 Dummy 驱动）：一个播放器、一个计数器；
+			# 设备切换重锚后仍在放，不能崩。
+			if MediaIO.has_ffmpeg():
+				var live_music := ProjectSettings.globalize_path("user://unified_live.wav")
+				var live_file := FileAccess.open(live_music, FileAccess.WRITE)
+				live_file.store_buffer(AudioMix.wav_bytes(_write_stereo_pcm(3.0, 48000, 220.0), 48000))
+				live_file.close()
+				var live_chart := DemoChart.make_empty({"bpm": 120.0, "audio": live_music})
+				live_chart.notes.clear()
+				var live_note := Note.new("tap", 1.0, 90.0, 60.0)
+				live_note.id = 1
+				live_chart.notes.append(live_note)
+				ProjectSettings.set_setting("audio/engine", "unified")
+				playtest._sfx.set_native_enabled(true)
+				# 本用例前面把 Playtest 的 _process 关了；这里要让它自己走时钟。
+				playtest.set_process(true)
+				playtest.setup(live_chart, 0.0, "")
+				# 时间轴从负拍起跑：前奏静音要等谱面走到音频 0 秒才 play()。
+				await create_timer(2.4).timeout
+				_check(playtest._unified, "unified engine engages when enabled")
+				_check(playtest._audio != null and playtest._audio == playtest._hit_player,
+					"unified mode has a single playback head")
+				if playtest._audio != null:
+					var live_pb = playtest._audio.get_stream_playback()
+					var f0 := int(live_pb.call("get_mix_frames")) if live_pb != null else -1
+					await create_timer(0.4).timeout
+					var live_pb2 = playtest._audio.get_stream_playback()
+					var f1 := int(live_pb2.call("get_mix_frames")) if live_pb2 != null else -1
+					_check(f0 >= 0 and f1 > f0,
+						"unified live mix advances one frame counter (%d -> %d)" % [f0, f1])
+					playtest._on_audio_device_changed("Default")
+					await create_timer(0.3).timeout
+					_check(playtest._audio != null and playtest._audio.playing,
+						"device change re-anchors unified playback without crashing")
+					playtest._audio.stop()
+				playtest.set_process(false)
+				ProjectSettings.set_setting("audio/engine", "legacy")
+				DirAccess.remove_absolute(live_music)
+			else:
+				_check(true, "unified live path skipped (needs ffmpeg)")
 		# 编辑器播放：按 1 秒窗口预排，同拍不重复；seek 清游标并清掉旧预排。
 		editor._sfx.set_native_enabled(true)
 		if await editor._sfx.ensure_native_ready():
@@ -739,6 +821,38 @@ func _chord_peak(stream, player: AudioStreamPlayer, capture: AudioEffectCapture,
 
 
 ## 24k 方波状 [0, +1, 0, -1]：48k 输出 step=0.5，可区分线性插值与最近邻。
+## 离线渲染指定帧序列：同一个 stream 新建 playback，从 0 起播并排一颗打击音。
+func _render_offline_chunks(stream, chunks: Array) -> Dictionary:
+	var playback = stream.instantiate_playback()
+	playback.call("start_offline", 0.0)
+	stream.call("push_hit_at", 0, 0.01, 1.0, 0.8)
+	var bytes := PackedByteArray()
+	for frames in chunks:
+		bytes.append_array(playback.call("render_offline", int(frames)))
+	return {"bytes": bytes, "frames": int(playback.call("get_mix_frames"))}
+
+
+func _pcm_peak(bytes: PackedByteArray) -> float:
+	var peak := 0.0
+	var i := 0
+	while i + 1 < bytes.size():
+		peak = maxf(peak, absf(float(bytes.decode_s16(i)) / 32768.0))
+		i += 2
+	return peak
+
+
+## 单声道正弦 → s16le 立体声交错，给统一混音的 BGM 用。
+func _write_stereo_pcm(seconds: float, rate: int, freq: float) -> PackedByteArray:
+	var frames := int(float(rate) * seconds)
+	var data := PackedByteArray()
+	data.resize(frames * 4)
+	for i in frames:
+		var sample := int(sin(TAU * freq * float(i) / float(rate)) * 0.25 * 32767.0)
+		data.encode_s16(i * 4, sample)
+		data.encode_s16(i * 4 + 2, sample)
+	return data
+
+
 func _write_step_pcm() -> PackedByteArray:
 	var rate := 24000
 	var frames := int(rate * 0.1)

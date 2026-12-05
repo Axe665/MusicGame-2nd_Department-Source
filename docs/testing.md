@@ -12,6 +12,16 @@ CI（`.github/workflows/ci.yml`）在 PR 和 push 到 `main` 时运行下面这�
 
 `tests/sfx_playback.gd` 在扩展存在时会额外验证原生打击音层（`addons/tamaki_hitmix`）：PCM bank 就绪、命中出峰值、分数位置线性插值（24k 源、step=0.5 时必须出现源采样之间的中间值）、50ms 两次命中相差 2400 ± 2 帧 @48k、同采样 6 声部同时命中的叠加峰值（4 路对照组），以及 `set_sample` 换采样后旧 bank 的回收（`get_live_bank_count`）；另外覆盖 AUTO 的 `sfx_sec_for`、事件表、`_play_hit` 抑制和 `_pump_sfx` 到 SFX 总线，以及回放的命中表预排（升序、不重复出声、seek 保留整表并重排游标、录制写入与新旧回放的读写）。扩展缺失时自动跳过并只跑 `AudioStreamPlayer` 回退。原生扩展必须和 Godot 4.7 一起构建，升级引擎 minor 后要重新编译。
 
+同一套件也覆盖统一混音（`audio/engine=unified`）：BGM 与打击音在同一个 `_mix()` 里、只递增一个采样计数器；同一份输入离线渲染两次字节一致（导出确定性）；44.1k 音乐在 48k 混音下不崩；无头下设备切换后统一播放器能重锚并继续播放。命令行 `-- --audio-engine=unified`、`-- --audio-export=engine` 可手动 A/B。
+
+真实设备的手工基线（不进 CI，headless dummy 驱动数字没有意义）：
+
+```bash
+godot --path . --script res://tests/audio_baseline.gd -- --seconds=60
+```
+
+脚本跑 60 秒 AUTO 并写 `user://audio_debug.csv`（每帧一行），用于测 BGM/打击音播放头偏移、设备块周期与抖动、音频对墙钟漂移。指标定义和最近一次结果在 `docs/audio-backend.md` 5.6。
+
 ```bash
 godot --headless --path . --script res://tests/test_runner.gd      # 主测试集
 godot --headless --path . --script res://tests/path_judgement.gd   # Path 判定回归
