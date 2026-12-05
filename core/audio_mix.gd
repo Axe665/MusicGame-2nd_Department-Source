@@ -255,6 +255,36 @@ static func bus_gain(bus_name: String) -> float:
 	return db_to_linear(AudioServer.get_bus_volume_db(index))
 
 
+## 效果链：暂停菜单/弹窗时压低 BGM。数值对齐 lazer MusicController.Duck 的默认值。
+const DUCK_VOLUME := 0.25
+const DUCK_CUTOFF_HZ := 300.0
+const DUCK_ATTACK_MS := 100.0
+const DUCK_RESTORE_MS := 500.0
+
+
+## 只有统一混音的 playback 有这条效果链；legacy 的 BGM 是 Godot 的 AudioStreamPlayer。
+static func duck_playback(player: AudioStreamPlayer, volume_scale := DUCK_VOLUME,
+		cutoff_hz := DUCK_CUTOFF_HZ, attack_ms := DUCK_ATTACK_MS,
+		release_ms := DUCK_RESTORE_MS) -> bool:
+	if player == null or not player.playing:
+		return false
+	var playback := player.get_stream_playback()
+	if playback == null or not playback.has_method("duck"):
+		return false
+	playback.call("duck", volume_scale, cutoff_hz, attack_ms, release_ms)
+	return true
+
+
+static func unduck_playback(player: AudioStreamPlayer, release_ms := DUCK_RESTORE_MS) -> bool:
+	if player == null or not player.playing:
+		return false
+	var playback := player.get_stream_playback()
+	if playback == null or not playback.has_method("unduck"):
+		return false
+	playback.call("unduck", release_ms)
+	return true
+
+
 static func wav_bytes(pcm: PackedByteArray, rate: int) -> PackedByteArray:
 	var header := PackedByteArray()
 	header.resize(44)

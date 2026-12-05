@@ -752,6 +752,109 @@ func _run() -> void:
 			i2 += 4
 		_check(loud_peak <= 1.0 and loud_peak > 0.9,
 			"full-scale music plus hit never exceeds 1.0 (peak=%.3f)" % loud_peak)
+		# 效果链：300Hz 二阶低通 + duck 包络（统一混音末级、限幅之前）。
+		var dry_sine = ClassDB.instantiate("TamakiHitStream")
+		dry_sine.call("set_music", _write_stereo_pcm(1.0, 48000, 1000.0, 0.5), 48000)
+		var dry_sine_pb = dry_sine.instantiate_playback()
+		dry_sine_pb.call("start_offline", 0.0)
+		var dry_sine_pcm: PackedByteArray = dry_sine_pb.call("render_offline", 9600)
+		var wet_sine = ClassDB.instantiate("TamakiHitStream")
+		wet_sine.call("set_music", _write_stereo_pcm(1.0, 48000, 1000.0, 0.5), 48000)
+		var wet_sine_pb = wet_sine.instantiate_playback()
+		wet_sine_pb.call("start_offline", 0.0)
+		wet_sine_pb.call("set_lowpass", 300.0, 0.7071)
+		var wet_sine_pcm: PackedByteArray = wet_sine_pb.call("render_offline", 9600)
+		var dry_rms := _pcm_rms(dry_sine_pcm, 4800, 9600)
+		var wet_rms := _pcm_rms(wet_sine_pcm, 4800, 9600)
+		var sine_drop_db := 20.0 * log(maxf(1e-9, dry_rms) / maxf(1e-9, wet_rms)) / log(10.0)
+		print("lowpass 1kHz sine @300Hz: %.1f dB (dry %.4f -> wet %.4f)" % [
+			sine_drop_db, dry_rms, wet_rms])
+		_check(sine_drop_db > 15.0 and sine_drop_db < 26.0,
+			"300 Hz lowpass attenuates a 1 kHz sine by %.1f dB" % sine_drop_db)
+		# 方波：基频在 cutoff 之上，三次以上谐波应该几乎消失。
+		var dry_square = ClassDB.instantiate("TamakiHitStream")
+		dry_square.call("set_music", _write_square_pcm(1.0, 48000, 1000.0, 0.4), 48000)
+		var dry_square_pb = dry_square.instantiate_playback()
+		dry_square_pb.call("start_offline", 0.0)
+		dry_square_pb.call("render_offline", 9600)
+		var dry_amps: PackedFloat32Array = dry_square_pb.call("get_amplitudes")
+		var wet_square = ClassDB.instantiate("TamakiHitStream")
+		wet_square.call("set_music", _write_square_pcm(1.0, 48000, 1000.0, 0.4), 48000)
+		var wet_square_pb = wet_square.instantiate_playback()
+		wet_square_pb.call("start_offline", 0.0)
+		wet_square_pb.call("set_lowpass", 300.0, 0.7071)
+		wet_square_pb.call("render_offline", 9600) # 覆盖 15ms 接入斜坡 + 5ms 限幅延迟
+		var wet_amps: PackedFloat32Array = wet_square_pb.call("get_amplitudes")
+		var hf_dry := _band_energy(dry_amps, 2000.0, 24000.0)
+		var hf_wet := _band_energy(wet_amps, 2000.0, 24000.0)
+		var hf_drop_db := 20.0 * log(maxf(1e-9, hf_dry) / maxf(1e-9, hf_wet)) / log(10.0)
+		print("lowpass 1kHz square @300Hz: >2kHz energy %.1f dB (%.4f -> %.4f)" % [
+			hf_drop_db, hf_dry, hf_wet])
+		_check(hf_drop_db > 20.0,
+			"300 Hz lowpass removes the square harmonics above 2 kHz (%.1f dB)" % hf_drop_db)
+		# 旁路：cutoff=0 / nyquist-1 与完全不接滤波器逐字节相同。
+		for cutoff in [0.0, -50.0, 23999.0]:
+			var bypass = ClassDB.instantiate("TamakiHitStream")
+			bypass.call("set_music", _write_stereo_pcm(1.0, 48000, 1000.0, 0.5), 48000)
+			var bypass_pb = bypass.instantiate_playback()
+			bypass_pb.call("start_offline", 0.0)
+			bypass_pb.call("set_lowpass", cutoff)
+			_check((bypass_pb.call("render_offline", 9600) as PackedByteArray) == dry_sine_pcm,
+				"lowpass bypass (cutoff=%.0f) is byte-identical to no filter" % cutoff)
+		# 关掉低通后（15ms 平滑结束）的尾部也回到逐字节相同的干声。
+		var dry_long = ClassDB.instantiate("TamakiHitStream")
+		dry_long.call("set_music", _write_stereo_pcm(1.0, 48000, 1000.0, 0.5), 48000)
+		var dry_long_pb = dry_long.instantiate_playback()
+		dry_long_pb.call("start_offline", 0.0)
+		var dry_long_pcm: PackedByteArray = dry_long_pb.call("render_offline", 24000)
+		var toggle = ClassDB.instantiate("TamakiHitStream")
+		toggle.call("set_music", _write_stereo_pcm(1.0, 48000, 1000.0, 0.5), 48000)
+		var toggle_pb = toggle.instantiate_playback()
+		toggle_pb.call("start_offline", 0.0)
+		toggle_pb.call("set_lowpass", 300.0, 0.7071)
+		toggle_pb.call("render_offline", 9600)
+		toggle_pb.call("set_lowpass", 0.0)
+		var toggle_tail: PackedByteArray = toggle_pb.call("render_offline", 14400)
+		# 关掉后经过 15ms 斜坡 + 5ms 限幅延迟，后 100ms 应与干声逐字节相同。
+		_check(toggle_tail.slice(toggle_tail.size() - 4800 * 4)
+				== dry_long_pcm.slice(dry_long_pcm.size() - 4800 * 4),
+			"disabling the lowpass returns to byte-identical dry audio")
+		# duck：音量 0.25 + 300Hz 同时插值，进入/恢复过程相邻采样差不超过一个正弦的斜率。
+		var duck_stream = ClassDB.instantiate("TamakiHitStream")
+		duck_stream.call("set_music", _write_stereo_pcm(2.0, 48000, 1000.0, 0.5), 48000)
+		var duck_pb = duck_stream.instantiate_playback()
+		duck_pb.call("start_offline", 0.0)
+		var duck_pre: PackedByteArray = duck_pb.call("render_offline", 4800)
+		duck_pb.call("duck", 0.25, 300.0, 100.0, 500.0)
+		var duck_attack: PackedByteArray = duck_pb.call("render_offline", 12000)
+		var duck_held: PackedByteArray = duck_pb.call("render_offline", 4800)
+		var duck_db := 20.0 * log(maxf(1e-9, _pcm_rms(duck_held, 0, 4800))
+			/ maxf(1e-9, _pcm_rms(duck_pre, 0, 4800))) / log(10.0)
+		print("duck level: %.1f dB (target volume 0.25 + 300Hz lowpass)" % duck_db)
+		_check(duck_db < -25.0, "duck drops the tone by %.1f dB" % duck_db)
+		_check(is_equal_approx(float(duck_pb.call("get_duck_volume")), 0.25),
+			"duck reports the target volume")
+		var attack_step := _pcm_max_delta(duck_attack)
+		_check(attack_step < 0.12, "duck attack has no click (max step %.3f)" % attack_step)
+		duck_pb.call("unduck", 500.0)
+		var duck_release: PackedByteArray = duck_pb.call("render_offline", 30000)
+		var release_step := _pcm_max_delta(duck_release)
+		_check(release_step < 0.12, "duck release has no click (max step %.3f)" % release_step)
+		_check(is_equal_approx(float(duck_pb.call("get_duck_volume")), 1.0),
+			"unduck restores the target volume")
+		# 暂停→恢复：暂停不推进播放头，恢复后接着上一帧走，接缝处没有台阶。
+		var paused_pb = duck_stream.instantiate_playback()
+		paused_pb.call("start_offline", 0.0)
+		paused_pb.call("set_lowpass", 300.0, 0.7071)
+		paused_pb.call("render_offline", 4800)
+		paused_pb.call("duck", 0.25, 300.0, 100.0, 500.0)
+		var before_pause: PackedByteArray = paused_pb.call("render_offline", 4800)
+		paused_pb.call("unduck", 500.0) # 暂停期间只改目标，不渲染
+		var after_pause: PackedByteArray = paused_pb.call("render_offline", 4800)
+		var seam := before_pause.slice(before_pause.size() - 400) \
+			+ after_pause.slice(0, 400)
+		_check(_pcm_max_delta(seam) < 0.12,
+			"pause/resume resumes without a step (max step %.3f)" % _pcm_max_delta(seam))
 		# 采样声像：等功率，pan=0 与旧四参数调用逐字节相同。
 		var pan_modes := [-1.0, 1.0, 0.0]
 		for pan in pan_modes:
@@ -1141,6 +1244,63 @@ func _pcm_peak(bytes: PackedByteArray) -> float:
 		peak = maxf(peak, absf(float(bytes.decode_s16(i)) / 32768.0))
 		i += 2
 	return peak
+
+
+## 左声道 [from_frame, to_frame) 的 RMS。
+func _pcm_rms(bytes: PackedByteArray, from_frame: int, to_frame: int) -> float:
+	var sum := 0.0
+	var count := 0
+	var i := from_frame * 4
+	var end := mini(to_frame * 4, bytes.size())
+	while i + 3 < end:
+		var v := float(bytes.decode_s16(i)) / 32768.0
+		sum += v * v
+		count += 1
+		i += 4
+	return sqrt(sum / maxf(1.0, float(count)))
+
+
+## 相邻采样差（左右声道取大）：爆音/zipper 的判据。
+func _pcm_max_delta(bytes: PackedByteArray) -> float:
+	var worst := 0.0
+	var prev_l := 0.0
+	var prev_r := 0.0
+	var first := true
+	var i := 0
+	while i + 3 < bytes.size():
+		var l := float(bytes.decode_s16(i)) / 32768.0
+		var r := float(bytes.decode_s16(i + 2)) / 32768.0
+		if not first:
+			worst = maxf(worst, maxf(absf(l - prev_l), absf(r - prev_r)))
+		first = false
+		prev_l = l
+		prev_r = r
+		i += 4
+	return worst
+
+
+## 频谱里 [from_hz, to_hz) 的幅度和（频段宽 nyquist/256 = 93.75Hz @48k）。
+func _band_energy(amps: PackedFloat32Array, from_hz: float, to_hz: float) -> float:
+	var width := 24000.0 / 256.0
+	var total := 0.0
+	for band in range(2, amps.size()):
+		var low := float(band - 2) * width
+		if low >= from_hz and low < to_hz:
+			total += amps[band] * amps[band]
+	return sqrt(total)
+
+
+## 1kHz 方波 → s16le 立体声交错（奇次谐波，用来量低通对高频的衰减）。
+func _write_square_pcm(seconds: float, rate: int, freq: float, amp: float) -> PackedByteArray:
+	var frames := int(float(rate) * seconds)
+	var data := PackedByteArray()
+	data.resize(frames * 4)
+	for i in frames:
+		var phase := fmod(float(i) * freq / float(rate), 1.0)
+		var sample := int(clampf(amp if phase < 0.5 else -amp, -1.0, 1.0) * 32767.0)
+		data.encode_s16(i * 4, sample)
+		data.encode_s16(i * 4 + 2, sample)
+	return data
 
 
 ## 单声道正弦 → s16le 立体声交错，给统一混音的 BGM 用。

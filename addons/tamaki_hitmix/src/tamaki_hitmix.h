@@ -141,6 +141,34 @@ class TamakiHitPlayback : public AudioStreamPlayback {
 	float limit_gain = 1.0f;
 	float limit_ceiling = 0.0f; // 由 dBFS 换算，见 _mix 初始化
 	std::atomic<float> limit_release_ms{ 80.0f };
+	// 效果链（统一混音末级、限幅之前）：RBJ 二阶低通 + duck 包络。
+	// 控制端只写目标值，音频线程按 15ms 平滑 cutoff、按 duck 的进入/恢复时长插值音量与 cutoff。
+	std::atomic<float> lp_cutoff_to{ 0.0f }; // 目标 cutoff；0/负 = 关闭
+	std::atomic<float> lp_q{ 0.7071f };
+	std::atomic<float> duck_gain_to{ 1.0f };
+	std::atomic<float> duck_cutoff_to{ 0.0f }; // duck 期间的目标 cutoff；0/负 = 不额外低通
+	std::atomic<float> duck_ramp_ms{ 100.0f };
+	std::atomic<float> duck_release_ms{ 500.0f };
+	std::atomic<uint32_t> duck_generation{ 0 };
+	uint32_t seen_duck_generation = 0;
+	float lp_base_cut = 0.0f;
+	float lp_base_to = 0.0f;
+	int lp_base_left = 0;
+	float lp_base_step = 0.0f;
+	float lp_duck_cut = 0.0f;
+	float lp_duck_gain = 1.0f;
+	int lp_duck_left = 0;
+	float lp_duck_gain_step = 0.0f;
+	float lp_duck_cut_step = 0.0f;
+	int lp_coef_tick = 0;
+	bool lp_active = false;
+	float lp_b0 = 1.0f;
+	float lp_b1 = 0.0f;
+	float lp_b2 = 0.0f;
+	float lp_a1 = 0.0f;
+	float lp_a2 = 0.0f;
+	float lp_z1[2] = { 0.0f, 0.0f };
+	float lp_z2[2] = { 0.0f, 0.0f };
 	// 实时振幅/频谱：1024 点 Hann 窗 FFT，双缓冲发布。
 	float fft_hist[hitmix::FFT_SIZE];
 	uint32_t fft_write = 0;
@@ -156,6 +184,8 @@ class TamakiHitPlayback : public AudioStreamPlayback {
 	hitmix::Voice voices[hitmix::MAX_VOICES];
 
 	void mix_stream(AudioFrame *p_buffer, int32_t p_frames, float p_rate_scale);
+	void apply_effects(AudioFrame *p_buffer, int32_t p_frames);
+	void reset_effects();
 	void reset_limiter();
 	void reset_analysis();
 
@@ -188,6 +218,13 @@ public:
 	godot::PackedFloat32Array get_amplitudes();
 	void set_limiter_release(float p_release_ms);
 	double get_limiter_lookahead_ms() const;
+	// 效果链：cutoff >= nyquist-1 或 <= 0 时旁路（与 lazer 的 AudioFilter 一致）。
+	void set_lowpass(float p_cutoff_hz, float p_q = 0.7071f);
+	float get_lowpass_cutoff() const;
+	// 音量 + cutoff 同时插值；attack_ms 为进入时长，release_ms 留给 unduck()。
+	void duck(float p_volume_scale, float p_cutoff_hz, float p_attack_ms, float p_release_ms);
+	void unduck(float p_release_ms);
+	float get_duck_volume() const;
 
 	void set_layer(hitmix::Layer *p_layer, float p_mix_rate, double p_length);
 };
