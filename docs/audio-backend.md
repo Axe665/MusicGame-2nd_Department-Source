@@ -180,46 +180,7 @@ now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix
 - 离线导出同样经过限幅（同一段 `_mix()`），因此导出/回放也有这 5ms 固定延迟；
   同一输入逐字节一致的性质不变。
 
-### 2.4.4 循环点（对齐 lazer 的 `BassFlags.Loop` + `RestartPoint`）
-
-- 做法是 **生产者反复喂同一段 PCM**，不是 ring 回绕，也不是交叉淡化。环仍是线性字节流；
-  `_mix()` 只多一个原生开关：
-  - `TamakiHitStream.set_loop(on)` / `TamakiHitPlayback.set_loop(on)` / `is_looped()`；
-  - 打开后 `_mix()` 跳过「到曲长就停」，`_is_playing()` 也不再按长度返回 false；
-  - `playhead` 继续单调增长（它本来就是混音帧计数器），GDScript 侧需要圈内位置时
-    自己取模：`start + fmod(playhead - start, len)`。
-- 解码侧 `AudioMix.StreamDecoder.start_loop(stream, path, rate, start_sec, length_sec)`：
-  `AudioMix.decode_range()` 先 `-ss start -i src -t len` 把区间解进内存，再截断/补静音到
-  恰好 `round(len × rate)` 帧；随后线程反复 `push_music_pcm()` 同一份字节。
-  第 N 圈与第 N+1 圈逐字节相同，接缝没有 seek 间隙。长 loop 允许先整段进内存
-  （`len × rate × 4` 字节），短 loop 与整曲循环优先用原生流。
-- 采样对齐：长度按整数帧算；`-ss`/`-t` 对 PCM、OGG 实测 sample-exact
-  （`tests/sfx_playback.gd` 断言区间解码 == 整段解码的同一偏移切片）。MP3 实测
-  **采样对齐**（最佳 lag = 0），但 seek 后最初约 1ms 因解码器 bit reservoir/IMDCT
-  状态与整段解码不是逐位相同；这不影响接缝，因为每圈推的是同一份内存字节。
-  需要与整段解码逐位一致时，用 `decode_stereo()` 整段解码再切片（短文件兜底）。
-- 编辑器试听用 Godot 自己的循环点，不再重开播放器：
-  - `AudioStreamWAV`：`loop_mode = LOOP_FORWARD`，`loop_begin/loop_end` 是**帧**，
-    任意区间都无缝；`res://` 的流是共享资源，先 `duplicate()` 再改。
-  - `AudioStreamOggVorbis` / `AudioStreamMP3`：只有 `loop + loop_offset`（秒）。
-    区间终点在文件结尾（±2ms）时用 `loop_offset = 起点`；否则仍退回「到点
-    `_rebase_playback()` 重开」，`_native_loop_applied=false`。
-- 编辑器回绕时 `_process` 只重对 `AudioClock`、音效游标和 `_play_start_*`，
-  不再 `play()`；音频的接缝由引擎在采样级完成。`AudioClock` 在回绕帧看到
-  播放位置回退，整曲循环回到 0、区间循环回到区间起点后重新起锚。
-  统一混音的 `playhead` 是单调的，下一阶段试玩循环要在 GDScript 侧按
-  `开始秒 + fmod(playhead - 开始秒, len)` 取模，不能让 `AudioClock` 直接吃单调值。
-- **试玩循环已接通**：设置项 `playtest_loop`（默认关）复用谱面的 `editor.loop`。
-  统一混音用 `StreamDecoder.start_loop()` 反复喂区间 PCM；`AudioClock` 吃的是
-  `fmod(playhead - 起点, 圈长输出秒)` 后的圈内位置，圈号由单调 playhead 算出。
-  换圈时重建 `_states`、清特效和连击，保留整局累计成绩，并把 `_sfx_anchor` 设为
-  「圈号 × 圈长 + 圈内偏移」，所以 `at_sec` 跨圈单调、预排不会倒序。
-  seek 到圈外按 `fposmod` 折回所在圈并重锚；暂停不跨圈。legacy 两播放器、
-  回放和离线导出不循环。
-- 非循环路径不变：没有循环点时 `duplicate()` 不会发生，`_audio.stream` 仍是原流；
-  导出仍用整曲 `set_music()`，默认不循环，渲染字节不变。
-
-### 2.4.5 效果链：二阶低通 + duck（对齐 lazer）
+### 2.4.4 效果链：二阶低通 + duck（对齐 lazer）
 
 - `TamakiHitPlayback` 在统一混音**末级、前瞻限幅之前**挂一组 **RBJ cookbook 二阶低通**
   （Direct Form II transposed，左右声道各一套状态），系数按 cutoff/Q 重算。
@@ -248,11 +209,8 @@ now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix
 - 代价：二阶低通有相位/群延迟，且随 cutoff 变化；在 15ms 内做几个八度的极快扫频
   （例如从旁路直接 `set_lowpass(300)`）会出现最多约 +6dB 的短暂扫频瞬态（可闻的“呼”声），
   由限幅兜住；duck 的 100ms 扫频没有这个问题。
-- 循环与效果链：循环是生产者反复喂同一段 PCM，`_mix()` 里没有回绕分支，所以滤波器
-  状态跨圈连续，接缝不会因为滤波被清空而出现台阶；只有 `seek` / `reset_music_stream`
-  的块边界才 `reset_effects()`。
 
-### 2.4.6 tempo（变速不变调）
+### 2.4.5 tempo（变速不变调）
 
 - 统一混音的 BGM 源消费在 `mix_stream()` 里做 **WSOLA**：输出按 `p_rate_scale`
   （= `AudioStreamPlayer.pitch_scale` = `playback_rate`）加速/减速，音高不变；打击音仍按原速。
@@ -267,11 +225,9 @@ now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix
 - 生命周期：
   - `_start` / `pending_seek` / `reset_at`（generation 变化）/ `reset_music_stream`
     （stream generation 变化）/ 换 ring 指针 / 速率变化 → **清空源历史、OLA 尾和位置**；
-  - **循环回绕不清**：循环仍是生产者反复喂同一段 PCM，`_mix()` 没有回绕分支，
-    WSOLA 状态跨圈连续（与滤波状态同样处理）；
   - underrun：环空时补静音并记一次 `get_music_underruns()`，输出帧数/播放头照常前进；
     源历史继续按时间轴消费，恢复后从当前位置继续（不倒退、不阻塞）。
-  - 结尾：非循环时输出时长按 `源时长 / rate` 判停（`_is_playing()` 同式），
+  - 结尾：输出时长按 `源时长 / rate` 判停（`_is_playing()` 同式），
     否则 0.75× 会在源 22.5s 处提前停；最后一帧的窗和不足 1 时按窗和归一化，避免淡出。
 - 与效果链/限幅的顺序：WSOLA 只改 **读 BGM 源** 这一层；低通 + duck 与
   5ms 前瞻限幅仍在混音之后，参数和语义不变。限幅的 5ms 延迟会计入
@@ -677,7 +633,6 @@ godot --path . --script res://tests/audio_baseline.gd -- --seconds=60
 | 同一输入渲染两次 | 逐字节相同 |
 | seek（220Hz→880Hz） | 前 50ms 880Hz 峰值正确，220Hz 分量 < 20% |
 | underrun（率 0.75×，空环） | 计数 +1、补静音、playhead 照常前进；推数据后恢复出声 |
-| 循环（rate=1） | 既有用例仍断言第 2/3 圈逐字节相同、无 underrun |
 | CPU（release，30s 素材，扣除 rate=1 基线） | **4.4–4.5ms / 输出秒 ≈ 220× 实时**（0.5×/1.5× 同量级） |
 
 与 `/tmp/opencode/tempo/report.md` 的 WSOLA（30/10/4，44.1k）对照（music 30s / click 12s）：
@@ -697,7 +652,7 @@ godot --path . --script res://tests/audio_baseline.gd -- --seconds=60
 
 - 1.25×/2.0× 的 LSD 比报告高约 2dB，主要是本实现多了 5ms 前瞻限幅，
   指标脚本的 LSD 只允许 ±1 个 5.86ms 帧对齐；flux/env 与报告同量级。
-- 0.5× 的 LSD 反而更好，但 35–40Hz 持续低音的能量纯度仍是已知弱点（见 2.4.6）。
+- 0.5× 的 LSD 反而更好，但 35–40Hz 持续低音的能量纯度仍是已知弱点（见 2.4.5）。
 - Windows：Linux 侧交叉编译（mingw，静态运行库）出 2 个 DLL；在隔离 wine prefix +
   `use_custom_user_dir` 的 CJK `user://` 下，`render_offline(24000, 0.75)` 的
   440Hz 峰值 440Hz、24000 帧、underrun 0。
@@ -741,14 +696,10 @@ godot --path . --script res://tests/audio_baseline.gd -- --seconds=60
 | R14 | 音频线程安全 | 解码 ring 溢出、bank 换引用、seek 竞态 | SPSC + atomic generation；回调不分配/不加长锁；压力测试（32 声部+连续 seek） |
 | R15 | 采样率/声道变化 | 用户改 mix rate 或设备只支持 44.1k | 引擎按 `AudioServer.get_mix_rate()` 重建；设备切换时重新协商；测 44.1/48k |
 | R16 | 音量/总线 UI 不再生效 | 滑杆失效或音量跳变 | 统一模式把 `_set_bus_volume` 接到引擎；Master HardLimiter；A/B 测试 |
-| R17 | `finished`/循环/结尾 | 统一流没有 `AudioStreamPlayer.finished` 语义 | 引擎发 `music_finished`；测歌曲结束、循环、导出结尾 |
+| R17 | `finished`/结尾 | 统一流没有 `AudioStreamPlayer.finished` 语义 | 引擎发 `music_finished`；测歌曲结束和导出结尾 |
 | R18 | 预排乱序/seek 残留 | 旧事件在新位置响 | `push_hit_at` 保持单调；seek 清 ring/voices/sched；复用现有 seek 测试（`tests/sfx_playback.gd:508-515`） |
 | R19 | 流式解码线程 | ffmpeg 起播慢/被杀/seek 竞态 | ring 空只补静音并计数；generation 让旧线程推送失效；seek 先 kill 再 join；测 10 分钟推送与空环 |
 | R20 | 解码线程与 `_mix` 的环指针 | 主线程换环时音频线程还在读旧环 | 环只换不删（keepalive）；`tail` 只增，主线程 flush 不会让消费者把旧数据写回去 |
-| R21 | 循环点落在非采样边界 | 每圈少/多一帧，越循环越偏 | 长度用整数帧 `round(sec × rate)`；解码后截断/补齐到恰好 len 帧；断言第 N/N+1 圈字节相同 |
-| R22 | 编辑器改了共享 WAV 的循环点 | 试玩用的 `res://` 资源被污染 | 设循环点前先 `duplicate()`；非循环时仍挂原始流 |
-| R23 | 循环回绕时重开播放器 | 接缝有间隙/爆音 | WAV 用原生 `loop_begin/loop_end`；回绕只重对时钟；OGG 区间终点不在文件尾时明确退回重开路径 |
-| R24 | 试玩循环只做了音频 | 第二圈判定状态/音效锚点没重置 | 已接上：按圈重建 `_states`/特效/连击，保留整局累计；`_sfx_anchor` 按「圈号 × 圈长」累加，`at_sec` 跨圈单调；seek 折回圈内重锚 |
 
 ## 7. 不建议做的事
 
@@ -826,8 +777,6 @@ c++ -std=c++17 -O2 poc.cpp -o audio_poc -lpthread -ldl -lm
 # TamakiHitStream（资源）
 set_music(pcm: PackedByteArray, rate: int) -> void   # s16le 立体声，整曲（离线导出）
 set_music_stream(rate: int, seconds: float) -> bool  # 流式：固定 ring
-set_loop(on: bool) -> void                            # 原生循环：越过曲长不停
-is_looped() -> bool
 push_music_pcm(pcm: PackedByteArray, generation: int) -> int  # 解码线程唯一生产者
 end_music_stream(generation: int) -> void
 reset_music_stream() -> void                         # seek：丢旧数据 + generation++
@@ -845,8 +794,6 @@ get_mix_blocks() -> int          # 设备回调块数（基线用）
 get_last_block_frames() -> int
 get_max_block_gap_ms() -> float
 get_music_underruns() -> int     # 环空导致的补静音次数
-set_loop(on: bool) -> void       # 运行时切换原生循环
-is_looped() -> bool
 get_amplitudes() -> PackedFloat32Array  # [L, R, 256 bands]
 set_limiter_release(ms: float) -> void
 get_limiter_lookahead_ms() -> float
@@ -861,9 +808,7 @@ render_offline(frames: int) -> PackedByteArray   # s16le 立体声
 
 # GDScript 侧（core/audio_mix.gd）
 AudioMix.StreamDecoder.start(stream, path, rate, offset_sec) -> bool
-AudioMix.StreamDecoder.start_loop(stream, path, rate, start_sec, length_sec) -> bool
 AudioMix.StreamDecoder.stop() -> void
-AudioMix.decode_range(path, rate, start_sec, length_sec) -> PackedByteArray  # 恰好 len 帧
 AudioMix.frames_for_video_frame(index, rate, fps) -> int
 AudioMix.decode_stereo(path, rate) -> PackedByteArray      # 导出用，ffmpeg + 缓存
 AudioMix.duck_playback(player, volume, cutoff, attack_ms, release_ms) -> bool   # 统一混音才生效

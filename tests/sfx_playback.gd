@@ -683,44 +683,6 @@ func _run() -> void:
 		starved_pb.call("render_offline", 4800)
 		_check(int(starved_pb.call("get_music_underruns")) > 0,
 			"an empty ring fills silence and counts an underrun")
-		# 原生循环：生产者每圈推恰好 len 帧，播放头越过曲长也不停，第 2/3 圈逐字节相同。
-		var loop_stream = ClassDB.instantiate("TamakiHitStream")
-		loop_stream.call("set_music_stream", 48000, 0.25)
-		loop_stream.call("set_loop", true)
-		var lap := _write_stereo_pcm(0.25, 48000, 440.0, 0.2)
-		var loop_pb = loop_stream.instantiate_playback()
-		loop_pb.call("start_offline", 0.0)
-		var loop_gen := int(loop_stream.call("get_music_stream_generation"))
-		var laps: Array[PackedByteArray] = []
-		for n in 3:
-			var off := 0
-			while off < lap.size():
-				var accepted := int(loop_stream.call("push_music_pcm", lap.slice(off), loop_gen))
-				if accepted <= 0:
-					break
-				off += accepted * 4
-			laps.append(loop_pb.call("render_offline", 12000))
-		_check(lap.size() == 12000 * 4, "one loop lap is exactly 0.25s of PCM")
-		_check(int(loop_pb.call("get_playhead_frames")) == 36000,
-			"looped playhead keeps counting past the stream length (got %d)" % int(loop_pb.call("get_playhead_frames")))
-		_check(bool(loop_pb.call("is_playing")), "loop keeps _is_playing() true past the length")
-		_check(int(loop_pb.call("get_music_underruns")) == 0,
-			"loop producer keeping one lap ahead leaves no underrun")
-		_check(_pcm_peak(laps[2]) > 0.05, "looped laps are not silence")
-		_check(laps[1] == laps[2], "looped laps render byte-identical audio")
-		var loop_lookahead := int(round(float(loop_pb.call("get_limiter_lookahead_ms")) * 0.001 * 48000.0))
-		_check(laps[0].slice(loop_lookahead * 4) == laps[1].slice(loop_lookahead * 4),
-			"first and second laps match after the limiter lookahead")
-		var no_loop = ClassDB.instantiate("TamakiHitStream")
-		no_loop.call("set_music_stream", 48000, 0.25)
-		var no_loop_pb = no_loop.instantiate_playback()
-		no_loop_pb.call("start_offline", 0.0)
-		no_loop.call("push_music_pcm", lap, int(no_loop.call("get_music_stream_generation")))
-		no_loop_pb.call("render_offline", 12000)
-		var after_end: PackedByteArray = no_loop_pb.call("render_offline", 4800)
-		_check(not bool(no_loop_pb.call("is_playing")),
-			"without the loop flag the stream still stops at its length")
-		_check(_pcm_peak(after_end) < 1e-6, "past-the-end render without loop is silence")
 		# tempo（WSOLA）：非 1× 改变时长、音高不变；rate=1 走原旁路。
 		var tempo_tone := _write_stereo_pcm(2.0, 48000, 440.0, 0.5)
 		var tempo_one := _render_stream_rate(tempo_tone, 1.0, 24000, 800)
@@ -997,52 +959,6 @@ func _run() -> void:
 					"exported wav covers exactly the video span (%d bytes)" % bytes_a.size())
 				_check(bytes_a == bytes_b, "same replay exports byte-identical wav")
 			for path in [music_path, out_a, out_b]:
-				DirAccess.remove_absolute(path)
-			# 循环解码：-ss/-t 解出的区间必须与整段解码同偏移逐字节相同；反复喂同一份字节，
-			# 第 2/3 圈（限幅状态稳定后）逐字节一致。
-			var loop_src := ProjectSettings.globalize_path("user://loop_src.wav")
-			var loop_file := FileAccess.open(loop_src, FileAccess.WRITE)
-			loop_file.store_buffer(AudioMix.wav_bytes(_write_stereo_pcm(2.0, 48000, 123.0, 0.4), 48000))
-			loop_file.close()
-			var full_pcm := AudioMix.decode_stereo(loop_src, 48000)
-			var part_pcm := AudioMix.decode_range(loop_src, 48000, 0.5, 0.25)
-			_check(part_pcm.size() == 12000 * 4,
-				"loop range decodes exactly round(len*rate) frames (%d)" % part_pcm.size())
-			_check(part_pcm == full_pcm.slice(24000 * 4, 36000 * 4),
-				"PCM loop range is sample-exact against a full decode")
-			# OGG 的 -ss 也必须是采样式精确：否则区间循环的第一帧会偏。
-			var loop_ogg := ProjectSettings.globalize_path("user://loop_src.ogg")
-			OS.execute(MediaIO.exe(), ["-hide_banner", "-loglevel", "error", "-y", "-i", loop_src,
-				"-c:a", "libvorbis", loop_ogg], [], true, false)
-			if FileAccess.file_exists(loop_ogg):
-				var ogg_full := AudioMix.decode_stereo(loop_ogg, 48000)
-				var ogg_part := AudioMix.decode_range(loop_ogg, 48000, 0.5, 0.25)
-				_check(ogg_part == ogg_full.slice(24000 * 4, 36000 * 4),
-					"OGG loop range is sample-exact against a full decode")
-			else:
-				print("ffmpeg has no vorbis encoder; OGG loop seek assertion skipped")
-			var decoder_stream = ClassDB.instantiate("TamakiHitStream")
-			decoder_stream.call("set_music_stream", 48000, 0.25)
-			decoder_stream.call("set_loop", true)
-			var decoder_pb = decoder_stream.instantiate_playback()
-			decoder_pb.call("start_offline", 0.0)
-			var decoder := AudioMix.StreamDecoder.new()
-			var started: bool = decoder.start_loop(decoder_stream, loop_src, 48000, 0.5, 0.25)
-			_check(started, "loop decoder starts")
-			var decoded_laps: Array[PackedByteArray] = []
-			# 第一圈前先等区间解码进内存（ffmpeg 冷启动约 50–300ms）。
-			await create_timer(0.6).timeout
-			for n in 3:
-				decoded_laps.append(decoder_pb.call("render_offline", 12000))
-				await create_timer(0.1).timeout
-			decoder.stop()
-			_check(int(decoder_pb.call("get_playhead_frames")) == 36000,
-				"loop decoder keeps the playhead monotonic across laps")
-			_check(_pcm_peak(decoded_laps[1]) > 0.05 and decoded_laps[1] == decoded_laps[2],
-				"decoder feeds identical bytes every lap")
-			_check(int(decoder_pb.call("get_music_underruns")) == 0,
-				"loop decoder keeps the ring fed")
-			for path in [loop_src, loop_ogg]:
 				DirAccess.remove_absolute(path)
 		# AUTO 预排走公共 play_at/_pump_sfx：0.5s 的目标必须在原生层响一次。
 		playtest._sfx.set_native_enabled(true)

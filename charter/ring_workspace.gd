@@ -6,7 +6,6 @@ extends Control
 
 signal closed
 signal play_toggled
-signal loop_requested(start: float, end: float, enabled: bool)
 
 const MIN_VIEW_BEATS := 1.0
 const MAX_VIEW_BEATS := 4096.0
@@ -84,8 +83,6 @@ var _view_start := 0.0
 var onion_skin := false
 var onion_range := 2
 var _play_button: Button = null
-var _loop_button: Button = null
-var _loop_on := false
 var _pad: ShapePadOverlay = null
 var _insert_menu: PopupMenu = null
 var _shape_pick: PopupMenu = null
@@ -657,8 +654,6 @@ func _build() -> void:
 	time_row.add_child(_button("帧 ▶", func() -> void: _step_frame(1)))
 	_play_button = _button("播放 / 暂停", func() -> void: play_toggled.emit())
 	time_row.add_child(_play_button)
-	_loop_button = _button("循环本段", _toggle_loop)
-	time_row.add_child(_loop_button)
 	time_row.add_child(_button("−", func() -> void: zoom_timeline(1)))
 	time_row.add_child(_button("＋", func() -> void: zoom_timeline(-1)))
 	time_row.add_child(_button("适配帧 (F)", fit_key_range_timeline))
@@ -1555,34 +1550,6 @@ func _delete_shape() -> void:
 		chart_data.shapes.erase(shape.id)
 	)
 	_refresh()
-
-
-func _toggle_loop() -> void:
-	_loop_on = not _loop_on
-	var start := 0.0
-	var end := 0.0
-	var beats: Array[float] = []
-	for key in chart().sorted_shape_keys():
-		beats.append(float(key.get("beat", 0.0)))
-	var beat := playhead()
-	for b in beats:
-		if b < beat - 0.0005:
-			start = b
-		elif b > beat + 0.0005:
-			end = b
-			break
-	if end <= start:
-		start = maxf(0.0, beat - 2.0)
-		end = beat + 2.0
-	loop_requested.emit(start, end, _loop_on)
-	_loop_button.text = "循环中 %.1f–%.1f 拍" % [start, end] if _loop_on else "循环本段"
-
-
-## 谱面换了以后同步按钮状态：编辑器从 editor.loop 恢复循环区间。
-func set_loop_state(start: float, end: float, enabled: bool) -> void:
-	_loop_on = enabled
-	if _loop_button != null:
-		_loop_button.text = "循环中 %.1f–%.1f 拍" % [start, end] if enabled and end > start else "循环本段"
 
 
 func _key_beats() -> Array[float]:
