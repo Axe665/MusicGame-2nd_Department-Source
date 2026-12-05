@@ -351,6 +351,7 @@ func _initialize() -> void:
 		"test_calibration_offset",
 		"test_chart_offset_for_bias",
 		"test_audio_buffer_override",
+		"test_audio_buffer_frames",
 		"test_audio_latency_fallback",
 		"test_audio_device_pick",
 		"test_audio_device_poll",
@@ -8650,6 +8651,31 @@ func test_audio_buffer_override() -> bool:
 		config.load(path)
 		ok(not config.has_section_key("audio", "driver/driver"), "auto removes the driver override")
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	return true
+
+
+## 设置页按采样数选，引擎只收毫秒；旧毫秒值换算成最近的 2 的幂采样数（原值不动）。
+func test_audio_buffer_frames() -> bool:
+	var app_script := load("res://charter/app.gd")
+	# 48k：写盘毫秒 → 引擎量化回采样数，往返闭合。
+	eq(app_script.buffer_ms_for_frames(512, 48000), 11, "512 frames at 48k is 11ms")
+	eq(app_script.period_frames(11, 48000), 512, "11ms at 48k rounds back to 512 frames")
+	eq(app_script.period_frames(3, 48000), 128, "a legacy 3ms buffer reads as 128 frames")
+	eq(app_script.period_frames(1, 48000), 64, "1ms is the engine minimum period")
+	eq(app_script.period_frames(40, 48000), 2048, "40ms is the repository maximum period")
+	# 44.1k：2048 帧超过 40ms 上限，夹取后引擎仍然给 2048 帧。
+	eq(app_script.buffer_ms_for_frames(512, 44100), 12, "512 frames at 44.1k is 12ms")
+	eq(app_script.period_frames(12, 44100), 512, "12ms at 44.1k rounds back to 512 frames")
+	eq(app_script.buffer_ms_for_frames(2048, 44100), 40, "2048 frames at 44.1k clamps to 40ms")
+	eq(app_script.period_frames(40, 44100), 2048, "the clamped value still yields 2048 frames")
+	# 非法值夹取到引擎的 1–40ms。
+	eq(app_script.buffer_ms_for_frames(0, 48000), 1, "zero frames clamps to the 1ms floor")
+	eq(app_script.buffer_ms_for_frames(-64, 48000), 1, "negative frames clamp to the 1ms floor")
+	eq(app_script.buffer_ms_for_frames(1 << 20, 48000), 40, "absurd frames clamp to the 40ms ceiling")
+	# 队列倍数按驱动名估计（引擎里是硬编码的固定倍数）。
+	eq(app_script.buffer_queue_multiplier("PulseAudio"), 4, "PulseAudio queues four periods")
+	eq(app_script.buffer_queue_multiplier("ALSA"), 2, "ALSA queues two periods")
+	eq(app_script.buffer_queue_multiplier("WASAPI"), 1, "WASAPI queues one period")
 	return true
 
 
