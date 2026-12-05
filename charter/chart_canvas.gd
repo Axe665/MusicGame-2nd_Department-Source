@@ -14,12 +14,6 @@ const WAVE_RETRY_MS := 15000
 const NOTE_TOOLS := ["tap", "hold", "path", "seek", "anchor", "bell"]
 const PATH_HIT_RADIUS := 12.0
 const PATH_CHAIN_BLUE := Color("#4D8DFF")
-## 时间×角度画布上的 Path 手绘：采样去抖、平滑后重采样步长与点数上限。
-## 步长按「≤0.05 拍 或 ≤2°」取更细的那个：归一化距离里两个轴都按各自上限计。
-const PATH_DRAW_DEBOUNCE := 3.0
-const PATH_DRAW_STEP_BEAT := 0.05
-const PATH_DRAW_STEP_ANGLE := 2.0
-const PATH_DRAW_MAX_POINTS := 256
 const DIVISION_WIDTH := 42.0
 const DIVISION_ITEM_HEIGHT := 22.0
 const DIVISION_GAP := 3.0
@@ -73,16 +67,6 @@ var _right_hit: Dictionary = {}
 var _pending_path: Note = null
 var _pending_path_parent: Note = null
 var _pending_hold: Note = null
-## 时间×角度画布手绘 Path：原始屏幕点用于去抖与绘制中预览，(u, beat) 供定型。
-var _path_drawing: bool = false
-var _path_stroke_screen: Array[Vector2] = []
-var _path_stroke_samples: Array[Vector2] = []
-## 选中 Path 的轨迹顶点手柄拖动。
-var _drag_path_vertex: Note = null
-var _drag_vertex_index: int = -1
-## 拖 Path 头时按起始时长等比缩放轨迹；用拖拽开始时的 db 快照，避免每次叠加误差。
-var _drag_head_duration: float = 0.0
-var _drag_head_db: Array[float] = []
 
 var _waveform_peaks: PackedFloat32Array = PackedFloat32Array()
 var _waveform_duration: float = 0.0
@@ -505,10 +489,6 @@ func _on_selection_changed() -> void:
 
 
 func _on_tool_changed(_tool: String) -> void:
-	if _app != null and _app.tool != "path_draw" and _path_drawing:
-		_path_drawing = false
-		_path_stroke_screen.clear()
-		_path_stroke_samples.clear()
 	if _app != null and _app.chart != null:
 		for item in _app.chart.notes:
 			if item.type == "seek" and item.seek_pending:
@@ -699,10 +679,6 @@ func _draw() -> void:
 	_draw_regions(plot)
 	_draw_events(plot)
 	_draw_notes(plot)
-	if _path_drawing and _path_stroke_screen.size() > 1:
-		var trail := PackedVector2Array(_path_stroke_screen)
-		draw_polyline(trail, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.28), 7.0, false)
-		draw_polyline(trail, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.85), 2.0, false)
 	_draw_legend(plot)
 
 
@@ -1222,14 +1198,6 @@ func _draw_path(note: Note) -> void:
 			if note.erased_at(local):
 				continue
 			_draw_dot(_path_screen_point(note, local), 2.5, trail_color)
-	if selected and note.path_custom_shape and note.trace_pts.size() > 2:
-		# 顶点手柄：最多 16 个，避免密集采样点铺满整条轨迹。
-		var stride := maxi(1, int(ceil(float(note.trace_pts.size()) / 16.0)))
-		for i in range(1, note.trace_pts.size() - 1, stride):
-			var local := float(note.trace_pts[i].get("db", 0.0))
-			if note.erased_at(local):
-				continue
-			_draw_dot(_path_screen_point(note, local), 3.0, UITheme.INK)
 	_draw_width_band(head_draw_angle, note.width, y0, UITheme.CYAN)
 	_draw_width_band(tail_draw_angle, note.tail_width, y1, tail_color)
 	_draw_star(Vector2(x0, y0), 9.0 if selected else 8.0, head_color)
@@ -1575,15 +1543,11 @@ func _gui_input(event: InputEvent) -> void:
 			_clipboard_mouse_beat = _hover_beat
 			_clipboard_mouse_u = _x_to_u(event.position.x)
 			_rebuild_ghost()
-		if _path_drawing:
-			_append_path_sample(event.position)
-			accept_event()
-			return
 		if _pending_hold != null:
 			var end_beat := _snap_beat_to_subdivision(_y_to_beat(event.position.y), _snap_bypass(event))
 			_pending_hold.end_beat = maxf(_pending_hold.beat, end_beat)
 			_app.touch_chart()
-		if _drag_mode in ["note", "width", "hold_end", "path_tail", "path_head", "path_vertex", "region_body", "region_width"] and _app != null:
+		if _drag_mode in ["note", "width", "hold_end", "path_tail", "path_head", "region_body", "region_width"] and _app != null:
 			_app.note_drag_active = true
 		if _drag_mode == "note":
 			_drag_notes_update(event.position, event)
@@ -1593,8 +1557,6 @@ func _gui_input(event: InputEvent) -> void:
 			_drag_path_tail_update(event.position, event)
 		elif _drag_mode == "path_head":
 			_drag_path_head_update(event.position, event)
-		elif _drag_mode == "path_vertex":
-			_drag_path_vertex_update(event.position)
 		elif _drag_mode == "limit":
 			_drag_red_update(event.position, event)
 		elif _drag_mode == "region_body" or _drag_mode == "region_width":
@@ -1671,10 +1633,6 @@ func _gui_input(event: InputEvent) -> void:
 					queue_redraw()
 					if _overlay != null:
 						_overlay.queue_redraw()
-				accept_event()
-				return
-			if event.pressed and _app != null and _app.tool == "path_draw" and _plot_rect().has_point(event.position):
-				_begin_path_draw(event.position)
 				accept_event()
 				return
 			if event.pressed:
@@ -1958,20 +1916,11 @@ func _on_left_press(event: InputEventMouseButton) -> void:
 func _on_left_release(event: InputEventMouseButton) -> void:
 	if _app == null:
 		return
-	if _path_drawing:
-		_finish_path_draw()
-		_app.note_drag_active = false
-		queue_redraw()
-		if _overlay != null:
-			_overlay.queue_redraw()
-		return
 	if _drag_mode == "note":
 		_snap_dragged_notes(_snap_bypass(event))
 	elif _drag_mode in ["limit", "region_body"]:
 		_snap_dragged_region(_snap_bypass(event))
-	if _drag_mode == "path_vertex":
-		_finish_path_vertex_drag()
-	if _drag_mode in ["note", "width", "limit", "hold_end", "path_tail", "path_head", "path_vertex", "region_body", "region_width"]:
+	if _drag_mode in ["note", "width", "limit", "hold_end", "path_tail", "path_head", "region_body", "region_width"]:
 		_app.finish_edit()
 	_app.note_drag_active = false
 	if _drag_mode == "marquee":
@@ -1983,8 +1932,6 @@ func _on_left_release(event: InputEventMouseButton) -> void:
 	_drag_width_note = null
 	_drag_tail_note = null
 	_drag_head_note = null
-	_drag_path_vertex = null
-	_drag_vertex_index = -1
 	queue_redraw()
 	if _overlay != null:
 		_overlay.queue_redraw()
@@ -2038,8 +1985,6 @@ func _select_press(event: InputEventMouseButton) -> void:
 				_begin_head_drag(note_id, event.position)
 			elif hit.get("part", "") == "tail":
 				_begin_tail_drag(note_id, event.position)
-			elif hit.get("part", "") == "vertex":
-				_begin_path_vertex_drag(note_id, int(hit.get("index", -1)), event.position)
 			else:
 				_begin_note_drag(event.position)
 		"region":
@@ -2084,8 +2029,7 @@ func _hit_test(pos: Vector2) -> Dictionary:
 		var distance := float(hit["distance"])
 		if distance <= best_distance:
 			best_distance = distance
-			best = {"kind": "note", "id": note.id, "part": String(hit["part"]),
-				"index": int(hit.get("index", -1))}
+			best = {"kind": "note", "id": note.id, "part": String(hit["part"])}
 	if not best.is_empty():
 		return best
 	for region in chart.regions:
@@ -2167,18 +2111,6 @@ func _note_hit(note: Note, pos: Vector2) -> Dictionary:
 			var head_distance := head.distance_to(pos)
 			return {"part": "body", "distance": head_distance} if head_distance <= 12.0 else {}
 		"path":
-			if _is_note_selected(note.id) and note.path_custom_shape and note.trace_pts.size() > 2:
-				var stride := maxi(1, int(ceil(float(note.trace_pts.size()) / 16.0)))
-				var vertex := -1
-				var vertex_distance := 8.0
-				for i in range(1, note.trace_pts.size() - 1, stride):
-					var point := _path_screen_point(note, float(note.trace_pts[i].get("db", 0.0)))
-					var distance := point.distance_to(pos)
-					if distance <= vertex_distance:
-						vertex_distance = distance
-						vertex = i
-				if vertex >= 0:
-					return {"part": "vertex", "index": vertex, "distance": vertex_distance}
 			var tail := _path_tail_screen_point(note)
 			var tail_distance := tail.distance_to(pos)
 			if tail_distance <= 10.0:
@@ -2383,11 +2315,8 @@ func _drag_path_tail_update(screen: Vector2, event: InputEventMouseMotion) -> vo
 		return
 	_drag_tail_note.tail_angle = fposmod(_snap_angle(
 		_drag_tail_start + (_x_to_u(screen.x) - _drag_tail_origin) * 360.0, _snap_bypass(event)), 360.0)
-	if not _drag_tail_note.trace_pts.is_empty() and not _drag_tail_note.path_controls_set:
-		_drag_tail_note.trace_pts[-1]["x"] = cos(deg_to_rad(_drag_tail_note.tail_angle))
-		_drag_tail_note.trace_pts[-1]["y"] = sin(deg_to_rad(_drag_tail_note.tail_angle))
-	_drag_tail_note.rescale_path_end(maxf(_drag_tail_note.beat + 0.25,
-		_snap_beat_to_subdivision(_y_to_beat(screen.y), _snap_bypass(event))))
+	_drag_tail_note.end_beat = maxf(_drag_tail_note.beat + 0.25,
+		_snap_beat_to_subdivision(_y_to_beat(screen.y), _snap_bypass(event)))
 	_app.touch_chart()
 
 
@@ -2404,10 +2333,6 @@ func _begin_head_drag(note_id: int, screen: Vector2) -> void:
 	_drag_head_note = note
 	_drag_head_start = note.angle
 	_drag_head_origin = _x_to_u(screen.x)
-	_drag_head_duration = note.duration()
-	_drag_head_db.clear()
-	for point in note.trace_pts:
-		_drag_head_db.append(float(point.get("db", 0.0)))
 	_drag_mode = "path_head"
 	_app.begin_edit()
 
@@ -2424,8 +2349,7 @@ func _drag_path_head_update(screen: Vector2, event: InputEventMouseMotion) -> vo
 		# 参数化 Path 的 head 由 angle 推出来，重建一次才看得到。
 		note.set_path_axis(note.path_axis)
 	elif not note.trace_pts.is_empty():
-		# 手绘 Path：总时长变了，轨迹 db 等比缩放，中间点不漂移；头只挪自己那一点。
-		_rescale_path_trace_for_start(note, _drag_head_duration, _drag_head_db)
+		# 手绘 Path：只挪头那一点，中间形状不动。
 		note.trace_pts[0]["x"] = cos(deg_to_rad(note.angle))
 		note.trace_pts[0]["y"] = sin(deg_to_rad(note.angle))
 	_app.touch_chart()
@@ -2473,261 +2397,6 @@ func _drag_width_update(screen: Vector2) -> void:
 static func dragged_width(start_width: float, delta_u: float, side: int, length_ratio: float) -> float:
 	var visual := maxf(0.05, length_ratio)
 	return clampf(start_width + delta_u * 360.0 * 2.0 * float(side) / visual, 5.0, 360.0 / visual)
-
-
-# ---------------------------------------------------------------- Path 手绘
-
-
-## 鼠标去抖：屏幕位移小于阈值就丢弃。首点由调用方直接加入。
-static func path_stroke_accept(last: Vector2, current: Vector2, threshold: float = PATH_DRAW_DEBOUNCE) -> bool:
-	return last.distance_to(current) >= threshold
-
-
-## 把 0..1 的角度采样按累计差展开，跨 0°/360° 接缝时继续走同一侧而不是抄近路。
-## 输入/输出都是 (u, beat)；u 可以小于 0 或大于 1。
-static func unwrap_stroke_points(samples: Array[Vector2]) -> Array[Vector2]:
-	var result: Array[Vector2] = []
-	if samples.is_empty():
-		return result
-	var u := samples[0].x
-	result.append(Vector2(u, samples[0].y))
-	for i in range(1, samples.size()):
-		var raw := samples[i].x
-		var previous := samples[i - 1].x
-		u += fposmod(raw - previous + 0.5, 1.0) - 0.5
-		result.append(Vector2(u, samples[i].y))
-	return result
-
-
-## 归一化距离：角度每 2° 记 1，拍每 0.05 记 1；重采样时两者都不超过各自的步长。
-static func path_stroke_distance(a: Vector2, b: Vector2) -> float:
-	var du := (a.x - b.x) * 360.0 / PATH_DRAW_STEP_ANGLE
-	var db := (a.y - b.y) / PATH_DRAW_STEP_BEAT
-	return sqrt(du * du + db * db)
-
-
-static func _catmull_rom_point(p0: Vector2, p1: Vector2, p2: Vector2, p3: Vector2, t: float) -> Vector2:
-	var t2 := t * t
-	var t3 := t2 * t
-	return 0.5 * (
-		p1 * 2.0
-		+ (p2 - p0) * t
-		+ (p0 * 2.0 - p1 * 5.0 + p2 * 4.0 - p3) * t2
-		+ (p1 * 3.0 - p0 - p2 * 3.0 + p3) * t3
-	)
-
-
-## Catmull-Rom 平滑后按归一化弧长重采样。端点原样保留；点数只由长度决定，
-## 与鼠标事件密度无关。输入/输出都是 (展开后的 u, beat)。
-static func smooth_path_stroke(points: Array[Vector2], max_points: int = PATH_DRAW_MAX_POINTS) -> Array[Vector2]:
-	if points.size() < 2:
-		return points.duplicate()
-	var dense: Array[Vector2] = []
-	for i in range(points.size() - 1):
-		var p0 := points[maxi(0, i - 1)]
-		var p1 := points[i]
-		var p2 := points[i + 1]
-		var p3 := points[mini(points.size() - 1, i + 2)]
-		var steps := clampi(int(ceil(path_stroke_distance(p1, p2) * 4.0)), 4, 64)
-		for step in steps:
-			dense.append(_catmull_rom_point(p0, p1, p2, p3, float(step) / float(steps)))
-	dense.append(points[-1])
-	var cumulative: Array[float] = [0.0]
-	for i in range(1, dense.size()):
-		cumulative.append(cumulative[-1] + path_stroke_distance(dense[i - 1], dense[i]))
-	var total := cumulative[-1]
-	if total <= 0.000001:
-		return [points[0], points[-1]]
-	var count := clampi(int(ceil(total)) + 1, 2, max_points)
-	var result: Array[Vector2] = []
-	var index := 1
-	for k in count:
-		var target := total * float(k) / float(count - 1)
-		while index < dense.size() - 1 and cumulative[index] < target:
-			index += 1
-		var span := cumulative[index] - cumulative[index - 1]
-		var q := 0.0 if span <= 0.000001 else (target - cumulative[index - 1]) / span
-		result.append(dense[index - 1].lerp(dense[index], clampf(q, 0.0, 1.0)))
-	result[0] = points[0]
-	result[result.size() - 1] = points[-1]
-	return result
-
-
-## 一笔原始 (u, beat) 采样 → Path。首尾拍由调用方吸附后传入；角度不吸。
-## 轨迹 db 用绘制时的纵向位置按比例映射到新时长，起点 0、终点 = 时长。
-static func build_path_from_stroke(samples: Array[Vector2], start_beat: float, end_beat: float) -> Note:
-	var raw := samples.duplicate()
-	if raw.is_empty():
-		raw = [Vector2(0.0, start_beat), Vector2(0.0, end_beat)]
-	# 从后往前画：整条反转，Path 仍然按时间正序存储。
-	if raw.size() >= 2 and raw[-1].y < raw[0].y:
-		raw.reverse()
-	var points := unwrap_stroke_points(raw)
-	if points.size() >= 2:
-		points = smooth_path_stroke(points)
-	var total := maxf(0.25, end_beat - start_beat)
-	var note := Note.new("path", start_beat, fposmod(points[0].x * 360.0, 360.0), 60.0)
-	note.end_beat = start_beat + total
-	note.tail_angle = fposmod(points[-1].x * 360.0, 360.0)
-	note.tail_width = 45.0
-	note.tolerance = 0.24
-	note.samples_per_beat = 4.0
-	note.path_custom_shape = true
-	var raw_start := points[0].y
-	var raw_span := points[-1].y - raw_start
-	var previous_db := 0.0
-	for i in points.size():
-		var db := total * float(i) / float(maxi(1, points.size() - 1))
-		if raw_span > 0.000001:
-			db = clampf((points[i].y - raw_start) / raw_span, 0.0, 1.0) * total
-		if i == points.size() - 1:
-			db = total
-		db = maxf(previous_db, db)
-		previous_db = db
-		var angle := points[i].x * 360.0
-		note.trace_pts.append({
-			"x": cos(deg_to_rad(angle)),
-			"y": sin(deg_to_rad(angle)),
-			"db": db,
-		})
-	return note
-
-
-## 顶点拖动后的局部重采样：只补密被拉长的相邻段，保留左右端点与已有顶点。
-static func resample_trace_window(points: Array[Dictionary], center: int) -> Array[Dictionary]:
-	if points.size() < 3 or center <= 0 or center >= points.size() - 1:
-		return points
-	var lo := maxi(1, center - 2)
-	var hi := mini(points.size() - 2, center + 2)
-	if hi <= lo:
-		return points
-	var stroke: Array[Vector2] = []
-	var previous_u := 0.0
-	for i in range(lo, hi + 1):
-		var point: Dictionary = points[i]
-		var raw := fposmod(rad_to_deg(atan2(float(point.get("y", 0.0)), float(point.get("x", 0.0)))), 360.0) / 360.0
-		if stroke.is_empty():
-			previous_u = raw
-		else:
-			previous_u += fposmod(raw - previous_u + 0.5, 1.0) - 0.5
-		stroke.append(Vector2(previous_u, float(point.get("db", 0.0))))
-	var densified: Array[Vector2] = [stroke[0]]
-	for i in range(1, stroke.size()):
-		var a := stroke[i - 1]
-		var b := stroke[i]
-		var steps := clampi(int(ceil(path_stroke_distance(a, b))), 1, 32)
-		for step in range(1, steps + 1):
-			densified.append(a.lerp(b, float(step) / float(steps)))
-	var replacements: Array[Dictionary] = []
-	for point in densified:
-		var angle := point.x * 360.0
-		replacements.append({
-			"x": cos(deg_to_rad(angle)),
-			"y": sin(deg_to_rad(angle)),
-			"db": point.y,
-		})
-	var result: Array[Dictionary] = points.slice(0, lo)
-	result.append_array(replacements)
-	result.append_array(points.slice(hi + 1))
-	return result
-
-
-## 绘制时允许指针拖出画布左右边界：u 不夹到 0..1，跨 0° 的笔划才能继续走。
-func _x_to_u_unclamped(x: float) -> float:
-	var plot := _plot_rect()
-	return (x - plot.position.x) / maxf(1.0, plot.size.x)
-
-
-func _begin_path_draw(screen: Vector2) -> void:
-	_path_drawing = true
-	_path_stroke_screen = [screen]
-	_path_stroke_samples = [Vector2(_x_to_u_unclamped(screen.x), maxf(0.0, _y_to_beat(screen.y)))]
-	queue_redraw()
-
-
-func _append_path_sample(screen: Vector2) -> void:
-	if _path_stroke_screen.is_empty():
-		return
-	if not path_stroke_accept(_path_stroke_screen[-1], screen):
-		return
-	_path_stroke_screen.append(screen)
-	_path_stroke_samples.append(Vector2(_x_to_u_unclamped(screen.x), maxf(0.0, _y_to_beat(screen.y))))
-	queue_redraw()
-
-
-func _finish_path_draw() -> void:
-	_path_drawing = false
-	_path_stroke_screen.clear()
-	var samples := _path_stroke_samples.duplicate()
-	_path_stroke_samples.clear()
-	if _app == null or _app.chart == null or samples.size() < 2:
-		queue_redraw()
-		return
-	# 方向统一成时间正序后再吸首尾拍；角度保持画出来的位置。
-	if samples[-1].y < samples[0].y:
-		samples.reverse()
-	var start_beat := _snap_beat_to_subdivision(maxf(0.0, samples[0].y), false)
-	var end_beat := maxf(start_beat + 0.25, _snap_beat_to_subdivision(maxf(0.0, samples[-1].y), false))
-	var chart: Chart = _app.chart
-	var note := build_path_from_stroke(samples, start_beat, end_beat)
-	note.id = chart.next_note_id()
-	note.group_id = chart.current_group
-	_app.begin_edit()
-	chart.notes.append(note)
-	chart.reassign_note_ids()
-	_app.finish_edit()
-	_app.select_note(note.id)
-	queue_redraw()
-	if _overlay != null:
-		_overlay.queue_redraw()
-
-
-func _begin_path_vertex_drag(note_id: int, index: int, screen: Vector2) -> void:
-	var note := _find_note(note_id)
-	if note == null or note.type != "path" or index <= 0 or index >= note.trace_pts.size() - 1:
-		return
-	_drag_path_vertex = note
-	_drag_vertex_index = index
-	_drag_mode = "path_vertex"
-	_drag_start = screen
-	_app.begin_edit()
-
-
-func _drag_path_vertex_update(screen: Vector2) -> void:
-	if _drag_path_vertex == null:
-		return
-	var note := _drag_path_vertex
-	var index := _drag_vertex_index
-	if index <= 0 or index >= note.trace_pts.size() - 1:
-		return
-	var angle := _x_to_u(screen.x) * 360.0
-	var beat := clampf(_y_to_beat(screen.y), note.beat, note.end_beat)
-	var previous_db := float(note.trace_pts[index - 1].get("db", 0.0))
-	var next_db := float(note.trace_pts[index + 1].get("db", 0.0))
-	var db := clampf(beat - note.beat, previous_db + 0.0001, maxf(previous_db + 0.0001, next_db - 0.0001))
-	note.trace_pts[index]["x"] = cos(deg_to_rad(angle))
-	note.trace_pts[index]["y"] = sin(deg_to_rad(angle))
-	note.trace_pts[index]["db"] = db
-	_app.touch_chart()
-
-
-## 松手时只重采样被拉长的相邻段，其他顶点原样保留。
-func _finish_path_vertex_drag() -> void:
-	if _drag_path_vertex == null or _drag_vertex_index <= 0:
-		return
-	_drag_path_vertex.trace_pts = resample_trace_window(_drag_path_vertex.trace_pts, _drag_vertex_index)
-	_app.touch_chart()
-
-
-## 拖 Path 头会改变总时长：轨迹 db 按新/旧时长等比缩放，内部点不漂移。
-func _rescale_path_trace_for_start(note: Note, old_duration: float, original_db: Array[float]) -> void:
-	if note.trace_pts.is_empty() or old_duration <= 0.000001:
-		return
-	var ratio := maxf(0.0, note.duration()) / old_duration
-	for i in mini(original_db.size(), note.trace_pts.size()):
-		note.trace_pts[i]["db"] = original_db[i] * ratio
-
-
 
 
 func _create_simple(type: String, beat: float, u: float) -> void:
@@ -3218,10 +2887,6 @@ func _delete_selection() -> void:
 
 
 func _cancel_pending() -> void:
-	if _path_drawing:
-		_path_drawing = false
-		_path_stroke_screen.clear()
-		_path_stroke_samples.clear()
 	if _pending_hold != null:
 		if _app != null and _app.chart != null:
 			_app.begin_edit()

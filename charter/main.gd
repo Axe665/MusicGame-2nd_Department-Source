@@ -4,7 +4,6 @@ const TOOL_ORDER := [
 	["select", "选择 V"],
 	["boundary", "边界 B"],
 	["event", "事件 E"],
-	["path_draw", "画 Path P"],
 ]
 
 const AsyncChartLoad = preload("res://core/async_chart_load.gd")
@@ -5028,9 +5027,6 @@ func _input(event: InputEvent) -> void:
 				accept_event()
 			KEY_B:
 				_set_tool("boundary")
-				accept_event()
-			KEY_P:
-				_set_tool("path_draw")
 				accept_event()
 			KEY_E:
 				_set_tool("event")
