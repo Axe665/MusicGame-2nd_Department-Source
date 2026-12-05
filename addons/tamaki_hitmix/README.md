@@ -87,6 +87,10 @@ var pcm: PackedByteArray = playback.call("render_offline", frames)  # s16le 立�
 - **采样声像**：`push_hit`/`push_hit_at` 第五个参数 `pan ∈ [-1,1]`，等功率；`pan=0` 与旧调用逐位相同。
 - **振幅/频谱**：`get_amplitudes()` 返回 `[L 峰值, R 峰值, 256 个线性频段]`，每块 1024 点
   Hann 窗 FFT，频段覆盖 0..Nyquist（48k 下 ≈93.75Hz/格）；供视觉用，不影响 BPM 检测。
+- **效果链（低通 + duck）**：`set_lowpass(cutoff_hz, q)` 是 RBJ 二阶低通，挂在限幅之前，
+  `cutoff <= 0` 或 `>= nyquist-1` 时旁路且与不接滤波器逐字节相同；`duck(volume, cutoff,
+  attack_ms, release_ms)` / `unduck(release_ms)` 同时插值音量与 cutoff（默认 0.25 / 300Hz /
+  100ms / 500ms，对齐 lazer `DuckParameters`）。只作用于统一混音。
 
 ## 已知边界
 

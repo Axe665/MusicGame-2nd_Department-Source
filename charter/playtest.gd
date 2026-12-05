@@ -958,6 +958,19 @@ func _set_path_judgement_visible(value: bool) -> void:
 	_write_path_input_log({"kind": "judgement_overlay", "enabled": value})
 
 
+## 暂停菜单/设置弹窗打开时压低 BGM：音量 0.25 + 300Hz 低通，离开时 500ms 恢复
+## （对齐 lazer MusicController.Duck 的默认值）。只有统一混音有这条效果链。
+func set_audio_ducked(value: bool) -> void:
+	if _app != null and not bool(_app.audio_duck):
+		value = false
+	if not _unified or _audio == null:
+		return
+	if value:
+		AudioMix.duck_playback(_audio)
+	else:
+		AudioMix.unduck_playback(_audio)
+
+
 func _set_paused(value: bool) -> void:
 	if _finished:
 		return
@@ -981,6 +994,7 @@ func _set_paused(value: bool) -> void:
 		_pause_overlay.visible = value
 	if value:
 		_cancel_resume_buffer()
+		set_audio_ducked(true)
 		if _audio_available and _audio != null:
 			_audio.stream_paused = true
 		if _hit_player != null and _hit_player != _audio:
@@ -1022,6 +1036,8 @@ func _cancel_resume_buffer() -> void:
 ## 倒计时结束：恢复音频、BGA、3D 和鼠标，时钟从这里继续。
 func _finish_resume() -> void:
 	_cancel_resume_buffer()
+	# 先撤 duck 再放声：恢复后的第一块不再带 duck 目标，避免开头一小段被压低。
+	set_audio_ducked(false)
 	if _audio_available and _audio != null:
 		_audio.stream_paused = false
 	if _hit_player != null and _hit_player != _audio:

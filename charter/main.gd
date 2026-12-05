@@ -3941,6 +3941,10 @@ func _open_settings() -> void:
 		_build_calibration_rows(box)
 		box.add_child(HSeparator.new())
 		_build_update_rows(box)
+		# 设置弹窗打开时压低正在播放的 BGM；关闭即恢复（统一混音才有这条效果链）。
+		_settings_dialog.visibility_changed.connect(func() -> void:
+			if _playtest != null:
+				_playtest.set_audio_ducked(_settings_dialog.visible))
 	_refresh_view_menu()
 	_sync_volume_sliders()
 	_settings_dialog.popup_centered_ratio(0.72)
@@ -4037,6 +4041,20 @@ func _build_audio_rows(parent: Control) -> void:
 		_audio_backend_option.item_selected.connect(func(index: int) -> void:
 			_app.set_audio_backend(["", "PulseAudio", "ALSA"][index]))
 	_fill_audio_devices()
+	# 暂停压低音乐：音量 25% + 300Hz 低通，只在统一混音的效果链里生效。
+	var duck_label := Label.new()
+	duck_label.text = "暂停压低音乐"
+	duck_label.add_theme_font_size_override("font_size", 11)
+	grid.add_child(duck_label)
+	var duck := CheckButton.new()
+	duck.text = "25% 音量 + 300Hz 低通"
+	duck.tooltip_text = "暂停菜单或设置弹窗打开时压低 BGM；只有统一混音（audio/engine=unified）有这条效果链"
+	duck.button_pressed = bool(_app.audio_duck)
+	duck.toggled.connect(func(value: bool) -> void:
+		_app.audio_duck = value
+		_app.save_settings()
+	)
+	grid.add_child(duck)
 	# 音符开头音效：只换 tap / Hold 头 / Path 头用的采样。
 	_sfx_head_label = _add_sfx_file_row(grid, "开头音效",
 			"替换 tap / Hold 头 / Path 头的打击音（wav / ogg / mp3 / flac）；尾音和锚点不变",

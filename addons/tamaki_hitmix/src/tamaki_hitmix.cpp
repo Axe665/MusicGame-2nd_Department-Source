@@ -15,6 +15,9 @@ namespace {
 constexpr int NOW_RING = 128;
 constexpr int SCHED_RING = 1024;
 constexpr int PER_SAMPLE = 6;
+// 效果链：set_lowpass 的 cutoff 用 15ms 线性斜坡；duck 的包络自己按进入/恢复时长插值。
+constexpr float LOWPASS_SMOOTH_SEC = 0.015f;
+constexpr int EFFECTS_CONTROL_SAMPLES = 16;
 // 与 core/audio_mix.gd 的 LIMITER_LOOKAHEAD_MS 保持一致：混音输出比 playhead 晚这么多。
 constexpr double LIMITER_LOOKAHEAD_SEC = 0.005;
 constexpr float LIMITER_CEILING_DB = -0.3f;
@@ -107,6 +110,21 @@ inline float soft_limit(float p_x) {
 	return std::copysign(KNEE + RANGE * std::tanh((a - KNEE) / RANGE), p_x);
 }
 
+// RBJ cookbook 二阶低通（Q 形式），系数已按 a0 归一。cutoff 夹在 [10, nyquist]。
+inline void lowpass_coeffs(double p_cutoff, double p_q, double p_rate,
+		float &r_b0, float &r_b1, float &r_b2, float &r_a1, float &r_a2) {
+	const double c = std::clamp(p_cutoff, 10.0, std::max(10.0, p_rate * 0.5 - 1.0));
+	const double w0 = 2.0 * M_PI_CONST * c / p_rate;
+	const double cw = std::cos(w0);
+	const double alpha = std::sin(w0) / (2.0 * std::max(0.05, p_q));
+	const double a0 = 1.0 + alpha;
+	r_b0 = (float)(((1.0 - cw) * 0.5) / a0);
+	r_b1 = (float)((1.0 - cw) / a0);
+	r_b2 = r_b0;
+	r_a1 = (float)((-2.0 * cw) / a0);
+	r_a2 = (float)((1.0 - alpha) / a0);
+}
+
 inline void ring_push(std::atomic<uint32_t> &head, std::atomic<uint32_t> &tail, Event *ring, int size, const Event &event) {
 	const uint32_t h = head.load(std::memory_order_relaxed);
 	const uint32_t t = tail.load(std::memory_order_acquire);
@@ -157,6 +175,11 @@ void TamakiHitPlayback::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_limiter_lookahead_ms"), &TamakiHitPlayback::get_limiter_lookahead_ms);
 	ClassDB::bind_method(D_METHOD("set_loop", "on"), &TamakiHitPlayback::set_loop);
 	ClassDB::bind_method(D_METHOD("is_looped"), &TamakiHitPlayback::is_looped);
+	ClassDB::bind_method(D_METHOD("set_lowpass", "cutoff_hz", "q"), &TamakiHitPlayback::set_lowpass, DEFVAL(0.7071f));
+	ClassDB::bind_method(D_METHOD("get_lowpass_cutoff"), &TamakiHitPlayback::get_lowpass_cutoff);
+	ClassDB::bind_method(D_METHOD("duck", "volume_scale", "cutoff_hz", "attack_ms", "release_ms"), &TamakiHitPlayback::duck);
+	ClassDB::bind_method(D_METHOD("unduck", "release_ms"), &TamakiHitPlayback::unduck);
+	ClassDB::bind_method(D_METHOD("get_duck_volume"), &TamakiHitPlayback::get_duck_volume);
 }
 
 void TamakiHitPlayback::set_layer(hitmix::Layer *p_layer, float p_mix_rate, double p_length) {
@@ -189,6 +212,7 @@ void TamakiHitPlayback::_start(double p_from_pos) {
 	ring_pos = 0.0;
 	reset_limiter();
 	reset_analysis();
+	reset_effects();
 }
 
 void TamakiHitPlayback::_stop() {
@@ -315,6 +339,7 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 		drop_voices_now();
 		reset_limiter();
 		reset_analysis();
+		reset_effects();
 	}
 
 	const int64_t seek = pending_seek.exchange(-1);
@@ -328,6 +353,7 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 		drop_voices_now();
 		reset_limiter();
 		reset_analysis();
+		reset_effects();
 	}
 
 	// 流式 BGM：环指针按块取一次。generation 变化说明主线程刚 seek 并重新定位了生产者，
@@ -342,6 +368,9 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 		if (stream_gen != seen_stream_gen) {
 			seen_stream_gen = stream_gen;
 			ring_pos = 0.0;
+			// 解码器换位置（seek / 换曲）：滤波器的旧记忆属于上一段信号，必须清；
+			// 循环回绕不经过这里（生产者只是反复喂同一段），状态跨圈连续。
+			reset_effects();
 		}
 	}
 
@@ -527,6 +556,9 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 			v.bank.reset();
 		}
 	}
+
+	// 效果链：duck 音量 + 低通，挂在限幅之前（与 lazer 的 mixer 效果链位置一致）。
+	apply_effects(p_buffer, p_frames);
 
 	// Master 前瞻限幅：lookahead 帧的延迟 + 滑动窗口峰值 + 释放。只在有 BGM 的统一混音里启用。
 	if (limit_lookahead > 0 && (ring != nullptr || music != nullptr)) {
@@ -752,6 +784,146 @@ void TamakiHitPlayback::set_limiter_release(float p_release_ms) {
 
 double TamakiHitPlayback::get_limiter_lookahead_ms() const {
 	return (double)limit_lookahead / (double)std::max(1.0f, mix_rate) * 1000.0;
+}
+
+// 只写目标值：音频线程在下一个 block 边界接上。cutoff <= 0 表示旁路。
+void TamakiHitPlayback::set_lowpass(float p_cutoff_hz, float p_q) {
+	lp_cutoff_to.store(std::max(0.0f, p_cutoff_hz), std::memory_order_relaxed);
+	lp_q.store(std::clamp(p_q, 0.05f, 10.0f), std::memory_order_relaxed);
+}
+
+float TamakiHitPlayback::get_lowpass_cutoff() const {
+	return lp_cutoff_to.load(std::memory_order_relaxed);
+}
+
+void TamakiHitPlayback::duck(float p_volume_scale, float p_cutoff_hz, float p_attack_ms, float p_release_ms) {
+	duck_gain_to.store(std::clamp(p_volume_scale, 0.0f, 4.0f), std::memory_order_relaxed);
+	duck_cutoff_to.store(std::max(0.0f, p_cutoff_hz), std::memory_order_relaxed);
+	duck_ramp_ms.store(std::max(1.0f, p_attack_ms), std::memory_order_relaxed);
+	duck_release_ms.store(std::max(1.0f, p_release_ms), std::memory_order_relaxed);
+	duck_generation.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void TamakiHitPlayback::unduck(float p_release_ms) {
+	const float ms = p_release_ms > 0.0f
+			? p_release_ms
+			: duck_release_ms.load(std::memory_order_relaxed);
+	duck_gain_to.store(1.0f, std::memory_order_relaxed);
+	duck_cutoff_to.store(0.0f, std::memory_order_relaxed); // 0 = 只保留 set_lowpass 的 cutoff
+	duck_ramp_ms.store(std::max(1.0f, ms), std::memory_order_relaxed);
+	duck_generation.fetch_add(1, std::memory_order_acq_rel);
+}
+
+float TamakiHitPlayback::get_duck_volume() const {
+	return duck_gain_to.load(std::memory_order_relaxed);
+}
+
+// 起播/seek：清滤波器记忆并按当前目标归位（seek 时不重放一遍进入包络）。
+void TamakiHitPlayback::reset_effects() {
+	const float nyquist = std::max(10.0f, mix_rate * 0.5f);
+	const float base = lp_cutoff_to.load(std::memory_order_relaxed);
+	lp_base_cut = (base > 0.0f && base < nyquist - 1.0f) ? base : nyquist;
+	lp_base_to = lp_base_cut;
+	lp_base_left = 0;
+	lp_base_step = 0.0f;
+	const float duck_cut = duck_cutoff_to.load(std::memory_order_relaxed);
+	lp_duck_cut = (duck_cut > 0.0f && duck_cut < nyquist - 1.0f) ? duck_cut : nyquist;
+	lp_duck_gain = std::clamp(duck_gain_to.load(std::memory_order_relaxed), 0.0f, 4.0f);
+	lp_duck_left = 0;
+	lp_duck_gain_step = 0.0f;
+	lp_duck_cut_step = 0.0f;
+	lp_coef_tick = 0;
+	lp_active = false;
+	lp_z1[0] = 0.0f;
+	lp_z1[1] = 0.0f;
+	lp_z2[0] = 0.0f;
+	lp_z2[1] = 0.0f;
+	seen_duck_generation = duck_generation.load(std::memory_order_acquire);
+}
+
+// 统一混音末级（限幅之前）：duck 音量 × 二阶低通。cutoff >= nyquist-1 时整段旁路，
+// 旁路路径不碰采样，输出与没接滤波器逐位相同。
+void TamakiHitPlayback::apply_effects(AudioFrame *p_buffer, int32_t p_frames) {
+	const float nyquist = std::max(10.0f, mix_rate * 0.5f);
+	const float bypass_hz = nyquist - 1.0f;
+	// cutoff >= nyquist-1（或 <= 0）= 关闭，与 lazer AudioFilter 在 MAX_LOWPASS_CUTOFF 摘掉一致。
+	const float base = lp_cutoff_to.load(std::memory_order_relaxed);
+	const float base_to = (base > 0.0f && base < bypass_hz) ? base : nyquist;
+	const float q = std::clamp(lp_q.load(std::memory_order_relaxed), 0.05f, 10.0f);
+
+	const uint32_t duck_gen = duck_generation.load(std::memory_order_acquire);
+	if (duck_gen != seen_duck_generation) {
+		seen_duck_generation = duck_gen;
+		const float gain_to = std::clamp(duck_gain_to.load(std::memory_order_relaxed), 0.0f, 4.0f);
+		const float cut = duck_cutoff_to.load(std::memory_order_relaxed);
+		const float cut_to = (cut > 0.0f && cut < bypass_hz) ? cut : nyquist;
+		const float ms = std::max(1.0f, duck_ramp_ms.load(std::memory_order_relaxed));
+		lp_duck_left = std::max(1, (int)llround((double)ms * 0.001 * (double)mix_rate));
+		lp_duck_gain_step = (gain_to - lp_duck_gain) / (float)lp_duck_left;
+		lp_duck_cut_step = (cut_to - lp_duck_cut) / (float)lp_duck_left;
+	}
+
+	// set_lowpass 的 cutoff 用 15ms 线性斜坡（每 block 检查目标是否变化），避免系数跳变。
+	if (base_to != lp_base_to) {
+		lp_base_to = base_to;
+		lp_base_left = std::max(1, (int)llround((double)LOWPASS_SMOOTH_SEC * (double)mix_rate));
+		lp_base_step = (base_to - lp_base_cut) / (float)lp_base_left;
+	}
+	for (int32_t i = 0; i < p_frames; i++) {
+		if (lp_base_left > 0) {
+			lp_base_cut += lp_base_step;
+			if (--lp_base_left == 0) {
+				lp_base_cut = lp_base_to;
+			}
+		}
+		if (lp_duck_left > 0) {
+			lp_duck_gain += lp_duck_gain_step;
+			lp_duck_cut += lp_duck_cut_step;
+			if (--lp_duck_left == 0) {
+				lp_duck_gain = std::clamp(duck_gain_to.load(std::memory_order_relaxed), 0.0f, 4.0f);
+				const float cut = duck_cutoff_to.load(std::memory_order_relaxed);
+				lp_duck_cut = (cut > 0.0f && cut < bypass_hz) ? cut : nyquist;
+			}
+		}
+		const float cutoff = std::min(lp_base_cut, lp_duck_cut);
+		const bool active = cutoff < bypass_hz;
+		bool engaged = false;
+		if (active != lp_active) {
+			lp_active = active;
+			lp_coef_tick = 0;
+			engaged = active;
+		}
+		float out[2] = { p_buffer[i].left, p_buffer[i].right };
+		if (lp_active) {
+			if (lp_coef_tick <= 0) {
+				lowpass_coeffs((double)cutoff, (double)q, (double)mix_rate,
+						lp_b0, lp_b1, lp_b2, lp_a1, lp_a2);
+				lp_coef_tick = EFFECTS_CONTROL_SAMPLES;
+			}
+			lp_coef_tick--;
+			if (engaged) {
+				// 从旁路接入：把状态设成“这段信号一直保持当前值”的稳态，y[0] == x，
+				// 否则零状态起步会在低幅 cutoff 上产生半幅度台阶（爆音）。
+				for (int ch = 0; ch < 2; ch++) {
+					lp_z1[ch] = (1.0f - lp_b0) * out[ch];
+					lp_z2[ch] = (lp_b2 - lp_a2) * out[ch];
+				}
+			}
+			for (int ch = 0; ch < 2; ch++) {
+				const float x = out[ch];
+				const float y = lp_b0 * x + lp_z1[ch];
+				lp_z1[ch] = lp_b1 * x - lp_a1 * y + lp_z2[ch];
+				lp_z2[ch] = lp_b2 * x - lp_a2 * y;
+				out[ch] = y;
+			}
+		}
+		if (lp_duck_gain != 1.0f) {
+			out[0] *= lp_duck_gain;
+			out[1] *= lp_duck_gain;
+		}
+		p_buffer[i].left = out[0];
+		p_buffer[i].right = out[1];
+	}
 }
 
 void TamakiHitPlayback::start_offline(double p_from_sec) {

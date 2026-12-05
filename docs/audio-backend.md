@@ -215,6 +215,39 @@ now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix
 - 非循环路径不变：没有循环点时 `duplicate()` 不会发生，`_audio.stream` 仍是原流；
   导出仍用整曲 `set_music()`，默认不循环，渲染字节不变。
 
+### 2.4.5 效果链：二阶低通 + duck（对齐 lazer）
+
+- `TamakiHitPlayback` 在统一混音**末级、前瞻限幅之前**挂一组 **RBJ cookbook 二阶低通**
+  （Direct Form II transposed，左右声道各一套状态），系数按 cutoff/Q 重算。
+- `set_lowpass(cutoff_hz, q)`：`q` 默认 `0.7071`（Butterworth）；`cutoff <= 0` 或
+  `>= nyquist-1` 时**整段旁路**（与 `osu.Game/Audio/Effects/AudioFilter.cs` 在
+  `MAX_LOWPASS_CUTOFF` 摘掉滤波器一致）。旁路路径不碰采样，输出与不接滤波器逐字节相同。
+  cutoff 变化在 **15ms** 内线性斜坡，系数每 16 个采样重算一次（≈3kHz 控制率），避免 zipper noise；
+  从旁路重新接入时把滤波器状态按“当前值一直保持到现在”的稳态初始化（`y[0] == x`），不产生台阶。
+- `duck(volume_scale, cutoff_hz, attack_ms, release_ms)`：音量与 cutoff **同时**做线性包络；
+  `unduck(release_ms)` 用恢复时长回到 `1.0` 与 `set_lowpass` 的 cutoff。默认值与 lazer
+  `DuckParameters` 一致：进入 100ms、音量 0.25、cutoff 300Hz、恢复 500ms。
+  lazer 用 `duckOperations` 取最深的操作做叠加；我们只有“暂停/弹窗”一种来源，
+  重复 `duck` 直接重设目标（幂等），不做引用计数。
+- 位置在限幅之前：duck 的音量衰减同时降低进入限幅的电平，瞬态仍由限幅兜住。
+  lazer 的 duck 只作用在 track（音乐）上，这里的包络作用在**整个统一混音**上
+  （暂停菜单/弹窗时本来也只有 BGM 在响）。
+- 接线：`Playtest._set_paused(true)` → `duck`，`_finish_resume()` → `unduck`；
+  `main.gd` 的「设置」弹窗 `visibility_changed` 对正在跑的试玩做同样的事。
+  设置项「暂停压低音乐」（`App.audio_duck`，默认开）。
+- 统一模式的暂停是 `stream_paused` 硬停，暂停期间没有可渲染的采样，所以暂停菜单里
+  duck 的进入过程听不到；它保证的是“恢复后的第一块不带 duck 目标”，边界干净。
+  真正能听到 duck 的是音乐继续播的弹窗（当前唯一入口是设置弹窗，且试玩已暂停），
+  以后有非暂停的覆盖层直接调 `AudioMix.duck_playback()` 即可。
+- 只覆盖统一混音：legacy 的 BGM 是 Godot 的 `AudioStreamPlayer`，没有这条原生效果链
+  （legacy 暂停本来也是整段 `stream_paused`，不出声）。
+- 代价：二阶低通有相位/群延迟，且随 cutoff 变化；在 15ms 内做几个八度的极快扫频
+  （例如从旁路直接 `set_lowpass(300)`）会出现最多约 +6dB 的短暂扫频瞬态（可闻的“呼”声），
+  由限幅兜住；duck 的 100ms 扫频没有这个问题。
+- 循环与效果链：循环是生产者反复喂同一段 PCM，`_mix()` 里没有回绕分支，所以滤波器
+  状态跨圈连续，接缝不会因为滤波被清空而出现台阶；只有 `seek` / `reset_music_stream`
+  的块边界才 `reset_effects()`。
+
 ### 2.5 总线与限幅
 
 - 引擎内部三档增益：`music`、`sfx`（含打击音）、`hit`（可选，用于“打击音”复选框）。GDScript 的 `HitSfx.KIND_DB` 仍按事件传入线性增益，不搬进 C++。
@@ -575,6 +608,17 @@ godot --path . --script res://tests/audio_baseline.gd -- --seconds=60
 | Master limiter | 满幅 BGM + 满幅打击音峰值 0.958（ceiling −0.3dB），正常音量仅延迟 5ms（差异 < 0.01） |
 | 导出确定性 | 同一回放两次 WAV 字节一致（见 `tests/sfx_playback.gd`） |
 
+本轮（`feat/audio-effects-1205`）离线/headless 实测（48k，`tests/sfx_playback.gd`）：
+
+| 项 | 实测 |
+|---|---|
+| 300Hz 低通 × 1kHz 正弦（稳态 RMS） | **−21.0 dB**（dry 0.3535 → wet 0.0316；理论 −20.9dB） |
+| 300Hz 低通 × 1kHz 方波（>2kHz 频段能量） | **−43.0 dB**（0.2681 → 0.0019） |
+| 旁路（cutoff=0 / −50 / nyquist−1） | 与未接滤波器**逐字节相同** |
+| 关低通后（15ms 斜坡结束） | 尾部与干声**逐字节相同** |
+| duck（0.25、300Hz、100ms 进入、500ms 恢复） | 电平 **−32.8 dB**；进入/恢复相邻采样差 < 0.12（1kHz/0.5 幅正弦本身 0.065） |
+| 暂停→恢复 | 接缝处相邻采样差 < 0.12，滤波状态不被重置 |
+
 
 初始回归阈值建议（先松后紧）：
 
@@ -723,6 +767,11 @@ is_looped() -> bool
 get_amplitudes() -> PackedFloat32Array  # [L, R, 256 bands]
 set_limiter_release(ms: float) -> void
 get_limiter_lookahead_ms() -> float
+set_lowpass(cutoff_hz: float, q: float = 0.7071) -> void   # 0/负/>=nyquist-1 = 旁路
+get_lowpass_cutoff() -> float
+duck(volume_scale: float, cutoff_hz: float, attack_ms: float, release_ms: float) -> void
+unduck(release_ms: float) -> void
+get_duck_volume() -> float        # duck 目标音量（1.0 = 未压低）
 set_gains(music: float, sfx: float) -> void
 start_offline(from_sec: float) -> void
 render_offline(frames: int) -> PackedByteArray   # s16le 立体声
@@ -734,6 +783,8 @@ AudioMix.StreamDecoder.stop() -> void
 AudioMix.decode_range(path, rate, start_sec, length_sec) -> PackedByteArray  # 恰好 len 帧
 AudioMix.frames_for_video_frame(index, rate, fps) -> int
 AudioMix.decode_stereo(path, rate) -> PackedByteArray      # 导出用，ffmpeg + 缓存
+AudioMix.duck_playback(player, volume, cutoff, attack_ms, release_ms) -> bool   # 统一混音才生效
+AudioMix.unduck_playback(player, release_ms) -> bool
 AudioMix.render_wav(audio_path, events, start_ms, span_ms, offset_ms, fps, out_path,
         head_path, slide_path) -> bool
 ```
