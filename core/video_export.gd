@@ -355,18 +355,38 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 	var audio_note := ""
 	var muxed := ""
 	var sfx := ""
-	if not sfx_events.is_empty():
-		sfx = out_path.get_basename() + ".sfx.wav"
-		if not _render_sfx(sfx_events, sfx_muted, start_ms, span, sfx, sfx_head, sfx_slide):
-			sfx = ""
-	var audio := _audio_source(chart)
-	if not audio.is_empty() or not sfx.is_empty():
-		muxed = out_path.get_basename() + ".mux.mp4"
-		if _mux_audio(temp, audio, sfx, muxed, start_ms, span, chart.offset_ms):
-			audio_note = " 含音轨" + ("（含打击音）" if not sfx.is_empty() else "")
+	var music := _audio_source(chart)
+	# audio/export_engine=engine：BGM+打击音由同一个混音器离线渲染成一条 wav，
+	# 不再「源音频 + 另一套 _render_sfx」两条实现。默认仍走 legacy。
+	var engine_mix := AudioMix.export_setting() == "engine" and AudioMix.has_native()
+	if engine_mix:
+		sfx = out_path.get_basename() + ".mix.wav"
+		var mix_events: Array = [] if sfx_muted else sfx_events
+		if AudioMix.render_wav(music, mix_events, start_ms, span, chart.offset_ms,
+				fps, sfx, sfx_head, sfx_slide):
+			muxed = out_path.get_basename() + ".mux.mp4"
+			if _mux_audio(temp, "", sfx, muxed, start_ms, span, chart.offset_ms):
+				audio_note = " 含统一混音音轨"
+			else:
+				_remove_quietly(muxed)
+				muxed = ""
+				audio_note = " 音轨封装失败（仅视频）"
 		else:
-			_remove_quietly(muxed)
-			audio_note = " 音轨封装失败（仅视频）"
+			sfx = ""
+			engine_mix = false
+			audio_note = " 统一混音不可用，回退旧音轨"
+	if not engine_mix:
+		if not sfx_events.is_empty():
+			sfx = out_path.get_basename() + ".sfx.wav"
+			if not _render_sfx(sfx_events, sfx_muted, start_ms, span, sfx, sfx_head, sfx_slide):
+				sfx = ""
+		if not music.is_empty() or not sfx.is_empty():
+			muxed = out_path.get_basename() + ".mux.mp4"
+			if _mux_audio(temp, music, sfx, muxed, start_ms, span, chart.offset_ms):
+				audio_note = " 含音轨" + ("（含打击音）" if not sfx.is_empty() else "")
+			else:
+				_remove_quietly(muxed)
+				audio_note = " 音轨封装失败（仅视频）"
 	_remove_quietly(sfx)
 	var muxed_ok := not muxed.is_empty() and FileAccess.file_exists(muxed)
 	var source := muxed if muxed_ok else temp

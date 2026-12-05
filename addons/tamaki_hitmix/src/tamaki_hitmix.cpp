@@ -3,6 +3,7 @@
 #include <godot_cpp/core/class_db.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -56,10 +57,20 @@ void TamakiHitStream::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("push_hit", "sample_id", "pitch", "gain"), &TamakiHitStream::push_hit);
 	ClassDB::bind_method(D_METHOD("push_hit_at", "sample_id", "at_sec", "pitch", "gain"), &TamakiHitStream::push_hit_at);
 	ClassDB::bind_method(D_METHOD("reset_at", "sec"), &TamakiHitStream::reset_at);
+	ClassDB::bind_method(D_METHOD("set_music", "pcm", "rate"), &TamakiHitStream::set_music);
+	ClassDB::bind_method(D_METHOD("clear_music"), &TamakiHitStream::clear_music);
+	ClassDB::bind_method(D_METHOD("get_music_seconds"), &TamakiHitStream::get_music_seconds);
 }
 
 void TamakiHitPlayback::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_playhead_frames"), &TamakiHitPlayback::get_playhead_frames);
+	ClassDB::bind_method(D_METHOD("get_mix_frames"), &TamakiHitPlayback::get_mix_frames);
+	ClassDB::bind_method(D_METHOD("get_mix_blocks"), &TamakiHitPlayback::get_mix_blocks);
+	ClassDB::bind_method(D_METHOD("get_last_block_frames"), &TamakiHitPlayback::get_last_block_frames);
+	ClassDB::bind_method(D_METHOD("get_max_block_gap_ms"), &TamakiHitPlayback::get_max_block_gap_ms);
+	ClassDB::bind_method(D_METHOD("set_gains", "music", "sfx"), &TamakiHitPlayback::set_gains);
+	ClassDB::bind_method(D_METHOD("start_offline", "from_sec"), &TamakiHitPlayback::start_offline);
+	ClassDB::bind_method(D_METHOD("render_offline", "frames"), &TamakiHitPlayback::render_offline);
 }
 
 void TamakiHitPlayback::set_layer(hitmix::Layer *p_layer, float p_mix_rate, double p_length) {
@@ -72,10 +83,19 @@ void TamakiHitPlayback::_start(double p_from_pos) {
 	playhead.store((int64_t)llround(p_from_pos * mix_rate));
 	mixed_frames.store(0);
 	active = true;
+	offline = false;
 	stop_requested.store(false);
 	// 声部里的 bank 只在混音线程释放：主线程 reset 可能回收掉音频线程正在用的旧 bank。
 	drop_voices.store(true);
 	seen_generation = layer ? layer->reset_generation.load() : 1;
+	// 主线程只在起播前 set_music；这里拷一份引用，混音线程后续不再持锁。
+	std::shared_ptr<const hitmix::Music> snapshot;
+	if (layer != nullptr) {
+		std::lock_guard<std::mutex> lock(layer->music_mutex);
+		snapshot = layer->music;
+	}
+	music = snapshot;
+	music_pos = music ? p_from_pos * (double)music->rate : 0.0;
 }
 
 void TamakiHitPlayback::_stop() {
@@ -95,12 +115,42 @@ int64_t TamakiHitPlayback::get_playhead_frames() const {
 	return mixed_frames.load(std::memory_order_relaxed);
 }
 
+int64_t TamakiHitPlayback::get_mix_frames() const {
+	return mixed_frames.load(std::memory_order_relaxed);
+}
+
+int64_t TamakiHitPlayback::get_mix_blocks() const {
+	return mix_blocks.load(std::memory_order_relaxed);
+}
+
+int32_t TamakiHitPlayback::get_last_block_frames() const {
+	return last_block_frames.load(std::memory_order_relaxed);
+}
+
+double TamakiHitPlayback::get_max_block_gap_ms() const {
+	return (double)max_block_gap_ns.load(std::memory_order_relaxed) / 1000000.0;
+}
+
+void TamakiHitPlayback::set_gains(float p_music, float p_sfx) {
+	music_gain.store(std::max(0.0f, p_music), std::memory_order_relaxed);
+	sfx_gain.store(std::max(0.0f, p_sfx), std::memory_order_relaxed);
+}
+
+// 音乐长度优先：统一流用音乐决定结尾，回退路径仍用 set_length()。
+static double playback_length(const std::shared_ptr<const hitmix::Music> &music, double length_sec) {
+	if (music != nullptr && music->rate > 0) {
+		return (double)music->frames / (double)music->rate;
+	}
+	return length_sec;
+}
+
 bool TamakiHitPlayback::_is_playing() const {
 	if (!active) {
 		return false;
 	}
-	if (length_sec > 0.0) {
-		return (double)playhead.load() / mix_rate < length_sec;
+	const double length = playback_length(music, length_sec);
+	if (length > 0.0) {
+		return (double)playhead.load() / mix_rate < length;
 	}
 	return true;
 }
@@ -124,9 +174,16 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 	if (!layer || !active) {
 		return 0;
 	}
-	(void)p_rate_scale; // 打击音层固定原速；pitch 由每个事件自己的 e.pitch 控制。
 
 	Layer &l = *layer;
+	// 起播后才发现音乐（主线程 set_music 晚于 _start）：在块边界补一次引用。
+	if (music == nullptr) {
+		std::lock_guard<std::mutex> lock(l.music_mutex);
+		if (l.music != nullptr) {
+			music = l.music;
+			music_pos = ((double)playhead.load() / mix_rate) * (double)music->rate;
+		}
+	}
 	if (stop_requested.exchange(false)) {
 		drop_voices_now();
 	}
@@ -136,7 +193,9 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 		seen_generation = generation;
 		mixed_frames.store(0);
 		if (reset >= 0) {
-			playhead.store(std::max<int64_t>(0, reset));
+			const int64_t at = std::max<int64_t>(0, reset);
+			playhead.store(at);
+			music_pos = music ? ((double)at / mix_rate) * (double)music->rate : 0.0;
 		}
 		l.now_tail.store(l.now_head.load());
 		l.sched_tail.store(l.sched_head.load());
@@ -145,17 +204,47 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 
 	const int64_t seek = pending_seek.exchange(-1);
 	if (seek >= 0) {
+		const int64_t at = std::max<int64_t>(0, seek);
 		mixed_frames.store(0);
-		playhead.store(std::max<int64_t>(0, seek));
+		playhead.store(at);
+		music_pos = music ? ((double)at / mix_rate) * (double)music->rate : 0.0;
 		l.now_tail.store(l.now_head.load());
 		l.sched_tail.store(l.sched_head.load());
 		drop_voices_now();
 	}
 
-	if (length_sec > 0.0 && (double)playhead.load() / mix_rate >= length_sec) {
+	const double length = playback_length(music, length_sec);
+	if (length > 0.0 && (double)playhead.load() / mix_rate >= length) {
 		drop_voices_now();
 		return 0;
 	}
+
+	// BGM 先混进同一个 buffer；打击音仍按原速，p_rate_scale 只作用于音乐。
+	const float mgain = music_gain.load(std::memory_order_relaxed);
+	if (music != nullptr && mgain > 0.0f && music->frames > 0) {
+		const double mstep = ((double)music->rate / (double)mix_rate)
+				* (double)std::max(0.01f, p_rate_scale);
+		const int64_t mframes = music->frames;
+		const float scale = mgain * (1.0f / 32768.0f);
+		double pos = music_pos;
+		for (int32_t i = 0; i < p_frames; i++) {
+			const int64_t idx = (int64_t)pos;
+			if (idx >= mframes) {
+				break;
+			}
+			if (idx >= 0) {
+				const int16_t *p0 = music->pcm.data() + idx * 2;
+				const int16_t *p1 = music->pcm.data()
+						+ (idx + 1 < mframes ? idx + 1 : idx) * 2;
+				const float frac = (float)(pos - (double)idx);
+				p_buffer[i].left += (p0[0] + (p1[0] - p0[0]) * frac) * scale;
+				p_buffer[i].right += (p0[1] + (p1[1] - p0[1]) * frac) * scale;
+			}
+			pos += mstep;
+		}
+		music_pos = pos;
+	}
+	const float hgain = sfx_gain.load(std::memory_order_relaxed);
 
 	// 每个 block 只取一次 bank 引用：换 bank 时旧采样仍由各声部自己的 shared_ptr 保活。
 	std::shared_ptr<const Bank> bank;
@@ -286,8 +375,8 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 			const float s1 = (float)(int16_t)(p1[0] | (p1[1] << 8));
 			const float frac = (float)(pos - (double)idx);
 			const float sample = (s0 + (s1 - s0) * frac) * (1.0f / 32768.0f);
-			p_buffer[out].left += sample * v.gain;
-			p_buffer[out].right += sample * v.gain;
+			p_buffer[out].left += sample * (v.gain * hgain);
+			p_buffer[out].right += sample * (v.gain * hgain);
 			pos += v.step;
 		}
 		v.pos = pos;
@@ -306,7 +395,60 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 
 	playhead.store(block_end);
 	mixed_frames.fetch_add(p_frames, std::memory_order_relaxed);
+	// 设备回调节奏只做观测：离线渲染不参与，避免把主线程循环算成回调抖动。
+	if (!offline) {
+		last_block_frames.store(p_frames, std::memory_order_relaxed);
+		mix_blocks.fetch_add(1, std::memory_order_relaxed);
+		const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+				std::chrono::steady_clock::now().time_since_epoch())
+								   .count();
+		const int64_t prev = last_block_ns.exchange(ns, std::memory_order_relaxed);
+		if (prev > 0 && ns > prev) {
+			const int64_t gap = ns - prev;
+			int64_t old = max_block_gap_ns.load(std::memory_order_relaxed);
+			while (gap > old
+					&& !max_block_gap_ns.compare_exchange_weak(old, gap,
+							std::memory_order_relaxed)) {
+			}
+		}
+	}
 	return p_frames;
+}
+
+void TamakiHitPlayback::start_offline(double p_from_sec) {
+	_start(std::max(0.0, p_from_sec));
+	offline = true; // _start() 会清掉，离线标记必须在它之后
+	if (layer != nullptr) {
+		// 离线渲染必须从干净状态开始：清掉上一局残留的预排和声部。
+		layer->now_tail.store(layer->now_head.load());
+		layer->sched_tail.store(layer->sched_head.load());
+	}
+	drop_voices_now();
+	mix_blocks.store(0);
+	max_block_gap_ns.store(0);
+	last_block_ns.store(0);
+}
+
+PackedByteArray TamakiHitPlayback::render_offline(int32_t p_frames) {
+	PackedByteArray out;
+	if (p_frames <= 0 || !active) {
+		return out;
+	}
+	std::vector<AudioFrame> buffer((size_t)p_frames);
+	_mix(buffer.data(), 1.0f, p_frames);
+	out.resize(p_frames * 4); // s16le stereo
+	uint8_t *dst = out.ptrw();
+	for (int32_t i = 0; i < p_frames; i++) {
+		const float l = std::clamp(buffer[i].left, -1.0f, 1.0f);
+		const float r = std::clamp(buffer[i].right, -1.0f, 1.0f);
+		const int16_t ls = (int16_t)llround(l * 32767.0f);
+		const int16_t rs = (int16_t)llround(r * 32767.0f);
+		dst[i * 4 + 0] = (uint8_t)(ls & 0xFF);
+		dst[i * 4 + 1] = (uint8_t)((ls >> 8) & 0xFF);
+		dst[i * 4 + 2] = (uint8_t)(rs & 0xFF);
+		dst[i * 4 + 3] = (uint8_t)((rs >> 8) & 0xFF);
+	}
+	return out;
 }
 
 TamakiHitStream::TamakiHitStream() {
@@ -317,6 +459,10 @@ TamakiHitStream::TamakiHitStream() {
 TamakiHitStream::~TamakiHitStream() = default;
 
 double TamakiHitStream::_get_length() const {
+	std::lock_guard<std::mutex> lock(layer->music_mutex);
+	if (layer->music != nullptr && layer->music->rate > 0) {
+		return (double)layer->music->frames / (double)layer->music->rate;
+	}
 	return length_sec;
 }
 
@@ -390,6 +536,33 @@ void TamakiHitStream::push_hit_at(int p_sample_id, double p_at_sec, float p_pitc
 	e.pitch = p_pitch;
 	e.gain = p_gain;
 	ring_push(layer->sched_head, layer->sched_tail, layer->sched, SCHED_RING, e);
+}
+
+void TamakiHitStream::set_music(const PackedByteArray &p_pcm, int p_rate) {
+	if (p_rate <= 0 || p_pcm.size() < 4) {
+		return;
+	}
+	const int64_t frames = p_pcm.size() / 4; // 立体声 s16：每帧 4 字节
+	auto next = std::make_shared<hitmix::Music>();
+	next->frames = frames;
+	next->rate = p_rate;
+	next->pcm.resize((size_t)frames * 2);
+	std::memcpy(next->pcm.data(), p_pcm.ptr(), (size_t)frames * 4);
+	std::lock_guard<std::mutex> lock(layer->music_mutex);
+	layer->music = next;
+}
+
+void TamakiHitStream::clear_music() {
+	std::lock_guard<std::mutex> lock(layer->music_mutex);
+	layer->music.reset();
+}
+
+double TamakiHitStream::get_music_seconds() const {
+	std::lock_guard<std::mutex> lock(layer->music_mutex);
+	if (layer->music == nullptr || layer->music->rate <= 0) {
+		return 0.0;
+	}
+	return (double)layer->music->frames / (double)layer->music->rate;
 }
 
 void TamakiHitStream::reset_at(double p_sec) {

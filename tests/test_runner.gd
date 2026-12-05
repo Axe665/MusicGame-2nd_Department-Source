@@ -186,6 +186,7 @@ func _initialize() -> void:
 		"test_replay_mirror_restore",
 		"test_replay_infer_mirror",
 		"test_video_export_start_from_replay",
+		"test_audio_mix_frame_accumulator",
 		"test_ring_timeline_clock",
 		"test_background_brightness_applies",
 		"test_storyboard_roundtrip_lossless",
@@ -3402,6 +3403,31 @@ func test_replay_infer_mirror() -> bool:
 	export.mirror_mode = "rot180"
 	eq(export.mirror_mode, "rot180", "AUTO export carries the current mirror")
 	export.free()
+	return true
+
+
+## 统一混音的逐帧采样累加器：每帧 round((k+1)r/fps)-round(kr/fps)，长视频不漂。
+func test_audio_mix_frame_accumulator() -> bool:
+	var rate := 48000
+	for fps in [30.0, 59.94, 60.0, 120.0]:
+		var frames := VideoExport.frame_total(10000.0, int(fps))
+		var total := 0
+		var smallest := 1 << 30
+		var biggest := -1
+		for k in frames:
+			var step := AudioMix.frames_for_video_frame(k, rate, fps)
+			total += step
+			smallest = mini(smallest, step)
+			biggest = maxi(biggest, step)
+		ok(smallest >= 0, "frame step is non-negative at %d fps" % int(fps))
+		ok(biggest <= ceili(rate / fps),
+			"frame step stays within one frame at %d fps" % int(fps))
+		eq(total, roundi(float(frames) * float(rate) / fps),
+			"frame accumulator matches the video span at %d fps" % int(fps))
+	var long_total := 0
+	for k in 36000:
+		long_total += AudioMix.frames_for_video_frame(k, rate, 60.0)
+	eq(long_total, 36000 * 800, "10 minutes at 60fps does not drift")
 	return true
 
 

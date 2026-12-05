@@ -143,11 +143,11 @@ func _native_load_worker(paths: Dictionary) -> void:
 		var samples := AudioPCM.load_mono(String(paths[kind]), 48000)
 		if samples.is_empty():
 			continue
-		pcm[kind] = _pcm16(samples)
+		pcm[kind] = pcm16(samples)
 	_native_pcm = pcm
 
 
-static func _pcm16(samples: PackedFloat32Array) -> PackedByteArray:
+static func pcm16(samples: PackedFloat32Array) -> PackedByteArray:
 	var data := PackedByteArray()
 	data.resize(samples.size() * 2)
 	for i in samples.size():
@@ -208,6 +208,20 @@ func set_external_playback(value: bool) -> void:
 		_native_player.stop()
 
 
+## 统一混音：把 BGM 交给同一个原生层，之后 play()/play_at() 的打击音与它共用一个播放头。
+func set_music(pcm: PackedByteArray, rate: int) -> bool:
+	if _native_stream == null or not _native_stream.has_method("set_music"):
+		return false
+	_native_stream.call("set_music", pcm, rate)
+	return true
+
+
+## 回退到两播放器前必须清掉音乐，否则打击音播放器会顺带把 BGM 也放出来。
+func clear_music() -> void:
+	if _native_stream != null and _native_stream.has_method("clear_music"):
+		_native_stream.call("clear_music")
+
+
 func reset_native(sec: float) -> void:
 	if _native_stream != null:
 		_native_stream.call("reset_at", sec)
@@ -264,7 +278,7 @@ func _refresh_native_sample(kind: String) -> void:
 		_native_ids.erase(kind)
 		push_warning("HitSfx: 原生层无法解码 %s，回退到 AudioStreamPlayer。" % _native_paths[kind])
 		return
-	_native_stream.call("set_sample", id, _pcm16(samples), 48000)
+	_native_stream.call("set_sample", id, pcm16(samples), 48000)
 
 
 func _exit_tree() -> void:
@@ -376,15 +390,27 @@ static func _make_tick() -> AudioStreamWAV:
 
 
 func stream_path_for(kind: String) -> String:
-	if kind in HEAD_KINDS and not custom_head_path.is_empty():
-		return custom_head_path
-	if kind == "slide" and not custom_slide_path.is_empty():
-		return custom_slide_path
+	return path_for(kind, custom_head_path, custom_slide_path)
+
+
+## 某个 kind 实际使用的采样路径。导出/离线渲染没有自定义音效的加载状态，只能看路径。
+static func path_for(kind: String, head_path: String, slide_path: String) -> String:
+	if kind in HEAD_KINDS and not head_path.is_empty():
+		return head_path
+	if kind == "slide" and not slide_path.is_empty():
+		return slide_path
 	return String(PATHS.get(kind, ""))
 
 
+## 某个 kind 的基础音量（dB）。自定义开头音效统一用 VOLUME_DB，don/path 不拆成两档响度。
+static func base_db(kind: String, head_path: String) -> float:
+	if kind in HEAD_KINDS and not head_path.is_empty():
+		return VOLUME_DB
+	return float(KIND_DB.get(kind, VOLUME_DB))
+
+
 func _base_db(kind: String) -> float:
-	return VOLUME_DB if kind in HEAD_KINDS and _custom_head != null else float(KIND_DB.get(kind, VOLUME_DB))
+	return base_db(kind, custom_head_path if _custom_head != null else "")
 
 
 ## 预排：at_sec 是原生打击层的播放时间轴（不是谱面 ms），必须非降序提交。
