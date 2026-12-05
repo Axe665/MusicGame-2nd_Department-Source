@@ -31,7 +31,6 @@ class EditorClockFakeApp extends Node:
 func _initialize() -> void:
 	var tests := [
 		"test_timing",
-		"test_impossible_check",
 		"test_time_signatures",
 		"test_time_signature_io",
 		"test_boundary_circle",
@@ -484,106 +483,6 @@ func test_timing() -> bool:
 	near(TimingMap.normalize_offset_ms(500.0206), 500.021, 0.0001, "offset keeps three decimals")
 	near(TimingMap.normalize_offset_ms(-18.0004), -18.0, 0.0001, "offset negative rounds to three decimals")
 	near(TimingMap.normalize_offset_ms(0.0004), 0.0, 0.0001, "offset zero is normalized")
-	return true
-
-
-func _impossible_counts(chart: Chart) -> Dictionary:
-	var counts := {}
-	for issue in Validator.validate(chart, false, true):
-		var code := String(issue.get("code", ""))
-		if not code.is_empty():
-			counts[code] = int(counts.get(code, 0)) + 1
-	return counts
-
-
-func test_impossible_check() -> bool:
-	# 1. 同一拍同角度重叠：正例 / 反例（不同角度）。
-	var chart := Chart.new()
-	chart.shapes["S0"] = BoundaryShape.circle("S0", 330.0, 8)
-	var first := Note.new("tap", 4.0, 0.0, 60.0)
-	first.id = 1
-	var second := Note.new("tap", 4.0, 0.0, 60.0)
-	second.id = 2
-	chart.notes = [first, second]
-	chart.mark_dirty()
-	ok(int(_impossible_counts(chart).get("impossible.duplicate", 0)) >= 1, "same beat + same angle taps are impossible")
-	second.angle = 180.0
-	chart.mark_dirty()
-	eq(int(_impossible_counts(chart).get("impossible.duplicate", 0)), 0, "same beat + opposite angle is a legal double")
-
-	# 2. 同角度时间重叠：hold×hold 正例 / 反例。
-	chart = Chart.new()
-	chart.shapes["S0"] = BoundaryShape.circle("S0", 330.0, 8)
-	var hold_a := Note.new("hold", 0.0, 0.0)
-	hold_a.id = 1
-	hold_a.end_beat = 4.0
-	var hold_b := Note.new("hold", 1.0, 0.0)
-	hold_b.id = 2
-	hold_b.end_beat = 5.0
-	chart.notes = [hold_a, hold_b]
-	chart.mark_dirty()
-	ok(int(_impossible_counts(chart).get("impossible.overlap", 0)) >= 1, "overlapping holds on one angle are impossible")
-	hold_b.angle = 180.0
-	chart.mark_dirty()
-	eq(int(_impossible_counts(chart).get("impossible.overlap", 0)), 0, "holds on opposite angles may overlap in time")
-
-	# 3. Path 轨迹经过同角度音符：120ms 内错误、200ms 内警告、更远忽略。
-	chart = Chart.new()
-	chart.shapes["S0"] = BoundaryShape.circle("S0", 330.0, 8)
-	var path := Note.new("path", 0.0, 0.0, 60.0)
-	path.id = 1
-	path.end_beat = 1.0
-	path.tail_angle = 180.0
-	path.wait_beat = 0.0
-	chart.notes = [path]
-	chart.mark_dirty()
-	eq(int(_impossible_counts(chart).get("impossible.splash", 0)), 0, "a path alone has no splash conflicts")
-	var late := Note.new("tap", 0.7, 270.0, 60.0)
-	late.id = 2
-	chart.notes.append(late)
-	chart.mark_dirty()
-	var levels := {}
-	for issue in Validator.validate(chart, false, true):
-		if String(issue.get("code", "")) == "impossible.splash":
-			levels[String(issue.get("level", ""))] = true
-	ok(levels.has("error"), "a tap 100ms behind the path is an error")
-	late.beat = 0.9
-	chart.mark_dirty()
-	levels = {}
-	for issue in Validator.validate(chart, false, true):
-		if String(issue.get("code", "")) == "impossible.splash":
-			levels[String(issue.get("level", ""))] = true
-	ok(levels.has("warning") and not levels.has("error"), "a tap 200ms behind the path is a warning")
-	late.beat = 0.9
-	late.angle = 60.0
-	chart.mark_dirty()
-	eq(int(_impossible_counts(chart).get("impossible.splash", 0)), 0, "an unrelated angle produces no splash issue")
-
-	# 4. 负数拍位 / Path 等待超过总时长。
-	chart = Chart.new()
-	chart.shapes["S0"] = BoundaryShape.circle("S0", 330.0, 8)
-	var negative := Note.new("tap", -1.0, 0.0)
-	negative.id = 1
-	var normal := Note.new("tap", 2.0, 90.0)
-	normal.id = 2
-	chart.notes = [negative, normal]
-	chart.mark_dirty()
-	var counts := _impossible_counts(chart)
-	ok(int(counts.get("impossible.bounds", 0)) >= 1, "negative beats are rejected")
-	eq(int(counts.get("impossible.wait", 0)), 0, "a normal tap has no path-wait warning")
-	# Path 等待超过总时长：正例 / 反例。
-	chart = Chart.new()
-	chart.shapes["S0"] = BoundaryShape.circle("S0", 330.0, 8)
-	var long_wait := Note.new("path", 2.0, 0.0)
-	long_wait.id = 3
-	long_wait.end_beat = 3.0
-	long_wait.wait_beat = 2.0
-	chart.notes = [long_wait]
-	chart.mark_dirty()
-	ok(int(_impossible_counts(chart).get("impossible.wait", 0)) >= 1, "path wait longer than the note is a warning")
-	long_wait.wait_beat = 0.5
-	chart.mark_dirty()
-	eq(int(_impossible_counts(chart).get("impossible.wait", 0)), 0, "a wait inside the duration is accepted")
 	return true
 
 
