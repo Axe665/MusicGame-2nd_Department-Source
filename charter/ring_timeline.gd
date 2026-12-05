@@ -606,7 +606,7 @@ func _draw_content(canvas: CanvasItem) -> void:
 		return
 	var start: float = workspace.window_start()
 	var span: float = workspace.view_beats()
-	var bpb := maxf(1.0, chart.timing.beats_per_bar_at(start))
+	var bpb := maxf(1.0, chart.timing.bar_length_at(start))
 	_draw_ruler(canvas, start, span, bpb)
 	_draw_common_grid(canvas, start, span, bpb)
 	if not hidden_lanes.has(LANE_NOTES):
@@ -844,7 +844,7 @@ func _draw_lane(canvas: CanvasItem, lane: int, items: Array, chart: Chart, bpb: 
 		_draw_intro_segment(canvas, lane, items[0], chart, bpb, top, center, bar_h, color)
 	for i in items.size():
 		var start := beats[i]
-		var seg_bpb := maxf(1.0, chart.timing.beats_per_bar_at(start))
+		var seg_bpb := maxf(1.0, chart.timing.bar_length_at(start))
 		var end := RingWorkspace.span_end(beats, i, content_end, seg_bpb)
 		if lane == LANE_EVENTS and items[i] is BoundaryEvent:
 			end = maxf(start, (items[i] as BoundaryEvent).end_beat)
@@ -1050,7 +1050,7 @@ func _draw_segment_content(canvas: CanvasItem, lane: int, item, rect: Rect2, cha
 		if is_last:
 			label = "保持到结尾"
 		else:
-			label = "%s %.2f 秒" % [RingWorkspace.span_label(span_beats, maxf(1.0, chart.timing.beats_per_bar_at(start))), secs]
+			label = "%s %.2f 秒" % [RingWorkspace.span_label(span_beats, maxf(1.0, chart.timing.bar_length_at(start))), secs]
 			if has_target and target is Dictionary and width >= 180.0:
 				label += " → %s" % String((target as Dictionary).get("shape_id", ""))
 			if width >= 210.0:
@@ -1587,7 +1587,7 @@ func _hit_segment(lane: int, items: Array, pos: Vector2) -> int:
 	if chart != null:
 		var last := items.size() - 1
 		var start := _beat_of(items[last])
-		var bpb := maxf(1.0, chart.timing.beats_per_bar_at(start))
+		var bpb := maxf(1.0, chart.timing.bar_length_at(start))
 		var end := RingWorkspace.span_end([start], 0, workspace.content_end_beat(), bpb)
 		if lane == LANE_EVENTS and items[last] is BoundaryEvent:
 			end = maxf(start, (items[last] as BoundaryEvent).end_beat)

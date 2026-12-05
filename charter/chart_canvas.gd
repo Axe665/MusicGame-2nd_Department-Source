@@ -792,10 +792,8 @@ static func is_eighth_offset(offset: float) -> bool:
 
 ## 每条拍号都是 4/4 才算；中途换拍号就整体退回普通拍线。
 static func is_uniform_four_four(timing: TimingMap) -> bool:
-	for point in timing.points:
-		if point.beats_per_bar != 4:
-			return false
-	return true
+	return timing.uniform_bar_length() == 4.0 and timing.beat_unit_at(0.0) == 1.0 \
+		and timing.uniform_beats_per_bar() == 4
 
 
 ## 每几小节强调一次（小节底色与加粗线）。
@@ -823,20 +821,20 @@ func _draw_grid(plot: Rect2) -> void:
 			draw_string(font, Vector2(x - 12, plot.position.y - 7), label, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.52))
 	# 全谱 4/4 时：四条四分线一起加粗，每拍中点（小节八分位）画红线。
 	var emphasize := is_uniform_four_four(chart.timing)
-	var uniform_bpb := chart.timing.uniform_beats_per_bar()
+	var uniform_bar := chart.timing.uniform_bar_length()
 	var top_beat := scroll_beat
 	var bottom_beat := scroll_beat + _plot_visible_beats()
 	var limit_beat := chart.end_limit_beat()
 	var audio_end := chart.audio_end_beat()
 	# 每 4 小节交替一块极淡底色：段落起止不用数拍就能看出来。
-	if uniform_bpb > 0 and absf(_effective_px_per_beat() * uniform_bpb) >= 6.0:
-		var first_bar := floori(top_beat / uniform_bpb)
-		var last_bar := ceili(bottom_beat / uniform_bpb)
+	if uniform_bar > 0.0 and absf(_effective_px_per_beat() * uniform_bar) >= 6.0:
+		var first_bar := floori(top_beat / uniform_bar)
+		var last_bar := ceili(bottom_beat / uniform_bar)
 		for bar in range(first_bar, last_bar + 1):
 			if posmod(int(bar / BAR_ACCENT_EVERY), 2) == 0:
 				continue
-			var y0 := _beat_to_y(float(bar * uniform_bpb))
-			var y1 := _beat_to_y(float((bar + 1) * uniform_bpb))
+			var y0 := _beat_to_y(float(bar) * uniform_bar)
+			var y1 := _beat_to_y(float(bar + 1) * uniform_bar)
 			draw_rect(Rect2(plot.position.x, minf(y0, y1), plot.size.x, absf(y1 - y0)), Color(1, 1, 1, 0.028))
 	# 音频结束后的 4 小节余量压暗：告诉作者再往后没有声音。
 	if audio_end > 0.0 and audio_end < limit_beat:
@@ -846,25 +844,23 @@ func _draw_grid(plot: Rect2) -> void:
 			draw_rect(Rect2(plot.position.x, minf(y0, y1), plot.size.x, absf(y1 - y0)), Color(0, 0, 0, 0.22))
 	var beat_px := _effective_px_per_beat()
 	var label_step := 1
-	if uniform_bpb > 0:
-		var bar_px := beat_px * float(uniform_bpb)
+	if uniform_bar > 0.0:
+		var bar_px := beat_px * uniform_bar
 		if bar_px > 0.0:
 			while float(label_step) * bar_px < 26.0 and label_step < 64:
 				label_step *= 2
-	var first_beat := maxi(0, floori(top_beat) - 1)
-	var last_beat := ceili(bottom_beat) + 1
 	# 缩到 4px/拍 以下时拍线已经糊成一片，只留小节线，省掉成百上千条线。
 	var hide_beat_lines := beat_px < 4.0
-	for beat in range(first_beat, last_beat + 1):
-		var bpb := chart.timing.beats_per_bar_at(float(beat))
-		var is_bar := beat % bpb == 0
+	for entry in chart.timing.beat_lines(top_beat, bottom_beat):
+		var is_bar: bool = entry["bar_line"]
 		if hide_beat_lines and not is_bar:
 			continue
-		var y := _beat_to_y(float(beat))
+		var beat := float(entry["beat"])
+		var y := _beat_to_y(beat)
 		if y < plot.position.y - 2.0 or y > plot.end.y + 2.0:
 			continue
-		var bar_index := int(beat / bpb) if bpb > 0 else 0
-		var accent := is_bar and uniform_bpb > 0 and bar_index % BAR_ACCENT_EVERY == 0
+		var bar_index: int = entry["bar"]
+		var accent := is_bar and uniform_bar > 0.0 and bar_index % BAR_ACCENT_EVERY == 0
 		var width := 3.2 if accent else beat_line_width(is_bar, emphasize)
 		# 4/4 谱把拍线提到和红线同一观感，普通谱面维持原来的淡线。
 		var beat_alpha := (0.55 if accent else (0.38 if is_bar else 0.30)) if emphasize else (0.17 if is_bar else 0.075)
@@ -875,8 +871,7 @@ func _draw_grid(plot: Rect2) -> void:
 			if bar_index % label_step == 0:
 				draw_string(font, Vector2(1, y + 4), str(bar_index + 1), HORIZONTAL_ALIGNMENT_RIGHT, 24, 11, Color(1, 1, 1, label_alpha))
 		elif beat_px >= 11.0:
-			var within := beat % bpb + 1
-			draw_string(font, Vector2(6, y + 3), str(within), HORIZONTAL_ALIGNMENT_RIGHT, 19, 9, Color(1, 1, 1, label_alpha * 0.8))
+			draw_string(font, Vector2(6, y + 3), str(int(entry["unit"])), HORIZONTAL_ALIGNMENT_RIGHT, 19, 9, Color(1, 1, 1, label_alpha * 0.8))
 	draw_string(font, Vector2(2, plot.position.y - 8), "小节", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.45))
 	if audio_end > 0.0:
 		var ay := _beat_to_y(audio_end)
@@ -911,8 +906,12 @@ func _draw_beat_subdivisions(plot: Rect2, emphasize: bool) -> void:
 	var last_beat := ceili(scroll_beat + _visible_beats() + 1.0)
 	var points := PackedVector2Array()
 	var eighths := PackedVector2Array()
+	var timing: TimingMap = _app.chart.timing if _app.chart != null else null
 	for beat in range(first_beat, last_beat + 1):
 		for offset in offsets:
+			# 分母拍线（6/8 的每个八分）已经由主网格画出，细分线不要叠上去。
+			if timing != null and timing.is_signature_line(float(beat) + offset):
+				continue
 			var y := _beat_to_y(float(beat) + offset)
 			if y < plot.position.y - 0.5 or y > plot.end.y + 0.5:
 				continue

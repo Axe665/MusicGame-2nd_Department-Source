@@ -27,6 +27,9 @@ static func chart_to_dict(chart: Chart) -> Dictionary:
 	var timing_points: Array[Dictionary] = []
 	for point in chart.timing.points:
 		timing_points.append(point.to_dict())
+	var signature_rows: Array[Dictionary] = []
+	for signature in chart.timing.signatures:
+		signature_rows.append(signature.to_dict())
 	var shape_code := BoundaryShape.shapes_to_code(chart.sorted_shapes())
 	# 直接对原始数组排序，不读 Chart 的排序缓存：缓存失效一旦漏掉，
 	# 这里会把新加的关键帧整帧丢掉（存盘/撤销快照都会少一帧）。
@@ -202,6 +205,9 @@ static func chart_to_dict(chart: Chart) -> Dictionary:
 			"rail_snap": bool(chart.editor.get("rail_snap", true)),
 		},
 	}
+	# 只有真的用了拍号关键帧才写这个键：老谱存盘结果保持逐字节不变。
+	if not signature_rows.is_empty():
+		result["timing"]["signatures"] = signature_rows
 	# 只有真的用了配色才写这两个键：老谱存盘结果保持逐字节不变。
 	if not chart.palette.is_empty():
 		result["palette"] = _palette_rows(chart)
@@ -446,6 +452,13 @@ static func chart_from_dict(data: Dictionary, state = null) -> Chart:
 		if raw is Dictionary:
 			chart.timing.points.append(TimingPoint.from_dict(raw))
 	chart.timing.sort_points()
+	chart.timing.signatures.clear()
+	var signatures_raw: Variant = timing_data.get("signatures", [])
+	if signatures_raw is Array:
+		for raw in signatures_raw:
+			if raw is Dictionary:
+				chart.timing.signatures.append(TimeSignature.from_dict(raw))
+	chart.timing.sort_signatures()
 	chart.groups.clear()
 	var groups_raw: Variant = data.get("groups", [])
 	if groups_raw is Array:

@@ -72,6 +72,8 @@ var track_glow: bool = true
 var path_style: String = Preview3D.PATH_STYLES[0]
 ## 时间页：改 BPM 时让后面的音符/事件保持真实毫秒位置（而不是保持拍位）。
 var bpm_lock_ms: bool = false
+## 编辑后后台重算无理/非法音符并显示在检查器「检查」页。
+var check_impossible: bool = true
 ## long / short / off
 var cursor_trail: String = "long"
 ## full / light / off
@@ -728,6 +730,7 @@ func _load_settings() -> void:
 			var style_mode := String(data.get("path_style", path_style))
 			path_style = style_mode if style_mode in Preview3D.PATH_STYLES else Preview3D.PATH_STYLES[0]
 			bpm_lock_ms = bool(data.get("bpm_lock_ms", bpm_lock_ms))
+			check_impossible = bool(data.get("check_impossible", check_impossible))
 			var trail_mode := String(data.get("cursor_trail", cursor_trail))
 			cursor_trail = trail_mode if trail_mode in ["long", "short", "off"] else "long"
 			var fx_mode := String(data.get("fx_budget", fx_budget))
@@ -1098,7 +1101,7 @@ func queue_save_settings() -> void:
 
 
 func save_settings() -> void:
-	var data := {"settings_version": 1, "path_wait_indicator": path_wait_indicator, "note_skin": note_skin, "show_perfect_fx": show_perfect_fx, "show_timing_detail": show_timing_detail, "show_track_particles": show_track_particles, "mute_hit_sfx": mute_hit_sfx, "hit_sfx_custom_head": hit_sfx_custom_head, "path_sfx_custom": path_sfx_custom, "ffmpeg": ffmpeg_path, "frame_cap": frame_cap, "video_encoder": video_encoder, "audio_buffer_ms": audio_buffer_ms, "audio_device": audio_device, "audio_backend": audio_backend, "playtest_offset_ms": playtest_offset_ms, "audio_latency_ms": audio_latency_ms, "music_volume": music_volume, "sfx_volume": sfx_volume, "dynamic_offset": dynamic_offset, "reduce_motion": reduce_motion, "playtest_auto": playtest_auto, "playtest_mirror": playtest_mirror, "playback_scroll": playback_scroll, "background_brightness": background_brightness, "mouse_tilt": mouse_tilt, "startup_tabs": startup_tabs, "osu_favorites": osu_favorites, "last_bias_ms": last_bias_ms, "cursor_scale": cursor_scale, "flow_scale": flow_scale, "aa_2d_level": aa_2d_level, "msaa_3d_level": msaa_3d_level, "ring_pad_rect": ring_pad_rect, "angle_divisions": angle_divisions, "note_detail_fine": note_detail_fine, "note_glow": note_glow, "track_glow": track_glow, "path_style": path_style, "bpm_lock_ms": bpm_lock_ms, "cursor_trail": cursor_trail, "fx_budget": fx_budget, "ring_3d_scale": ring_3d_scale, "bar_lines": bar_lines, "quality_preset": quality_preset, "auto_quality_preset": auto_quality_preset, "auto_quality_measured": auto_quality_measured, "renderer_mode": renderer_mode,
+	var data := {"settings_version": 1, "path_wait_indicator": path_wait_indicator, "note_skin": note_skin, "show_perfect_fx": show_perfect_fx, "show_timing_detail": show_timing_detail, "show_track_particles": show_track_particles, "mute_hit_sfx": mute_hit_sfx, "hit_sfx_custom_head": hit_sfx_custom_head, "path_sfx_custom": path_sfx_custom, "ffmpeg": ffmpeg_path, "frame_cap": frame_cap, "video_encoder": video_encoder, "audio_buffer_ms": audio_buffer_ms, "audio_device": audio_device, "audio_backend": audio_backend, "playtest_offset_ms": playtest_offset_ms, "audio_latency_ms": audio_latency_ms, "music_volume": music_volume, "sfx_volume": sfx_volume, "dynamic_offset": dynamic_offset, "reduce_motion": reduce_motion, "playtest_auto": playtest_auto, "playtest_mirror": playtest_mirror, "playback_scroll": playback_scroll, "background_brightness": background_brightness, "mouse_tilt": mouse_tilt, "startup_tabs": startup_tabs, "osu_favorites": osu_favorites, "last_bias_ms": last_bias_ms, "cursor_scale": cursor_scale, "flow_scale": flow_scale, "aa_2d_level": aa_2d_level, "msaa_3d_level": msaa_3d_level, "ring_pad_rect": ring_pad_rect, "angle_divisions": angle_divisions, "note_detail_fine": note_detail_fine, "note_glow": note_glow, "track_glow": track_glow, "path_style": path_style, "bpm_lock_ms": bpm_lock_ms, "check_impossible": check_impossible, "cursor_trail": cursor_trail, "fx_budget": fx_budget, "ring_3d_scale": ring_3d_scale, "bar_lines": bar_lines, "quality_preset": quality_preset, "auto_quality_preset": auto_quality_preset, "auto_quality_measured": auto_quality_measured, "renderer_mode": renderer_mode,
 		"hud_scale": hud_scale, "hud_combo_mode": hud_combo_mode, "hud_progress_style": hud_progress_style,
 		"hud_judge_position": hud_judge_position, "hud_judge_filter": hud_judge_filter, "hud_opacity": hud_opacity,
 		"hud_show_title": hud_show_title, "hud_show_difficulty": hud_show_difficulty,
@@ -1198,6 +1201,10 @@ func set_chart(new_chart: Chart, path: String = "", mark_dirty: bool = false) ->
 	playhead_beat = 0.0
 	undo.clear()
 	selected_notes.clear()
+	# 打开/切换难度时旧结果不属于新谱面，先清空，等后台校验回来再填检查页。
+	_validated_chart = null
+	_validated_version = -1
+	_validation_result = []
 	selected_region_id = -1
 	selected_event_id = ""
 	selected_shape_id = chart.default_shape_id if chart != null else "S0"
@@ -1479,7 +1486,7 @@ func _begin_chart_work(validate: bool, save: bool) -> void:
 	# Transfer the snapshot out of the bound arguments so its resources can
 	# also be released on the worker when the job ends.
 	var input: Array[Chart] = [detached]
-	var error: Error = _chart_worker.start(_run_chart_work.bind(input, validate, target), Thread.PRIORITY_LOW)
+	var error: Error = _chart_worker.start(_run_chart_work.bind(input, validate, target, check_impossible), Thread.PRIORITY_LOW)
 	if error != OK:
 		_chart_worker = null
 		_job_chart = null
@@ -1488,7 +1495,7 @@ func _begin_chart_work(validate: bool, save: bool) -> void:
 		if validate:
 			# Thread creation can fail under system pressure. Keep validation
 			# available for the explicit playtest request.
-			_accept_chart_validation(source, version, Validator.validate(detached))
+			_accept_chart_validation(source, version, Validator.validate(detached, true, check_impossible))
 
 
 func _copy_chart_for_worker(source: Chart, version: int) -> Chart:
@@ -1514,6 +1521,9 @@ func _copy_chart_for_worker(source: Chart, version: int) -> Chart:
 	copy.regions = []
 	for point in source.timing.points:
 		copy.timing.points.append(TimingPoint.new(point.beat, point.bpm, point.beats_per_bar))
+	copy.timing.signatures.clear()
+	for signature in source.timing.signatures:
+		copy.timing.signatures.append(TimeSignature.new(signature.beat, signature.numerator, signature.denominator))
 	for key: Variant in source.shapes:
 		var shape: BoundaryShape = source.shapes[key] as BoundaryShape
 		if shape == null:
@@ -1546,13 +1556,13 @@ func _copy_chart_for_worker(source: Chart, version: int) -> Chart:
 	return copy
 
 
-static func _run_chart_work(input: Array[Chart], validate: bool, target: String) -> Dictionary:
+static func _run_chart_work(input: Array[Chart], validate: bool, target: String, impossible: bool = true) -> Dictionary:
 	var detached: Chart = input.pop_back()
 	var result: Dictionary = {}
 	if not target.is_empty():
 		result["save"] = ChartIO.write_chart_text(target, ChartIO.to_json(detached))
 	if validate:
-		result["validation"] = Validator.validate(detached)
+		result["validation"] = Validator.validate(detached, true, impossible)
 	return result
 
 
@@ -2337,12 +2347,25 @@ func _emit_validation() -> void:
 	_validation_timer = 0.12
 
 
+func set_check_impossible(value: bool) -> void:
+	if check_impossible == value:
+		return
+	check_impossible = value
+	queue_save_settings()
+	_emit_validation()
+
+
 func validation_issues() -> Array[Dictionary]:
 	if chart == null:
 		return []
 	if chart == _validated_chart and chart.version == _validated_version:
 		return _validation_result
 	return Validator.validate(chart)
+
+
+## 检查页用：只读最近一次异步结果，绝不在绘制/翻页路径上同步跑全谱校验。
+func cached_validation_issues() -> Array[Dictionary]:
+	return _validation_result
 
 
 func validate_for_playtest(source: Chart) -> Array[Dictionary]:

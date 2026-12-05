@@ -560,7 +560,7 @@ func _start_play() -> void:
 
 func _start_countdown() -> void:
 	# 用开始拍所在小节的拍号与 BPM：4/4 就是 4 拍，滴答和歌曲同一拍速。
-	_countdown_beats = maxi(2, chart.timing.beats_per_bar_at(start_beat))
+	_countdown_beats = maxi(2, int(ceilf(chart.timing.bar_length_at(start_beat))))
 	_countdown_bpm = maxf(20.0, chart.timing.bpm_at(start_beat))
 	# 最后一拍就是开始提示音：GO 本身算第 N 拍，所以只数 N-1 个间隔；画面从 N-1 开始。
 	_countdown_sec = float(_countdown_beats - 1) * 60.0 / _countdown_bpm

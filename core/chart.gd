@@ -800,7 +800,7 @@ func duration_beats() -> float:
 
 
 func bar_length() -> float:
-	return float(timing.beats_per_bar_at(0.0))
+	return maxf(1.0, timing.bar_length_at(0.0))
 
 
 ## 音频长度（毫秒）：导入歌曲或加载播放流时写入 editor，没有就返回 0。
@@ -825,8 +825,8 @@ func content_end_beat() -> float:
 ## 编辑器可滚动/可跳转的终点：内容末尾再留 4 小节。
 func end_limit_beat() -> float:
 	var last := content_end_beat()
-	var bpb := maxf(1.0, float(timing.beats_per_bar_at(last)))
-	return last + bpb * 4.0
+	var bar := maxf(1.0, timing.bar_length_at(last))
+	return last + bar * 4.0
 
 
 # ---------------------------------------------------------------- 配色分组

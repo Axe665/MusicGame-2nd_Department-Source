@@ -1044,7 +1044,7 @@ func _sync_time_tool(force: bool = false) -> void:
 				_sync_last_spin = spin_value
 				_beat_spin.set_value_no_signal(spin_value)
 		if _time_label != null and chart() != null:
-			var bpb := maxf(1.0, chart().timing.beats_per_bar_at(beat))
+			var bpb := maxf(1.0, chart().timing.bar_length_at(beat))
 			var text := "第 %d 小节，拍 %.1f / %d" % [int(floorf(beat / bpb)) + 1, fmod(beat, bpb), int(bpb)]
 			if _time_label.text != text:
 				_time_label.text = text
