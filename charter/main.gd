@@ -287,6 +287,14 @@ func _ready() -> void:
 	_build_ui()
 	resized.connect(_on_editor_resized)
 	get_window().size_changed.connect(_on_editor_resized)
+	# 窗口比屏幕可用区域还大时先收回去，否则底边/右边会被裁掉。
+	var usable := DisplayServer.screen_get_usable_rect()
+	if usable.size.x > 0 and usable.size.y > 0:
+		var current := DisplayServer.window_get_size()
+		if current.x > usable.size.x or current.y > usable.size.y:
+			DisplayServer.window_set_size(Vector2i(
+				mini(current.x, usable.size.x), mini(current.y, usable.size.y)))
+	get_window().min_size = Vector2i(900, 600)
 	# 桌面拖拽：把支持的文件直接拖进窗口就能打开/导入。
 	get_window().files_dropped.connect(_on_files_dropped)
 	call_deferred("_on_editor_resized")
@@ -620,6 +628,23 @@ func _on_editor_resized() -> void:
 		_set_preview_collapsed(true, false)
 	elif width >= 1180.0 and _app.preview_collapsed:
 		_set_preview_collapsed(false, false)
+	_apply_panel_budget()
+
+
+## 横向预算：窗口变窄时先收预览/检查器，别让整行超过窗口宽度把右侧裁掉。
+## 拖拽保存的宽度仍然记为「偏好值」，窗口变宽后自动恢复。
+func _apply_panel_budget() -> void:
+	if _app == null or _preview_panel == null or _main_row == null:
+		return
+	var width := float(DisplayServer.window_get_size().x)
+	# 12px 给两条拖拽把手，320px 是画布不能低于的最小宽度。
+	var budget := maxf(360.0, width - 320.0 - 12.0)
+	var preview := clampf(float(_app.preview_width), 240.0, 720.0)
+	var inspector := clampf(float(_app.inspector_width), 240.0, 720.0)
+	_preview_panel.custom_minimum_size.x = minf(preview, maxf(220.0, budget * 0.46))
+	var wrap := _main_row.get_node_or_null("InspectorWrap") as Control
+	if wrap != null:
+		wrap.custom_minimum_size.x = minf(inspector, maxf(220.0, budget * 0.42))
 
 
 func _build_ui() -> void:
@@ -938,7 +963,7 @@ func _build_ui() -> void:
 	preview_box.add_child(_preview)
 
 	var center := VBoxContainer.new()
-	center.custom_minimum_size = Vector2(520, 0)
+	center.custom_minimum_size = Vector2(320, 0)
 	center.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	center.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	center.size_flags_stretch_ratio = 47.0

@@ -439,6 +439,15 @@ func play_at(kind: String, at_sec: float, pitch: float = 1.0, db_offset: float =
 	return true
 
 
+## UI / 结算音必须走 Godot 播放器池：统一混音模式下打击音是塞进正在播放的
+## 原生流里的，歌曲结束后那个流已经停了，push_hit 不会有人消费 → 结算音消失。
+func play_ui(kind: String, pitch: float = 1.0, db_offset: float = 0.0) -> void:
+	var native := _native_enabled
+	_native_enabled = false
+	play(kind, pitch, db_offset)
+	_native_enabled = native
+
+
 func play(kind: String, pitch: float = 1.0, db_offset: float = 0.0) -> void:
 	if muted:
 		return

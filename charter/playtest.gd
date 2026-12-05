@@ -1125,7 +1125,8 @@ func _build_ui() -> void:
 			_sfx.play_tick(pitch))
 	_results.badge_landed.connect(func() -> void:
 		if _sfx != null:
-			_sfx.play("bell", 1.18, -12.0))
+			# 结算时音乐已经结束，打击音的原生流不再混音，必须走播放器池。
+			_sfx.play_ui("bell", 1.18, -12.0))
 
 
 
