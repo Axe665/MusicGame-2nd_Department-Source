@@ -722,6 +722,13 @@ static func wave_half_width(plot: Rect2) -> float:
 	return plot.size.x * 0.5 - 8.0
 
 
+## 峰值到横线半幅的映射：按平方压低弱信号（对齐 Visual Maimai 的 pow(sample, 2)）。
+## peak 按 0..1 夹紧；half <= 0 时照算，结果 <= 0 由调用方跳过。
+static func wave_span(peak: float, half: float) -> float:
+	var p := clampf(peak, 0.0, 1.0)
+	return p * p * half
+
+
 ## 网格内的音频振幅：每个可见时间行画一条以绘图区中线为轴的横线。
 ## 画在网格之前，网格线、区域和音符都压在它上面。
 func _draw_waveform(plot: Rect2) -> void:
@@ -732,6 +739,8 @@ func _draw_waveform(plot: Rect2) -> void:
 		return
 	var chart: Chart = _app.chart
 	var center_x := plot.get_center().x
+	draw_line(Vector2(center_x, plot.position.y), Vector2(center_x, plot.end.y),
+		Color(UITheme.MUTED.r, UITheme.MUTED.g, UITheme.MUTED.b, 0.25), 1.0)
 	var top_beat := minf(_y_to_beat(plot.position.y), _y_to_beat(plot.end.y))
 	var bottom_beat := maxf(_y_to_beat(plot.position.y), _y_to_beat(plot.end.y))
 	# 一行一像素：再稀就是一条条横杠，填不出包络。
@@ -741,7 +750,7 @@ func _draw_waveform(plot: Rect2) -> void:
 	lines.resize(envelope.size() * 2)
 	var count := 0
 	for i in envelope.size():
-		var span := envelope[i] * half
+		var span := wave_span(envelope[i], half)
 		if span < 0.5:
 			continue
 		var y := _beat_to_y(lerpf(top_beat, bottom_beat, float(i + 1) / float(rows)))
