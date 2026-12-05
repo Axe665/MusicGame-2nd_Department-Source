@@ -79,6 +79,62 @@ class StreamDecoder:
 				return
 		stream.call("end_music_stream", generation)
 
+	## 循环模式：先把 [start_sec, start_sec + length_sec] 解进内存，再由这条线程反复推
+	## 同一份字节。每圈恰好 len_frames 帧，第 N 圈和第 N+1 圈逐字节相同，接缝无间隙。
+	func start_loop(stream: Object, path: String, rate: int, start_sec: float, length_sec: float) -> bool:
+		stop()
+		if stream == null or rate <= 0 or length_sec <= 0.0 or not MediaIO.has_ffmpeg():
+			return false
+		var resolved := AudioPCM.resolve(path)
+		if resolved.is_empty():
+			return false
+		var generation := int(stream.call("get_music_stream_generation"))
+		if generation == 0:
+			return false
+		var proc := OS.execute_with_pipe(MediaIO.exe(),
+			AudioMix.range_args(resolved, rate, start_sec, length_sec), false)
+		var pipe: FileAccess = proc.get("stdio")
+		if pipe == null:
+			return false
+		_stream = stream
+		_pid = int(proc.get("pid", -1))
+		_stopped = false
+		_thread = Thread.new()
+		if _thread.start(_pump_loop.bind(stream, generation, pipe, rate, length_sec)) != OK:
+			stop()
+			return false
+		return true
+
+	func _pump_loop(stream: Object, generation: int, pipe: FileAccess, rate: int,
+			length_sec: float) -> void:
+		# 先把区间整段解进内存；stop() 会杀掉 ffmpeg，不会卡住调用方等解码。
+		var pcm := PackedByteArray()
+		while not _stopped:
+			var data := pipe.get_buffer(CHUNK)
+			if data.is_empty():
+				if _pid <= 0 or not OS.is_process_running(_pid):
+					break
+				OS.delay_msec(2)
+				continue
+			pcm.append_array(data)
+		if _stopped:
+			return
+		_pid = -1
+		pcm.resize(roundi(length_sec * float(rate)) * 4)
+		if pcm.is_empty():
+			stream.call("end_music_stream", generation)
+			return
+		# 每圈推恰好 len 帧，第 N 圈与第 N+1 圈逐字节相同，接缝无间隙。
+		while not _stopped:
+			var offset := 0
+			while offset < pcm.size() and not _stopped:
+				var chunk := pcm.slice(offset, mini(CHUNK, pcm.size() - offset))
+				var frames := int(stream.call("push_music_pcm", chunk, generation))
+				if frames <= 0:
+					OS.delay_msec(2)
+				else:
+					offset += frames * 4
+
 	## 杀掉 ffmpeg（管道 EOF），等线程退出。seek/重开/退出都先调它。
 	func stop() -> void:
 		_stopped = true
@@ -119,6 +175,44 @@ static func export_setting() -> String:
 		if arg.begins_with("--audio-export="):
 			value = String(arg).trim_prefix("--audio-export=")
 	return "engine" if value == "engine" else "legacy"
+
+
+## ffmpeg 参数：把 [start, start+len] 解成 s16le 立体声 @ rate。
+static func range_args(resolved: String, rate: int, start_sec: float, length_sec: float) -> Array:
+	var args := ["-hide_banner", "-nostdin", "-loglevel", "error"]
+	if start_sec > 0.0:
+		args.append_array(["-ss", "%.6f" % start_sec])
+	args.append_array(["-i", resolved, "-t", "%.6f" % length_sec, "-vn",
+		"-f", "s16le", "-ac", "2", "-ar", str(rate), "pipe:1"])
+	return args
+
+
+## 解出 [start_sec, start_sec + length_sec] 的 s16le 立体声 PCM，并截断/补静音到
+## 恰好 round(length_sec * rate) 帧。循环点用整数帧算长度，不按秒攒，避免逐圈漂移。
+static func decode_range(path: String, rate: int, start_sec: float, length_sec: float) -> PackedByteArray:
+	if path.is_empty() or rate <= 0 or length_sec <= 0.0 or not MediaIO.has_ffmpeg():
+		return PackedByteArray()
+	var resolved := AudioPCM.resolve(path)
+	if resolved.is_empty():
+		return PackedByteArray()
+	var proc := OS.execute_with_pipe(MediaIO.exe(),
+		range_args(resolved, rate, start_sec, length_sec), false)
+	var pipe: FileAccess = proc.get("stdio")
+	if pipe == null:
+		return PackedByteArray()
+	var pid := int(proc.get("pid", -1))
+	var pcm := PackedByteArray()
+	while true:
+		var data := pipe.get_buffer(StreamDecoder.CHUNK)
+		if data.is_empty():
+			if pid <= 0 or not OS.is_process_running(pid):
+				break
+			OS.delay_msec(2)
+			continue
+		pcm.append_array(data)
+	# 重采样/容器时间戳可能多给或少给一两帧：以整数帧长度为准。
+	pcm.resize(roundi(length_sec * float(rate)) * 4)
+	return pcm
 
 
 ## 把任意 Godot 能播的音频解成 s16le 立体声交错 @ rate。解码结果按路径/修改时间缓存。

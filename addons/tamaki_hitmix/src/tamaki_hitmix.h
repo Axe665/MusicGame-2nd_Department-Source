@@ -126,6 +126,8 @@ class TamakiHitPlayback : public AudioStreamPlayback {
 	double ring_pos = 0.0;
 	std::atomic<float> music_gain{ 1.0f };
 	std::atomic<float> sfx_gain{ 1.0f };
+	// 原生循环（对齐 BASS BassFlags.Loop）：生产者反复喂同一段 PCM，混音器到长度不停。
+	std::atomic<bool> loop_enabled{ false };
 	// Master 前瞻限幅：lookahead 帧的延迟线 + 滑动窗口峰值 + 释放。离线渲染同样走它。
 	std::vector<float> limit_l;
 	std::vector<float> limit_r;
@@ -175,6 +177,8 @@ public:
 	int32_t get_last_block_frames() const;
 	double get_max_block_gap_ms() const;
 	void set_gains(float p_music, float p_sfx);
+	void set_loop(bool p_on);
+	bool is_looped() const;
 	// 离线渲染用同一段 _mix()；不打开也不依赖 AudioServer/设备。
 	void start_offline(double p_from_sec);
 	godot::PackedByteArray render_offline(int32_t p_frames);
@@ -193,6 +197,8 @@ class TamakiHitStream : public AudioStream {
 
 	std::shared_ptr<hitmix::Layer> layer;
 	double length_sec = 0.0;
+	// 原生循环：起播时复制给 playback；playback 上的 set_loop() 可运行时切换。
+	bool loop_enabled = false;
 
 protected:
 	static void _bind_methods();
@@ -208,6 +214,8 @@ public:
 	int get_layer_id() const;
 	int get_live_bank_count() const;
 	void set_length(double p_seconds);
+	void set_loop(bool p_on);
+	bool is_looped() const;
 	void set_sample(int p_sample_id, const PackedByteArray &p_pcm, int p_rate);
 	void cut_sample(int p_sample_id);
 	void push_hit(int p_sample_id, float p_pitch, float p_gain, float p_pan = 0.0f);

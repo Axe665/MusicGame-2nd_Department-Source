@@ -138,6 +138,8 @@ void TamakiHitStream::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("clear_music_stream"), &TamakiHitStream::clear_music_stream);
 	ClassDB::bind_method(D_METHOD("get_music_stream_generation"), &TamakiHitStream::get_music_stream_generation);
 	ClassDB::bind_method(D_METHOD("get_music_resident_bytes"), &TamakiHitStream::get_music_resident_bytes);
+	ClassDB::bind_method(D_METHOD("set_loop", "on"), &TamakiHitStream::set_loop);
+	ClassDB::bind_method(D_METHOD("is_looped"), &TamakiHitStream::is_looped);
 }
 
 void TamakiHitPlayback::_bind_methods() {
@@ -153,6 +155,8 @@ void TamakiHitPlayback::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_amplitudes"), &TamakiHitPlayback::get_amplitudes);
 	ClassDB::bind_method(D_METHOD("set_limiter_release", "release_ms"), &TamakiHitPlayback::set_limiter_release);
 	ClassDB::bind_method(D_METHOD("get_limiter_lookahead_ms"), &TamakiHitPlayback::get_limiter_lookahead_ms);
+	ClassDB::bind_method(D_METHOD("set_loop", "on"), &TamakiHitPlayback::set_loop);
+	ClassDB::bind_method(D_METHOD("is_looped"), &TamakiHitPlayback::is_looped);
 }
 
 void TamakiHitPlayback::set_layer(hitmix::Layer *p_layer, float p_mix_rate, double p_length) {
@@ -225,6 +229,14 @@ void TamakiHitPlayback::set_gains(float p_music, float p_sfx) {
 	sfx_gain.store(std::max(0.0f, p_sfx), std::memory_order_relaxed);
 }
 
+void TamakiHitPlayback::set_loop(bool p_on) {
+	loop_enabled.store(p_on, std::memory_order_relaxed);
+}
+
+bool TamakiHitPlayback::is_looped() const {
+	return loop_enabled.load(std::memory_order_relaxed);
+}
+
 // 音乐长度优先：统一流用音乐决定结尾，回退路径仍用 set_length()。
 static double playback_length(const std::shared_ptr<const hitmix::Music> &music, double length_sec) {
 	if (music != nullptr && music->rate > 0) {
@@ -236,6 +248,10 @@ static double playback_length(const std::shared_ptr<const hitmix::Music> &music,
 bool TamakiHitPlayback::_is_playing() const {
 	if (!active) {
 		return false;
+	}
+	// 原生循环：生产者会一直喂同一段 PCM，playhead 越过曲长也仍在放。
+	if (loop_enabled.load(std::memory_order_relaxed)) {
+		return true;
 	}
 	const hitmix::MusicRing *r = layer != nullptr ? layer->stream.load(std::memory_order_acquire) : nullptr;
 	double length = length_sec;
@@ -332,7 +348,8 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 	const double length = (ring != nullptr && ring->rate > 0 && ring->length_frames > 0)
 			? (double)ring->length_frames / (double)ring->rate
 			: playback_length(music, length_sec);
-	if (length > 0.0 && (double)playhead.load() / mix_rate >= length) {
+	if (!loop_enabled.load(std::memory_order_relaxed) && length > 0.0
+			&& (double)playhead.load() / mix_rate >= length) {
 		drop_voices_now();
 		return 0;
 	}
@@ -800,6 +817,7 @@ Ref<AudioStreamPlayback> TamakiHitStream::_instantiate_playback() const {
 	Ref<TamakiHitPlayback> playback;
 	playback.instantiate();
 	playback->set_layer(layer.get(), (float)AudioServer::get_singleton()->get_mix_rate(), length_sec);
+	playback->set_loop(loop_enabled);
 	return playback;
 }
 
@@ -813,6 +831,14 @@ int TamakiHitStream::get_live_bank_count() const {
 
 void TamakiHitStream::set_length(double p_seconds) {
 	length_sec = std::max(0.0, p_seconds);
+}
+
+void TamakiHitStream::set_loop(bool p_on) {
+	loop_enabled = p_on;
+}
+
+bool TamakiHitStream::is_looped() const {
+	return loop_enabled;
 }
 
 void TamakiHitStream::set_sample(int p_sample_id, const PackedByteArray &p_pcm, int p_rate) {

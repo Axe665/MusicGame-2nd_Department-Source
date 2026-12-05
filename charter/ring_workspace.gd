@@ -1578,6 +1578,13 @@ func _toggle_loop() -> void:
 	_loop_button.text = "循环中 %.1f–%.1f 拍" % [start, end] if _loop_on else "循环本段"
 
 
+## 谱面换了以后同步按钮状态：编辑器从 editor.loop 恢复循环区间。
+func set_loop_state(start: float, end: float, enabled: bool) -> void:
+	_loop_on = enabled
+	if _loop_button != null:
+		_loop_button.text = "循环中 %.1f–%.1f 拍" % [start, end] if enabled and end > start else "循环本段"
+
+
 func _key_beats() -> Array[float]:
 	var beats: Array[float] = []
 	if chart() == null:
