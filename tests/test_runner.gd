@@ -66,6 +66,7 @@ func _initialize() -> void:
 		"test_red_region_approach_window",
 		"test_path_preview_visibility",
 		"test_path_stroke_cache",
+		"test_path_static_cache",
 		"test_path_erase_overlap",
 		"test_path_erase_merge",
 		"test_path_run_split",
@@ -1766,6 +1767,40 @@ func test_path_stroke_cache() -> bool:
 	ok(is_same(marks, Preview3D._path_chevron_samples(stroke, 0, piece, 40.0, 20.0, 0.0, 8.0)), "chevrons are reused")
 	preview._path_stroke_runs(chart, note, 0.2, "projected-again", 8)
 	ok(stroke.bands.is_empty() and stroke.chevrons.is_empty(), "reprojecting drops the cached geometry")
+	preview.free()
+	return true
+
+
+## Path 的静态缓存：端点复用、箭头四边形烘焙、静止形状的 BoundaryFrame 复用。
+func test_path_static_cache() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	chart.shapes["S0"] = BoundaryShape.circle("S0", 300.0, 48)
+	chart.default_shape_id = "S0"
+	var note := Note.new("path", 0.0, 90.0, 60.0)
+	note.id = 7
+	note.end_beat = 2.0
+	note.tail_angle = 120.0
+	var preview := PathStrokeProbe.new()
+	var runs: Array[PackedVector2Array] = preview._path_stroke_runs(chart, note, 0.0, "static", 8)
+	var stroke: Preview3D.PathStroke = preview._path_strokes[note]
+	eq(stroke.endpoints_key, "static", "endpoints are cached with the projection")
+	eq(stroke.head_screen, stroke.points[0], "head endpoint reuses the first sample")
+	eq(stroke.tail_screen, stroke.points[stroke.count], "tail endpoint reuses the last sample")
+	ok(runs.size() >= 1, "the cached stroke keeps its visible runs")
+	var frame_a := preview._frame_for(chart, 0.0)
+	var frame_b := preview._frame_for(chart, 1.0)
+	ok(frame_a == frame_b, "a static shape reuses the same BoundaryFrame across beats")
+	var line := PackedVector2Array([Vector2(0, 0), Vector2(120, 0), Vector2(240, 40)])
+	var samples := Preview3D._chevron_samples(line, 40.0, 20.0, 0.0, 0.0)
+	var quads := Preview3D._chevron_quad_points(samples, 10.0)
+	eq(quads.size(), samples.size() * 4, "every chevron bakes four corners")
+	if not samples.is_empty():
+		var dir := samples[0].direction.normalized()
+		var along := dir * 10.0
+		var across := Vector2(-dir.y, dir.x) * 10.0
+		eq(quads[0], samples[0].point - along - across, "baked quad starts at the same corner")
+		eq(quads[2], samples[0].point + along + across, "baked quad ends at the opposite corner")
 	preview.free()
 	return true
 
@@ -9399,17 +9434,16 @@ func test_path_head_ball_scale() -> bool:
 func test_path_chevron_batch() -> bool:
 	var preview := Preview3D.new()
 	preview._queue_chevron(Vector2(100, 50), Vector2.RIGHT, Color.WHITE, 10.0)
-	eq(preview._chevron_quads.size(), 1, "one chevron queues one quad")
-	var quad: PackedVector2Array = preview._chevron_quads[0]
+	eq(preview._chevron_points.size(), 4, "one chevron queues four corners")
+	var quad := preview._chevron_points
 	near(quad[0].x, 90.0, 0.001, "the quad starts left of the centre")
 	near(quad[0].y, 40.0, 0.001, "the quad starts above the centre")
 	near(quad[2].x, 110.0, 0.001, "the quad ends right of the centre")
 	near(quad[2].y, 60.0, 0.001, "the quad ends below the centre")
 	preview._queue_chevron(Vector2.ZERO, Vector2.DOWN, Color.BLUE, 5.0)
-	var down: PackedVector2Array = preview._chevron_quads[1]
-	near(down[0].x, 5.0, 0.001, "a downward chevron rotates the quad")
-	near(down[0].y, -5.0, 0.001, "a downward chevron rotates the quad")
-	eq(preview._chevron_tints.size(), 2, "each quad keeps its own tint")
+	near(quad[4].x, 5.0, 0.001, "a downward chevron rotates the quad")
+	near(quad[4].y, -5.0, 0.001, "a downward chevron rotates the quad")
+	eq(preview._chevron_tints.size(), 2, "each color starts its own tint group")
 	preview.free()
 	return true
 

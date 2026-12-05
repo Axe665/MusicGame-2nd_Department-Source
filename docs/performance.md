@@ -164,3 +164,31 @@ headless 只能量 CPU（引擎地板约 6.9ms）：
 - `PERF playtest.sections` 在 headless 下仍有意义：`_draw` 会录制绘制命令，只是不做 GPU 光栅化；`draw_calls_2d` 才是 0。要看真实 GPU/绘制调用必须用 `xvfb-run` 或真机。
 - `bench_preview` 现在按引擎帧（`bench_frames`）做分母，并在采样前 `reset_bench()` 清掉 warmup；之前用 `_perf_frames`，它每 2 秒会被调试打印清零，慢场景会变成累计值。
 - CI 的 `perf` job 只比 `work_p50/p95` 的帧间隔，不跑 GPU；它不阻塞合并。
+
+## Path 几何缓存（2026-12）
+
+1294 音符谱（`chart.lbp`）的 path 段实测：`path` 层 1.0–1.3ms，其中大部分是 GDScript
+每帧重建轨迹几何和装饰，不是 draw call。图集/合批已验证无收益：Godot 4.7 的
+`TYPE_POLYGON` 本身不参与合批，纹理换成图集 draw call 不会减少；把多条三角带合成一次
+`triangle_array` 的收益也被额外的 Packed 数组拼接抵消。本次只保留纯 CPU 的缓存/减少中间数组：
+
+| 项 | 改法 | 前 | 后 |
+|---|---|---|---|
+| 轨迹端点 | `_path_screen_point(0/total)` 每帧各算一次，改为复用 `PathStroke.points` 的首尾采样 | 0.09ms | ~0 |
+| Path 静态设置 | 组透明度、BPM、spawn/fall 拍每帧重算 `beat_to_chart_ms`；改为按 `chart.version + flow_scale` 缓存到 `PathStroke` | 0.06ms | 0.02ms |
+| BoundaryFrame | 形状不变时（`from == to`）仍每拍新建；改为按 `_mesh_key` 复用 frame 和 `point_at` 缓存 | 0.03ms | ~0 |
+| 箭头/履带四边形 | 每帧每只重新 `normalize` + 写 4 个角点；采样重建时烘成扁平 `PackedVector2Array`，每帧只重填颜色 | 0.10ms | 0.03ms |
+| 箭头颜色 | 每只 4 次 `colors.append`；改为按颜色分段，用 `PackedColorArray.fill`/缓存段拼接 | 0.08ms | 0.02ms |
+| 箭头采样 | `miter`/避让逻辑不变，仍按 run 缓存（投影不变时不重算） | — | — |
+| 贝塞尔/圆头装饰 | 圆头已是 MultiMesh；`draw_circle`/`draw_arc` 保留原样（换贴图会改变 AA 且高 DPI 会糊） | — | — |
+
+受控基准（`Preview3D.draw_layer("path")` 连跑 240 帧，1294 音符谱 74.0→78.0 拍，
+headless，同一台机器同负载）：`path` p50 **1.56ms → 0.82ms**（约 −47%）。
+真机 `--bench` 的 path 活跃帧同一段从 0.49–0.59ms 降到 0.34–0.38ms（约 −35%，机器负载会放大波动）。
+
+逐像素一致性：1294 音符谱在 76.5 / 77.5 / 79.0 / 80.5 拍冻结截图，改前改后差异 **0**（3D 环、
+path、hold、notes 全开，关闭鼠标倾斜与 HUD 动画）。示例谱同样的封顶测试差异 0。
+
+未采用：通用纹理图集、跨 run/跨 Path 的一次 `canvas_item_add_triangle_array`。前者不减少
+Polygon 批次，后者在 4 个可见 Path 的实测里因为 GDScript 逐顶点拼接比原绘制更慢。
+装饰层的 `draw_arc`/`draw_circle` 也没有换成三角形：几何能省，但 AA 边缘会变，达不到逐像素一致。

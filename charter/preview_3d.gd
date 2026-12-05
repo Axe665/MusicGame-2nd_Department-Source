@@ -353,6 +353,24 @@ class PathStroke:
 	var bands: Array = []
 	var chevrons: Array = []
 	var treads: Array = []
+	## 每颗 Path 的静态设置（组透明度、BPM、开始/落下拍…）：只随谱面/流速变，
+	## 不随播放时间变。以前每帧在 _draw_one_path 里重算，1294 音符谱上约 0.06ms。
+	var setup_stamp := ""
+	var setup_total := 0.0
+	var setup_group_mul := 1.0
+	var setup_decorative := false
+	var setup_trail_on := true
+	var setup_bpm := 120.0
+	var setup_end_span := 0.0
+	var setup_spawn := 0.0
+	var setup_fall := 0.0
+	var setup_wait := 0.0
+	var setup_spawn_ms := 0.0
+	var setup_fall_ms := 0.0
+	## 投影不变时轨迹首尾屏幕点直接复用（每帧省两次边界采样）。
+	var endpoints_key := ""
+	var head_screen := Vector2(INF, INF)
+	var tail_screen := Vector2(INF, INF)
 
 	func clear_geometry() -> void:
 		bands.clear()
@@ -420,8 +438,9 @@ var _path_index: Array[VisiblePath] = []
 var _path_prefix_end := PackedFloat64Array()
 var _path_strokes: Dictionary[Note, PathStroke] = {}
 ## 箭头/履带纹的合批缓冲：每个 run 收集一次，提交后清空。
-var _chevron_quads: Array[PackedVector2Array] = []
+var _chevron_points := PackedVector2Array()
 var _chevron_tints: PackedColorArray = PackedColorArray()
+var _chevron_groups: Array[Vector2i] = []
 var _path_overlap_samples: Dictionary[Note, PackedVector2Array] = {}
 var _overlap_paths: Array[Note] = []
 var _overlap_any: bool = false
@@ -452,6 +471,12 @@ var _perf_sections: Array[int] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
 var _perf_proc_usec: int = 0
 var _perf_mesh_usec: int = 0
 var _perf_since_usec: int = 0
+var _boundary_frame_key := ""
+var _pair_cache_chart: Chart = null
+var _pair_cache_beat := NAN
+var _pair_cache := {}
+var _path_setup_stamp := ""
+var _path_now_ms := 0.0
 ## 舞萌星星的默认深蓝色，以及重叠时使用的同色系配色。
 const STAR_BLUE := Color(0.22, 0.36, 0.88)
 const STAR_BLUE_PALETTE: Array[Color] = [
@@ -1273,10 +1298,19 @@ func _process(_delta: float) -> void:
 	_perf_proc_usec += Time.get_ticks_usec() - proc_start
 
 
+func _pair_at(chart: Chart, beat: float) -> Dictionary:
+	if _pair_cache_chart == chart and _pair_cache_beat == beat:
+		return _pair_cache
+	_pair_cache_chart = chart
+	_pair_cache_beat = beat
+	_pair_cache = BoundaryRuntime.pair_at(chart, beat)
+	return _pair_cache
+
+
 func _mesh_key(chart: Chart, beat: float) -> String:
 	# 关键帧模型：缓存键取“当前在哪两个形状之间 + 插值进度”。
 	# 少了 p，形变期间键值不变，环网格就永远停在基础形状上。
-	var pair := BoundaryRuntime.pair_at(chart, beat)
+	var pair := _pair_at(chart, beat)
 	if pair.is_empty():
 		return "base:" + chart.default_shape_id
 	var from_shape: BoundaryShape = pair.get("from")
@@ -2927,12 +2961,16 @@ func project_design(point: Vector2) -> Vector2:
 
 
 func _frame_for(chart: Chart, beat: float) -> BoundaryFrame:
-	if _boundary_frame_cache == null or _boundary_frame_cache.chart != chart or _boundary_frame_cache.beat != beat:
+	# 形状没变时（from == to）边界与拍号无关，复用上一帧的 frame，
+	# point_at 的缓存也一并复用；形变时键里含插值进度，仍每帧重建。
+	var key := _mesh_key(chart, beat)
+	if _boundary_frame_cache == null or _boundary_frame_cache.chart != chart or _boundary_frame_key != key:
 		if _boundary_frame_cache != null and _boundary_frame_cache.chart != chart:
 			_max_design_radius = -1.0
 			_last_fit_key = ""
 			_path_local_cache.clear()
 		_boundary_frame_cache = BoundaryFrame.new(chart, beat, _boundary_frame_cache)
+		_boundary_frame_key = key
 	return _boundary_frame_cache
 
 
@@ -4167,6 +4205,8 @@ func _track_fill_soft_wedge(canvas: Control, chart: Chart, t: float, center: Vec
 ## 当前实现只建一个多边形（外缘正向 + 内缘反向），不再为每条光带另建
 ## inner/color 数组再拼一次；顶点顺序与原来的 draw_polygon 完全一致。
 ## 注意：内缘会追加到入参，调用方 flush 后要 clear 才能复用。
+
+
 func _flush_track_polygon(canvas: Control, center: Vector2,
 		points: PackedVector2Array, colors: PackedColorArray) -> void:
 	var count := points.size()
@@ -4586,6 +4626,78 @@ func _visible_paths(chart: Chart, beat: float) -> Array[Note]:
 	return visible
 
 
+func _draw_path_trail(canvas: Control, chart: Chart, note: Note, t: float, projection_key: String,
+		visible_count: int, trail_accent: Color, count: int, progress: float, trail_dim: float) -> void:
+	var stroke: PathStroke = _path_strokes.get(note)
+	if stroke == null:
+		return
+	var runs: Array[PackedVector2Array] = _path_stroke_runs(chart, note, t, projection_key, count)
+	var grid := _path_run_grid(note)
+	var run_offsets: Array[float] = grid[0]
+	var stroke_total: float = float(grid[1])
+	var ns := _note_scale()
+	var band_width := 5.0 * PATH_SIZE_SCALE * ns * float(_skin()["band"])
+	var dense_paths := visible_count > 24
+	var chevron_size := 12.0 * ns * PATH_SIZE_SCALE
+	var chevron_spacing := maxf(36.0, chevron_size * 2.3)
+	if path_style == "tread":
+		chevron_spacing *= 2.2
+	var future := Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.98 * trail_dim)
+	var passed := Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.14 * trail_dim)
+	for i in runs.size():
+		var piece: PackedVector2Array = runs[i]
+		if piece.size() < 2:
+			continue
+		var run_offset: float = run_offsets[i] if i < run_offsets.size() else 0.0
+		if visible_count > 1:
+			canvas.draw_polyline(piece, Color(1, 1, 1, 0.34 * trail_dim), band_width * 1.7 + 8.0, false)
+		var edge_width := band_width * 1.7 + 4.0
+		NoteBand.draw_strip(canvas, _path_band(stroke, i, piece, edge_width),
+			NoteSkin.path_edge(edge_width), Color(1, 1, 1, trail_dim))
+		if path_style == "ribbon":
+			NoteBand.draw_strip(canvas, _path_band(stroke, i, piece, band_width * 1.55), NoteSkin.band_core(),
+				Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.40 * trail_dim))
+			NoteBand.draw_strip(canvas, _path_band(stroke, i, piece, band_width * 0.42), NoteSkin.band_core(),
+				Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim))
+		else:
+			NoteBand.draw_strip(canvas, _path_band(stroke, i, piece, band_width * 1.7), NoteSkin.band_core(),
+				Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim))
+			if not dense_paths:
+				_draw_tread_marks(stroke, i, piece, band_width * 1.7,
+					Color(0.04, 0.05, 0.08, 0.45 * trail_dim), run_offset, stroke_total)
+		if dense_paths:
+			continue
+		var chevron_list := _path_chevron_samples(stroke, i, piece, chevron_spacing,
+			chevron_size * 1.9, run_offset, stroke_total, chevron_size)
+		if chevron_list.is_empty():
+			continue
+		var chevron_quads: PackedVector2Array = stroke.chevrons[i].get("quads", PackedVector2Array())
+		if chevron_quads.is_empty():
+			chevron_quads = _chevron_quad_points(chevron_list, chevron_size)
+			stroke.chevrons[i]["quads"] = chevron_quads
+		var groups: Array = []
+		var tints := PackedColorArray()
+		var quad_at := 0
+		for sample in chevron_list:
+			var color := future if playtest_mode else (passed if sample.fraction < progress else future)
+			if groups.is_empty() or tints[tints.size() - 1] != color:
+				groups.append(Vector2i(quad_at, quad_at + 1))
+				tints.append(color)
+			else:
+				var last: Vector2i = groups[groups.size() - 1]
+				last.y += 1
+				groups[groups.size() - 1] = last
+			quad_at += 1
+		var cbase := _chevron_points.size() / 4
+		_chevron_points.append_array(chevron_quads)
+		var at := 0
+		for gi in groups.size():
+			var span: Vector2i = groups[gi]
+			_chevron_add_span(cbase + at, span.y - span.x, tints[gi])
+			at += span.y - span.x
+		_flush_chevrons(canvas)
+
+
 func _draw_paths(canvas: Control, chart: Chart, t: float, _pre: float) -> void:
 	var visible: Array[Note] = _visible_paths(chart, t)
 	# visible 是复用缓冲，比较用的旧集合必须留一份副本，否则永远是同一个数组。
@@ -4606,6 +4718,8 @@ func _draw_paths(canvas: Control, chart: Chart, t: float, _pre: float) -> void:
 	if _app != null and not _app.selected_notes.is_empty():
 		selected_note = _app.get_selected_note()
 	var projection_key: String = "%s|%s|%s" % [_mesh_key(chart, t), _last_view_key, size]
+	_path_setup_stamp = "%d|%.4f|%.4f" % [chart.version, flow_scale, chart.note_fall_ms()]
+	_path_now_ms = chart.timing.beat_to_chart_ms(t)
 	# Draw the active paths last while retaining their relative order and colors.
 	for active_pass: bool in [false, true]:
 		for i in visible.size():
@@ -4621,6 +4735,7 @@ func _draw_paths(canvas: Control, chart: Chart, t: float, _pre: float) -> void:
 			var dim: float = 1.0 if active else PATH_RELAY_DIM
 			var selected: bool = selected_note != null and selected_note.id == note.id
 			_draw_one_path(canvas, chart, note, t, projection_key, visible.size(), tint, trail_tint, dim, active, selected)
+
 
 
 ## One synthetic Path for a part chain: one head, one guide ball, one tail.
@@ -4759,6 +4874,9 @@ func _path_stroke_runs(chart: Chart, note: Note, beat: float, projection_key: St
 			stroke.points[i] = point
 			stroke.distances[i] = distance
 		stroke.projection_key = projection_key
+		stroke.endpoints_key = projection_key
+		stroke.head_screen = stroke.points[0]
+		stroke.tail_screen = stroke.points[count]
 	if recut:
 		stroke.erased.resize(count + 1)
 		for i in count + 1:
@@ -4791,16 +4909,43 @@ static func _path_band(stroke: PathStroke, run: int, piece: PackedVector2Array, 
 
 ## 箭头/履带纹的采样点（弓形避让是 O(n²)，每帧重算是显性开销）。
 static func _path_chevron_samples(stroke: PathStroke, run: int, piece: PackedVector2Array,
-		spacing: float, min_gap: float, offset: float, total: float) -> Array[PathChevron]:
+		spacing: float, min_gap: float, offset: float, total: float, quad_size: float = -1.0) -> Array[PathChevron]:
 	while stroke.chevrons.size() <= run:
 		stroke.chevrons.append({})
 	var entry: Dictionary = stroke.chevrons[run]
 	if not entry.is_empty() and float(entry["spacing"]) == spacing and float(entry["gap"]) == min_gap \
-			and float(entry["offset"]) == offset and float(entry["total"]) == total:
+			and float(entry["offset"]) == offset and float(entry["total"]) == total \
+			and (quad_size < 0.0 or entry.has("quads")):
 		return entry["samples"]
 	var samples := _chevron_samples(piece, spacing, min_gap, offset, total)
-	stroke.chevrons[run] = {"spacing": spacing, "gap": min_gap, "offset": offset, "total": total, "samples": samples}
+	entry = {"spacing": spacing, "gap": min_gap, "offset": offset, "total": total, "samples": samples}
+	if quad_size > 0.0:
+		entry["quads"] = _chevron_quad_points(samples, quad_size)
+	stroke.chevrons[run] = entry
 	return samples
+
+
+## 把采样点烘成展开的四边形角点（4 个/只）。几何只在采样重建时算一次，
+## 每帧只重填颜色；长轨迹上百只箭头时省掉每只一次 normalize + 四次写入。
+static func _chevron_quad_points(samples: Array[PathChevron], size: float) -> PackedVector2Array:
+	var out := PackedVector2Array()
+	out.resize(samples.size() * 4)
+	var at := 0
+	for sample in samples:
+		var dir := sample.direction.normalized()
+		if dir.length_squared() < 0.1:
+			continue
+		var along := dir * size
+		var across := Vector2(-dir.y, dir.x) * size
+		var point := sample.point
+		out[at] = point - along - across
+		out[at + 1] = point + along - across
+		out[at + 2] = point + along + across
+		out[at + 3] = point - along + across
+		at += 4
+	if at < out.size():
+		out.resize(at)
+	return out
 
 
 ## 每个可见 run 在整条轨迹上的绝对弧长起点 + 整条轨迹弧长（箭头按固定弧长排布用）。
@@ -4818,86 +4963,56 @@ func _path_run_grid(note: Note) -> Array:
 	return [offsets, float(stroke.distances[last])]
 
 
+func _prepare_path_stroke(chart: Chart, note: Note) -> PathStroke:
+	var stroke: PathStroke = _path_strokes.get(note)
+	if stroke == null:
+		stroke = PathStroke.new()
+		_path_strokes[note] = stroke
+	if stroke.setup_stamp != _path_setup_stamp:
+		stroke.setup_stamp = _path_setup_stamp
+		stroke.setup_total = note.duration()
+		stroke.setup_group_mul = chart.group_alpha(note.group_id) / 255.0
+		stroke.setup_decorative = not chart.note_enabled(note)
+		stroke.setup_trail_on = note.show_trail
+		stroke.setup_bpm = chart.timing.bpm_at(note.end_beat)
+		stroke.setup_end_span = path_exit_fade_beats(stroke.setup_bpm)
+		stroke.setup_spawn = _spawn_beat(chart, note.beat, note.group_id)
+		stroke.setup_fall = _fall_beat(chart, note.beat, note.group_id)
+		stroke.setup_spawn_ms = chart.timing.beat_to_chart_ms(stroke.setup_spawn)
+		stroke.setup_fall_ms = chart.timing.beat_to_chart_ms(stroke.setup_fall)
+		stroke.setup_wait = clampf(note.wait_beat, 0.0, maxf(0.0, stroke.setup_total - 0.001))
+	return stroke
+
+
 func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, projection_key: String, visible_count: int, accent: Color, trail_accent: Color, dim: float, active: bool, selected: bool) -> void:
-	var total := note.duration()
+	var stroke := _prepare_path_stroke(chart, note)
+	var total := stroke.setup_total
 	if total <= 0.001:
 		return
-	var group_mul := chart.group_alpha(note.group_id) / 255.0
-	var decorative := not chart.note_enabled(note)
-	var trail_on := note.show_trail
+	var group_mul := stroke.setup_group_mul
+	var decorative := stroke.setup_decorative
+	var trail_on := stroke.setup_trail_on
 	# 尾判后 240ms 内整条轨迹（轨迹 / 进度球 / 头尾环）一起淡出，不再等到 end+0.5 拍硬消失。
-	var path_bpm := chart.timing.bpm_at(note.end_beat)
-	var end_span := path_exit_fade_beats(path_bpm)
-	var end_fade := path_exit_alpha(t - note.end_beat, path_bpm)
+	var end_span := stroke.setup_end_span
+	var end_fade := path_exit_alpha(t - note.end_beat, stroke.setup_bpm)
 	# 先铺轨迹，再落星星：轨迹从生成开始淡入，星星落下的那一刻正好铺满。
-	var spawn_beat := _spawn_beat(chart, note.beat, note.group_id)
-	var fall_beat := _fall_beat(chart, note.beat, note.group_id)
-	var trail_fade := smoothstep(0.0, 1.0, chart.timing.ms_fraction(spawn_beat, fall_beat, t)) * group_mul
+	var spawn_beat := stroke.setup_spawn
+	var fall_beat := stroke.setup_fall
+	var trail_fade := smoothstep(0.0, 1.0, clampf((_path_now_ms - stroke.setup_spawn_ms) / maxf(0.001, stroke.setup_fall_ms - stroke.setup_spawn_ms), 0.0, 1.0)) * group_mul
 	if not trail_on:
 		trail_fade = 0.0
 	var ns := _note_scale()
-	var wait := clampf(note.wait_beat, 0.0, maxf(0.0, total - 0.001))
+	var wait := stroke.setup_wait
 	var q := clampf((t - note.beat - wait) / maxf(0.001, total - wait), 0.0, 1.0)
 	var progress := 1.0 - pow(1.0 - q, maxf(0.05, note.path_speed))
 	# 轨迹球：所有画法共用同一颗球，大小跟随「光标大小」。
 	var ball_width: float = path_head_ball_width()
 	# 颜色由 _draw_paths 统一分配（自定义优先，重叠时同色系压明度）。
 	var trail_dim := dim * trail_fade * end_fade
-	var dense_paths := visible_count > 24
-	var future := Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.98 * trail_dim)
-	var passed := Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.14 * trail_dim)
 	if trail_fade > 0.001 and end_fade > 0.0:
 		var count: int = clampi(int(total * 12.0), 28, 64) if visible_count >= 4 else clampi(int(total * 18.0), 40, 96)
-		var runs: Array[PackedVector2Array] = _path_stroke_runs(chart, note, t, projection_key, count)
-		var stroke: PathStroke = _path_strokes.get(note)
-		var grid := _path_run_grid(note)
-		var run_offsets: Array[float] = grid[0]
-		var stroke_total: float = float(grid[1])
-		for i in runs.size():
-			var piece: PackedVector2Array = runs[i]
-			if piece.size() < 2:
-				continue
-			var run_offset: float = run_offsets[i] if i < run_offsets.size() else 0.0
-			# 所有星都用同一条粗带；还没轮到的那条只压明度（PATH_RELAY_DIM），
-			# 不再缩成细线，否则多条星先后出现时后一条完全读不出路径。
-			var path_band := float(_skin()["band"])
-			var band_width := 5.0 * PATH_SIZE_SCALE * ns * path_band
-			# 同押（同屏还有别的 path）时先垫一圈白描边，重叠加起来的带子才数得清。
-			if visible_count > 1:
-				canvas.draw_polyline(piece, Color(1, 1, 1, 0.34 * trail_dim), band_width * 1.7 + 8.0, false)
-			# 轨迹本体：黑边横截面贴图 + 染色色芯，和环上音符共用同一套条带画法。
-			# 条带三角网格按宽度缓存：只有重新投影/裁切后才重建（见 _path_stroke_runs）。
-			var edge_width := band_width * 1.7 + 4.0
-			NoteBand.draw_strip(canvas, _path_band(stroke, i, piece, edge_width),
-				NoteSkin.path_edge(edge_width), Color(1, 1, 1, trail_dim))
-			if path_style == "ribbon":
-				# B 半透明丝带：宽而透的身体 + 一道亮边（Arcaea 式）。
-				NoteBand.draw_strip(canvas, _path_band(stroke, i, piece, band_width * 1.55), NoteSkin.band_core(),
-					Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.40 * trail_dim))
-				NoteBand.draw_strip(canvas, _path_band(stroke, i, piece, band_width * 0.42), NoteSkin.band_core(),
-					Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim))
-			else:
-				# A 粗 chevron 履带：实心带 + 内部箭头纹，方向一眼可读。
-				NoteBand.draw_strip(canvas, _path_band(stroke, i, piece, band_width * 1.7), NoteSkin.band_core(),
-					Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim))
-				if not dense_paths:
-					_draw_tread_marks(stroke, i, piece, band_width * 1.7,
-						Color(0.04, 0.05, 0.08, 0.45 * trail_dim), run_offset, stroke_total)
-			# 方向箭头：丝带靠它读方向；履带本身已经带纹，只在远处留少量箭头。
-			# 同屏 24 条以上时省略箭头/履带纹，保留轨迹本体（省掉大量小图元）。
-			if dense_paths:
-				continue
-			var chevron_size := 12.0 * ns * PATH_SIZE_SCALE
-			var chevron_spacing := maxf(36.0, chevron_size * 2.3)
-			if path_style == "tread":
-				chevron_spacing *= 2.2
-			for sample in _path_chevron_samples(stroke, i, piece, chevron_spacing,
-					chevron_size * 1.9, run_offset, stroke_total):
-				# 试玩时轨迹已经被擦到光标处，剩下的每一段都在前方，不该再按“piece 内比例”压暗。
-				var chevron_color := future if playtest_mode else (passed if sample.fraction < progress else future)
-				_queue_chevron(sample.point, sample.direction, chevron_color, chevron_size)
-			# 这一个 run 的箭头/履带纹一次提交，绘制次序和逐个画时一致。
-			_flush_chevrons(canvas)
+		_draw_path_trail(canvas, chart, note, t, projection_key, visible_count, trail_accent,
+			count, progress, trail_dim)
 	if selected and trail_on:
 		# 中间判定点只在选中时绘制，避免多星星铺满采样点拖慢编辑器。
 		for sample_beat in note.path_sample_beats():
@@ -4926,8 +5041,14 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 	var fall_progress := _note_progress(chart, note, t)
 	var fall_ratio: float = lerpf(Note.SPAWN_LENGTH_RATIO, 1.0, fall_progress)
 	# 环上固定的落点（圆的中心）和滑动终点。
-	var ring_head := _path_screen_point(chart, note, 0.0, t, true, 1.0)
-	var tail := _path_screen_point(chart, note, total, t, true, 1.0)
+	var ring_head: Vector2
+	var tail: Vector2
+	if stroke.endpoints_key == projection_key and stroke.count > 0:
+		ring_head = stroke.head_screen
+		tail = stroke.tail_screen
+	else:
+		ring_head = _path_screen_point(chart, note, 0.0, t, true, 1.0)
+		tail = _path_screen_point(chart, note, total, t, true, 1.0)
 	# 尾点倒计时环：距尾判定 2 拍内从大圈收到尾环，贴合时正是尾判定时刻。
 	# 多条星同时在场时，环先缩满的那条就是要先划完的。
 	if _valid_point(tail) and trail_fade > 0.01 and end_fade > 0.01:
@@ -7433,9 +7554,14 @@ func _draw_tread_marks(stroke: PathStroke, run: int, piece: PackedVector2Array, 
 		samples = entry["samples"]
 	else:
 		samples = _chevron_samples(piece, spacing, spacing * 0.8, offset, full_total)
-		stroke.treads[run] = {"spacing": spacing, "offset": offset, "total": full_total, "samples": samples}
-	for sample in samples:
-		_queue_chevron(sample.point, sample.direction, color, size)
+		stroke.treads[run] = {"spacing": spacing, "offset": offset, "total": full_total, "samples": samples,
+			"quads": _chevron_quad_points(samples, size)}
+	var quads: PackedVector2Array = entry.get("quads", PackedVector2Array())
+	if quads.is_empty() and not samples.is_empty():
+		quads = _chevron_quad_points(samples, size)
+		entry["quads"] = quads
+	_chevron_points.append_array(quads)
+	_chevron_add_span(_chevron_points.size() / 4 - quads.size() / 4, quads.size() / 4, color)
 
 
 ## 箭头/履带纹先收集成旋转好的四边形，最后整批一次三角数组提交。
@@ -7447,19 +7573,34 @@ func _queue_chevron(point: Vector2, direction: Vector2, color: Color, size: floa
 	var half := maxf(1.0, size)
 	var along := dir * half
 	var across := Vector2(-dir.y, dir.x) * half
-	_chevron_quads.append(PackedVector2Array([
-		point - along - across, point + along - across,
-		point + along + across, point - along + across,
-	]))
+	_chevron_points.append(point - along - across)
+	_chevron_points.append(point + along - across)
+	_chevron_points.append(point + along + across)
+	_chevron_points.append(point - along + across)
+	_chevron_add_span(_chevron_points.size() / 4 - 1, 1, color)
+
+
+func _chevron_add_span(start: int, count: int, color: Color) -> void:
+	if count <= 0:
+		return
+	if not _chevron_groups.is_empty():
+		var last := _chevron_groups.size() - 1
+		var span: Vector2i = _chevron_groups[last]
+		if span.y == start and _chevron_tints[last] == color:
+			span.y += count
+			_chevron_groups[last] = span
+			return
+	_chevron_groups.append(Vector2i(start, start + count))
 	_chevron_tints.append(color)
 
 
 func _flush_chevrons(canvas: Control) -> void:
-	if _chevron_quads.is_empty():
+	if _chevron_points.is_empty():
 		return
-	NoteBand.draw_quads_tinted(canvas, _chevron_quads, _chevron_tints, NoteSkin.chevron())
-	_chevron_quads.clear()
+	NoteBand.draw_quads_flat_groups(canvas, _chevron_points, _chevron_groups, _chevron_tints, NoteSkin.chevron())
+	_chevron_points.clear()
 	_chevron_tints.clear()
+	_chevron_groups.clear()
 
 
 func _draw_star(canvas: Control, point: Vector2, radius: float, color: Color) -> void:
