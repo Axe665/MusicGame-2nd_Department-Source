@@ -58,6 +58,8 @@ func _initialize() -> void:
 		"test_note_width_controls",
 		"test_path_chain_code",
 		"test_path_paste_chain",
+		"test_batch_note_clipboard",
+		"test_note_type_conversion",
 		"test_path_chain_judgement",
 		"test_ribbon_arrays",
 		"test_native_ribbon_diff",
@@ -1331,6 +1333,223 @@ func test_path_paste_chain() -> bool:
 		near(fresh[2].beat - fresh[0].beat, 1.0, 0.0001, "链内相对拍位保持不变")
 		eq(chart.path_chain(fresh[2]).size(), 3, "从新链末段能走回整条链")
 	canvas.free()
+	app.free()
+	return true
+
+
+func _find_test_note(chart: Chart, note_id: int) -> Note:
+	for note in chart.notes:
+		if note.id == note_id:
+			return note
+	return null
+
+
+## 框选 2 个以上、复制/剪切、普通粘贴、镜像粘贴，以及整批一次撤销。
+func test_batch_note_clipboard() -> bool:
+	var app: App = load("res://charter/app.gd").new()
+	var chart := Chart.new()
+	app.chart = chart
+	app.playhead_beat = 5.0
+	var first := Note.new("tap", 1.0, 90.0, 60.0)
+	first.id = chart.next_note_id()
+	var second := Note.new("tap", 2.0, 180.0, 60.0)
+	second.id = chart.next_note_id()
+	chart.notes = [first, second]
+	var canvas := ChartCanvas.new()
+	canvas.size = Vector2(800.0, 600.0)
+	canvas.px_per_beat = 28.0
+	canvas.scroll_beat = 0.0
+	canvas.flow_down = true
+	canvas._app = app
+
+	var plot := canvas._plot_rect()
+	canvas._marquee_start_beat = canvas._y_to_beat(plot.position.y + 2.0)
+	canvas._marquee_start_u = canvas._x_to_u(plot.position.x + 2.0)
+	canvas._update_marquee(plot.end - Vector2(2.0, 2.0))
+	canvas._finish_marquee()
+	eq(app.selected_notes.size(), 2, "框选同时选中两颗音符")
+
+	canvas.copy_selection()
+	eq(canvas._clipboard_notes.size(), 2, "Ctrl+C 复制整批到剪贴板")
+	canvas._clipboard_mouse_beat = 5.0
+	canvas._clipboard_mouse_u = 0.75
+	eq(canvas.paste_clipboard(), true, "普通粘贴成功")
+	eq(app.chart.notes.size(), 4, "粘贴落下一整批")
+	var pasted: Array[Note] = []
+	for note in app.chart.notes:
+		if note.beat >= 5.0:
+			pasted.append(note)
+	pasted.sort_custom(func(a: Note, b: Note) -> bool: return a.beat < b.beat)
+	eq(pasted.size(), 2, "新位置只有粘贴出来的两颗")
+	if pasted.size() == 2:
+		near(pasted[0].beat, 5.0, 0.0001, "粘贴按落点偏移拍位")
+		near(pasted[0].angle, 270.0, 0.0001, "粘贴按落点偏移角度")
+		near(pasted[1].beat, 6.0, 0.0001, "批内相对拍位保持不变")
+		near(pasted[1].angle, 0.0, 0.0001, "批内相对角度保持不变")
+	app.undo_chart()
+	eq(app.chart.notes.size(), 2, "一次撤销撤掉整批粘贴")
+
+	var ids: Array[int] = []
+	for note in app.chart.notes:
+		ids.append(note.id)
+	app.select_notes(ids)
+	canvas.copy_selection(true)
+	eq(canvas._clipboard_notes.size(), 2, "Ctrl+X 剪切整批到剪贴板")
+	eq(app.chart.notes.size(), 0, "剪切从谱面移除整批")
+	app.undo_chart()
+	eq(app.chart.notes.size(), 2, "一次撤销恢复整批剪切")
+
+	ids.clear()
+	for note in app.chart.notes:
+		ids.append(note.id)
+	app.select_notes(ids)
+	canvas.copy_selection()
+	canvas._clipboard_mouse_beat = 6.0
+	canvas._clipboard_mouse_u = 0.75
+	eq(canvas.paste_clipboard(true), true, "镜像粘贴成功")
+	var mirrored: Array[Note] = []
+	for note in app.chart.notes:
+		if note.beat >= 6.0:
+			mirrored.append(note)
+	mirrored.sort_custom(func(a: Note, b: Note) -> bool: return a.beat < b.beat)
+	eq(mirrored.size(), 2, "镜像粘贴落下两颗")
+	if mirrored.size() == 2:
+		near(mirrored[0].beat, 6.0, 0.0001, "镜像粘贴按落点偏移拍位")
+		near(mirrored[0].angle, 270.0, 0.0001, "镜像粘贴把角度镜像到 u=0.75")
+		near(canvas._note_u(mirrored[0]), 0.75, 0.0001, "镜像粘贴落点 u 正确")
+		near(mirrored[1].angle, 0.0, 0.0001, "镜像粘贴的批内相对角度正确")
+	app.undo_chart()
+	eq(app.chart.notes.size(), 2, "一次撤销撤掉整批镜像粘贴")
+	canvas.free()
+	app.free()
+	return true
+
+
+## 批量改类型：字段保留、end_beat 规则、逐步撤销，以及跳过 Anchor。
+func test_note_type_conversion() -> bool:
+	var note := Note.new("tap", 4.0, 30.0, 60.0)
+	note.group_id = 3
+	note.lock = true
+	note.enabled = false
+	note.has_custom_color = true
+	note.custom_color = Color("#c0ffee")
+	eq(Note.convert_type(note, "anchor"), false, "Anchor 不是合法目标类型")
+	eq(note.type, "tap", "非法目标不改动音符")
+	eq(Note.convert_type(note, "tap"), false, "同类型不重复转换")
+	eq(Note.convert_type(note, "hold"), true, "Tap 可批量改成 Hold")
+	eq(note.type, "hold", "目标类型写入成功")
+	near(note.end_beat, 5.0, 0.0001, "单点音符改 Hold 默认补 1 拍")
+	eq(note.group_id, 3, "批量改类型保留所属组")
+	eq(note.lock, true, "批量改类型保留锁定")
+	eq(note.enabled, false, "批量改类型保留启用状态")
+	ok(note.has_custom_color, "批量改类型保留自定义颜色")
+	eq(note.custom_color, Color("#c0ffee"), "自定义颜色数值不变")
+	eq(Note.convert_type(note, "path"), true, "Hold 可批量改成 Path")
+	eq(note.space, "plane", "Path 使用平面坐标")
+	near(note.end_beat, 5.0, 0.0001, "Hold → Path 保留结束拍")
+	ok(note.trace_pts.size() > 4, "没有轨迹时生成默认参数化形状")
+	ok(note.path_controls_set, "默认形状标记为参数化")
+	eq(Note.convert_type(note, "bell"), true, "Path 可批量改成 Bell")
+	near(note.end_beat, 4.0, 0.0001, "Bell 结束拍归到开始拍")
+	near(note.width, Note.BELL_MAX_WIDTH, 0.0001, "Bell 弧宽收敛到金键范围")
+	near(note.center_u, 30.0 / 360.0, 0.0001, "Bell 圆心角跟随原角度")
+	near(note.radius, 26.0, 0.0001, "Bell 使用默认半径")
+	near(note.bell_radius, 1.0, 0.0001, "Bell 落在判定环上")
+	eq(Note.convert_type(note, "seek"), true, "Bell 可批量改成 Seek")
+	near(note.end_beat, 4.0, 0.0001, "Seek 结束拍归到开始拍")
+	eq(note.seek_orien, 0, "Seek 方向默认朝外")
+	near(note.width, Note.BELL_MAX_WIDTH, 0.0001, "Seek 保留原宽度")
+	eq(Note.convert_type(note, "tap"), true, "Seek 可批量改回 Tap")
+	near(note.end_beat, 4.0, 0.0001, "Tap 结束拍归到开始拍")
+
+	var short := Note.new("tap", 10.0, 0.0, 60.0)
+	Note.convert_type(short, "hold")
+	near(short.end_beat, 11.0, 0.0001, "结束拍不大于开始拍时补 1 拍")
+	short.end_beat = 10.1
+	Note.convert_type(short, "path")
+	near(short.end_beat, 10.25, 0.0001, "Hold/Path 的结束拍至少比开始拍长 0.25")
+	var broken := Note.new("path", 2.0, 90.0, 60.0)
+	broken.end_beat = 3.0
+	broken.path_part = 2
+	broken.path_prev_id = 7
+	broken.path_next_id = 8
+	Note.convert_type(broken, "hold")
+	eq(broken.space, "ring", "离开 Path 时回到环上")
+	eq(broken.path_part, 0, "离开 Path 时清掉链序号")
+	eq(broken.path_prev_id, -1, "离开 Path 时断开前驱")
+	eq(broken.path_next_id, -1, "离开 Path 时断开后继")
+
+	var app: App = load("res://charter/app.gd").new()
+	var chart := Chart.new()
+	var batch := Note.new("tap", 8.0, 45.0, 60.0)
+	batch.id = chart.next_note_id()
+	batch.group_id = 2
+	batch.has_custom_color = true
+	batch.custom_color = Color("#123456")
+	chart.notes.append(batch)
+	app.chart = chart
+	app.select_notes([batch.id])
+	var note_id := batch.id
+	var targets := ["hold", "path", "bell", "seek", "tap"]
+	for i in targets.size():
+		var target: String = targets[i]
+		var current := _find_test_note(app.chart, note_id)
+		ok(current != null, "批量转换前能找到音符")
+		if current == null:
+			break
+		app.mutate(func() -> void: Note.convert_type(current, target))
+		var converted := _find_test_note(app.chart, note_id)
+		eq(converted.type, target, "批量转换到 %s" % target)
+		eq(converted.group_id, 2, "%s 保留所属组" % target)
+		eq(converted.custom_color, Color("#123456"), "%s 保留自定义颜色" % target)
+		match target:
+			"hold":
+				near(converted.end_beat, 9.0, 0.0001, "批量改 Hold 补足时长")
+			"path":
+				near(converted.end_beat, 9.0, 0.0001, "批量改 Path 保留结束拍")
+				eq(converted.space, "plane", "批量改 Path 使用平面坐标")
+				ok(converted.trace_pts.size() > 4, "批量改 Path 生成默认轨迹")
+			"bell":
+				near(converted.end_beat, 8.0, 0.0001, "批量改 Bell 结束拍归到开始拍")
+				near(converted.width, Note.BELL_MAX_WIDTH, 0.0001, "批量改 Bell 收敛弧宽")
+				near(converted.center_u, 45.0 / 360.0, 0.0001, "批量改 Bell 跟随角度")
+			"seek":
+				near(converted.end_beat, 8.0, 0.0001, "批量改 Seek 结束拍归到开始拍")
+				eq(converted.seek_orien, 0, "批量改 Seek 方向默认朝外")
+			_:
+				near(converted.end_beat, 8.0, 0.0001, "批量改 Tap 结束拍归到开始拍")
+	# 五步转换各记一条撤销；倒着撤回去，每一步都回到上一类型。
+	var undo_types := ["seek", "bell", "path", "hold", "tap"]
+	for i in undo_types.size():
+		app.undo_chart()
+		var restored := _find_test_note(app.chart, note_id)
+		eq(restored.type, undo_types[i], "撤销回到 %s" % undo_types[i])
+
+	var anchor := Note.new("anchor", 9.0, 120.0, 0.0)
+	anchor.id = app.chart.next_note_id()
+	anchor.pair_id = "pair"
+	anchor.anchor_pair = 0
+	app.chart.notes.append(anchor)
+	app.select_notes([note_id, anchor.id])
+	var stats := {"changed": 0, "skipped": 0}
+	var batch_target := "bell"
+	app.mutate(func() -> void:
+		for item in app.get_selected_notes():
+			if item.type == "anchor":
+				stats["skipped"] += 1
+				continue
+			if Note.convert_type(item, batch_target):
+				stats["changed"] += 1
+	)
+	eq(int(stats["changed"]), 1, "混合选择里只有非 Anchor 被转换")
+	eq(int(stats["skipped"]), 1, "混合选择里跳过 Anchor")
+	eq(_find_test_note(app.chart, note_id).type, "bell", "非 Anchor 照常转换")
+	var kept_anchor := _find_test_note(app.chart, anchor.id)
+	eq(kept_anchor.type, "anchor", "Anchor 类型保持不变")
+	eq(kept_anchor.pair_id, "pair", "Anchor 配对信息保持不变")
+	app.undo_chart()
+	eq(_find_test_note(app.chart, note_id).type, "tap", "撤销恢复整批转换")
+	eq(_find_test_note(app.chart, anchor.id).type, "anchor", "撤销后 Anchor 仍是 Anchor")
 	app.free()
 	return true
 

@@ -2,6 +2,8 @@ class_name Note
 extends RefCounted
 
 const TYPES := ["tap", "hold", "path", "seek", "anchor", "bell"]
+## 批量改类型的目标；Anchor 不在列表里，改它会把配对拆散。
+const CONVERT_TYPES := ["tap", "hold", "path", "bell", "seek"]
 
 ## 本作把"长度"统一到 l 上：l = 旧版 tap 与判定环重合时的条带长度，
 ## 也就是 note.width 这个角度（默认 60°）画出来的弧长。
@@ -564,6 +566,55 @@ func rotate_u(degrees: float) -> void:
 	if path_part > 0 and path_head_local.is_finite():
 		path_head_local = Vector2(path_head_local.x * c - path_head_local.y * s,
 			path_head_local.x * s + path_head_local.y * c)
+
+
+## 批量改类型：保留 beat / angle / width / 颜色 / 组 / 锁定 / 大小 Tap，
+## 只按目标类型补齐必要字段。Anchor 不参与（会拆散配对）。
+## 返回 false 表示未改动（目标非法、本来就是该类型，或源是 Anchor）。
+static func convert_type(note: Note, target: String) -> bool:
+	if note == null or note.type == "anchor" or target == note.type:
+		return false
+	if not target in CONVERT_TYPES:
+		return false
+	var source := note.type
+	note.type = target
+	if target != "path":
+		note.space = "ring"
+		if source == "path":
+			# 留下的链接只会指向一颗已不是 Path 的音符，断开本段的引用。
+			note.path_part = 0
+			note.path_prev_id = -1
+			note.path_next_id = -1
+			note.path_head_local = Vector2.INF
+	if target in ["tap", "bell", "seek"]:
+		note.end_beat = note.beat
+	else:
+		# Hold / Path 需要一个可判定的时长；原来的单点音符补默认 1 拍。
+		if note.end_beat <= note.beat:
+			note.end_beat = note.beat + 1.0
+		else:
+			note.end_beat = maxf(note.end_beat, note.beat + 0.25)
+	match target:
+		"path":
+			note.space = "plane"
+			note.wait_beat = 0.0
+			if note.trace_pts.is_empty() and not note.path_controls_set:
+				note.tail_angle = note.angle
+				note.tail_width = 45.0
+				note.tolerance = 0.24
+				note.samples_per_beat = 4.0
+				note.path_centrifuge = 0.72
+				note.path_axis = 0.0
+				note.generate_path_shape()
+		"bell":
+			note.width = clampf(note.width if note.width > 0.0 else BELL_MAX_WIDTH, BELL_MIN_WIDTH, BELL_MAX_WIDTH)
+			note.center_u = fposmod(note.angle / 360.0, 1.0)
+			note.radius = 26.0
+			note.bell_radius = 1.0
+		"seek":
+			note.seek_orien = 0
+			note.seek_pending = false
+	return true
 
 
 ## 演出修饰的序列化：只写非默认值，写进 note_extras / JSON 的 "mods"。
