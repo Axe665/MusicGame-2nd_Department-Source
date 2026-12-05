@@ -21,6 +21,11 @@ constexpr int EFFECTS_CONTROL_SAMPLES = 16;
 // 与 core/audio_mix.gd 的 LIMITER_LOOKAHEAD_MS 保持一致：混音输出比 playhead 晚这么多。
 constexpr double LIMITER_LOOKAHEAD_SEC = 0.005;
 constexpr float LIMITER_CEILING_DB = -0.3f;
+// tempo（WSOLA）：30ms 窗、15ms 合成跳距、10ms 搜索半径、4× 抽取做 NCC。
+// 参数来自 /tmp/opencode/tempo 的扫描；rate==1 时不进入这条路径。
+constexpr double WSOLA_WIN_SEC = 0.030;
+constexpr double WSOLA_SEARCH_SEC = 0.010;
+constexpr int WSOLA_DECIM = 4;
 
 using hitmix::Bank;
 using hitmix::Event;
@@ -168,7 +173,7 @@ void TamakiHitPlayback::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_max_block_gap_ms"), &TamakiHitPlayback::get_max_block_gap_ms);
 	ClassDB::bind_method(D_METHOD("set_gains", "music", "sfx"), &TamakiHitPlayback::set_gains);
 	ClassDB::bind_method(D_METHOD("start_offline", "from_sec"), &TamakiHitPlayback::start_offline);
-	ClassDB::bind_method(D_METHOD("render_offline", "frames"), &TamakiHitPlayback::render_offline);
+	ClassDB::bind_method(D_METHOD("render_offline", "frames", "rate"), &TamakiHitPlayback::render_offline, DEFVAL(1.0f));
 	ClassDB::bind_method(D_METHOD("get_music_underruns"), &TamakiHitPlayback::get_music_underruns);
 	ClassDB::bind_method(D_METHOD("get_amplitudes"), &TamakiHitPlayback::get_amplitudes);
 	ClassDB::bind_method(D_METHOD("set_limiter_release", "release_ms"), &TamakiHitPlayback::set_limiter_release);
@@ -187,6 +192,65 @@ void TamakiHitPlayback::set_layer(hitmix::Layer *p_layer, float p_mix_rate, doub
 	mix_rate = std::max(1.0f, p_mix_rate);
 	length_sec = p_length;
 	reset_analysis();
+	alloc_wsola();
+	reset_wsola();
+}
+
+// 只在主线程（set_layer / 实例化）分配；之后 reset 只清零，不在音频回调里分配。
+void TamakiHitPlayback::alloc_wsola() {
+	hitmix::WsolaState &s = ws;
+	const double sr = (double)mix_rate;
+	s.w = std::max(16, (int)llround(WSOLA_WIN_SEC * sr));
+	s.h = s.w / 2;
+	s.r = std::max(1, (int)llround(WSOLA_SEARCH_SEC * sr));
+	s.decim = WSOLA_DECIM;
+	// 需要保留 [nominal - (H+2R), nominal + W + R] 的源历史；2W+4R 留足余量。
+	// 历史环取 2 的幂，读路径用掩码代替整数取模（搜索每帧要读上万次）。
+	int need = 2 * s.w + 4 * s.r + 64;
+	s.hist_len = 1;
+	while (s.hist_len < need) {
+		s.hist_len <<= 1;
+	}
+	s.dec_len = s.hist_len / s.decim;
+	s.hist_l.assign((size_t)s.hist_len, 0.0f);
+	s.hist_r.assign((size_t)s.hist_len, 0.0f);
+	s.hist_mono.assign((size_t)s.hist_len, 0.0f);
+	s.dec.assign((size_t)s.dec_len, 0.0f);
+	s.ola_l.assign((size_t)s.w, 0.0f);
+	s.ola_r.assign((size_t)s.w, 0.0f);
+	s.ola_w.assign((size_t)s.w, 0.0f);
+	// 周期 Hann：w[j] + w[j+H] == 1，50% 叠加不需要逐样本归一化。
+	s.win.resize((size_t)s.w);
+	for (int j = 0; j < s.w; j++) {
+		s.win[(size_t)j] = (float)(0.5 - 0.5 * std::cos(2.0 * M_PI_CONST * (double)j / (double)s.w));
+	}
+	s.wcorr.resize((size_t)s.h);
+	for (int j = 0; j < s.h; j++) {
+		s.wcorr[(size_t)j] = (float)(0.5 - 0.5 * std::cos(2.0 * M_PI_CONST * (double)j / (double)s.h));
+	}
+	s.allocated = true;
+}
+
+// seek / 换曲 / 速率变化：丢弃源历史、OLA 尾和位置；rate=0 表示下个 block 重新激活。
+void TamakiHitPlayback::reset_wsola() {
+	if (!ws.allocated) {
+		alloc_wsola();
+	}
+	hitmix::WsolaState &s = ws;
+	s.rate = 0.0;
+	s.pulled = 0;
+	s.s_prev = 0;
+	s.gen = 0;
+	s.delivered = 0;
+	s.dec_acc = 0.0f;
+	s.dec_count = 0;
+	std::fill(s.hist_l.begin(), s.hist_l.end(), 0.0f);
+	std::fill(s.hist_r.begin(), s.hist_r.end(), 0.0f);
+	std::fill(s.hist_mono.begin(), s.hist_mono.end(), 0.0f);
+	std::fill(s.dec.begin(), s.dec.end(), 0.0f);
+	std::fill(s.ola_l.begin(), s.ola_l.end(), 0.0f);
+	std::fill(s.ola_r.begin(), s.ola_r.end(), 0.0f);
+	std::fill(s.ola_w.begin(), s.ola_w.end(), 0.0f);
 }
 
 void TamakiHitPlayback::_start(double p_from_pos) {
@@ -213,6 +277,7 @@ void TamakiHitPlayback::_start(double p_from_pos) {
 	reset_limiter();
 	reset_analysis();
 	reset_effects();
+	reset_wsola();
 }
 
 void TamakiHitPlayback::_stop() {
@@ -287,7 +352,8 @@ bool TamakiHitPlayback::_is_playing() const {
 		length = playback_length(music, length_sec);
 	}
 	if (length > 0.0) {
-		return (double)playhead.load() / mix_rate < length;
+		const double scale = std::max(0.01f, rate_scale.load(std::memory_order_relaxed));
+		return (double)playhead.load() / mix_rate < length / (double)scale;
 	}
 	return true;
 }
@@ -304,6 +370,7 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 	if (p_frames <= 0) {
 		return 0;
 	}
+	rate_scale.store(p_rate_scale, std::memory_order_relaxed);
 	std::memset(p_buffer, 0, sizeof(AudioFrame) * p_frames);
 	if (drop_voices.exchange(false)) {
 		drop_voices_now();
@@ -340,6 +407,7 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 		reset_limiter();
 		reset_analysis();
 		reset_effects();
+		reset_wsola();
 	}
 
 	const int64_t seek = pending_seek.exchange(-1);
@@ -354,6 +422,7 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 		reset_limiter();
 		reset_analysis();
 		reset_effects();
+		reset_wsola();
 	}
 
 	// 流式 BGM：环指针按块取一次。generation 变化说明主线程刚 seek 并重新定位了生产者，
@@ -362,23 +431,27 @@ int32_t TamakiHitPlayback::_mix(AudioFrame *p_buffer, float p_rate_scale, int32_
 	if (r != ring) {
 		ring = r;
 		ring_pos = 0.0;
+		reset_wsola();
 	}
 	if (ring != nullptr) {
 		const uint32_t stream_gen = ring->generation.load(std::memory_order_acquire);
 		if (stream_gen != seen_stream_gen) {
 			seen_stream_gen = stream_gen;
 			ring_pos = 0.0;
-			// 解码器换位置（seek / 换曲）：滤波器的旧记忆属于上一段信号，必须清；
+			// 解码器换位置（seek / 换曲）：滤波器和 WSOLA 历史都属于上一段信号，必须清；
 			// 循环回绕不经过这里（生产者只是反复喂同一段），状态跨圈连续。
 			reset_effects();
+			reset_wsola();
 		}
 	}
 
 	const double length = (ring != nullptr && ring->rate > 0 && ring->length_frames > 0)
 			? (double)ring->length_frames / (double)ring->rate
 			: playback_length(music, length_sec);
+	// 非 1× 时源 30s 会占 30/rate 输出秒；按输出时长判结尾，否则 0.75× 会提前 25% 截断。
+	const double out_length = length / (double)std::max(0.01f, p_rate_scale);
 	if (!loop_enabled.load(std::memory_order_relaxed) && length > 0.0
-			&& (double)playhead.load() / mix_rate >= length) {
+			&& (double)playhead.load() / mix_rate >= out_length) {
 		drop_voices_now();
 		return 0;
 	}
@@ -712,8 +785,29 @@ void TamakiHitPlayback::reset_analysis() {
 
 // 只读 SPSC 环：underrun 直接补静音并记一次，不等待、不重试。
 void TamakiHitPlayback::mix_stream(AudioFrame *p_buffer, int32_t p_frames, float p_rate_scale) {
+	const double rate = (double)std::max(0.01f, p_rate_scale);
+	// rate==1 走原来的逐样本路径：逐位一致、零额外成本；非 1× 才进 WSOLA。
+	if (std::fabs(rate - 1.0) < 1e-3) {
+		if (ws.rate != 0.0) {
+			reset_wsola();
+		}
+		mix_stream_bypass(p_buffer, p_frames);
+		return;
+	}
+	if (!ws.allocated) {
+		alloc_wsola();
+	}
+	if (std::fabs(ws.rate - rate) > 1e-9) {
+		reset_wsola();
+		ws.rate = rate;
+	}
+	mix_stream_wsola(p_buffer, p_frames);
+}
+
+// 原 varispeed 路径（rate==1 时就是逐帧复制）：保留它作为旁路，导出与 1× 回放逐字节不变。
+void TamakiHitPlayback::mix_stream_bypass(AudioFrame *p_buffer, int32_t p_frames) {
 	const float mgain = music_gain.load(std::memory_order_relaxed);
-	const double step = (double)std::max(0.01f, p_rate_scale);
+	const double step = 1.0;
 	const float scale = mgain * (1.0f / 32768.0f);
 	const uint32_t cap = ring->capacity;
 	const uint64_t head = ring->head.load(std::memory_order_acquire);
@@ -748,6 +842,178 @@ void TamakiHitPlayback::mix_stream(AudioFrame *p_buffer, int32_t p_frames, float
 	const uint64_t observed = ring->tail.load(std::memory_order_relaxed);
 	if (tail < observed) {
 		// 主线程在块中途 seek 并丢到了 head：不要用旧 tail 覆盖。
+		tail = observed;
+		ring_pos = 0.0;
+	}
+	ring->tail.store(tail, std::memory_order_release);
+}
+
+// tempo：输出按 rate 加速/减速、音高不变。所有位置由合成帧号 k 绝对推导，与块大小无关。
+// 源历史/合成位置在 seek、generation 变化时清空；循环回绕只是生产者继续喂 PCM，不经过这里。
+void TamakiHitPlayback::mix_stream_wsola(AudioFrame *p_buffer, int32_t p_frames) {
+	hitmix::WsolaState &s = ws;
+	const float mgain = music_gain.load(std::memory_order_relaxed);
+	const float scale = mgain; // 历史已是 -1..1 的 float，不再除 32768
+	const double rate = s.rate;
+	const uint32_t cap = ring->capacity;
+	const uint64_t head = ring->head.load(std::memory_order_acquire);
+	uint64_t tail = ring->tail.load(std::memory_order_relaxed);
+	bool missing = false;
+	int64_t dec_ready = 0; // 已完整拉入的抽取组数（generate 里更新）
+
+	auto hist_l = [&](int64_t x) -> float { return s.hist_l[(size_t)(x & (s.hist_len - 1))]; };
+	auto hist_r = [&](int64_t x) -> float { return s.hist_r[(size_t)(x & (s.hist_len - 1))]; };
+	auto mono_at = [&](int64_t x) -> float {
+		if (x < 0 || x >= s.pulled) {
+			return 0.0f;
+		}
+		return s.hist_mono[(size_t)(x & (s.hist_len - 1))];
+	};
+	auto dec_at = [&](int64_t q) -> float {
+		// 组 [qD, qD+D) 必须已经完整拉入，否则按静音处理（正常不会命中）。
+		if (q < 0 || q >= dec_ready) {
+			return 0.0f;
+		}
+		return s.dec[(size_t)(q & (s.dec_len - 1))];
+	};
+	// 顺序把源拉进历史环；环空写 0 并记 underrun，时间轴仍由合成帧号前进。
+	auto pull_to = [&](int64_t end) {
+		while (s.pulled < end) {
+			int16_t l = 0;
+			int16_t r = 0;
+			if (tail < head) {
+				const uint32_t idx = (uint32_t)(tail % cap);
+				l = ring->pcm[(size_t)idx * 2];
+				r = ring->pcm[(size_t)idx * 2 + 1];
+				tail++;
+			} else {
+				missing = true;
+			}
+			const int slot = (int)(s.pulled & (s.hist_len - 1));
+			const float fl = (float)l * (1.0f / 32768.0f);
+			const float fr = (float)r * (1.0f / 32768.0f);
+			s.hist_l[(size_t)slot] = fl;
+			s.hist_r[(size_t)slot] = fr;
+			const float m = 0.5f * (fl + fr);
+			s.hist_mono[(size_t)slot] = m;
+			s.dec_acc += m;
+			if (++s.dec_count == s.decim) {
+				const int64_t q = s.pulled / s.decim;
+				s.dec[(size_t)(q & (s.dec_len - 1))] = s.dec_acc / (float)s.decim;
+				s.dec_acc = 0.0f;
+				s.dec_count = 0;
+			}
+			s.pulled++;
+		}
+	};
+
+	auto generate = [&]() {
+		const int64_t k = s.gen;
+		const int64_t nominal = (int64_t)llround((double)k * (double)s.h * rate);
+		int64_t src = 0;
+		if (k > 0) {
+			pull_to(nominal + s.w + s.r + 4 * s.decim + 4);
+			dec_ready = s.pulled / s.decim;
+			const int64_t t0i = s.s_prev + s.h; // 模板 = 上一帧的自然延续
+			const int64_t aq = (nominal / s.decim) * s.decim;
+			const int lim = std::max(1, s.r / s.decim);
+			int bestm = 0;
+			double best = -2.0;
+			for (int m = -lim; m <= lim; m++) {
+				const int64_t cand = aq + (int64_t)m * s.decim;
+				if (cand < 0) {
+					continue;
+				}
+				const int64_t cd = cand / s.decim;
+				const int64_t td = t0i / s.decim;
+				double xy = 0.0, xx = 0.0, yy = 0.0;
+				const int n = s.h / s.decim;
+				for (int j = 0; j < n; j++) {
+					const float w = s.wcorr[(size_t)std::min(s.h - 1, j * s.decim)];
+					const double x = (double)dec_at(cd + j) * w;
+					const double y = (double)dec_at(td + j) * w;
+					xy += x * y;
+					xx += x * x;
+					yy += y * y;
+				}
+				const double score = xy / std::sqrt(xx * yy + 1e-12);
+				if (score > best) {
+					best = score;
+					bestm = m;
+				}
+			}
+			const int64_t coarse = aq + (int64_t)bestm * s.decim;
+			// 全速 ±D 精修，消除抽取量化误差。
+			int64_t refine_best = coarse;
+			double refine_score = -2.0;
+			for (int64_t cand = coarse - s.decim; cand <= coarse + s.decim; cand++) {
+				if (cand < 0) {
+					continue;
+				}
+				double xy = 0.0, xx = 0.0, yy = 0.0;
+				for (int j = 0; j < s.h; j++) {
+					const float w = s.wcorr[(size_t)j];
+					const double x = (double)mono_at(cand + j) * w;
+					const double y = (double)mono_at(t0i + j) * w;
+					xy += x * y;
+					xx += x * x;
+					yy += y * y;
+				}
+				const double score = xy / std::sqrt(xx * yy + 1e-12);
+				if (score > refine_score) {
+					refine_score = score;
+					refine_best = cand;
+				}
+			}
+			src = refine_score < -1.5 ? nominal : refine_best;
+		}
+		pull_to(std::max<int64_t>(src, nominal) + s.w + 4 * s.decim + 4);
+		const int64_t o = k * (int64_t)s.h;
+		for (int j = 0; j < s.w; j++) {
+			const int64_t abs = o + j;
+			if (abs < s.delivered) {
+				continue; // 已交付的位置不再累加；环别名会覆盖未来帧的槽位
+			}
+			// 第一帧前半段没有重叠伙伴，直接给 1，避免开头淡入。
+			const float g = (k == 0 && j < s.h) ? 1.0f : s.win[(size_t)j];
+			const int slot = (int)(abs % s.w);
+			s.ola_l[(size_t)slot] += hist_l(src + j) * g;
+			s.ola_r[(size_t)slot] += hist_r(src + j) * g;
+			s.ola_w[(size_t)slot] += g;
+		}
+		s.s_prev = src;
+		s.gen++;
+	};
+
+	int32_t i = 0;
+	const int64_t target = s.delivered + p_frames;
+	while (i < p_frames) {
+		while (s.gen * (int64_t)s.h <= s.delivered) {
+			generate();
+		}
+		const int64_t complete = s.gen * (int64_t)s.h;
+		const int64_t upto = std::min<int64_t>(target, complete);
+		while (s.delivered < upto) {
+			const int slot = (int)(s.delivered % s.w);
+			const float wsum = s.ola_w[(size_t)slot];
+			float norm = 1.0f;
+			if (wsum > 1e-4f && std::fabs(wsum - 1.0f) > 1e-4f) {
+				norm = 1.0f / wsum; // 只有首尾边界不是 1
+			}
+			p_buffer[i].left += s.ola_l[(size_t)slot] * norm * scale;
+			p_buffer[i].right += s.ola_r[(size_t)slot] * norm * scale;
+			s.ola_l[(size_t)slot] = 0.0f;
+			s.ola_r[(size_t)slot] = 0.0f;
+			s.ola_w[(size_t)slot] = 0.0f;
+			s.delivered++;
+			i++;
+		}
+	}
+	if (missing) {
+		ring->underruns.fetch_add(1, std::memory_order_relaxed);
+	}
+	const uint64_t observed = ring->tail.load(std::memory_order_relaxed);
+	if (tail < observed) {
 		tail = observed;
 		ring_pos = 0.0;
 	}
@@ -940,13 +1206,13 @@ void TamakiHitPlayback::start_offline(double p_from_sec) {
 	last_block_ns.store(0);
 }
 
-PackedByteArray TamakiHitPlayback::render_offline(int32_t p_frames) {
+PackedByteArray TamakiHitPlayback::render_offline(int32_t p_frames, float p_rate) {
 	PackedByteArray out;
 	if (p_frames <= 0 || !active) {
 		return out;
 	}
 	std::vector<AudioFrame> buffer((size_t)p_frames);
-	_mix(buffer.data(), 1.0f, p_frames);
+	_mix(buffer.data(), p_rate, p_frames);
 	out.resize(p_frames * 4); // s16le stereo
 	uint8_t *dst = out.ptrw();
 	for (int32_t i = 0; i < p_frames; i++) {

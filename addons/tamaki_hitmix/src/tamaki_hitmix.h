@@ -85,6 +85,34 @@ struct MusicRing {
 	std::atomic<int64_t> underruns{ 0 };
 };
 
+// tempo（变速不变调）：流式 BGM 的源消费状态。WSOLA 只改“读源”这一步，
+// 滤波/限幅仍在它之后；rate==1 时整段旁路，不碰这些缓冲。
+struct WsolaState {
+	bool allocated = false;
+	double rate = 0.0; // 0 = 未激活
+	int w = 0; // 窗长（帧）
+	int h = 0; // 合成跳距 = w/2
+	int r = 0; // 搜索半径
+	int decim = 4; // NCC 抽取倍数
+	int hist_len = 0; // 源历史环（帧）
+	int dec_len = 0; // 抽取 mono 环（组）
+	int64_t pulled = 0; // 已拉入历史的源帧数（从 reset 起算）
+	int64_t s_prev = 0; // 上一合成帧的源起点
+	int64_t gen = 0; // 已生成的合成帧数
+	int64_t delivered = 0; // 已交付的输出帧数
+	std::vector<float> hist_l;
+	std::vector<float> hist_r;
+	std::vector<float> hist_mono;
+	std::vector<float> dec; // 4× 盒式抽取 mono，按组
+	std::vector<float> ola_l;
+	std::vector<float> ola_r;
+	std::vector<float> ola_w; // 窗和（仅边界 != 1 时用来归一化）
+	std::vector<float> win;
+	std::vector<float> wcorr;
+	float dec_acc = 0.0f;
+	int dec_count = 0;
+};
+
 struct Layer {
 	// 只在每个 mix block 开始拷一次引用、主线程换 bank 时写一次；拷贝/赋值都在锁内，锁外做整 bank 拷贝。
 	std::mutex bank_mutex;
@@ -124,8 +152,11 @@ class TamakiHitPlayback : public AudioStreamPlayback {
 	hitmix::MusicRing *ring = nullptr;
 	uint32_t seen_stream_gen = 0;
 	double ring_pos = 0.0;
+	hitmix::WsolaState ws;
 	std::atomic<float> music_gain{ 1.0f };
 	std::atomic<float> sfx_gain{ 1.0f };
+	// 最近一次 _mix 的速率：长度判定要把它换算成输出时长（源 30s @0.75 => 输出 40s）。
+	std::atomic<float> rate_scale{ 1.0f };
 	// 原生循环（对齐 BASS BassFlags.Loop）：生产者反复喂同一段 PCM，混音器到长度不停。
 	std::atomic<bool> loop_enabled{ false };
 	// Master 前瞻限幅：lookahead 帧的延迟线 + 滑动窗口峰值 + 释放。离线渲染同样走它。
@@ -184,6 +215,10 @@ class TamakiHitPlayback : public AudioStreamPlayback {
 	hitmix::Voice voices[hitmix::MAX_VOICES];
 
 	void mix_stream(AudioFrame *p_buffer, int32_t p_frames, float p_rate_scale);
+	void mix_stream_bypass(AudioFrame *p_buffer, int32_t p_frames);
+	void mix_stream_wsola(AudioFrame *p_buffer, int32_t p_frames);
+	void reset_wsola();
+	void alloc_wsola();
 	void apply_effects(AudioFrame *p_buffer, int32_t p_frames);
 	void reset_effects();
 	void reset_limiter();
@@ -211,7 +246,7 @@ public:
 	bool is_looped() const;
 	// 离线渲染用同一段 _mix()；不打开也不依赖 AudioServer/设备。
 	void start_offline(double p_from_sec);
-	godot::PackedByteArray render_offline(int32_t p_frames);
+	godot::PackedByteArray render_offline(int32_t p_frames, float p_rate = 1.0f);
 	// 流式 BGM 的欠载次数：每个出现缺样本的 block 记一次，只增不减。
 	int64_t get_music_underruns() const;
 	// [0]=L 峰值 [1]=R 峰值 [2..257]=256 个线性频段（0..Nyquist，最大幅度归一化到 1）。

@@ -1411,7 +1411,7 @@ func _prepare_audio(token: int) -> void:
 	var base: AudioStream = await _load_playtest_stream(base_path)
 	if token != _setup_token or not is_inside_tree():
 		return
-	# 统一混音自己按 p_rate_scale 变调，不再需要预先拉伸的文件（也省一次转码）。
+	# 统一混音自己按 p_rate_scale 变速不变调（WSOLA），不再需要预先拉伸的文件（也省一次转码）。
 	if absf(playback_rate - 1.0) >= 0.001 and not _unified:
 		if not MediaIO.has_ffmpeg():
 			_add_log("变速不变调需要 ffmpeg；回退变调。")
@@ -1545,7 +1545,7 @@ func _start_unified_audio() -> bool:
 	_audio.stream = native
 	_audio.pitch_scale = playback_rate / maxf(0.01, _audio_stream_rate)
 	_audio.finished.connect(_finish)
-	# 统一流里 BGM 与打击音同一个播放头；非 1× 只是 BGM 按 p_rate_scale 加速，
+	# 统一流里 BGM 与打击音同一个播放头；非 1× 只是 BGM 按 p_rate_scale 变速不变调，
 	# 预排的 at_sec 仍然落在同一个播放头上，所以倍速不再关闭预排。
 	_sfx_pre_scheduled = (auto_play or replay_mode) and not offline_mode
 	if _sfx_pre_scheduled and not replay_mode and _sfx_events.is_empty():

@@ -721,6 +721,65 @@ func _run() -> void:
 		_check(not bool(no_loop_pb.call("is_playing")),
 			"without the loop flag the stream still stops at its length")
 		_check(_pcm_peak(after_end) < 1e-6, "past-the-end render without loop is silence")
+		# tempo（WSOLA）：非 1× 改变时长、音高不变；rate=1 走原旁路。
+		var tempo_tone := _write_stereo_pcm(2.0, 48000, 440.0, 0.5)
+		var tempo_one := _render_stream_rate(tempo_tone, 1.0, 24000, 800)
+		var tempo_one_alt := _render_stream_rate(tempo_tone, 1.0, 24000, 512)
+		var tempo_one_whole := _render_stream_rate(tempo_tone, 1.0, 24000, 4096)
+		_check(tempo_one.size() == 24000 * 4 and _pcm_peak(tempo_one) > 0.3,
+			"tempo rate=1 renders the tone")
+		_check(tempo_one == tempo_one_alt and tempo_one == tempo_one_whole,
+			"tempo rate=1 bypass is independent of render block size")
+		_check(_peak_hz(tempo_one, 4096, 4000, 48000.0, 380.0, 500.0, 2.0) == 440.0,
+			"tempo rate=1 keeps the 440Hz pitch")
+		for tempo_rate in [0.75, 1.5]:
+			var tempo_pcm := _render_stream_rate(tempo_tone, tempo_rate, 24000, 800)
+			var tempo_alt := _render_stream_rate(tempo_tone, tempo_rate, 24000, 512)
+			var tempo_peak := _peak_hz(tempo_pcm, 4096, 4000, 48000.0, 380.0, 500.0, 2.0)
+			_check(_pcm_peak(tempo_pcm) > 0.2, "tempo %.2fx is not silence" % tempo_rate)
+			_check(absf(tempo_peak - 440.0) <= 440.0 * 0.02,
+				"tempo %.2fx keeps the pitch at 440Hz (peak %.0fHz)" % [tempo_rate, tempo_peak])
+			_check(tempo_pcm == tempo_alt,
+				"tempo %.2fx is independent of render block size" % tempo_rate)
+			_check(tempo_pcm == _render_stream_rate(tempo_tone, tempo_rate, 24000, 800),
+				"tempo %.2fx render is deterministic" % tempo_rate)
+		# 非 1× 的结尾按“源时长 / rate”判停；0.75× 不能在源 100% 处（输出 2.0s）提前静音。
+		var tempo_long := _render_stream_rate(tempo_tone, 0.75, 120000, 4800)
+		_check(tempo_long.size() == 120000 * 4
+			and _pcm_rms(tempo_long, 117600, 120000) > 0.05,
+			"tempo 0.75x keeps playing past the source length in output time")
+		# seek：清掉旧源历史与 OLA 尾，前 50ms 不能再出现旧内容。
+		var seek_stream = ClassDB.instantiate("TamakiHitStream")
+		seek_stream.call("set_music_stream", 48000, 2.0)
+		var seek_gen := int(seek_stream.call("get_music_stream_generation"))
+		seek_stream.call("push_music_pcm", _write_stereo_pcm(1.0, 48000, 220.0, 0.5), seek_gen)
+		var seek_pb = seek_stream.instantiate_playback()
+		seek_pb.call("start_offline", 0.0)
+		seek_pb.call("render_offline", 24000, 0.75)
+		seek_stream.call("reset_music_stream")
+		seek_gen = int(seek_stream.call("get_music_stream_generation"))
+		seek_stream.call("push_music_pcm", _write_stereo_pcm(1.0, 48000, 880.0, 0.5), seek_gen)
+		seek_pb.call("start_offline", 0.0)
+		var seek_after: PackedByteArray = seek_pb.call("render_offline", 2400, 0.75)
+		_check(_peak_hz(seek_after, 2048, 0, 48000.0, 850.0, 910.0, 2.0) == 880.0,
+			"tempo seek starts on the new content")
+		_check(_dft_mag(seek_after, 2048, 0, 48000.0, 220.0)
+				< _dft_mag(seek_after, 2048, 0, 48000.0, 880.0) * 0.2,
+			"tempo seek leaves no old WSOLA history")
+		# underrun：空环补静音、计数，但输出时间轴照常前进；随后推数据能恢复出声。
+		var ws_starved = ClassDB.instantiate("TamakiHitStream")
+		ws_starved.call("set_music_stream", 48000, 1.0)
+		var ws_starved_pb = ws_starved.instantiate_playback()
+		ws_starved_pb.call("start_offline", 0.0)
+		ws_starved_pb.call("render_offline", 4800, 0.75)
+		_check(int(ws_starved_pb.call("get_music_underruns")) > 0,
+			"tempo underrun fills silence and counts")
+		ws_starved.call("push_music_pcm", _write_stereo_pcm(0.5, 48000, 440.0, 0.5),
+			int(ws_starved.call("get_music_stream_generation")))
+		var ws_recovered: PackedByteArray = ws_starved_pb.call("render_offline", 4800, 0.75)
+		_check(_pcm_peak(ws_recovered) > 0.05, "tempo resumes after an underrun")
+		_check(int(ws_starved_pb.call("get_playhead_frames")) == 9600,
+			"tempo underrun keeps the output timeline (got %d)" % int(ws_starved_pb.call("get_playhead_frames")))
 		# Master 前瞻限幅：正常音量只延迟 lookahead，满幅叠加不越过 1.0。
 		var quiet = ClassDB.instantiate("TamakiHitStream")
 		quiet.call("set_music", _write_stereo_pcm(1.0, 48000, 220.0), 48000)
@@ -1235,6 +1294,58 @@ func _render_offline_chunks(stream, chunks: Array) -> Dictionary:
 	for frames in chunks:
 		bytes.append_array(playback.call("render_offline", int(frames)))
 	return {"bytes": bytes, "frames": int(playback.call("get_mix_frames"))}
+
+
+## 流式 BGM 以指定 rate 离线渲染固定帧数：先填满 ring（测试数据全部预推），再按 chunk 出帧。
+func _render_stream_rate(pcm: PackedByteArray, rate: float, frames: int, chunk: int) -> PackedByteArray:
+	var stream = ClassDB.instantiate("TamakiHitStream")
+	stream.call("set_music_stream", 48000, 2.0)
+	var gen := int(stream.call("get_music_stream_generation"))
+	var off := 0
+	while off < pcm.size():
+		var accepted := int(stream.call("push_music_pcm", pcm.slice(off), gen))
+		if accepted <= 0:
+			break
+		off += accepted * 4
+	var playback = stream.instantiate_playback()
+	playback.call("start_offline", 0.0)
+	var out := PackedByteArray()
+	var left := frames
+	while left > 0:
+		var n := mini(chunk, left)
+		out.append_array(playback.call("render_offline", n, rate))
+		left -= n
+	return out
+
+
+## 左声道 [start, start+n) 在单频点的 DFT 幅度（够用的峰值检测，不引入 FFT 依赖）。
+func _dft_mag(bytes: PackedByteArray, n: int, start: int, rate: float, freq: float) -> float:
+	var re := 0.0
+	var im := 0.0
+	for i in n:
+		var idx := (start + i) * 4
+		if idx + 3 >= bytes.size():
+			break
+		var v := float(bytes.decode_s16(idx)) / 32768.0
+		var w := TAU * freq * float(i) / rate
+		re += v * cos(w)
+		im -= v * sin(w)
+	return sqrt(re * re + im * im)
+
+
+## 在 [lo, hi] 内按 step 扫单频 DFT，返回峰值频率。
+func _peak_hz(bytes: PackedByteArray, n: int, start: int, rate: float,
+		lo: float, hi: float, step: float) -> float:
+	var best := lo
+	var best_mag := -1.0
+	var f := lo
+	while f <= hi:
+		var mag := _dft_mag(bytes, n, start, rate, f)
+		if mag > best_mag:
+			best_mag = mag
+			best = f
+		f += step
+	return best
 
 
 func _pcm_peak(bytes: PackedByteArray) -> float:
