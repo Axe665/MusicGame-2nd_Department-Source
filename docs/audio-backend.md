@@ -248,6 +248,49 @@ now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix
   状态跨圈连续，接缝不会因为滤波被清空而出现台阶；只有 `seek` / `reset_music_stream`
   的块边界才 `reset_effects()`。
 
+### 2.4.6 tempo（变速不变调）
+
+- 统一混音的 BGM 源消费在 `mix_stream()` 里做 **WSOLA**：输出按 `p_rate_scale`
+  （= `AudioStreamPlayer.pitch_scale` = `playback_rate`）加速/减速，音高不变；打击音仍按原速。
+- 参数（48k 下）：窗 **30ms**（1440 帧）、合成跳距 **15ms**（720 帧，Hann 50% 叠加）、
+  搜索半径 **10ms**（480 帧）；相关信号是 L/R 单声道混合后 **4× 盒式抽取**做归一化互相关，
+  再在全速上做 ±4 样本精修。窗口和恒为 1，只有首尾边界按实际窗和归一化。
+- **rate == 1 直接旁路**：走原来的逐样本复制/插值路径，输出与改动前逐位相同
+  （已在独立工作树用 HEAD 的旧库对比：同一输入渲染 4000 帧，SHA-256 相同）。
+- 位置完全由合成帧号 `k` 推导：输出第 `k×H` 帧取源 `round(k×H×rate)` 附近的波形，
+  与混音块大小无关。源侧需要 `W+R`（内容时间 40ms）的前瞻；解码 ring 本来就领先约 2s，
+  不增加输出延迟。算法状态约 39KB/playback（源历史 + 抽取 mono + OLA 尾），与曲长无关。
+- 生命周期：
+  - `_start` / `pending_seek` / `reset_at`（generation 变化）/ `reset_music_stream`
+    （stream generation 变化）/ 换 ring 指针 / 速率变化 → **清空源历史、OLA 尾和位置**；
+  - **循环回绕不清**：循环仍是生产者反复喂同一段 PCM，`_mix()` 没有回绕分支，
+    WSOLA 状态跨圈连续（与滤波状态同样处理）；
+  - underrun：环空时补静音并记一次 `get_music_underruns()`，输出帧数/播放头照常前进；
+    源历史继续按时间轴消费，恢复后从当前位置继续（不倒退、不阻塞）。
+  - 结尾：非循环时输出时长按 `源时长 / rate` 判停（`_is_playing()` 同式），
+    否则 0.75× 会在源 22.5s 处提前停；最后一帧的窗和不足 1 时按窗和归一化，避免淡出。
+- 与效果链/限幅的顺序：WSOLA 只改 **读 BGM 源** 这一层；低通 + duck 与
+  5ms 前瞻限幅仍在混音之后，参数和语义不变。限幅的 5ms 延迟会计入
+  `Playtest._effective_latency()`，与 1× 相同。
+- GDScript 侧不需要新换算：统一模式的 `_audio_stream_rate` 仍是 `1.0`，
+  `pitch_scale = playback_rate` 只作为 `p_rate_scale` 传入；`AudioClock` / `sfx_sec_for()`
+  已按“输出秒 × playback_rate = 谱面秒”换算，tempo 只改变源内容的时间伸缩，
+  不改变输出播放头与谱面的关系。非统一（legacy）路径继续用 ffmpeg `atempo`
+  预拉伸文件，`rate==1` 时两者都退化成原值。
+- 测试（`tests/sfx_playback.gd`）：
+  - 440Hz 正弦在 0.75× / 1.5× 下 DFT 峰值仍为 440Hz（±2%），0.5×/2× 并入音质对照；
+  - rate=1 与改动前旧库逐字节相同；512/800/4096 帧块渲染结果一致；
+  - seek 后前 50ms 不含旧内容（880Hz 新流里 220Hz 分量 < 20%）；
+  - 同一输入渲染两次逐字节一致；空环 underrun 计数且时间轴前进，恢复后出声。
+- 已知限制：
+  - **0.5× 的次低音**：35–40Hz 持续音在 0.5× 下纯音能量比约 0.80–0.94，
+    比 atempo（40Hz@0.5× 只有 0.02）好，但仍不如 0.75× 以上；密集混音需试听确认。
+    （报告：35Hz@0.5× 0.80、40Hz 0.94；40Hz 以上 ≥0.99。）
+  - 瞬态不是无损：压缩时单样本脉冲可能整帧被跳过；5–20ms 的真实瞬态保留
+    （kick 轨 width/attack 比约 0.7–2.2）。
+  - 只作用于统一混音的 **流式 ring** BGM；`set_music()` 整曲离线路径仍只在 rate=1
+    使用（导出走 `render_offline(..., 1.0)`）。legacy 回退不经过 WSOLA。
+
 ### 2.5 总线与限幅
 
 - 引擎内部三档增益：`music`、`sfx`（含打击音）、`hit`（可选，用于“打击音”复选框）。GDScript 的 `HitSfx.KIND_DB` 仍按事件传入线性增益，不搬进 C++。
@@ -618,6 +661,42 @@ godot --path . --script res://tests/audio_baseline.gd -- --seconds=60
 | 关低通后（15ms 斜坡结束） | 尾部与干声**逐字节相同** |
 | duck（0.25、300Hz、100ms 进入、500ms 恢复） | 电平 **−32.8 dB**；进入/恢复相邻采样差 < 0.12（1kHz/0.5 幅正弦本身 0.065） |
 | 暂停→恢复 | 接缝处相邻采样差 < 0.12，滤波状态不被重置 |
+
+
+本轮（`feat/audio-tempo-1205`）tempo 离线/headless 实测（48k，`tests/sfx_playback.gd` + 探针指标脚本）：
+
+| 项 | 实测 |
+|---|---|
+| 440Hz 正弦 @0.75× / 1.5× | DFT 峰值 440Hz（±2%），与 1× 同音高 |
+| rate=1 与 HEAD 旧库 | 同一输入 4000 帧渲染 SHA-256 相同（逐字节） |
+| 块大小 512 / 800 / 4096 帧 | 输出逐字节相同 |
+| 同一输入渲染两次 | 逐字节相同 |
+| seek（220Hz→880Hz） | 前 50ms 880Hz 峰值正确，220Hz 分量 < 20% |
+| underrun（率 0.75×，空环） | 计数 +1、补静音、playhead 照常前进；推数据后恢复出声 |
+| 循环（rate=1） | 既有用例仍断言第 2/3 圈逐字节相同、无 underrun |
+| CPU（release，30s 素材，扣除 rate=1 基线） | **4.4–4.5ms / 输出秒 ≈ 220× 实时**（0.5×/1.5× 同量级） |
+
+与 `/tmp/opencode/tempo/report.md` 的 WSOLA（30/10/4，44.1k）对照（music 30s / click 12s）：
+
+| rate | 指标 | 本实现（48k） | 报告 WSOLA |
+|---|---|---:|---:|
+| 0.5 | LSD / env_r_best / flux_r_best | 5.34 dB / 0.958 / 0.628 | 6.23 / 0.961 / 0.672 |
+| 0.5 | centroid | 0.977 | 0.971 |
+| 0.75 | LSD / env_r_best / flux_r_best | 2.93 dB / 0.960 / 0.643 | 4.12 / 0.962 / 0.698 |
+| 0.75 | centroid | 0.997 | 0.991 |
+| 1.25 | LSD / env_r_best / flux_r_best | 6.08 dB / 0.945 / 0.656 | 4.03 / 0.949 / 0.729 |
+| 1.25 | centroid | 0.999 | 0.995 |
+| 2.0 | LSD / env_r_best / flux_r_best | 7.19 dB / 0.914 / 0.603 | 6.47 / 0.903 / 0.662 |
+| 2.0 | centroid | 0.983 | 0.974 |
+| click 0.5 | LSD / width / attack | 3.04 dB / 1.92 / 2.20 | 2.88 / 1.97 / 2.2 |
+| click 2.0 | LSD / width / attack | 4.86 dB / 0.95 / 1.10 | 3.37 / 0.72 / 1.1 |
+
+- 1.25×/2.0× 的 LSD 比报告高约 2dB，主要是本实现多了 5ms 前瞻限幅，
+  指标脚本的 LSD 只允许 ±1 个 5.86ms 帧对齐；flux/env 与报告同量级。
+- 0.5× 的 LSD 反而更好，但 35–40Hz 持续低音的能量纯度仍是已知弱点（见 2.4.6）。
+- Windows：Linux 侧交叉编译（mingw，静态运行库）出 2 个 DLL；在隔离 wine prefix +
+  `use_custom_user_dir` 的 CJK `user://` 下，`render_offline(24000, 0.75)` 的
+  440Hz 峰值 440Hz、24000 帧、underrun 0。
 
 
 初始回归阈值建议（先松后紧）：
