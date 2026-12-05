@@ -418,7 +418,6 @@ func _with_playtest_fx() -> void:
 		var note := Note.new("tap", beat, angle, 60.0)
 		note.id = 900000
 		preview.add_note_pop("tap", note, beat)
-		preview.add_ring_light(note, true)
 		preview.add_track_hit(angle, Color(1, 0.8, 0.9), 30.0)
 		preview.add_hit_pulse(center + Vector2(cos(deg_to_rad(angle)), sin(deg_to_rad(angle))) * 210.0,
 			Color(1, 0.8, 0.9), "PERFECT", "tap", ""))

@@ -151,7 +151,6 @@ func _initialize() -> void:
 		"test_path_smoothing",
 		"test_seek_limit_animation_curves",
 		"test_seek_grow_matches_tap",
-		"test_hit_ring_light",
 		"test_note_fall_curves_match_tap",
 		"test_seek_warning_order",
 		"test_seek_wysiwyg_direction",
@@ -7660,37 +7659,6 @@ func test_seek_grow_matches_tap() -> bool:
 	near(Preview3D.seek_grow_scale(0.5), lerpf(Note.SPAWN_LENGTH_RATIO, 1.0, 0.5), 0.000001,
 		"seek 与 Tap 共用同一条线性下落曲线")
 	near(Preview3D.seek_grow_scale(-1.0), Note.SPAWN_LENGTH_RATIO, 0.000001, "进度为负时夹到出生点")
-	return true
-
-
-## 环上回应：只有 PERFECT 亮；「PERFECT 特效」和「命中特效」各自把关。
-func test_hit_ring_light() -> bool:
-	var preview: Preview3D = Preview3D.new()
-	var note := Note.new("tap", 1.0, 0.0, 60.0)
-	preview.add_ring_light(note, false)
-	eq(preview._ring_lights.size(), 0, "non-perfect hits stay quiet")
-	preview.add_ring_light(note, true)
-	eq(preview._ring_lights.size(), 1, "a perfect hit spawns one ring light")
-	preview.show_perfect_fx = false
-	preview.add_ring_light(note, true)
-	eq(preview._ring_lights.size(), 1, "the PERFECT switch suppresses it")
-	preview.show_perfect_fx = true
-	preview.fx_budget = "off"
-	preview.add_ring_light(note, true)
-	eq(preview._ring_lights.size(), 1, "effects off leaves only the judgement text")
-	preview.fx_budget = "light"
-	preview.add_ring_light(note, true)
-	eq(preview._ring_lights.size(), 2, "simplified keeps the light fan")
-	preview.note_glow = false
-	preview.add_ring_light(note, true)
-	eq(preview._ring_lights.size(), 3, "the glow material switch no longer gates it")
-	preview.note_glow = true
-	preview.fx_budget = "full"
-	preview._ring_lights.clear()
-	for i in 8:
-		preview.add_ring_light(note, true)
-	eq(preview._ring_lights.size(), Preview3D.RING_LIGHT_BUDGET, "ring lights are capped in dense sections")
-	preview.free()
 	return true
 
 

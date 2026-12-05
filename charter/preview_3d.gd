@@ -61,12 +61,6 @@ const HOLD_SLIP_DIM := 0.35
 ## 从音符落在环上的实际大小起步，不再额外放大基座。
 const NOTE_POP_SEC := 0.28
 const NOTE_POP_SCALE := 1.5
-## 命中光环（WACCA 式）：判定环外侧的一段柔光扇。
-const RING_LIGHT_SEC := 0.25
-## 同屏光扇预算：满了只留最新的几组。
-const RING_LIGHT_BUDGET := 6
-const RING_LIGHT_SPAN := 25.0
-const RING_LIGHT_INNER := 0.98
 ## 轨道光效：光标处一条连续跟随的 30° 柔光，只铺判定环外侧一段；没有常驻底光，也没有描边。
 ## 不再按轨道吸附：WACCA 的触摸板是连续传感器，扫过哪里就亮哪里。
 const TRACK_GLOW_SPAN := 30.0
@@ -523,7 +517,6 @@ var _red_start_u: float = 0.0
 var _red_start_beat: float = 0.0
 var _red_start_mouse: Vector2 = Vector2.ZERO
 var _pulses: Array[Dictionary] = []
-var _ring_lights: Array[Dictionary] = []
 var _track_hits: Array[Dictionary] = []
 var _note_pops: Array[Dictionary] = []
 # 音符外观（网页 Note & Hit Lab 里可对比选择）。
@@ -1165,10 +1158,6 @@ func _process(_delta: float) -> void:
 		_pulses[i]["age"] = float(_pulses[i].get("age", 0.0)) + _delta
 		if float(_pulses[i]["age"]) > 0.62:
 			_pulses.remove_at(i)
-	for i in range(_ring_lights.size() - 1, -1, -1):
-		_ring_lights[i]["age"] = float(_ring_lights[i].get("age", 0.0)) + _delta
-		if float(_ring_lights[i]["age"]) > RING_LIGHT_SEC:
-			_ring_lights.remove_at(i)
 	for i in range(_track_hits.size() - 1, -1, -1):
 		_track_hits[i]["age"] = float(_track_hits[i].get("age", 0.0)) + _delta
 		if float(_track_hits[i]["age"]) > TRACK_HIT_SEC:
@@ -1260,7 +1249,7 @@ func _process(_delta: float) -> void:
 	var scene_dirty := _playhead_redraw_pending or time_changed or view_changed or flat_dirty
 	_playhead_redraw_pending = false
 	var fx_live := not _pulses.is_empty() or not _note_pops.is_empty() \
-		or not _ring_lights.is_empty() or not _track_hits.is_empty()
+		or not _track_hits.is_empty()
 	if scene_dirty:
 		_invalidate_layers(OVERLAY_SCENE_LAYERS)
 		# HUD 跟场景同帧重画：游戏内元素必须保持一致的刷新节奏。
@@ -1893,7 +1882,6 @@ func reset_path_cuts() -> void:
 	_track_hits.clear()
 	_track_press_flashes.clear()
 	_track_sparks.clear()
-	_ring_lights.clear()
 	_track_spark_carry = 0.0
 	# 暂停页的「重新开始」会带着 BGA 的暂停状态：新一局要解除，否则视频永远停住。
 	set_video_paused(false)
@@ -3086,7 +3074,6 @@ func draw_layer(layer: String, canvas: Control) -> void:
 				_draw_selected_command_guides(canvas, chart, t)
 			if show_path_judgement and draw_note_layers:
 				_draw_path_judgement(canvas, chart, t, pre)
-			_draw_ring_lights(canvas, t)
 			_draw_track_hits(canvas, t)
 			if draw_note_layers:
 				_draw_note_pops(canvas)
@@ -3224,7 +3211,6 @@ func shader_warmup_step() -> void:
 			region.width = 120.0
 			_warmup_chart.regions.assign([region])
 			add_note_pop("perfect", _warmup_groups[0][0], time_beat)
-			add_ring_light(_warmup_groups[0][0], true)
 		_invalidate_layers(OVERLAY_LAYERS)
 		return
 	var now := _compile_snapshot()
@@ -3255,7 +3241,6 @@ func end_shader_warmup() -> void:
 	follow_app = bool(_warmup_state["follow_app"])
 	modulate = _warmup_state["modulate"]
 	_note_pops.clear()
-	_ring_lights.clear()
 	_warmup_state.clear()
 	_warmup_chart = null
 	_warmup_groups.clear()
@@ -6520,28 +6505,6 @@ func add_note_pop(kind: String, note: Note, beat: float) -> void:
 		_redraw_all()
 
 
-## 环上回应（WACCA 式）：PERFECT 命中才在判定环外侧亮一段柔光扇。
-## 只由「PERFECT 特效」和「命中特效」控制，和音符光晕无关。
-func add_ring_light(note: Note, perfect: bool) -> void:
-	if note == null or not perfect or not show_perfect_fx or fx_budget == "off":
-		return
-	var chart := get_chart()
-	var fallback: Color = UITheme.PINK
-	match note.type:
-		"hold":
-			fallback = UITheme.HOLD
-		"bell":
-			fallback = UITheme.KEY_YELLOW
-		"anchor":
-			fallback = UITheme.VIOLET
-	var color: Color = note.resolved_color(chart, fallback) if chart != null else fallback
-	_ring_lights.append({"angle": fposmod(note.angle, 360.0), "color": color, "age": 0.0})
-	while _ring_lights.size() > RING_LIGHT_BUDGET:
-		_ring_lights.pop_front()
-	if _overlay != null:
-		_redraw_all()
-
-
 ## 命中环扇形：按拍品等级配色，所有判定档位都出，和 PERFECT 特效分开。
 func add_track_hit(angle: float, color: Color, width: float = 0.0) -> void:
 	if not track_glow or fx_budget == "off":
@@ -6555,17 +6518,6 @@ func add_track_hit(angle: float, color: Color, width: float = 0.0) -> void:
 			_spawn_track_spark(fposmod(angle, 360.0), maxf(8.0, width), color)
 	if _overlay != null:
 		_redraw_all()
-
-
-func _draw_ring_lights(canvas: Control, beat: float) -> void:
-	# 完整：三层按半径叠，贴环最亮、往外越宽越淡；精简：只留贴环那一层。
-	var full := [
-		[RING_LIGHT_INNER * 1.01, 5.5, 0.75, 0.35],
-		[RING_LIGHT_INNER * 1.06, 13.0, 0.32, 0.15],
-		[RING_LIGHT_INNER * 1.13, 24.0, 0.13, 0.05],
-	]
-	_draw_glow_bands(canvas, beat, _ring_lights, RING_LIGHT_SEC, RING_LIGHT_SPAN,
-		full, [full[0]])
 
 
 func _draw_track_hits(canvas: Control, beat: float) -> void:
