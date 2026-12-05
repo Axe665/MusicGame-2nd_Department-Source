@@ -4804,11 +4804,14 @@ func _selected_path_note() -> Note:
 	return note
 
 
-## 起止拍时间尺的矩形：贴在视口右侧，高度随窗口，但永远留出上下边距。
+## 起止拍时间尺的矩形：贴在视口右侧。预览面板可能被拖得很窄，
+## 宽度/边距/高度都按面板尺寸收，避免时间尺吃掉半个预览。
 static func time_ruler_rect(canvas_size: Vector2) -> Rect2:
-	var height := clampf(canvas_size.y * 0.56, 260.0, 560.0)
-	return Rect2(canvas_size.x - TIME_RULER_MARGIN - TIME_RULER_W,
-		(canvas_size.y - height) * 0.5, TIME_RULER_W, height)
+	var width := clampf(canvas_size.x * 0.14, 30.0, TIME_RULER_W)
+	var margin := clampf(canvas_size.x * 0.04, 8.0, TIME_RULER_MARGIN)
+	var height := clampf(canvas_size.y * 0.56, 120.0, 560.0)
+	height = minf(height, maxf(60.0, canvas_size.y - 24.0))
+	return Rect2(canvas_size.x - margin - width, (canvas_size.y - height) * 0.5, width, height)
 
 
 ## 显示范围：头拍上方 2 拍、尾拍下方 4 拍；范围跟着 end_beat 走，拖长不需要滚屏。
