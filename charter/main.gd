@@ -2222,10 +2222,15 @@ func _on_seek_requested(beat: float) -> void:
 	_preview.request_playhead_redraw()
 
 
-## 设备切换后驱动延迟会变：下次 update 重新采样，不重置播放头。
+## 设备切换后驱动延迟会变：下次 update 重新采样。设备重启也可能把播放器停掉，
+## 所以按最后听到的位置重排音源，不让画面继续跑在静音墙钟上。
 func _on_audio_device_changed(_device: String) -> void:
-	if _playing:
-		_play_clock.reset_latency()
+	if not _playing:
+		return
+	_play_clock.reset_latency()
+	if _audio != null and _audio.stream != null and _app != null and _app.chart != null:
+		_last_audio_rebase_msec = 0
+		_rebase_playback(_app.playhead_beat)
 
 
 ## 播放头时间：音频真的在放时用 AudioClock 锚定，否则退回原来的墙钟路径。

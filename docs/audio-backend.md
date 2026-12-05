@@ -1,6 +1,8 @@
 # 音频后端重做方案
 
-> 状态：设计 + 测量方案 + 阶段 1/2/3 的实现。默认播放路径仍是原来的两播放器；统一混音用项目设置开关启用。本文所有“现状”判断都带 `file:line`；候选库的结论按本仓库的平台与需求打分，不是通用评测。
+> 状态：设计 + 测量方案 + 阶段 1/2/3/4（默认切换）的实现。默认播放路径是统一混音
+> （`audio/engine=unified`，Linux/Windows 原生扩展 + ffmpeg）；`legacy` 两播放器与旧导出保留一版作为回退开关。
+> 本文所有“现状”判断都带 `file:line`；候选库的结论按本仓库的平台与需求打分，不是通用评测。
 >
 > 目标不是“换一个更高级的音频库”，而是让 **BGM 和打击音在同一个混音回调里、用同一个采样计数器** 前进；设备层是否替换是后话。
 
@@ -88,6 +90,10 @@ BGA: VideoStreamPlayer（自己的解码线程/播放位置） ◄── beat �
 | I7 | 导出是另一套混音 | 导出无法证明游戏内 BGM+打击音对齐；Master 静音是全局副作用 | `core/video_export.gd:221-223`、`core/video_export.gd:398-405` |
 | I8 | 有三条打击音路径：原生、播放器池、离线合成 | 三条路径的时序/音量/截停语义不完全一致，回归面大 | `charter/hit_sfx.gd:409-451`、`charter/playtest.gd:1784-1799`、`core/video_export.gd:398-405` |
 | I9 | 没有统一的 Master 限幅 | 原生层只 clamp 自己的 buffer，BGM+SFX 在 Master 相加可能削顶 | `addons/tamaki_hitmix/src/tamaki_hitmix.cpp:275-279`、`project.godot:24-26` |
+
+> 这张表保留阶段 1 的取证。I1/I2/I3/I7 已随默认统一（阶段 4）关闭：试玩一个播放头、
+> 三处共用 `AudioClock`、编辑器设备切换重锚、默认导出同一段 `_mix()`。I8 仍是
+> “原生/回退池/离线”三条路径，但只在无原生扩展或显式 `legacy` 时才会走到回退池。
 
 ## 2. 目标架构
 
@@ -189,12 +195,15 @@ now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix
   3. 等回调恢复并稳定 2 个 block，重新测一次 `latency_ms`；
   4. 用 `last_heard_ms` 重新锚定 `base_chart_ms`，`mix_frames = 0`；
   5. 如果 `AudioServer` 把播放器重置了，重新 `play_music` 到 `last_heard_ms`，而不是相信旧播放头。
-- 试玩可以在切换时短暂暂停（显示“音频设备切换”），编辑器可以退回墙钟；不要静默继续跑两个不同步的时钟。
+- 试玩在切换时短暂暂停（显示“音频设备切换”）；编辑器按最后听到的拍重排音源并重开时钟，
+  不要静默继续跑两个不同步的时钟。校准对话框与试玩/编辑器共用 `AudioClock` 的延迟采样。
 - 第 5 阶段换 `ma_device` 时，用 `notificationCallback` 的 started/stopped/rerouted 事件替代轮询；仍然走同一套 re-anchor。
 
 ### 2.7 导出
 
 - 目标：导出不再用 `Master` 静音 + `_render_sfx()` + ffmpeg 源文件，而是 **同一个 `AudioMixer` 的离线渲染**。
+- 默认（`audio/export_engine=engine`）导出走 `AudioMix.render_wav()`：BGM 解码成 PCM、打击音事件喂进同一个调度器，
+  与试玩共用同一个 `_mix()`；`legacy` 分支（源音频 + `_render_sfx()`）保留一版作为回退。
 - `AudioEngine.render_offline(start_ms, end_ms, out_wav)`：
   - 不打开设备，不依赖 AudioServer；
   - BGM 解码器 seek 到 `(start_ms - offset)/1000`；
@@ -215,11 +224,12 @@ now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix
 
 ### 2.9 回退与平台
 
-- 新引擎只在扩展存在、且设置开关打开时启用；否则完整走现有 `AudioStreamPlayer` + `AudioClock` 路径。
+- 新引擎只在扩展存在、且设置开关为 `unified` 时启用；默认已是 `unified`，`legacy` 完整走现有
+  `AudioStreamPlayer` + `AudioClock` 路径。
 - 已实现的开关（`project.godot` 的 `[audio]`）：
-  - `engine = "legacy" | "unified"`（默认 `legacy`）
-  - `export_engine = "legacy" | "engine"`（默认 `legacy`）
-  - 命令行覆盖：`godot --path . -- --audio-engine=unified`、`-- --audio-export=engine`。
+  - `engine = "unified" | "legacy"`（默认 `unified`；`legacy` 保留一版回退）
+  - `export_engine = "engine" | "legacy"`（默认 `engine`；`legacy` 保留一版回退）
+  - 命令行覆盖：`godot --path . -- --audio-engine=legacy`、`-- --audio-export=legacy`。
 - 统一模式要求 ffmpeg 能解码该音频；失败时自动退回 legacy，并写一条 `_add_log`。macOS/Android/Web 仍走现有路径，不把统一引擎做成硬依赖。
 
 ## 3. 候选对比
@@ -274,7 +284,7 @@ now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix
 | 0 | 建立基线 | 无 | 无 | loopback/录音，记录第 5 节数字 | 不需要 |
 | 1 | 暴露精确采样计数 | `--audio-debug` | 只多日志 | `tests/sfx_playback.gd` + 帧差日志 | 删 getter/日志 |
 | 2 | BGM 解码进扩展 | `audio_decoder=engine` | BGM 仍单独播放，但由我们的 decoder 喂 | 时长/seek/格式 A/B | 切回 `godot` |
-| 3 | 统一混音 | `audio/engine=unified` | 一个播放器混 BGM+打击音 | 采样对齐、32 声部、seek | 切回 `legacy` |
+| 3 | 统一混音 | `audio/engine=unified`（默认） | 一个播放器混 BGM+打击音 | 采样对齐、32 声部、seek | 切回 `legacy` |
 | 4 | 时钟/总线/设备/导出/BGA | 默认 Linux/Windows | 判定、音量、导出、BGA 全走新时钟 | 全套 + 导出确定性 | 分项开关 |
 | 5 | 可选换设备 | `audio_device=miniaudio` | 只有测量不达标才开 | loopback/热插拔/独占 | 切回 `godot` |
 
@@ -289,10 +299,12 @@ now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix
 >   只有 ring 大小。整曲 `set_music()` 只留给离线导出。
 > - FFT/声像/限幅：`get_amplitudes()`（258 个 float）、`push_hit*` 的 `pan`、
 >   5ms 前瞻限幅（见 2.4.1–2.4.3）。
-> - 开关：`audio/engine="legacy"|"unified"`（默认 `legacy`）、`audio/export_engine="legacy"|"engine"`
->   （默认 `legacy`），命令行 `-- --audio-engine=unified` / `-- --audio-export=engine` 可临时 A/B。
-> - 未做：阶段 4 的时钟/总线/BGA 默认切换；统一模式仍读同一个 playback 的
->   `get_playback_position()`，`AudioClock` 的中位数冻结还在。设备层仍是 Godot。
+> - 开关：`audio/engine="unified"|"legacy"`（默认 `unified`）、`audio/export_engine="engine"|"legacy"`
+>   （默认 `engine`），命令行 `-- --audio-engine=legacy` / `-- --audio-export=legacy` 可临时回退。
+> - 阶段 4 已切默认：试玩/编辑器/校准三处都走 `AudioClock`；试玩统一路径只有一个
+>   `TamakiHitPlayback`（`_hit_player` 与 `_audio` 是同一节点）；编辑器设备切换按最后听到的拍重排；
+>   默认导出走 `AudioMix.render_wav()`。
+> - 平台回退：原生扩展或 ffmpeg 缺失时自动退回原来的两播放器/旧导出，不改产品行为。
 
 
 ### 阶段 0：先测量，不改代码
@@ -495,8 +507,18 @@ godot --path . --script res://tests/audio_baseline.gd -- --seconds=60
 | 日期 | OS/内核 | 音频服务器/后端 | 设备 | buffer ms | mix rate | 版本/commit | 中位延迟 | P95 | 抖动 | 漂移 ppm | BGM-hit 偏移 | 设备切换 gap | 导出 A/V 偏移 |
 |---|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | 2026-12-05 | Linux 7.2.15 / Pop!_OS | PipeWire 1.0.3（PulseAudio API 35） | USB Samsung USBC Headset analog-stereo | 3 | 48000 | `feat/audio-stage2-1205`（基于 a521181） | 12.35（驱动报告） | 14.90（驱动报告） | 最大块间隔 11.75ms / 周期 10.67ms（+1.09ms） | −1.2 | +128 帧 = +2.67ms（BGM 领先，57s 内恒定） | 未测 | 未测 |
+| 2026-12-05 | Linux 7.2.15 / Pop!_OS | PipeWire 1.0.3（PulseAudio API 35） | USB Samsung USBC Headset analog-stereo | 3 | 48000 | `feat/audio-unified-default-1205`（基于 7809fbc） | 12.51（驱动报告） | 15.33（驱动报告） | 最大块间隔 11.74ms / 周期 10.67ms（+1.07ms） | −2.04 | 0 帧（35978 行全为 0） | 未测 | 未测 |
 
-本轮实测补充（60 秒，57.26 秒有效数据、43011 行）：
+默认统一后的实测（60 秒，57.23 秒有效数据、35978 行；显式带 `--audio-debug`，未加 `--audio-engine=`，走项目默认）：
+
+- `Δ = bgm_frames - hit_frames` **全程 0**（min = median = max = 0，35978 行无一行非零）。统一路径只有一个 `TamakiHitPlayback`，BGM 与打击音没有第二个播放头可偏。
+- 块周期 **512 帧 / 10.667ms @48k**（约 93.7 块/秒），最大块间隔 11.742ms，回调抖动峰值约 1.07ms。
+- 音频帧对墙钟漂移 **−2.04 ppm**（`hit_frames` 对 `t_ms` 线性拟合斜率 47999.90 帧/秒）。
+- `AudioClock` 比混音位置慢 **中位 17.6ms**（`clock_ms - bgm_ms`，−23.6…+2.1ms），符合“听到位置 = 混音位置 − 延迟”；驱动报告延迟中位 12.51ms、P95 15.33ms（min 9.38 / max 18.21）。
+- 限幅 lookahead 已计入 `_effective_latency()`；该轮 CSV 不含 underrun 列，离线用例在正常运行下为 0–1 次（验收阈值 ≤2）。
+- 设备切换 gap 与导出 A/V 偏移未做硬件测量；设备重锚由 headless 用例覆盖（试玩统一路径 + 编辑器），导出确定性由两次离线 WAV 字节一致覆盖。
+
+上一轮 `feat/audio-stage2-1205`（legacy 默认）实测补充（60 秒，57.26 秒有效数据、43011 行）：
 
 - `Δ = bgm_frames - hit_frames` 全程恒为 **+128 帧（2.67ms）**，min = median = max，没有随时间增大；两个播放头确实相差不到一个块，但**固定偏 2.67ms**（I1 的直接证据）。
 - 块周期 **512 帧 / 10.667ms @48k**（93.74 块/秒），最大块间隔 11.75ms，即回调抖动峰值约 1.09ms。

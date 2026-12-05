@@ -30,6 +30,8 @@ var _last_tap_ms := -INF
 var _mode := MODE_AUDIO
 var _running := false
 var _start_usec := 0
+## 和试玩/编辑器同一套时钟：起播锚定、延迟中位数冻结、漂移死区。
+var _clock := AudioClock.new()
 
 
 func _ready() -> void:
@@ -124,6 +126,7 @@ func _start(mode: String) -> void:
 	_last_tap_ms = -INF
 	_running = true
 	_start_usec = Time.get_ticks_usec()
+	_clock.start(0.0, _start_usec)
 	_player = AudioStreamPlayer.new()
 	_player.bus = "Music"
 	_player.stream = load("res://audio/demo_click.wav") as AudioStream
@@ -157,7 +160,8 @@ func _stop_player() -> void:
 func _now_ms() -> float:
 	if _player != null and _player.playing:
 		var latency: float = _app.effective_latency_sec() if _app != null else maxf(0.0, AudioServer.get_output_latency())
-		return (_player.get_playback_position() + AudioServer.get_time_since_last_mix() - latency) * 1000.0
+		return _clock.update(Time.get_ticks_usec(), true, _player.get_playback_position(),
+			0.0, latency, AudioServer.get_time_since_last_mix())
 	return float(Time.get_ticks_usec() - _start_usec) / 1000.0
 
 

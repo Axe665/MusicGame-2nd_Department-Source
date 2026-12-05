@@ -718,7 +718,8 @@ func _run() -> void:
 			silent_sum += absf(value)
 		_check(silent_sum < 1e-6, "silence reports zero level and zero bands")
 		if MediaIO.has_ffmpeg():
-			# 导出路径：同一份回放两次导出字节相同，长度恰好覆盖视频时长。
+			# 导出路径：默认就是统一混音；同一份回放两次导出字节相同，长度恰好覆盖视频时长。
+			_check(AudioMix.export_setting() == "engine", "export defaults to the unified mixer")
 			var music_path := ProjectSettings.globalize_path("user://mix_test_music.wav")
 			var music_file := FileAccess.open(music_path, FileAccess.WRITE)
 			music_file.store_buffer(AudioMix.wav_bytes(_write_stereo_pcm(1.0, 48000, 220.0), 48000))
@@ -799,6 +800,9 @@ func _run() -> void:
 				_check(playtest._unified, "unified engine engages when enabled")
 				_check(playtest._audio != null and playtest._audio == playtest._hit_player,
 					"unified mode has a single playback head")
+				_check(playtest._audio != null and playtest._audio.stream != null
+						and playtest._audio.stream == playtest._sfx._native_stream,
+					"unified BGM and hits come from one TamakiHitPlayback")
 				if playtest._audio != null:
 					var live_pb = playtest._audio.get_stream_playback()
 					var f0 := int(live_pb.call("get_mix_frames")) if live_pb != null else -1
@@ -807,6 +811,10 @@ func _run() -> void:
 					var f1 := int(live_pb2.call("get_mix_frames")) if live_pb2 != null else -1
 					_check(f0 >= 0 and f1 > f0,
 						"unified live mix advances one frame counter (%d -> %d)" % [f0, f1])
+					# 同一个播放头：BGM 与打击音的帧数不可能分叉（Δ≡0）。
+					var one_pos := float(live_pb2.call("get_playback_position"))
+					_check(absi(int(round(one_pos * float(AudioServer.get_mix_rate()))) - f1) <= 1,
+						"unified BGM and hits share one frame counter (Δ=0)")
 					if playtest._sfx._native_stream != null:
 						var resident := int(playtest._sfx._native_stream.call("get_music_resident_bytes"))
 						var underruns := int(live_pb2.call("get_music_underruns")) if live_pb2 != null else -1
@@ -821,10 +829,29 @@ func _run() -> void:
 						"device change re-anchors unified playback without crashing")
 					playtest._audio.stop()
 				playtest.set_process(false)
-				ProjectSettings.set_setting("audio/engine", "legacy")
+				ProjectSettings.set_setting("audio/engine", "unified")
 				DirAccess.remove_absolute(live_music)
 			else:
 				_check(true, "unified live path skipped (needs ffmpeg)")
+		# 编辑器设备切换：按最后听到的拍重排音源，并重开延迟窗口。
+		app.set_chart(ev_chart, "", false)
+		editor._playing = true
+		editor._seeking = false
+		editor._audio.stream = editor._sfx._streams["don"]
+		editor._play_clock.start(0.0, Time.get_ticks_usec())
+		editor._play_clock.update(Time.get_ticks_usec(), true, 0.0, 0.0, 0.02, 0.0)
+		editor._play_clock._latency_frozen = true
+		editor._audio.play(0.0)
+		app.set_playhead(1.0)
+		editor._on_audio_device_changed("Default")
+		_check(not editor._play_clock._latency_frozen,
+			"editor device switch reopens the latency window")
+		_check(not editor._play_clock.anchored, "editor device switch reanchors the clock")
+		_check(is_equal_approx(editor._play_start_chart_ms, ev_chart.timing.beat_to_chart_ms(1.0)),
+			"editor device switch rebases to the last heard beat")
+		_check(editor._audio.playing, "editor device switch restarts playback")
+		editor._audio.stop()
+		editor._playing = false
 		# 编辑器播放：按 1 秒窗口预排，同拍不重复；seek 清游标并清掉旧预排。
 		editor._sfx.set_native_enabled(true)
 		if await editor._sfx.ensure_native_ready():

@@ -57,9 +57,9 @@ sfx.play("don")
 编辑器也会启用原生层。无扩展、headless、或命令行加 `-- --no-native-hitmix` 时回退到原来的 `AudioStreamPlayer` 池。
 AUTO 会用 `push_hit_at` 提前 1 秒预排打击音；编辑器播放也在 transport 窗口内预排；回放在命中发生时按当前音频时间排队；实时手打仍走即时 `push_hit`。
 
-## 统一混音（实验，默认关）
+## 统一混音（默认）
 
-`audio/engine=unified`（或 `-- --audio-engine=unified`）时，`Playtest` 只保留一个
+`audio/engine=unified`（项目默认）时，`Playtest` 只保留一个
 `AudioStreamPlayer`：BGM 与打击音在同一个 `TamakiHitPlayback::_mix()` 里相加，
 只有 `get_mix_frames()` 一个计数器。`p_rate_scale` 只作用于 BGM，打击音仍按原速。
 
@@ -68,7 +68,7 @@ AUTO 会用 `push_hit_at` 提前 1 秒预排打击音；编辑器播放也在 tr
 并计 `get_music_underruns()`。常驻 PCM 与曲长无关（10 分钟仍 ≤384KB）。seek 用
 `reset_music_stream()` + `-ss` 重开解码器。整曲 `set_music(pcm, rate)` 只留给离线导出。
 
-导出（`audio/export_engine=engine`）用同一个混音器离线渲染：
+导出（`audio/export_engine=engine`，项目默认）用同一个混音器离线渲染：
 
 ```gdscript
 var playback = stream.instantiate_playback()
