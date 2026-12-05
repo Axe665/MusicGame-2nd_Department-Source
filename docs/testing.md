@@ -10,7 +10,7 @@ godot --headless --path . --import
 
 CI（`.github/workflows/ci.yml`）在 PR 和 push 到 `main` 时运行下面这些套件，`tests` job 是合并的必需检查。CI 环境装了 ffmpeg，所以 atempo 和转码相关的用例也会真的运行；本地没有 ffmpeg 时，这些用例会被 `has_ffmpeg` 守卫跳过。
 
-`tests/sfx_playback.gd` 在扩展存在时会额外验证原生打击音层（`addons/tamaki_hitmix`）：PCM bank 就绪、命中出峰值、分数位置线性插值（24k 源、step=0.5 时必须出现源采样之间的中间值）、50ms 两次命中相差 2400 ± 2 帧 @48k、同采样 6 声部同时命中的叠加峰值（4 路对照组），以及 `set_sample` 换采样后旧 bank 的回收（`get_live_bank_count`）；另外覆盖 AUTO 的 `sfx_sec_for`、事件表、`_play_hit` 抑制和 `_pump_sfx` 到 SFX 总线，以及回放的命中表预排（升序、不重复出声、seek 保留整表并重排游标、录制写入与新旧回放的读写）。扩展缺失时自动跳过并只跑 `AudioStreamPlayer` 回退。原生扩展必须和 Godot 4.7 一起构建，升级引擎 minor 后要重新编译。
+`tests/sfx_playback.gd` 在扩展存在时会额外验证原生打击音层（`addons/tamaki_hitmix`）：PCM bank 就绪、命中出峰值、分数位置线性插值（24k 源、step=0.5 时必须出现源采样之间的中间值）、50ms 两次命中相差 2400 ± 2 帧 @48k、同采样 6 声部同时命中的叠加峰值（4 路对照组），以及 `set_sample` 换采样后旧 bank 的回收（`get_live_bank_count`）；另外覆盖 AUTO 的 `sfx_sec_for`、事件表、`_play_hit` 抑制和 `_pump_sfx` 到 SFX 总线，倍速（1.5×/0.75×）下预排命中与音频播放头的采样对齐（±1 帧），以及回放的命中表预排（升序、不重复出声、seek 保留整表并重排游标、录制写入与新旧回放的读写）。扩展缺失时自动跳过并只跑 `AudioStreamPlayer` 回退。原生扩展必须和 Godot 4.7 一起构建，升级引擎 minor 后要重新编译。
 
 同一套件也覆盖统一混音（`audio/engine=unified`，默认）：BGM 与打击音在同一个 `_mix()` 里、只递增一个采样计数器（帧差 Δ≡0）；同一份输入离线渲染两次字节一致（导出确定性）；44.1k 音乐在 48k 混音下不崩；无头下试玩与编辑器在设备切换后都能重锚并继续播放。命令行 `-- --audio-engine=legacy`、`-- --audio-export=legacy` 可临时回退到旧路径。
 

@@ -1283,9 +1283,11 @@ func _rebase_sfx_events(from_ms: float) -> void:
 		_sfx_event_cursor += 1
 
 
-## 原生打击层是独立播放器，只有它的时间轴能用来预排。
-static func sfx_sec_for(anchor_ms: float, anchor_sec: float, chart_ms: float, stream_rate: float) -> float:
-	return maxf(0.0, anchor_sec + (chart_ms - anchor_ms) / 1000.0 / maxf(0.01, stream_rate))
+## 预排时刻：`at_sec` 是混音播放头的输出时间（帧 / mix_rate），不是谱面秒。
+## 播放头每个输出帧前进一帧，谱面则按 playback_rate 前进，所以除数是 playback_rate。
+## 预先拉伸过音频的旧路径里 _audio_stream_rate 恰好等于 playback_rate；不要再用它。
+static func sfx_sec_for(anchor_ms: float, anchor_sec: float, chart_ms: float, rate: float) -> float:
+	return maxf(0.0, anchor_sec + (chart_ms - anchor_ms) / 1000.0 / maxf(0.01, rate))
 
 
 func _set_sfx_anchor(chart_ms: float, stream_sec: float) -> void:
@@ -1302,13 +1304,13 @@ func _pump_sfx(chart_ms: float) -> void:
 	if _sfx_pump_cooldown > 0:
 		_sfx_pump_cooldown -= 1
 		return
-	var now_sec := sfx_sec_for(_sfx_anchor_ms, _sfx_anchor_sec, chart_ms, _audio_stream_rate)
+	var now_sec := sfx_sec_for(_sfx_anchor_ms, _sfx_anchor_sec, chart_ms, playback_rate)
 	var horizon := now_sec + SFX_PREROLL_MS / 1000.0
 	var pushed := 0
 	while _sfx_event_cursor < _sfx_events.size() and pushed < SFX_PREROLL_MAX:
 		var event: Dictionary = _sfx_events[_sfx_event_cursor]
 		var at := sfx_sec_for(_sfx_anchor_ms, _sfx_anchor_sec,
-			float(event["ms"]), _audio_stream_rate)
+			float(event["ms"]), playback_rate)
 		if at > horizon:
 			break
 		_sfx_event_cursor += 1
@@ -1527,8 +1529,9 @@ func _start_unified_audio() -> bool:
 	_audio.stream = native
 	_audio.pitch_scale = playback_rate / maxf(0.01, _audio_stream_rate)
 	_audio.finished.connect(_finish)
-	_sfx_pre_scheduled = (auto_play or replay_mode) and not offline_mode \
-		and is_equal_approx(playback_rate, _audio_stream_rate)
+	# 统一流里 BGM 与打击音同一个播放头；非 1× 只是 BGM 按 p_rate_scale 加速，
+	# 预排的 at_sec 仍然落在同一个播放头上，所以倍速不再关闭预排。
+	_sfx_pre_scheduled = (auto_play or replay_mode) and not offline_mode
 	if _sfx_pre_scheduled and not replay_mode and _sfx_events.is_empty():
 		_build_sfx_events()
 	# 同一个节点同时是音乐与打击音播放器：只有一个播放头，不可能互相对不上。
@@ -1585,6 +1588,7 @@ func _start_hit_player(from_sec: float, autoplay: bool = true) -> void:
 		return
 	_sfx.set_external_playback(true)
 	# AUTO 和新回放的整张预排表都已知；老回放（没有命中表）仍按命中即时排队。
+	# legacy 回退层按流时间走，只有预拉伸过（rate == stream_rate）时预排才对得上。
 	_sfx_pre_scheduled = (auto_play or replay_mode) and not offline_mode \
 		and is_equal_approx(playback_rate, _audio_stream_rate)
 	if _sfx_pre_scheduled and not replay_mode and _sfx_events.is_empty():
@@ -2156,7 +2160,15 @@ func _chart_ms_inner() -> float:
 	var playback := _audio.get_playback_position() if playing else 0.0
 	var mix := AudioServer.get_time_since_last_mix() if playing else 0.0
 	var latency := _effective_latency() if playing else 0.0
-	var ms := _clock.update(now_usec, playing, playback, chart.offset_ms, latency, mix, playback_rate, _audio_stream_rate)
+	# 统一流的播放头是输出帧：1 输出秒 = 1/playback_rate 谱面秒，锚点位置是源秒数。
+	# 换算回谱面时间要按 playback_rate 拉伸，并扣掉锚点那一段源秒数。
+	# 1× 时两者都退化成原值；legacy 的播放头本来就是流时间，保持 stream_rate。
+	var clock_offset := chart.offset_ms
+	var clock_rate := _audio_stream_rate
+	if _unified and not is_equal_approx(playback_rate, 1.0):
+		clock_rate = playback_rate
+		clock_offset = _sfx_anchor_ms - _sfx_anchor_sec * 1000.0 * playback_rate
+	var ms := _clock.update(now_usec, playing, playback, clock_offset, latency, mix, playback_rate, clock_rate)
 	# 起播锚定要把驱动延迟减掉，是一次真实的回跳；只允许这一帧不单调。
 	if _clock.consume_anchor_jump():
 		_last_chart_ms = -INF
@@ -2389,11 +2401,11 @@ func _inside_red(point: Vector2, beat: float) -> bool:
 func _toggle_auto() -> void:
 	auto_play = not auto_play
 	# AUTO 预排跟随开关；中途打开时从当前时间重建事件表，关闭时立刻恢复即时出声。
-	if auto_play and not replay_mode and not offline_mode \
-			and is_equal_approx(playback_rate, _audio_stream_rate) and _hit_player != null:
+	if auto_play and not replay_mode and not offline_mode and _hit_player != null \
+			and (_unified or is_equal_approx(playback_rate, _audio_stream_rate)):
 		_build_sfx_events()
 		var now_ms := _last_chart_ms if is_finite(_last_chart_ms) else _timeline_start_ms
-		_set_sfx_anchor(now_ms, sfx_sec_for(_sfx_anchor_ms, _sfx_anchor_sec, now_ms, _audio_stream_rate))
+		_set_sfx_anchor(now_ms, sfx_sec_for(_sfx_anchor_ms, _sfx_anchor_sec, now_ms, playback_rate))
 		_sfx_pre_scheduled = true
 	else:
 		_sfx_pre_scheduled = false
