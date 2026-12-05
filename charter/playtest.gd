@@ -116,6 +116,19 @@ var _finished: bool = false
 var _audio_available: bool = false
 var _start_chart_ms: float = 0.0
 var _last_chart_ms: float = -INF
+## 谱面自身音频从这一时刻开始出声（普通模式是 offset；循环模式是区间起点）。
+var _audio_start_chart_ms: float = 0.0
+## 循环试玩：复用谱面 editor.loop，只对普通试玩生效（回放/导出不循环）。
+var playtest_loop: bool = false
+var _loop_enabled: bool = false
+var _loop_start_beat: float = 0.0
+var _loop_end_beat: float = 0.0
+var _loop_start_ms: float = 0.0
+var _loop_end_ms: float = 0.0
+var _loop_len_ms: float = 0.0
+## 当前音频流从圈内哪个输出位置开始（播放头 0 对应这里），seek/设备重锚用。
+var _loop_audio_phase_sec: float = 0.0
+var _loop_cycle: int = 0
 ## 画面时间：喂预览/HUD 和判定几何（投影用哪一拍），判定时刻仍用 _chart_ms()。
 ## 长卡顿后逐帧追赶，避免整段谱面瞬移。
 var _visual_ms: float = 0.0
@@ -368,6 +381,11 @@ func _on_audio_device_changed(_device: String) -> void:
 func _reanchor_unified() -> void:
 	if not _unified or _audio == null or _clock == null or _paused or _finished:
 		return
+	if _loop_enabled:
+		# 循环里设备重启：按当前圈内位置重开同一段 PCM，而不是把整曲位置当播放头。
+		var at := _last_chart_ms if is_finite(_last_chart_ms) else _loop_start_ms
+		_seek_audio_to(at)
+		return
 	var at_ms := maxf(_start_chart_ms, _clock.clock_ms) if is_finite(_clock.clock_ms) else _start_chart_ms
 	var from_sec := maxf(0.0, (at_ms - float(chart.offset_ms)) / 1000.0 \
 		/ maxf(0.01, _audio_stream_rate))
@@ -399,6 +417,19 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String, p_level: f
 	start_beat = clampf(p_start_beat, 0.0, chart.duration_beats()) if chart != null else 0.0
 	if replay_source == null and not offline_mode:
 		start_beat = playable_start_beat(chart, start_beat)
+	# 循环试玩复用谱面保存的「循环本段」，回放/离线导出不循环。
+	var loop_data: Dictionary = chart.editor.get("loop", {}) if chart != null else {}
+	_loop_start_beat = float(loop_data.get("start", 0.0))
+	_loop_end_beat = float(loop_data.get("end", 0.0))
+	_loop_enabled = playtest_loop and replay_source == null and not offline_mode \
+		and _loop_end_beat > _loop_start_beat + 0.001
+	_loop_cycle = 0
+	_loop_audio_phase_sec = 0.0
+	if _loop_enabled:
+		_loop_start_ms = chart.timing.beat_to_chart_ms(_loop_start_beat)
+		_loop_end_ms = chart.timing.beat_to_chart_ms(_loop_end_beat)
+		_loop_len_ms = _loop_end_ms - _loop_start_ms
+		_loop_enabled = _loop_len_ms > 1.0
 	chart_path = p_chart_path
 	playback_rate = replay_playback_rate(replay_source, next_playback_rate)
 	_finished = false
@@ -421,7 +452,12 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String, p_level: f
 	var flow := float(_app.flow_scale if _app != null else 1.0)
 	var pre_ms := chart.note_fall_ms() / maxf(0.05, flow)
 	# 从读头起手时也先退一个预读 + 0.5s；倒计时结束后第一颗音符不会贴脸。
-	_timeline_start_beat = timeline_start_beat(chart, start_beat, pre_ms)
+	var timeline := timeline_start_beat(chart, start_beat, pre_ms)
+	if _loop_enabled and timeline < _loop_start_beat:
+		# 循环区间里没有区间之前的音频可放：从区间起点直接开始，不假装有预读。
+		start_beat = _loop_start_beat
+		timeline = _loop_start_beat
+	_timeline_start_beat = timeline
 	_timeline_start_ms = chart.timing.beat_to_chart_ms(_timeline_start_beat)
 	_init_states()
 	print("[playtest] start beat=%.2f timeline=%.2f auto=%s notes=%d from=%d" % [
@@ -475,7 +511,12 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String, p_level: f
 		_record.coords = Replay.COORDS_UNIT
 		_record.chart_path = chart_path
 	elif _app != null and not offline_mode:
-		_start_recording()
+		if _loop_enabled:
+			# 循环局不会自然结算，录回放只会得到非单调时间；先不录制。
+			_recording = false
+			_record = null
+		else:
+			_start_recording()
 	Input.set_use_accumulated_input(false)
 	# 关键：先把 3D 环/音符画在时间轴起点并显示准备层，让玩家看到加载/READY，
 	# 再读音频；音频解码可能阻塞一两百毫秒，正好藏在这一层后面。
@@ -1089,6 +1130,90 @@ func _build_ui() -> void:
 
 
 
+## 单调播放头 + 圈内相位 → 圈号。cycle_sec 是输出的秒数（已按倍速折算）。
+static func loop_cycle_index(playhead_sec: float, phase_sec: float, cycle_sec: float) -> int:
+	if cycle_sec <= 0.0:
+		return 0
+	return int(floor((maxf(0.0, playhead_sec) + maxf(0.0, phase_sec)) / cycle_sec + 1e-9))
+
+
+## 把任意谱面时间折进 [start, start + len)：seek 到圈外时按所在圈重锚。
+static func loop_local_ms(chart_ms: float, start_ms: float, len_ms: float) -> float:
+	if len_ms <= 0.0:
+		return chart_ms
+	return start_ms + fposmod(chart_ms - start_ms, len_ms)
+
+
+func _loop_cycle_sec() -> float:
+	return _loop_len_ms / 1000.0 / maxf(0.01, playback_rate)
+
+
+## 圈边界只在圈号变化时进一次；同一圈内的重复调用不再重置。
+func _maybe_enter_loop_cycle(playhead_sec: float, now_usec: int = -1) -> bool:
+	if not _loop_enabled:
+		return false
+	var cycle := loop_cycle_index(playhead_sec, _loop_audio_phase_sec, _loop_cycle_sec())
+	if cycle == _loop_cycle:
+		return false
+	_enter_loop_cycle(cycle, now_usec, playhead_sec)
+	return true
+
+
+## 进入下一圈：判定/特效/连击从头开始，整局累计成绩保留。
+func _enter_loop_cycle(cycle: int, now_usec: int = -1, playhead_sec: float = 0.0) -> void:
+	_loop_cycle = maxi(0, cycle)
+	_timeline_start_beat = _loop_start_beat
+	_timeline_start_ms = _loop_start_ms
+	_start_chart_ms = _loop_start_ms
+	_visual_ms = _loop_start_ms
+	_last_chart_ms = -INF
+	# _init_states() 会清空整局累计；先存下来，重置完这一圈的可打状态再放回去。
+	var keep := {
+		"hit": _hit_count, "miss": _miss_count, "accuracy": _accuracy_sum,
+		"judged": _judged_total, "tiers": _tier_counts.duplicate(),
+		"red_breaks": _red_breaks, "path_full": _path_full,
+		"path_fray": _path_fray, "path_lost": _path_lost,
+		"errors": _errors.duplicate(), "scatter": _scatter.duplicate(),
+		"error_sum": _error_sum, "origin": _auto_origin_ms,
+		"dirty": _offset_dirty, "log": _log.duplicate(),
+	}
+	_init_states()
+	_hit_count = int(keep["hit"])
+	_miss_count = int(keep["miss"])
+	_accuracy_sum = float(keep["accuracy"])
+	_judged_total = int(keep["judged"])
+	_tier_counts = (keep["tiers"] as Dictionary).duplicate()
+	_red_breaks = int(keep["red_breaks"])
+	_path_full = int(keep["path_full"])
+	_path_fray = int(keep["path_fray"])
+	_path_lost = int(keep["path_lost"])
+	_errors.clear()
+	_errors.append_array(keep["errors"])
+	_scatter.clear()
+	_scatter.append_array(keep["scatter"])
+	_error_sum = float(keep["error_sum"])
+	_auto_origin_ms = float(keep["origin"])
+	_offset_dirty = bool(keep["dirty"])
+	_log.clear()
+	_log.append_array(keep["log"])
+	_combo = 0
+	_max_combo = 0
+	if _preview != null:
+		_preview.reset_path_cuts()
+		_preview.hud_combo = 0
+		_preview.hud_max_combo = 0
+	if _clock != null:
+		# 边界检测可能晚一帧：时钟直接落在圈内的实际位置，避免起锚误差超过 600ms。
+		var local_out := maxf(0.0, _loop_audio_phase_sec + maxf(0.0, playhead_sec)
+			- float(_loop_cycle) * _loop_cycle_sec())
+		local_out = minf(local_out, _loop_cycle_sec())
+		_clock.rebase(_loop_start_ms + local_out * 1000.0 * playback_rate,
+			now_usec if now_usec >= 0 else Time.get_ticks_usec())
+	# 第 N 圈的播放头从 N × 圈长（输出秒）开始；预排的 at_sec 因此保持单调。
+	var boundary := float(_loop_cycle) * _loop_cycle_sec() - _loop_audio_phase_sec
+	_set_sfx_anchor(_loop_start_ms, maxf(0.0, boundary), 0)
+
+
 func _init_states() -> void:
 	_states.clear()
 	_red_states.clear()
@@ -1273,6 +1398,14 @@ func _build_sfx_events() -> void:
 				_sfx_events.append({"ms": target, "kind": "bell", "pitch": 1.0})
 	_sfx_events.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
 		return float(a["ms"]) < float(b["ms"]))
+	# 循环局只预排区间内的声音：区间后的音符不会在下一圈提前响。
+	if _loop_enabled:
+		var kept: Array[Dictionary] = []
+		for event in _sfx_events:
+			var event_ms := float(event["ms"])
+			if event_ms >= _loop_start_ms - 0.001 and event_ms < _loop_end_ms - 0.001:
+				kept.append(event)
+		_sfx_events = kept
 	_rebase_sfx_events(_timeline_start_ms)
 
 
@@ -1306,11 +1439,11 @@ static func sfx_sec_for(anchor_ms: float, anchor_sec: float, chart_ms: float, ra
 	return maxf(0.0, anchor_sec + (chart_ms - anchor_ms) / 1000.0 / maxf(0.01, rate))
 
 
-func _set_sfx_anchor(chart_ms: float, stream_sec: float) -> void:
+func _set_sfx_anchor(chart_ms: float, stream_sec: float, settle_frames: int = 2) -> void:
 	_sfx_anchor_ms = chart_ms
 	_sfx_anchor_sec = stream_sec
 	_rebase_sfx_events(chart_ms)
-	_sfx_pump_cooldown = 2
+	_sfx_pump_cooldown = settle_frames
 
 
 ## 每帧只把 1 秒内的事件按升序送进原生层；at_sec 必须单调递增。
@@ -1460,6 +1593,7 @@ func _start_audio() -> void:
 	# 回放从录制起点开始，不加预读：否则音频会比判定早一大截。
 	_start_chart_ms = _replay_start_ms if replay_mode else chart.timing.beat_to_chart_ms(_timeline_start_beat)
 	_visual_ms = _start_chart_ms
+	_audio_start_chart_ms = _loop_start_ms if _loop_enabled else chart.offset_ms
 	# 重开/重进时先停掉旧播放器，避免音频叠加。统一模式下两个变量指向同一个节点。
 	_music_decoder.stop()
 	var previous_player := _audio
@@ -1488,6 +1622,9 @@ func _start_audio() -> void:
 	if _unified and _start_unified_audio():
 		_clock.start(_start_chart_ms, Time.get_ticks_usec())
 		return
+	if _loop_enabled:
+		_loop_enabled = false
+		_add_log("循环试玩需要统一混音和 ffmpeg；本局按普通模式播放。")
 	# 回退：上一局可能把 BGM 交给了打击音层，先摘掉。
 	if _sfx != null:
 		_sfx.clear_music()
@@ -1552,6 +1689,12 @@ func _start_unified_audio() -> bool:
 		_build_sfx_events()
 	# 同一个节点同时是音乐与打击音播放器：只有一个播放头，不可能互相对不上。
 	_hit_player = _audio
+	if _loop_enabled:
+		if _start_loop_audio(rate):
+			_apply_unified_gains()
+			return true
+		_loop_enabled = false
+		_add_log("循环区间解码失败；本局按普通模式播放。")
 	var lead_sec := (_start_chart_ms - chart.offset_ms) / 1000.0 / maxf(0.01, _audio_stream_rate)
 	if lead_sec >= 0.0:
 		_restart_music_stream(lead_sec, rate)
@@ -1562,6 +1705,63 @@ func _start_unified_audio() -> bool:
 		_restart_music_stream(0.0, rate)
 		_set_sfx_anchor(chart.offset_ms, 0.0)
 	_apply_unified_gains()
+	return true
+
+
+## 循环区间在音频源里的 [起点, 长度]（秒）。谱面比音频长时按音频实际长度截短。
+func _loop_source_range() -> Vector2:
+	var start_sec := maxf(0.0, (_loop_start_ms - float(chart.offset_ms)) / 1000.0)
+	var length_sec := maxf(0.0, _loop_len_ms / 1000.0)
+	if _loaded_audio != null:
+		length_sec = minf(length_sec, maxf(0.0, _loaded_audio.get_length() - start_sec))
+	return Vector2(start_sec, length_sec)
+
+
+## 统一混音的循环起播：解码器只反复喂 [起点, 起点+长度] 这一份 PCM。
+func _start_loop_audio(rate: int) -> bool:
+	var native := _sfx.get_native_stream(0.0)
+	if native == null:
+		return false
+	var range := _loop_source_range()
+	var start_sec := range.x
+	var length_sec := range.y
+	if length_sec <= 0.001:
+		return false
+	# 谱面循环区间超出音频时，圈长以真正能播的长度为准。
+	_loop_len_ms = length_sec * 1000.0
+	_loop_end_ms = _loop_start_ms + _loop_len_ms
+	var phase_ms := maxf(0.0, _start_chart_ms - _loop_start_ms)
+	var source_phase := fposmod(phase_ms, _loop_len_ms) / 1000.0
+	var cycle_sec := _loop_cycle_sec()
+	_loop_audio_phase_sec = fposmod(source_phase / maxf(0.01, playback_rate), cycle_sec)
+	_loop_cycle = loop_cycle_index(0.0, _loop_audio_phase_sec, cycle_sec)
+	_music_decoder.stop()
+	if not _music_decoder.start_loop(native, _loaded_audio_path, rate, start_sec, length_sec, source_phase):
+		return false
+	native.call("set_loop", true)
+	_audio.play(0.0)
+	if _sfx_pre_scheduled:
+		_build_sfx_events()
+	_set_sfx_anchor(_start_chart_ms, 0.0, 0)
+	return true
+
+
+## 从圈内相位重开音频（seek / 设备切换）；播放头回到 0，锚点也要跟着回到 0。
+func _restart_loop_stream(source_phase: float) -> bool:
+	var native := _sfx.get_native_stream(0.0) if _sfx != null else null
+	if native == null or not _unified:
+		return false
+	var range := _loop_source_range()
+	var start_sec := range.x
+	var length_sec := range.y
+	if length_sec <= 0.001:
+		return false
+	source_phase = fposmod(source_phase, length_sec)
+	_music_decoder.stop()
+	if not _music_decoder.start_loop(native, _loaded_audio_path,
+			int(AudioServer.get_mix_rate()), start_sec, length_sec, source_phase):
+		return false
+	native.call("set_loop", true)
 	return true
 
 
@@ -1640,7 +1840,7 @@ func _process(delta: float) -> void:
 	if not _running or chart == null or _paused:
 		return
 	var chart_ms := _chart_ms()
-	if _audio_delay_ms > 0.0 and _audio != null and chart_ms >= chart.offset_ms:
+	if _audio_delay_ms > 0.0 and _audio != null and chart_ms >= _audio_start_chart_ms:
 		_audio_delay_ms = 0.0
 		_audio.play(0.0)
 		if _hit_player != null and _hit_player != _audio:
@@ -1942,6 +2142,26 @@ func _seek_replay(fraction: float) -> void:
 func _seek_audio_to(ms: float) -> void:
 	if not _audio_available or _audio == null:
 		return
+	if _loop_enabled and _unified:
+		var local := loop_local_ms(ms, _loop_start_ms, _loop_len_ms)
+		var source_phase := (local - _loop_start_ms) / 1000.0
+		var cycle_sec := _loop_cycle_sec()
+		_loop_audio_phase_sec = fposmod(source_phase / maxf(0.01, playback_rate), maxf(0.001, cycle_sec))
+		_loop_cycle = loop_cycle_index(0.0, _loop_audio_phase_sec, cycle_sec)
+		_start_chart_ms = local
+		_last_chart_ms = local
+		_visual_ms = local
+		_clock.rebase(local, Time.get_ticks_usec())
+		if _sfx != null:
+			_sfx.reset_native(0.0)
+		if not _restart_loop_stream(source_phase):
+			_add_log("循环 seek 失败；BGM 将静音，判定仍按圈内时间。")
+		_set_sfx_anchor(local, 0.0, 0)
+		if _paused:
+			_audio.seek(0.0)
+		else:
+			_audio.play(0.0)
+		return
 	var from_sec := maxf(0.0, (ms - float(chart.offset_ms)) / 1000.0 / maxf(0.01, _audio_stream_rate))
 	if _sfx != null:
 		_sfx.reset_native(from_sec)
@@ -2181,10 +2401,18 @@ func _chart_ms_inner() -> float:
 	# 1× 时两者都退化成原值；legacy 的播放头本来就是流时间，保持 stream_rate。
 	var clock_offset := chart.offset_ms
 	var clock_rate := _audio_stream_rate
-	if _unified and not is_equal_approx(playback_rate, 1.0):
+	var clock_playback := playback
+	if _loop_enabled and playing:
+		var cycle_sec := _loop_cycle_sec()
+		_maybe_enter_loop_cycle(playback, now_usec)
+		# 原生 playhead 单调增长；取模后才是圈内位置，不能直接喂给 AudioClock。
+		clock_playback = fposmod(_loop_audio_phase_sec + playback, maxf(0.001, cycle_sec))
+		clock_offset = _loop_start_ms
+		clock_rate = playback_rate
+	elif _unified and not is_equal_approx(playback_rate, 1.0):
 		clock_rate = playback_rate
 		clock_offset = _sfx_anchor_ms - _sfx_anchor_sec * 1000.0 * playback_rate
-	var ms := _clock.update(now_usec, playing, playback, clock_offset, latency, mix, playback_rate, clock_rate)
+	var ms := _clock.update(now_usec, playing, clock_playback, clock_offset, latency, mix, playback_rate, clock_rate)
 	# 起播锚定要把驱动延迟减掉，是一次真实的回跳；只允许这一帧不单调。
 	if _clock.consume_anchor_jump():
 		_last_chart_ms = -INF

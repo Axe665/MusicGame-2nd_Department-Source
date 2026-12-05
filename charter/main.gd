@@ -217,6 +217,7 @@ var _audio_latency_label: Label = null
 var _playtest_mirror: OptionButton = null
 var _playtest_dynamic: CheckBox = null
 var _playtest_auto: CheckBox = null
+var _playtest_loop: CheckBox = null
 var _playtest_mouse: CheckBox = null
 var _playtest_perfect_fx: CheckBox = null
 var _playtest_timing_detail: CheckBox = null
@@ -3880,6 +3881,8 @@ func _open_playtest_setup(from_start: bool) -> void:
 		_playtest_dynamic.button_pressed = bool(_app.dynamic_offset)
 	if _playtest_auto != null:
 		_playtest_auto.button_pressed = bool(_app.playtest_auto)
+	if _playtest_loop != null:
+		_playtest_loop.button_pressed = bool(_app.playtest_loop)
 	if _playtest_mouse != null:
 		_playtest_mouse.button_pressed = bool(_app.mouse_keys)
 	if _playtest_perfect_fx != null:
@@ -4535,6 +4538,10 @@ func _build_playtest_dialog() -> void:
 	# 中文选项等 OptionButton 进树后再加，否则每条要同步排版 50ms。
 	for label in ["关闭", "左右翻转", "旋转 180°"]:
 		UITheme.defer_item(_playtest_mirror, label)
+	_playtest_loop = CheckBox.new()
+	UITheme.defer_text(_playtest_loop, "循环「循环本段」区间（下一局生效）")
+	_playtest_loop.tooltip_text = "复用谱面保存的循环区间反复练习；每圈重置判定和连击，整局成绩累计。需要统一混音 + ffmpeg"
+	box.add_child(_playtest_loop)
 	_playtest_auto = CheckBox.new()
 	UITheme.defer_text(_playtest_auto, "AUTO 自动演示（游戏内 F8 切换）")
 	_playtest_auto.tooltip_text = "自动完美演奏所有音符，用来快速看谱面；结算会标注 AUTO"
@@ -4656,6 +4663,8 @@ func _commit_playtest_settings() -> void:
 		_app.dynamic_offset = _playtest_dynamic.button_pressed
 	if _playtest_auto != null:
 		_app.playtest_auto = _playtest_auto.button_pressed
+	if _playtest_loop != null:
+		_app.playtest_loop = _playtest_loop.button_pressed
 	if _playtest_mouse != null:
 		_app.mouse_keys = _playtest_mouse.button_pressed
 	if _playtest_perfect_fx != null:
@@ -4861,6 +4870,7 @@ func _start_playtest(from_start: bool) -> void:
 	_playtest = Playtest.new()
 	_playtest.bench_mode = "--bench" in OS.get_cmdline_user_args()
 	_playtest.auto_play = bool(_app.playtest_auto) or "--auto" in OS.get_cmdline_user_args()
+	_playtest.playtest_loop = bool(_app.playtest_loop)
 	_playtest.next_playback_rate = _rate
 	_playtest.mirror_mode = String(_app.playtest_mirror)
 	add_child(_playtest)

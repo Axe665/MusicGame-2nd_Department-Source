@@ -81,7 +81,8 @@ class StreamDecoder:
 
 	## 循环模式：先把 [start_sec, start_sec + length_sec] 解进内存，再由这条线程反复推
 	## 同一份字节。每圈恰好 len_frames 帧，第 N 圈和第 N+1 圈逐字节相同，接缝无间隙。
-	func start_loop(stream: Object, path: String, rate: int, start_sec: float, length_sec: float) -> bool:
+	func start_loop(stream: Object, path: String, rate: int, start_sec: float, length_sec: float,
+			phase_sec: float = 0.0) -> bool:
 		stop()
 		if stream == null or rate <= 0 or length_sec <= 0.0 or not MediaIO.has_ffmpeg():
 			return false
@@ -100,13 +101,13 @@ class StreamDecoder:
 		_pid = int(proc.get("pid", -1))
 		_stopped = false
 		_thread = Thread.new()
-		if _thread.start(_pump_loop.bind(stream, generation, pipe, rate, length_sec)) != OK:
+		if _thread.start(_pump_loop.bind(stream, generation, pipe, rate, length_sec, phase_sec)) != OK:
 			stop()
 			return false
 		return true
 
 	func _pump_loop(stream: Object, generation: int, pipe: FileAccess, rate: int,
-			length_sec: float) -> void:
+			length_sec: float, phase_sec: float) -> void:
 		# 先把区间整段解进内存；stop() 会杀掉 ffmpeg，不会卡住调用方等解码。
 		var pcm := PackedByteArray()
 		while not _stopped:
@@ -124,9 +125,12 @@ class StreamDecoder:
 		if pcm.is_empty():
 			stream.call("end_music_stream", generation)
 			return
+		var loop_frames := pcm.size() / 4
+		var phase_frames := posmod(roundi(phase_sec * float(rate)), loop_frames)
+		var offset := phase_frames * 4
 		# 每圈推恰好 len 帧，第 N 圈与第 N+1 圈逐字节相同，接缝无间隙。
+		# 从圈内相位起播时，第一圈只推后半段，之后回到完整的一圈。
 		while not _stopped:
-			var offset := 0
 			while offset < pcm.size() and not _stopped:
 				var chunk := pcm.slice(offset, mini(CHUNK, pcm.size() - offset))
 				var frames := int(stream.call("push_music_pcm", chunk, generation))
@@ -134,6 +138,7 @@ class StreamDecoder:
 					OS.delay_msec(2)
 				else:
 					offset += frames * 4
+			offset = 0
 
 	## 杀掉 ffmpeg（管道 EOF），等线程退出。seek/重开/退出都先调它。
 	func stop() -> void:

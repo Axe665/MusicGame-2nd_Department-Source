@@ -1893,6 +1893,7 @@ func reset_path_cuts() -> void:
 	_track_hits.clear()
 	_track_press_flashes.clear()
 	_track_sparks.clear()
+	_ring_lights.clear()
 	_track_spark_carry = 0.0
 	# 暂停页的「重新开始」会带着 BGA 的暂停状态：新一局要解除，否则视频永远停住。
 	set_video_paused(false)

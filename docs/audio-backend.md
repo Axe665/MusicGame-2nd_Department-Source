@@ -209,9 +209,13 @@ now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix
   播放位置回退，整曲循环回到 0、区间循环回到区间起点后重新起锚。
   统一混音的 `playhead` 是单调的，下一阶段试玩循环要在 GDScript 侧按
   `开始秒 + fmod(playhead - 开始秒, len)` 取模，不能让 `AudioClock` 直接吃单调值。
-- **试玩只做了音频侧**：原生 loop 标志与 `StreamDecoder.start_loop()` 可用，但试玩的
-  时间轴（`_states`、`_sfx_anchor`、`_start_chart_ms`）还没有按圈重置，界面也还没有
-  循环入口，所以本阶段试玩不会开启循环。按圈重置留到下一阶段。
+- **试玩循环已接通**：设置项 `playtest_loop`（默认关）复用谱面的 `editor.loop`。
+  统一混音用 `StreamDecoder.start_loop()` 反复喂区间 PCM；`AudioClock` 吃的是
+  `fmod(playhead - 起点, 圈长输出秒)` 后的圈内位置，圈号由单调 playhead 算出。
+  换圈时重建 `_states`、清特效和连击，保留整局累计成绩，并把 `_sfx_anchor` 设为
+  「圈号 × 圈长 + 圈内偏移」，所以 `at_sec` 跨圈单调、预排不会倒序。
+  seek 到圈外按 `fposmod` 折回所在圈并重锚；暂停不跨圈。legacy 两播放器、
+  回放和离线导出不循环。
 - 非循环路径不变：没有循环点时 `duplicate()` 不会发生，`_audio.stream` 仍是原流；
   导出仍用整曲 `set_music()`，默认不循环，渲染字节不变。
 
@@ -744,7 +748,7 @@ godot --path . --script res://tests/audio_baseline.gd -- --seconds=60
 | R21 | 循环点落在非采样边界 | 每圈少/多一帧，越循环越偏 | 长度用整数帧 `round(sec × rate)`；解码后截断/补齐到恰好 len 帧；断言第 N/N+1 圈字节相同 |
 | R22 | 编辑器改了共享 WAV 的循环点 | 试玩用的 `res://` 资源被污染 | 设循环点前先 `duplicate()`；非循环时仍挂原始流 |
 | R23 | 循环回绕时重开播放器 | 接缝有间隙/爆音 | WAV 用原生 `loop_begin/loop_end`；回绕只重对时钟；OGG 区间终点不在文件尾时明确退回重开路径 |
-| R24 | 试玩循环只做了音频 | 第二圈判定状态/音效锚点没重置 | 本阶段不开放试玩循环；下一阶段按圈重建 `_states`、累加 `_sfx_anchor` 的流秒数 |
+| R24 | 试玩循环只做了音频 | 第二圈判定状态/音效锚点没重置 | 已接上：按圈重建 `_states`/特效/连击，保留整局累计；`_sfx_anchor` 按「圈号 × 圈长」累加，`at_sec` 跨圈单调；seek 折回圈内重锚 |
 
 ## 7. 不建议做的事
 
