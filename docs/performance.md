@@ -38,6 +38,7 @@
 |---|---|---|---|
 | 环形 ribbon 网格 | 三个环带不再每帧 `ImmediateMesh.new()` + 逐顶点 `surface_add_vertex`；顶点写进复用的 Packed 数组，拓扑不变时 `surface_update_vertex_region` 原地刷新 | mesh 0.77ms | 0.38ms |
 | 环上采样 | `BoundaryFrame`/`BoundaryShape` 的 `sample_ring()` 直接给 `PackedVector2Array` + `PackedByteArray`，热路径不再每帧造 192×3 个 `Dictionary` | sync 1.67ms | 1.56ms |
+| 红区预读窗口 | `_draw_red_regions` 先在拍号上挡掉还没进预读窗口的区域，不再为全部 350 个红区每帧算一次 `approach` | limit 0.95ms | 0.02ms |
 | Path 轨迹几何 | `NoteBand.build_strip` 的三角网格与箭头/履带纹采样按 run 缓存到 `PathStroke`，重新投影/裁切才作废 | path 0.34ms（静态环段） | 0.21ms |
 | 小节线 | 144 点设计坐标采样按形状键缓存，键不变就跳过 | bar 0.16ms | 0.05ms |
 
@@ -52,6 +53,22 @@
 
 > HUD / FX 层**不做**降频或按输入签名跳过重画：游戏内元素必须和场景保持同一刷新节奏。
 > 实测该项能省 0.16ms，但会让 HUD 与音符不同步，已按此约定回退。
+
+红区这行是 `91acb34` 之后最大的一笔：真实谱有 350 个 `red(...)` 区域，但每一帧只有
+1–3 个真的在判定窗口里；旧实现每帧对全部 350 个区域算一次 `approach`（343 个还离得
+很远、`state.z == 0` 什么都没画），`limit` 层 0.95ms 全花在这上面。现在先按拍号
+（`t >= end_beat` 结束、`start_ms > now_ms + travel_ms` 还没进窗口）挡掉，
+进度公式和 `TimingMap.approach` 逐点一致（`test_red_region_approach_window` 守着）。
+改后 1029 音符真实谱（1920×1080、`--bench-unlimited`、3 次取 p50）帧时间 p50
+**2.44 → 1.73ms**，`sync` **1.56 → 0.88ms**，`proc`/`draw` 不变；`limit` 层 0.95 → 0.02ms。
+同一拍号（28.1 拍，红区激活）冻结截图 A/B：改前/改后逐像素差异 0.29–0.59%，
+与同代码重跑两次的 0.21–0.46% 同量级。
+
+**Path 跨条合批没有做**：这份真实谱只有 4 条 path（67–79 拍），`path` 层实测
+0.15–0.25ms（不是 1.14ms 的压力谱）；条带本身已按 run 缓存，跨条合批要把不同贴图的
+提交拆成两遍、并改变多条 path 重叠时的绘制次序，收益 <0.1ms 而像素一致性无法保证，
+所以按「收益不足就回退」处理。同理未做：整帧一次 `add_surface_from_arrays` 需要贴图图集，
+现在 edge/core 是两张不同的贴图。
 
 **不要**再按「小节线只在拍线上变化」去缓存它的几何：`TimingMap.approach()` 按毫秒连续推进，
 小节线每帧都在从圆心往外飞，能缓存的只有环的设计坐标采样。
