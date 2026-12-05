@@ -456,6 +456,65 @@ func _run() -> void:
 		_check(onsets.size() >= 2 and absi(onsets[1] - onsets[0] - 2400) <= 2,
 			"native layer schedules hits on exact sample frames (onsets=%s)" % str(onsets))
 		native_player.free()
+		# 倍速预排：at_sec 以播放头的输出帧时间为基准，谱面秒要除以 playback_rate。
+		# 离线渲染没有 BGM，不触发 lookahead limiter，命中必须落在目标采样帧上。
+		for rate in [1.5, 0.75, 1.0]:
+			var target_sec := Playtest.sfx_sec_for(0.0, 0.0, 4000.0, rate)
+			_check(absf(target_sec - 4.0 / rate) < 1e-9,
+				"sfx_sec_for maps chart time to the output playhead at %.2fx (%.4fs)" % [float(rate), target_sec])
+			var sched = ClassDB.instantiate("TamakiHitStream")
+			sched.call("set_sample", 0, _write_const_pcm(0.05, 0.5), 48000)
+			var sched_pb = sched.instantiate_playback()
+			sched_pb.call("start_offline", 0.0)
+			sched.call("push_hit_at", 0, target_sec, 1.0, 1.0)
+			var target_frame := int(round(target_sec * 48000.0))
+			var pcm: PackedByteArray = sched_pb.call("render_offline", target_frame + 600)
+			var onset := -1
+			var k := 0
+			while k + 3 < pcm.size():
+				if absf(float(pcm.decode_s16(k)) / 32768.0) > 0.01:
+					onset = k / 4
+					break
+				k += 4
+			_check(onset >= 0 and absi(onset - target_frame) <= 1,
+				"prescheduled hit is sample-aligned at %.2fx (onset=%d target=%d)" % [float(rate), onset, target_frame])
+		# _pump_sfx 必须按 playback_rate 换算；_audio_stream_rate 只在预拉伸的旧路径里碰巧相等。
+		var probe_sfx = ProbeSfx.new()
+		var pump_player := AudioStreamPlayer.new()
+		pump_player.stream = layered
+		root.add_child(pump_player)
+		await process_frame
+		pump_player.play()
+		var prev_sfx = playtest._sfx
+		var prev_hit = playtest._hit_player
+		var prev_stream_rate: float = playtest._audio_stream_rate
+		var prev_rate: float = playtest.playback_rate
+		playtest._sfx = probe_sfx
+		playtest._hit_player = pump_player
+		playtest._sfx_anchor_ms = 0.0
+		playtest._sfx_anchor_sec = 0.0
+		for rate in [1.5, 0.75, 1.0]:
+			playtest.playback_rate = float(rate)
+			playtest._audio_stream_rate = 1.0
+			playtest._sfx_events = [{"ms": 4000.0, "kind": "don", "pitch": 1.0}]
+			playtest._sfx_event_cursor = 0
+			playtest._sfx_pump_cooldown = 0
+			playtest._sfx_pre_scheduled = true
+			probe_sfx.pushed.clear()
+			playtest._pump_sfx(3500.0)
+			var expect_at: float = 4.0 / float(rate)
+			_check(probe_sfx.pushed.size() == 1 and absf(probe_sfx.pushed[0] - expect_at) < 1e-6,
+				"_pump_sfx divides chart time by playback_rate (%.2fx -> %.4fs, want %.4fs)" % [
+					rate, probe_sfx.pushed[0] if probe_sfx.pushed.size() > 0 else -1.0, expect_at])
+		playtest._sfx = prev_sfx
+		playtest._hit_player = prev_hit
+		playtest._audio_stream_rate = prev_stream_rate
+		playtest.playback_rate = prev_rate
+		playtest._sfx_pre_scheduled = false
+		playtest._sfx_events.clear()
+		playtest._sfx_event_cursor = 0
+		pump_player.free()
+		probe_sfx.free()
 		# 每音色 6 声部：6 个同采样同时命中必须全部出声，峰值明显高于 4 路。
 		# 0.4s 同相位 tone、幅度 0.6、每路 0.1 gain → 4 路 ≈ 0.24，6 路 ≈ 0.36。
 		var tone = ClassDB.instantiate("TamakiHitStream")
@@ -1065,3 +1124,23 @@ func _write_test_wav(path: String) -> String:
 	file.store_buffer(data)
 	file.close()
 	return path
+
+
+## 直流采样：第一帧就非零，离线渲染里用来定位命中起始帧。
+func _write_const_pcm(seconds: float, amp: float) -> PackedByteArray:
+	var rate := 48000
+	var frames := int(rate * seconds)
+	var data := PackedByteArray()
+	data.resize(frames * 2)
+	for i in frames:
+		data.encode_s16(i * 2, int(clampf(amp, -1.0, 1.0) * 32767.0))
+	return data
+
+
+## 只记录 play_at 的打击层，用来断言 _pump_sfx 送进原生层的 at_sec。
+class ProbeSfx extends HitSfx:
+	var pushed: Array[float] = []
+
+	func play_at(_kind: String, at_sec: float, _pitch: float = 1.0, _db_offset: float = 0.0) -> bool:
+		pushed.append(at_sec)
+		return true

@@ -133,6 +133,7 @@ now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix
 - `elapsed` 在宿主模式下用 `AudioServer.get_time_since_last_mix()`；自己开设备时用回调时间戳。只用于把 60fps 的 UI 插值平滑，不参与判定基准。
 - `latency_ms` 在起播时取一次（复用 `App.effective_latency_sec()`，`charter/app.gd:1067-1078`），设备切换后重新取一次。取错只会造成固定偏移，不会漂移。
 - 判定/输入使用 `heard_ms`；打击音预排使用 `mix_frames` 的目标帧。两者相差一个固定延迟，正好是“听到”和“混出”的差。
+- 倍速：统一流的播放头按输出帧推进，BGM 按 `p_rate_scale`（= `playback_rate`）消费源采样，所以播放头 1 秒 = `1/playback_rate` 谱面秒。`push_hit_at` 的 `at_sec` 用这个输出时间，锚点是 `(chart_ms, playhead_sec)`；`AudioClock` 的 `stretch` 也要换成 `playback_rate`，并用 `anchor_ms - anchor_sec * 1000 * playback_rate` 抵消起点已经走过的源秒数（`charter/playtest.gd` `_chart_ms_inner()` / `sfx_sec_for()`）。1× 时两者都退化成原值。
 - seek 时 `base_chart_ms = target_ms`、`mix_frames = 0`、清空事件环和声部；用 `generation` 让回调在块边界应用，避免半块状态。
 
 ### 2.4 解码与缓冲
@@ -375,7 +376,7 @@ now_ms    = base_chart_ms + ((mix_frames_at_last_mix + elapsed * mix_rate) / mix
   - 生成一条测试 BGM，在已知采样帧放一个 click；同一帧 `push_hit_at` 一个短音；用 `AudioEffectCapture` 抓 Master，断言两个 onset 相差 0 帧（允许 1 帧舍入）。
   - 6 声部同采样、32 声部满、cut、seek 后旧预排不响；复用现有 `tests/sfx_playback.gd:355-515` 的断言，改成统一流。
   - 2x `stream_rate` 下预排仍落在同一谱面时刻；`p_rate_scale` 只作用于 BGM 解码，hit voice 保持原速，和现有“打击音固定原速”的语义一致（`addons/tamaki_hitmix/README.md:67`）。
-  - 倍速回退（`playback_rate != _audio_stream_rate`）时现有代码关闭预排（`charter/playtest.gd:1445-1446`）；统一引擎要么沿用“命中即时入队”，要么把 `rate` 一并传给 mixer，不能只让 BGM 变速。
+  - 倍速预排（已实现）：`push_hit_at` 的 `at_sec` 是播放头的输出时间（帧 / mix_rate），谱面秒按 `playback_rate` 换算，不再用 `_audio_stream_rate`；统一流与预拉伸路径的打击层播放头都按输出帧推进，所以非 1× 不再关闭预排。legacy 回退（没有预拉伸文件、只有 `pitch_scale`）仍只在 `rate == stream_rate` 时预排（`charter/playtest.gd` `sfx_sec_for()`，`tests/sfx_playback.gd` 覆盖 1.5×/0.75×）。
 - 回退：`audio_engine=legacy` 恢复两个播放器。
 
 ### 阶段 4：时钟、总线、设备、导出、BGA
