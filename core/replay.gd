@@ -35,6 +35,20 @@ var result: Dictionary = {}
 
 ## 同一帧里的多次鼠标事件合并成一条（取最后一个位置），否则 1000Hz 鼠标
 ## 会让 2 分钟的谱写出几万条几乎重复的移动事件。
+## 覆盖本帧最后一条 move：高回报率鼠标一帧来十几个事件时，回放只保留
+## 和画面/判定同频的最后一个位置，避免每局多存几千条无用的中间点。
+func update_last_move(time_ms: float, point: Vector2) -> void:
+	var stamp := snappedf(time_ms, 1.0)
+	if not events.is_empty():
+		var last: Dictionary = events[events.size() - 1]
+		if String(last.get("k", "")) == "move":
+			last["t"] = stamp
+			last["x"] = snappedf(point.x, 0.0001)
+			last["y"] = snappedf(point.y, 0.0001)
+			return
+	add_move(time_ms, point)
+
+
 func add_move(time_ms: float, point: Vector2) -> void:
 	var stamp := snappedf(time_ms, 1.0)
 	if not events.is_empty():

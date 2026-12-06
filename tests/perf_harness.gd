@@ -48,6 +48,9 @@ var _budget_ms := 0.0
 ## 探针时钟：关闭时时间仍按每帧 1/60 拍推进（旧行为）。
 var _probe_clock := false
 var _probe_step_ms := 1000.0 / 60.0
+## --preset=high|mid|low|ultra 和重复的 --set=key=value，用来模拟用户画质选择。
+var _preset := ""
+var _overrides: Dictionary = {}
 var _main: Control = null
 var _failures: Array[String] = []
 var _metrics: Dictionary = {}
@@ -103,6 +106,12 @@ func _parse_args() -> void:
 				_probe_clock = true
 			"probe-step-ms":
 				_probe_step_ms = float(value)
+			"preset":
+				_preset = value
+			"set":
+				var kv := value.split("=", true, 1)
+				if kv.size() == 2:
+					_overrides[kv[0]] = kv[1]
 
 
 func _scenario_list() -> Array[String]:
@@ -120,6 +129,7 @@ func _scenario_list() -> Array[String]:
 
 
 func _print_meta() -> void:
+	print("PERF_META preset=%s overrides=%s" % [_preset, JSON.stringify(_overrides)])
 	print("PERF_META godot=%s renderer=%s display=%s max_fps=%d floor_ms=%.2f calibration_ms=%.2f chart=%s notes=%d keys=%d probe_clock=%s probe_step_ms=%.3f" % [
 		Engine.get_version_info()["string"], RenderingServer.get_video_adapter_name(),
 		DisplayServer.get_name(), Engine.max_fps, _floor_ms, _calibration_ms,
@@ -319,6 +329,7 @@ func _with_playtest() -> void:
 	preview.show_storyboard_background = true
 	# 落在密集段：0 拍附近只有一两颗音符，测不出每帧成本。
 	preview.time_beat = 400.0
+	_apply_preview_settings(preview)
 	await _frames(_warmup)
 	var probe: StoryboardProbe = null
 	if not sb_dir.is_empty():
@@ -369,6 +380,7 @@ func _with_playtest_swipe() -> void:
 	preview.mouse_screen = Vector2(640, 360)
 	preview.track_pressed = true
 	preview.time_beat = 400.0
+	_apply_preview_settings(preview)
 	await _frames(_warmup)
 	var center := Vector2(640, 360)
 	preview.reset_bench()
@@ -407,6 +419,7 @@ func _with_playtest_fx() -> void:
 	preview.mouse_screen = Vector2(640, 360)
 	preview.track_pressed = true
 	preview.time_beat = 400.0
+	_apply_preview_settings(preview)
 	await _frames(_warmup)
 	var center := Vector2(640, 360)
 	preview.reset_bench()
@@ -429,6 +442,84 @@ func _with_playtest_fx() -> void:
 	print("PERF playtest_fx.sections %s" % preview.summary())
 	preview.queue_free()
 	await _frames(4)
+
+
+## 用户画质预设只影响表现层，不改判定。值取自 charter/app.gd 的 apply_quality_preset。
+func _apply_preview_settings(preview: Preview3D) -> void:
+	match _preset:
+		"ultra":
+			preview.note_detail_fine = true
+			preview.note_glow = true
+			preview.cursor_trail_mode = "long"
+			preview.fx_budget = "full"
+			preview.ring_3d_scale = "high"
+			preview.msaa_3d_level = 2
+			_apply_2d_msaa(8)
+		"high":
+			preview.note_detail_fine = true
+			preview.note_glow = true
+			preview.cursor_trail_mode = "long"
+			preview.fx_budget = "full"
+			preview.ring_3d_scale = "high"
+			preview.msaa_3d_level = 1
+			_apply_2d_msaa(2)
+		"mid":
+			preview.note_detail_fine = true
+			preview.note_glow = true
+			preview.cursor_trail_mode = "short"
+			preview.fx_budget = "light"
+			preview.ring_3d_scale = "mid"
+			preview.msaa_3d_level = 1
+			_apply_2d_msaa(2)
+		"low":
+			preview.note_detail_fine = false
+			preview.note_glow = false
+			preview.cursor_trail_mode = "off"
+			preview.fx_budget = "light"
+			preview.ring_3d_scale = "low"
+			preview.msaa_3d_level = 0
+			_apply_2d_msaa(0)
+	for key in _overrides:
+		var value := String(_overrides[key])
+		match key:
+			"fx_budget":
+				preview.fx_budget = value
+			"track_glow":
+				preview.track_glow = value != "off" and value != "false" and value != "0"
+			"track_particles":
+				preview.track_particles = value != "off" and value != "false" and value != "0"
+			"note_glow":
+				preview.note_glow = value != "off" and value != "false" and value != "0"
+			"note_detail_fine":
+				preview.note_detail_fine = value != "off" and value != "false" and value != "0"
+			"cursor_trail":
+				preview.cursor_trail_mode = value
+			"path_style":
+				preview.path_style = value
+			"show_hud":
+				preview.show_hud = value != "off" and value != "false" and value != "0"
+			"show_perfect_fx":
+				preview.show_perfect_fx = value != "off" and value != "false" and value != "0"
+			"bar_lines":
+				preview.bar_lines_visible = value != "off" and value != "false" and value != "0"
+			"ring_3d_scale":
+				preview.ring_3d_scale = value
+			"msaa_3d":
+				preview.msaa_3d_level = int(value)
+			"use_3d_ring":
+				preview.use_3d_ring = value != "off" and value != "false" and value != "0"
+			"aa_2d":
+				_apply_2d_msaa(int(value))
+	preview.apply_ring_quality()
+
+
+func _apply_2d_msaa(level: int) -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	var viewport := get_viewport()
+	if viewport == null:
+		return
+	viewport.msaa_2d = clampi(level / 2, 0, 3) if level > 0 else Viewport.MSAA_DISABLED
 
 
 ## 采样：每帧先执行 step（可选），再记一次帧间隔与结构计数。

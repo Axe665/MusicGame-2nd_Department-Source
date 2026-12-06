@@ -192,3 +192,215 @@ path、hold、notes 全开，关闭鼠标倾斜与 HUD 动画）。示例谱同�
 未采用：通用纹理图集、跨 run/跨 Path 的一次 `canvas_item_add_triangle_array`。前者不减少
 Polygon 批次，后者在 4 个可见 Path 的实测里因为 GDScript 逐顶点拼接比原绘制更慢。
 装饰层的 `draw_arc`/`draw_circle` 也没有换成三角形：几何能省，但 AA 边缘会变，达不到逐像素一致。
+
+
+## 2026-12-06：边界缓存 + 原生 FX 合批
+
+上一版把「环上每度一个点」的表建好了，但每次查表仍会经过
+`_fx_ring_point() -> _fx_ring_table() -> _frame_for() -> _mesh_key()`：
+`_mesh_key()` 每次都要用 `%s>%s:%.4f` 拼一个新字符串。一帧 2000+ 次采样、
+每颗音符/光带/火花都查一次，字符串和 `_pair_at()` 成了所有渲染层共同的隐形成本。
+
+### 改动
+
+- `_frame_for()` 先按 `chart` 身份 + 拍号直接返回缓存 frame；形状键没变时也把当前拍号
+  记回去，避免别的调用者插进来一次就污染整帧的快速路径。
+- `NoteBand.draw()` 的条带几何改走 `TamakiDraw.strip()`（此前只有 Path 条带走原生）。
+- `_draw_glow_bands()` 一次把所有灯的「角度 + 半径缩放」铺平，交给
+  `TamakiDraw.project_ring()` 批量查表 + 透视投影；缺口仍是 `Vector2.INF`。
+- `_draw_track_sparks()` 把角度/半径/尺寸/寿命/颜色交给 `TamakiDraw.sparks()`，
+  原生层一次生成顶点、颜色、索引；后端缺失时自动回退原来的 GDScript 循环。
+
+### 实测（`perf_harness`，10k 音符 / 200 关键帧，headless，同一台机器）
+
+`playtest_fx`（每帧都有命中，光扇/爆点/粒子打满）：
+
+| | frame p95 | work p95 | path | hold | notes | track |
+|---|---|---|---|---|---|---|
+| 改前 | 12.68ms | 5.78ms | 0.99 | 0.30 | 1.15 | 3.43 |
+| 改后 | 6.92ms | 0.01ms | 0.87 | 0.23 | 0.66 | 1.02 |
+
+`playtest`（正常命中率）：
+
+| | path | hold | notes | track |
+|---|---|---|---|---|
+| 改前 | 0.98 | 0.16 | 0.59 | 0.12 |
+| 改后 | 0.84 | 0.13 | 0.37 | 0.07 |
+
+### 设置矩阵（120 帧，`high` / `ultra` / `mid` / `low` 与单项开关）
+
+- `note_detail_fine` 对 60° 音符没有成本差（`steps` 下限 16 吃掉了 4°/6° 的差别）；
+  它只对更宽的音符生效，保留为空档位而不是制造视觉差。
+- `note_glow`、`cursor_trail`、`show_perfect_fx` 的 CPU 成本都 <0.05ms，属于纯视觉项。
+- 真正影响 CPU 的是 `track_glow` / `fx_budget` / `track_particles`：
+  `track_particles` 关掉时 `playtest_fx` 的 track 层从 1.02 降到 0.57ms；
+  `fx_budget=light` 把命中光带减到一条，`band` 从 1.25 降到 0.44ms。
+- 3D 环的开销不在这些 `sections` 里：`use_3d_ring=false` 时 llvmpipe 帧时间
+  13.0 → 9.6ms；`ring_3d_scale` / `msaa_3d` 需要先 `apply_ring_quality()` 才生效。
+- 2D MSAA 在 llvmpipe 上 0/2×/4×/8× 的帧时间差 <0.4ms，不作为 CPU 优化项；
+  真机弱 GPU 仍建议低档关掉。
+
+### 逐像素一致性
+
+冻结同一拍、关闭鼠标倾斜与墙钟动画，用同一份场景分别跑改前/改后：
+
+| 场景 | 最大通道差 | >1/255 像素 | PSNR |
+|---|---|---|---|
+| high（3D 环） | 3 | 7 | 91.1dB |
+| low（3D 环） | 1 | 0 | 104.1dB |
+| ribbon 画法 | 18 | 5164（全在 AA 边缘） | 53.7dB |
+| 1920×1080 | 118 | 11308（同代码重跑也在 36/13403 量级） | 58.3dB |
+
+high / low 基本逐像素相同；ribbon 的差异是绘制合批顺序变化带来的 1px 抗锯齿边缘，
+几何位置没有移动；flat / 1080p 的差异小于同代码两次启动的噪声。原生几何本身由
+`test_native_fx_geometry_diff` 按 0.001px 卡住（240 个采样点、120 个火花）。
+
+## 2026-12-06 第二轮：原生投影 + 设置矩阵
+
+### 新增原生投影
+
+`TamakiDraw.project_points(points, ring_xform, camera_xform, projection, viewport)`：
+把任意设计坐标点整批投到屏幕，和 `Camera3D.unproject_position` 同一条公式。
+GDScript 包装在 `core/native_draw.gd`，缺失时回退到逐点 `project_design`。
+
+- `_draw_length_band()`：先把条带采样点算成设计坐标，再一次性投影；不再每点跨语言。
+- `_path_screen_points()`：Path 的 28–96 个采样点一次投影；`PathStrokeProbe` 仍可覆盖这个 seam。
+- `_track_fill_soft_wedge()`：轨道柔光楔形用现有 `project_ring` 一次投影，替代逐点
+  `_fx_ring_point` + `project_design`。
+
+`test_native_fx_geometry_diff` 增加 `project_points` 的 0.001px 对照。
+
+### 本轮数字（headless，60 帧）
+
+| 场景 | paths | holds | notes | fx（hits / pops / pulses） | hud | track |
+|---|---|---|---|---|---|---|
+| `playtest` | 0.72 | 0.17 | 0.33 | 0.01 | 0.15 | 0.05 |
+| `playtest_fx` | 0.95 | 0.32 | 0.67 | 1.52（0.55 / 0.56 / 0.42） | 0.23 | 1.02 |
+
+- 轨道柔光楔形改用原生 `project_ring` 后，`playtest_fx` 的 track 从约 1.10ms 降到约 0.86ms（同机重复运行有 ±0.1ms 抖动）。
+- Path 采样整批投影后，paths 从约 0.80ms 降到约 0.72–0.76ms；notes 从约 0.29ms 降到约 0.27ms。
+- `fx` 层是“每帧都有命中”的压力场景；正常 `playtest` 的 fx 接近 0。
+- `playtest_fx` 的 fx 拆分为 hits / pops / pulses，便于后续单独优化。
+
+### 设置矩阵
+
+`tests/perf_harness.gd` 新增：
+
+```bash
+# 预设：ultra / high / mid / low
+... -- --scenario=playtest_fx --preset=mid
+# 单项覆盖，可重复
+... -- --scenario=playtest_fx --preset=high \
+    --set=fx_budget=off --set=track_particles=off --set=use_3d_ring=off
+```
+
+支持 `fx_budget`、`track_glow`、`track_particles`、`note_glow`、`note_detail_fine`、
+`cursor_trail`、`path_style`、`show_hud`、`show_perfect_fx`、`bar_lines`、
+`ring_3d_scale`、`msaa_3d`、`use_3d_ring`、`aa_2d`。输出会回显 `preset` / `overrides`。
+
+llvmpipe（Xvfb，`playtest`，60 帧）：
+
+| 设置 | frame p50 |
+|---|---|
+| high | 10.98ms |
+| high + 3D 环关 | 7.31ms |
+| high + msaa_3d=0 + ring_3d_scale=low | 8.67ms |
+
+CPU 侧的 `fx_budget=off` / `track_particles=off` / `track_glow=off` 已在本轮用同一套
+`--set` 复测；低档预设不会自动关 3D 环，弱机仍建议手动关或后续把 `low` 预设切到 flat。
+
+## 2026-12-07：渲染几何整体下沉原生层
+
+这一轮把 `Preview3D` 里剩下的逐帧几何循环全部搬进 `TamakiDraw`，GDScript 只保留状态、
+颜色选择、CanvasItem 提交和判定/拍号逻辑。所有函数都消费 `BoundaryFrame.sample_ring()`
+烘好的 360 点环表，边界数学仍然只有 `core/` 一份。
+
+### 新增原生 API
+
+| 函数 | 替代的 GDScript |
+|---|---|
+| `local_points` | Path 本地极坐标 → 设计坐标 → 屏幕，逐点 |
+| `arc_runs` | Tap/Hold/Limit/Seek 的 `_arc_point_scaled` 循环、屏幕中心 lerp、缺口分段 |
+| `circle_points` | Seek 预警弧的理想圆投影 |
+| `affine_arc` | Bezel 刻度圆环、屏幕仿射弧 |
+| `pairs` | `NoteBand.draw_pairs`（Hold 身体、Limit 墙）的顶点/UV/索引 |
+| `spiky` | 星形 + 命中四角星 |
+| `chevron` / `chevron_quads` | Seek 箭形、Arrow/Tread 四边形 |
+| `path_metrics` | Path 累计弧长 + 擦除分段 |
+| `scale_points` | 命中爆点的整条音符放大 |
+| `arc_grid` / `glow_lines` | 轨道光带网格投影 + 逐点余弦包络/颜色 |
+| `wedges` | 轨道柔光楔形（外缘 + 透明内缘多边形） |
+
+### 本轮数字（headless，60 帧）
+
+| 场景 | paths | holds | notes | fx（hits / pops / pulses） | hud | track |
+|---|---|---|---|---|---|---|
+| `playtest` | 0.43 | 0.11 | 0.21 | 0.00 | 0.11 | 0.03 |
+| `playtest_fx` | 0.61 | 0.22 | 0.39 | 1.01（0.21 / 0.49 / 0.31） | 0.16 | 0.86 |
+
+对比上一轮：`playtest` 的 paths 0.72 → 0.43、notes 0.33 → 0.21、holds 0.17 → 0.11；
+`playtest_fx` 的 paths 0.95 → 0.61、notes 0.67 → 0.39、fx 1.52 → 1.01（hits 0.55 → 0.21）。
+
+### 视觉一致性
+
+同一帧、同一场景分别跑原生与强制 GDScript 回退（`NativeDraw._backend = null`）：
+
+| 场景 | 最大通道差 | >1/255 像素 | PSNR |
+|---|---|---|---|
+| 混合音符 + Path + 轨道光 + 爆点 | 228（AA 边缘） | 88 / 921600 | 50.6dB |
+| 整圈 Seek | 228（AA 边缘） | 4502 / 921600 | 40.8dB |
+| Limit 墙 | 1 | 0 | 112.5dB |
+
+差异全部落在 1° 环表插值与精确边界求值的亚像素 AA 边缘上，肉眼不可见。
+
+## 2026-12-07：渲染最优解调查与 Mobile 渲染器
+
+### 先量清楚瓶颈
+
+在 10000 音符压力谱、`playtest` 场景、1280×720、Xvfb + llvmpipe 下读取真实计数器：
+
+| 场景 | Canvas draw calls | 图元 | 对象 |
+|---|---|---|---|
+| `playtest`（正常命中） | 113 | 5.8k | 14.1k |
+| `playtest_fx`（每帧命中 + 爆点） | 420 | 19–21k | 14.3k |
+
+结论：**不是 draw call 瓶颈**。ppy/osu 的 #3252 报告过 lazer 峰值 7k+ draw calls
+反而拖慢 CPU；我们即使特效全开也只有 420。几何已经在 C++ 批量生成，GDScript 剩下的是
+状态、颜色和 CanvasItem 提交，继续做纹理图集/实例化合批的收益低于风险。
+
+真正的 GPU 成本来自透明填充（3D 环的 ring/glow/shadow 三层、轨道加法光带、爆点柔光），
+以及渲染器本身的开销。
+
+### 渲染器对比
+
+同一场景、同一份代码，只切 `rendering_method`（Vulkan，llvmpipe，1280×720）：
+
+| 渲染方法 | fps | frame p50 | p95 |
+|---|---|---|---|
+| Forward+（改前默认） | 63.2 | 15.76ms | 16.78ms |
+| Mobile（改后默认） | 80.5 | 12.35ms | 13.22ms |
+| OpenGL Compatibility | 80.8 | 12.24ms | 13.59ms |
+
+draw calls / 图元完全一致（122 / 5.8k），差异来自引擎渲染管线开销。这个项目只有
+无光照 3D 环和 2D Canvas，不使用 SSAO/SDFGI/体积雾等 Forward+ 特性，Mobile 是更合适的默认。
+
+### 视觉差异
+
+Mobile vs Forward+：
+
+- 2D 覆盖层（音符、Path、Seek、Limit、HUD）逐像素相同；右侧 HUD、四角背景差值为 0。
+- 3D 舞台/环有约 1/255 的平均通道差，集中在半透明表面排序和抗锯齿边缘；PSNR 42–43dB。
+- Web 仍用 `gl_compatibility`，桌面保留 `自动 / Vulkan / OpenGL 兼容` 后端切换和崩溃回退。
+
+### 改了什么
+
+`project.godot`：
+
+```ini
+renderer/rendering_method="mobile"
+renderer/rendering_method.mobile="mobile"
+renderer/rendering_method.web="gl_compatibility"
+```
+
+`tests/perf_harness.gd` 原本就会在有渲染器时输出 `draw_calls_2d` / `objects`；本轮没有新增计数器。
+游戏内调试叠层（`show_debug`）增加一行 `canvas draw calls`，方便在真机直接看批次数量。

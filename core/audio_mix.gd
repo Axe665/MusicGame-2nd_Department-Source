@@ -177,7 +177,9 @@ const DUCK_RESTORE_MS := 500.0
 static func duck_playback(player: AudioStreamPlayer, volume_scale := DUCK_VOLUME,
 		cutoff_hz := DUCK_CUTOFF_HZ, attack_ms := DUCK_ATTACK_MS,
 		release_ms := DUCK_RESTORE_MS) -> bool:
-	if player == null or not player.playing:
+	# 不能用 player.playing 门控：暂停时 stream_paused=true 会让 playing 变成 false，
+	# 但 playback 仍然存在。暂停中也要能设置 duck 目标，恢复时才不会停在 0.25×。
+	if player == null:
 		return false
 	var playback := player.get_stream_playback()
 	if playback == null or not playback.has_method("duck"):
@@ -187,7 +189,9 @@ static func duck_playback(player: AudioStreamPlayer, volume_scale := DUCK_VOLUME
 
 
 static func unduck_playback(player: AudioStreamPlayer, release_ms := DUCK_RESTORE_MS) -> bool:
-	if player == null or not player.playing:
+	# 同上：暂停恢复时 _finish_resume() 会在 stream_paused=true 期间先撤 duck。
+	# 如果这里看 playing，会直接跳过 unduck，恢复后一直保持暂停音量。
+	if player == null:
 		return false
 	var playback := player.get_stream_playback()
 	if playback == null or not playback.has_method("unduck"):

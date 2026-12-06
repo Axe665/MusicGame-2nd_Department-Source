@@ -166,7 +166,7 @@ godot --headless --path . res://tests/perf_harness.tscn -- \
 
 **渲染**
 
-- 使用 Forward+ / Vulkan。帧率档位是用户设置（60/120/144/240/unlimited，默认 120），
+- 使用 Mobile / Vulkan（桌面默认；可切 OpenGL 兼容）。帧率档位是用户设置（60/120/144/240/unlimited，默认 120），
   `unlimited` = `Engine.max_fps = 0` 且关垂直同步；不限帧时不额外加任何上限，
   帧率由主线程提交成本决定。不要为了「省 CPU」加帧率上限。
 - 3D 网格在变形期间跟随渲染帧更新，静止时复用。静止时 SubViewport 自动禁用，3D 内部按 0.8× 渲染。

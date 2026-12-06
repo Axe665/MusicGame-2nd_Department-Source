@@ -48,5 +48,8 @@ project/assembly_name="Tamaki₃ 制谱器"
 
 [rendering]
 
+renderer/rendering_method="mobile"
+renderer/rendering_method.mobile="mobile"
+renderer/rendering_method.web="gl_compatibility"
 anti_aliasing/quality/msaa_2d=2
 environment/defaults/default_clear_color=Color(0.043137, 0.047059, 0.062745, 1)

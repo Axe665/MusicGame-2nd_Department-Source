@@ -43,6 +43,8 @@ var progress := 0.0
 ## 擦除投影只向前看这么多（按轨迹参数）。短于整条轨迹的回环不会在头部
 ## 命中时把尾段误当成“最近的投影”；更大的跳跃交给判定组清掉时的回退。
 const ERASE_LOOKAHEAD := 0.35
+## 擦除回退到整条剩余轨迹时，只接受明显沿前进方向的投影；反向/垂直交叉不擦。
+const ERASE_FORWARD_DOT := 0.3
 ## 视觉擦除 / 星头跟手的时间常数：约 40ms 贴住手的位置（1 - e^(-40/14) ≈ 95%）。
 ## 星头就是擦除前沿，所以这个值直接决定手和星头之间的滞后。
 const ERASE_TIME_CONSTANT_MS := 14.0
@@ -282,26 +284,42 @@ func _update_erase_target(point: Vector2, projected: PackedVector2Array, radius:
 		if float(parameters[i + 1]) > fraction + 0.000001:
 			start = i
 			break
+	var movement := _to - _from
+	var moving := movement.length() > radius * 0.15
+	var forward := movement.normalized() if moving else Vector2.ZERO
+	# 擦除前沿不能越过下一个未清判定组；否则一条叠在后面的 Path 会把整段前缀擦掉。
+	var gate_limit := 1.0
+	if next_gate < group_count:
+		var gate_at := mini(next_gate + 1, gates.size() - 1)
+		gate_limit = float(parameters[clampi(int(gates[gate_at]), 0, parameters.size() - 1)])
 	# 只认离手最近的投影，不再取判定半径内最远的点：星头贴在手下面。
 	var best := fraction
 	var near := _nearest_parameter(point, projected, maxi(0, start - 1), limit)
-	if float(near.y) <= radius:
-		best = float(near.x)
-	else:
+	if float(near["distance"]) <= radius:
+		var tangent: Vector2 = near["tangent"]
+		var backwards := moving and tangent != Vector2.ZERO and forward.dot(tangent) < -ERASE_FORWARD_DOT
+		if not backwards:
+			best = float(near["parameter"])
+	elif moving:
 		# 切角/快速滑动：手已经落在更后面的一段上，前方这一小段完全不在手
-		# 附近。这时才退回到整条剩余轨迹上找最近点，星头才能跟上手。
-		var far := _nearest_parameter(point, projected, maxi(0, start - 1), 1.0)
-		if float(far.y) <= radius:
-			best = float(far.x)
+		# 附近。这时才退回到剩余轨迹找最近点，但只接受明显正向、且没越过
+		# 下一个未清判定组的投影；反向叠层/垂直交叉不会再把前缀擦光。
+		var far := _nearest_parameter(point, projected, maxi(0, start - 1),
+			minf(1.0, gate_limit))
+		if float(far["distance"]) <= radius:
+			var tangent: Vector2 = far["tangent"]
+			if tangent != Vector2.ZERO and forward.dot(tangent) > ERASE_FORWARD_DOT:
+				best = float(far["parameter"])
 	if best > fraction + 0.000001:
 		fraction = clampf(best, 0.0, 1.0)
 
 
 ## 从 from_index 起、参数不超过 limit 的轨迹段里找离 point 最近的点。
-## 返回 (parameter, distance)；distance 可能超过判定半径，由调用方筛选。
-func _nearest_parameter(point: Vector2, projected: PackedVector2Array, from_index: int, limit: float) -> Vector2:
+## 返回 {parameter, distance, tangent}；distance 可能超过判定半径，由调用方筛选。
+func _nearest_parameter(point: Vector2, projected: PackedVector2Array, from_index: int, limit: float) -> Dictionary:
 	var best_parameter := INF
 	var best_distance := INF
+	var best_tangent := Vector2.ZERO
 	for i in range(from_index, projected.size() - 1):
 		if float(parameters[i]) > limit + 0.000001:
 			break
@@ -318,7 +336,8 @@ func _nearest_parameter(point: Vector2, projected: PackedVector2Array, from_inde
 			else clampf((closest - a).dot(ab) / ab.length_squared(), 0.0, 1.0)
 		best_parameter = lerpf(float(parameters[i]), float(parameters[i + 1]), t)
 		best_distance = distance
-	return Vector2(best_parameter, best_distance)
+		best_tangent = ab.normalized() if ab.length_squared() > 0.000001 else Vector2.ZERO
+	return {"parameter": best_parameter, "distance": best_distance, "tangent": best_tangent}
 
 
 ## 100ms 左右的 ease-out：视觉擦除位置追向 fraction，单帧不会跳一整段。

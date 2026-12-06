@@ -21,6 +21,7 @@ func _run() -> void:
 	_test_tracker()
 	_test_tail_visual()
 	_test_erase_visual()
+	_test_erase_overlap()
 	_test_tail_entry()
 	_test_scan_model()
 	_test_forgiving_corridor()
@@ -65,6 +66,33 @@ func _test_tail_visual() -> void:
 
 
 ## 头部命中只清判定组，不应擦轨迹；擦除位置跟随鼠标的连续投影并做 100ms 缓动。
+## 多层 Path 堆叠：反向叠层不能被另一条的滑动擦掉；同向叠层仍可正常擦。
+func _test_erase_overlap() -> void:
+	var pts := PackedVector2Array([Vector2(0, 0), Vector2(50, 0), Vector2(100, 0)])
+	var params := PackedFloat32Array([0.0, 0.5, 1.0])
+	var forward := Tracker.new()
+	forward.configure(pts, params)
+	var t := 0.0
+	for i in 11:
+		forward.feed(Vector2(10.0 * float(i), 0), t, forward.points, 5.0, 0.0)
+		t += 16.0
+	check(forward.fraction > 0.99, "a forward swipe erases its own path")
+	var reverse := Tracker.new()
+	reverse.configure(PackedVector2Array([Vector2(100, 0), Vector2(50, 0), Vector2(0, 0)]), params)
+	t = 0.0
+	for i in 11:
+		reverse.feed(Vector2(10.0 * float(i), 0), t, reverse.points, 5.0, 0.0)
+		t += 16.0
+	check(reverse.fraction < 0.01, "a reverse-stacked path is not erased by the other path's swipe")
+	var twin := Tracker.new()
+	twin.configure(pts, params)
+	t = 0.0
+	for i in 11:
+		twin.feed(Vector2(10.0 * float(i), 0), t, twin.points, 5.0, 0.0)
+		t += 16.0
+	check(twin.fraction > 0.99, "same-direction overlapping paths still both erase")
+
+
 func _test_erase_visual() -> void:
 	var straight := _tracker([Vector2.ZERO, Vector2.RIGHT])
 	straight.confirm_head()

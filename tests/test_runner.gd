@@ -66,6 +66,14 @@ func _initialize() -> void:
 		"test_ribbon_arrays",
 		"test_native_ribbon_diff",
 		"test_native_path_geometry_diff",
+		"test_native_fx_geometry_diff",
+		"test_native_render_geometry_diff",
+		"test_audio_duck_sources",
+		"test_prewarm_visuals",
+		"test_hitch_snapshot",
+		"test_unified_hit_fx_timing",
+		"test_path_hit_fx_follows_ring",
+		"test_replay_move_coalescing",
 		"test_red_region_approach_window",
 		"test_path_preview_visibility",
 		"test_validation_popup_width",
@@ -333,6 +341,7 @@ func _initialize() -> void:
 		"test_track_pulse_envelope",
 		"test_track_hit_pulse_width",
 		"test_path_head_ball_scale",
+		"test_path_head_pop_uses_ball",
 		"test_path_chevron_batch",
 		"test_hit_fx_tiers",
 		"test_grade_scale",
@@ -1661,6 +1670,13 @@ class PathStrokeProbe:
 		projections += 1
 		return Vector2(relative_beat, 0.0)
 
+	func _path_screen_points(_chart: Chart, _note: Note, rels: PackedFloat32Array, _beat: float) -> PackedVector2Array:
+		var out := PackedVector2Array()
+		for rel in rels:
+			projections += 1
+			out.append(Vector2(rel, 0.0))
+		return out
+
 
 ## 环带网格：数组几何与逐顶点 ImmediateMesh 时代一致；原地刷新必须和重建逐字节相同。
 ## 红区进场的拍号截断（`_draw_red_regions` 的 fast path）必须和 `TimingMap.approach`
@@ -1810,6 +1826,481 @@ func _ribbon_diff_ring(count: int, radius: float) -> PackedVector2Array:
 
 
 ## Path 条带/箭头采样也必须与 GDScript 版逐元素相同。
+
+## 原生 FX 几何：环采样 + 相机投影 + 火花顶点必须与 GDScript 逐元素一致。
+## 用固定的投影矩阵和相机变换做参考，不依赖窗口/渲染服务器；差异超过 0.001px 即失败。
+func test_native_fx_geometry_diff() -> bool:
+	ok(NativeDraw.available(), "native draw extension is loaded for FX geometry")
+	var chart := DemoChart.make_demo()
+	var preview := Preview3D.new()
+	preview.chart_override = chart
+	preview.follow_app = false
+	preview.time_beat = 3.7
+	preview._fx_ring_table(chart, preview.time_beat)
+	var ring := preview._fx_table_points
+	var gaps := preview._fx_table_gaps
+	ok(ring.size() > 8 and gaps.size() == ring.size(), "FX ring table is sampled")
+	var fov := 42.0
+	var aspect := 16.0 / 9.0
+	var f := 1.0 / tan(deg_to_rad(fov) * 0.5)
+	var projection := Projection(
+		Vector4(f / aspect, 0, 0, 0),
+		Vector4(0, f, 0, 0),
+		Vector4(0, 0, -1, -1),
+		Vector4(0, 0, 0, 0))
+	var camera := Transform3D(Basis(), Vector3(0, 0, 1200))
+	camera = camera.looking_at(Vector3.ZERO, Vector3.UP)
+	var camera_inv := camera.affine_inverse()
+	var ring_transform := Transform3D(Basis(Vector3.RIGHT, 0.25), Vector3.ZERO)
+	var viewport := Vector2(1600, 900)
+	var angles := PackedFloat64Array()
+	var scales := PackedFloat64Array()
+	for i in 240:
+		angles.append(-360.0 + float(i) * 3.13)
+		scales.append(0.25 + fmod(float(i) * 0.41, 1.1))
+	var native := NativeDraw.project_ring(ring, gaps, angles, scales, ring_transform,
+		camera, projection, viewport)
+	eq(native.size(), angles.size(), "project_ring returns one point per input")
+	var worst := 0.0
+	for i in mini(native.size(), angles.size()):
+		var design := preview._fx_ring_point(chart, angles[i], preview.time_beat)
+		var expected := Vector2.INF
+		if design != Vector2.INF:
+			var world: Vector3 = ring_transform * Vector3(design.x * scales[i], design.y * scales[i], 0.0)
+			var local: Vector3 = camera_inv * world
+			var clip: Vector4 = projection * Vector4(local.x, local.y, local.z, 1.0)
+			if clip.w == 0.0:
+				expected = Vector2.ZERO
+			else:
+				expected = Vector2((clip.x / clip.w * 0.5 + 0.5) * viewport.x,
+					(-clip.y / clip.w * 0.5 + 0.5) * viewport.y)
+		var got: Vector2 = native[i]
+		if got == expected:
+			continue
+		if expected == Vector2.INF or not preview._valid_point(expected):
+			worst = INF
+			break
+		worst = maxf(worst, got.distance_to(expected))
+	ok(worst < 0.001, "project_ring matches the camera formula (worst %.6f px)" % worst)
+	# 任意设计点整批投影：和 project_design 同一条相机公式。
+	var design_points := PackedVector2Array()
+	for i in 200:
+		var a := TAU * float(i) / 200.0
+		design_points.append(Vector2(cos(a) * 320.0, sin(a) * 240.0))
+	var native_points := NativeDraw.project_points(design_points, ring_transform, camera, projection, viewport)
+	eq(native_points.size(), design_points.size(), "project_points returns one point per input")
+	var point_worst := 0.0
+	for i in design_points.size():
+		var world: Vector3 = ring_transform * Vector3(design_points[i].x, design_points[i].y, 0.0)
+		var local: Vector3 = camera_inv * world
+		var clip: Vector4 = projection * Vector4(local.x, local.y, local.z, 1.0)
+		var expected := Vector2.ZERO
+		if clip.w != 0.0:
+			expected = Vector2((clip.x / clip.w * 0.5 + 0.5) * viewport.x,
+				(-clip.y / clip.w * 0.5 + 0.5) * viewport.y)
+		point_worst = maxf(point_worst, native_points[i].distance_to(expected))
+	ok(point_worst < 0.001, "project_points matches the camera formula (worst %.6f px)" % point_worst)
+	# 火花：同一条 GDScript 参考路径，顶点/颜色/索引都必须一致。
+	var count := 120
+	var sa := PackedFloat64Array()
+	var sr := PackedFloat64Array()
+	var ss := PackedFloat64Array()
+	var sg := PackedFloat64Array()
+	var sl := PackedFloat64Array()
+	var sc := PackedColorArray()
+	for i in count:
+		sa.append(float(i) * 6.7)
+		sr.append(0.8 + 0.2 * float(i % 4))
+		ss.append(2.0 + float(i % 6))
+		sg.append(float(i) * 0.004)
+		sl.append(0.6)
+		sc.append(Color(0.2 + 0.001 * float(i), 0.55, 0.8))
+	var octagon := PackedVector2Array(Preview3D.SPARK_OCTAGON)
+	var native_sparks := NativeDraw.sparks(ring, gaps, sa, sr, ss, sg, sl, sc, octagon,
+		ring_transform, camera, projection, viewport)
+	ok(not native_sparks.is_empty(), "sparks returns buffers")
+	var points: PackedVector2Array = native_sparks.get("points", PackedVector2Array())
+	var colors: PackedColorArray = native_sparks.get("colors", PackedColorArray())
+	var indices: PackedInt32Array = native_sparks.get("indices", PackedInt32Array())
+	var expected_points := PackedVector2Array()
+	var expected_colors := PackedColorArray()
+	var expected_indices := PackedInt32Array()
+	for i in count:
+		var design := preview._fx_ring_point(chart, sa[i], preview.time_beat)
+		if design == Vector2.INF:
+			continue
+		var world: Vector3 = ring_transform * Vector3(design.x * sr[i], design.y * sr[i], 0.0)
+		var local: Vector3 = camera_inv * world
+		var clip: Vector4 = projection * Vector4(local.x, local.y, local.z, 1.0)
+		var p := Vector2.ZERO
+		if clip.w != 0.0:
+			p = Vector2((clip.x / clip.w * 0.5 + 0.5) * viewport.x,
+				(-clip.y / clip.w * 0.5 + 0.5) * viewport.y)
+		if not preview._valid_point(p):
+			continue
+		var fade := 1.0 - sg[i] / maxf(0.001, sl[i])
+		var tint := Color(sc[i].r, sc[i].g, sc[i].b, fade * 0.85)
+		var base := expected_points.size()
+		for corner in Preview3D.SPARK_OCTAGON:
+			expected_points.append(p + corner * ss[i])
+			expected_colors.append(tint)
+		for k in 6:
+			expected_indices.append(base)
+			expected_indices.append(base + k + 1)
+			expected_indices.append(base + k + 2)
+	eq(points.size(), expected_points.size(), "sparks produce the same vertex count")
+	eq(colors.size(), expected_colors.size(), "sparks produce the same color count")
+	ok(indices == expected_indices, "sparks index buffer is identical")
+	var spark_worst := 0.0
+	for i in mini(points.size(), expected_points.size()):
+		spark_worst = maxf(spark_worst, points[i].distance_to(expected_points[i]))
+		if colors[i] != expected_colors[i]:
+			spark_worst = INF
+			break
+	ok(spark_worst < 0.001, "spark vertices and colors match GDScript (worst %.6f)" % spark_worst)
+	preview.free()
+	return true
+
+
+
+## 新增原生几何（弧采样/Path 本地点/成对条带/星形/箭头/轨迹分段）与 GDScript 逐元素一致。
+func test_native_render_geometry_diff() -> bool:
+	ok(NativeDraw.available(), "native draw extension is loaded for render geometry")
+	var chart := DemoChart.make_demo()
+	var preview := Preview3D.new()
+	preview.chart_override = chart
+	preview.follow_app = false
+	preview.time_beat = 3.7
+	preview._fx_ring_table(chart, preview.time_beat)
+	var ring := preview._fx_table_points
+	var gaps := preview._fx_table_gaps
+	var fov := 42.0
+	var aspect := 16.0 / 9.0
+	var f := 1.0 / tan(deg_to_rad(fov) * 0.5)
+	var projection := Projection(
+		Vector4(f / aspect, 0, 0, 0),
+		Vector4(0, f, 0, 0),
+		Vector4(0, 0, -1, -1),
+		Vector4(0, 0, 0, 0))
+	var camera := Transform3D(Basis(), Vector3(0, 0, 1200))
+	camera = camera.looking_at(Vector3.ZERO, Vector3.UP)
+	var ring_transform := Transform3D(Basis(Vector3.RIGHT, 0.25), Vector3.ZERO)
+	var viewport := Vector2(1600, 900)
+	var center := _native_test_project(Vector2.ZERO, ring_transform, camera, projection, viewport)
+	# 环表弧采样：scale/pull/split 全开，和逐点参考一致。
+	var runs := NativeDraw.arc_runs(ring, gaps, 10.0, 300.0, 48, 0.8, 0.6, true,
+		ring_transform, camera, projection, viewport)
+	var expected_runs := _native_test_arc_runs(preview, chart, ring_transform, camera, projection,
+		viewport, 10.0, 300.0, 48, 0.8, 0.6, true)
+	eq(runs.size(), expected_runs.size(), "arc_runs splits into the same runs")
+	var arc_worst := 0.0
+	for r in mini(runs.size(), expected_runs.size()):
+		var got: PackedVector2Array = runs[r]
+		var want: PackedVector2Array = expected_runs[r]
+		if got.size() != want.size():
+			arc_worst = INF
+			break
+		for i in got.size():
+			arc_worst = maxf(arc_worst, got[i].distance_to(want[i]))
+	ok(arc_worst < 0.001, "arc_runs matches the table formula (worst %.6f px)" % arc_worst)
+	# split=false 跳缺口但不断段；split=true 在缺口处切段。
+	var gapped := gaps.duplicate()
+	gapped[18] = 1
+	var kept := NativeDraw.arc_runs(ring, gapped, 0.0, 360.0, 40, 1.0, 1.0, false,
+		ring_transform, camera, projection, viewport)
+	eq(kept.size(), 1, "split=false keeps one run across a gap")
+	eq((kept[0] as PackedVector2Array).size(), 40, "split=false skips only the gap sample")
+	var cut := NativeDraw.arc_runs(ring, gapped, 0.0, 360.0, 40, 1.0, 1.0, true,
+		ring_transform, camera, projection, viewport)
+	eq(cut.size(), 2, "split=true cuts the run at the gap")
+	# Path 本地极坐标整批投影。
+	var locals := PackedVector2Array()
+	for i in 40:
+		var a := TAU * float(i) / 40.0
+		locals.append(Vector2(cos(a), sin(a)) * (0.2 + 0.7 * float(i % 5) / 4.0))
+	var native_locals := NativeDraw.local_points(ring, gaps, locals, ring_transform, camera,
+		projection, viewport)
+	eq(native_locals.size(), locals.size(), "local_points returns one point per input")
+	var local_worst := 0.0
+	for i in locals.size():
+		var radius := locals[i].length()
+		var design := preview._fx_ring_point(chart, fposmod(rad_to_deg(atan2(locals[i].y, locals[i].x)),
+			360.0), preview.time_beat)
+		var expected := Vector2.INF
+		if design != Vector2.INF:
+			expected = _native_test_project(design * radius, ring_transform, camera, projection, viewport)
+		local_worst = maxf(local_worst, native_locals[i].distance_to(expected))
+	ok(local_worst < 0.001, "local_points matches the table formula (worst %.6f px)" % local_worst)
+	# 理想圆和屏幕仿射弧。
+	var circle := NativeDraw.circle_points(478.0, 0.3, 2.1, 40, ring_transform, camera, projection, viewport)
+	eq(circle.size(), 41, "circle_points returns steps + 1")
+	var circle_worst := 0.0
+	for i in 41:
+		var a := 0.3 + 2.1 * float(i) / 40.0
+		var expected := _native_test_project(Vector2(cos(a), sin(a)) * 478.0, ring_transform, camera,
+			projection, viewport)
+		circle_worst = maxf(circle_worst, circle[i].distance_to(expected))
+	ok(circle_worst < 0.001, "circle_points matches the camera formula")
+	var x_axis := Vector2(1.3, 0.2)
+	var y_axis := Vector2(-0.1, 1.1)
+	var affine := NativeDraw.affine_arc(center, x_axis, y_axis, 500.0, -0.4, 1.7, 32)
+	eq(affine.size(), 33, "affine_arc returns steps + 1")
+	var affine_worst := 0.0
+	for i in 33:
+		var a := -0.4 + 1.7 * float(i) / 32.0
+		var expected := center + x_axis * (cos(a) * 500.0) + y_axis * (sin(a) * 500.0)
+		affine_worst = maxf(affine_worst, affine[i].distance_to(expected))
+	ok(affine_worst < 0.001, "affine_arc matches the affine formula")
+	# 成对条带：顶点/UV/索引逐元素相同。
+	var inner := PackedVector2Array([Vector2(0, 0), Vector2(10, 1), Vector2(20, 0), Vector2(30, -1)])
+	var outer := PackedVector2Array([Vector2(0, 4), Vector2(10, 5), Vector2(20, 4), Vector2(30, 3)])
+	var pair := NativeDraw.pairs(inner, outer)
+	var pair_points: PackedVector2Array = pair.get("points", PackedVector2Array())
+	var pair_uvs: PackedVector2Array = pair.get("uvs", PackedVector2Array())
+	var pair_indices: PackedInt32Array = pair.get("indices", PackedInt32Array())
+	eq(pair_points.size(), 8, "pairs produce two vertices per edge")
+	eq(pair_uvs.size(), 8, "pairs produce matching uvs")
+	ok(pair_indices == PackedInt32Array([0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4, 4, 5, 6, 5, 7, 6]),
+		"pairs index buffer matches")
+	eq(pair_points[2], inner[1], "pairs keep the inner edge first")
+	# 星形/箭头/四边形/缩放。
+	var star := NativeDraw.spiky(Vector2(5, 6), -PI * 0.5, 20.0, 9.0, 5)
+	eq(star.size(), 10, "spiky returns 2×count points")
+	var star_worst := 0.0
+	for i in 5:
+		var outer_a := -PI * 0.5 + TAU * float(i) / 5.0
+		var inner_a := -PI * 0.5 + TAU * (float(i) + 0.5) / 5.0
+		star_worst = maxf(star_worst, star[i * 2].distance_to(Vector2(5, 6) + Vector2(cos(outer_a), sin(outer_a)) * 20.0))
+		star_worst = maxf(star_worst, star[i * 2 + 1].distance_to(Vector2(5, 6) + Vector2(cos(inner_a), sin(inner_a)) * 9.0))
+	ok(star_worst < 0.001, "spiky vertices match")
+	var chev := NativeDraw.chevron(Vector2(10, 10), Vector2(0, 1), 20.0)
+	eq(chev.size(), 6, "chevron returns six corners")
+	eq(chev[0], Vector2(10, 10), "chevron keeps the tip")
+	near(chev[3].y, 10.0 - 0.58 * 20.0, 0.0001, "chevron keeps the notch")
+	var dirs := PackedVector2Array([Vector2(1, 0), Vector2(0, 1), Vector2(0, 0)])
+	var quad_points := PackedVector2Array([Vector2(0, 0), Vector2(10, 0), Vector2(20, 20)])
+	var quads := NativeDraw.chevron_quads(quad_points, dirs, 2.0)
+	eq(quads.size(), 8, "chevron_quads skips zero directions")
+	var scaled := NativeDraw.scale_points(quad_points, Vector2(10, 10), 2.0)
+	eq(scaled[0], Vector2(-10, -10), "scale_points grows away from the centre")
+	eq(scaled[2], Vector2(30, 30), "scale_points keeps the far corner")
+	# 轨迹：累计弧长 + 擦除分段。
+	var track := PackedVector2Array([Vector2(0, 0), Vector2(3, 4), Vector2.INF, Vector2(8, 4), Vector2(8, 9)])
+	var erased: Array[bool] = [false, false, false, true, false]
+	var metrics := NativeDraw.path_metrics(track, erased)
+	var distances: PackedFloat64Array = metrics.get("distances", PackedFloat64Array())
+	var metric_runs: Array = metrics.get("runs", [])
+	var starts: PackedInt32Array = metrics.get("starts", PackedInt32Array())
+	eq(distances.size(), track.size(), "path_metrics covers every sample")
+	near(float(distances[1]), 5.0, 0.0001, "path_metrics accumulates valid arc length")
+	near(float(distances[3]), 5.0, 0.0001, "invalid points do not add length")
+	eq(metric_runs.size(), 1, "path_metrics keeps one run before the erasure")
+	eq(starts.size(), 1, "path_metrics returns one run start")
+	eq(starts[0], 0, "the run starts at the head")
+	# 轨道光带：网格投影 + 逐点颜色/包络都和参考一致。
+	var gbases := PackedFloat64Array([10.0, 200.0])
+	var gscales := PackedFloat64Array([1.0, 0.5])
+	var grid := NativeDraw.arc_grid(ring, gaps, gbases, 30.0, 8, gscales, ring_transform, camera,
+		projection, viewport)
+	eq(grid.size(), 2 * 2 * 9, "arc_grid lays out lights × bands × samples")
+	var grid_worst := 0.0
+	for l in 2:
+		for b in 2:
+			for i in 9:
+				var q := float(i) / 8.0 * 2.0 - 1.0
+				var design := preview._fx_ring_point(chart, gbases[l] + q * 30.0, preview.time_beat)
+				var expected := Vector2.INF
+				if design != Vector2.INF:
+					expected = _native_test_project(design * gscales[b], ring_transform, camera,
+						projection, viewport)
+				grid_worst = maxf(grid_worst, grid[(l * 2 + b) * 9 + i].distance_to(expected))
+	ok(grid_worst < 0.001, "arc_grid matches the table formula")
+	var lalpha := PackedFloat64Array([1.0, 0.5])
+	var lcolors := PackedColorArray([Color(1, 0.5, 0.2), Color(0.2, 0.8, 1)])
+	var lighten := PackedFloat64Array([0.15, 0.05])
+	var balpha := PackedFloat64Array([0.32, 0.12])
+	var lines := NativeDraw.glow_lines(grid, 8, lalpha, lcolors, lighten, balpha)
+	eq(lines.size(), 4, "glow_lines returns one line per light and band")
+	var glow_worst := 0.0
+	for index in lines.size():
+		var line: Dictionary = lines[index]
+		var band_index := int(line["band"])
+		var line_points: PackedVector2Array = line["points"]
+		var line_colors: PackedColorArray = line["colors"]
+		var light_index := index / 2
+		if line_points.size() != 9:
+			continue
+		for i in line_points.size():
+			var q := float(i) / 8.0 * 2.0 - 1.0
+			var envelope := pow(maxf(0.0, cos(q * PI * 0.5)), 1.4)
+			var expected := Color(lcolors[light_index].lightened(lighten[band_index]).r,
+				lcolors[light_index].lightened(lighten[band_index]).g,
+				lcolors[light_index].lightened(lighten[band_index]).b,
+				balpha[band_index] * lalpha[light_index] * envelope)
+			glow_worst = maxf(glow_worst, absf(line_colors[i].a - expected.a))
+			glow_worst = maxf(glow_worst, absf(line_colors[i].r - expected.r))
+	ok(glow_worst < 0.0001, "glow_lines matches the envelope (worst %.6f)" % glow_worst)
+	# 轨道楔形：外缘点 + 内缘（alpha=0）多边形。
+	var wedge := NativeDraw.wedges(ring, gaps, 35.0, 30.0, 14, 1.005, 0.82, Color(1, 0.5, 0.2), 0.6,
+		ring_transform, camera, projection, viewport)
+	eq(wedge.size(), 1, "wedges returns one polygon for a gapless run")
+	var wedge_poly: Dictionary = wedge[0]
+	var wedge_points: PackedVector2Array = wedge_poly["points"]
+	var wedge_colors: PackedColorArray = wedge_poly["colors"]
+	eq(wedge_points.size(), 30, "wedge polygon has outer + inner vertices")
+	var wedge_worst := 0.0
+	for i in 15:
+		var q := float(i) / 14.0 * 2.0 - 1.0
+		var design := preview._fx_ring_point(chart, 35.0 + q * 15.0, preview.time_beat)
+		var expected := _native_test_project(design * 1.005, ring_transform, camera, projection,
+			viewport)
+		wedge_worst = maxf(wedge_worst, wedge_points[i].distance_to(expected))
+		wedge_worst = maxf(wedge_worst,
+			wedge_points[29 - i].distance_to(center + (expected - center) * 0.82))
+	ok(wedge_worst < 0.001, "wedge polygon matches the ring table")
+	near(wedge_colors[29].a, 0.0, 0.0001, "the inner edge of a wedge is transparent")
+	preview.free()
+	return true
+
+
+## 测试用的相机投影（与 Camera3D.unproject_position 同一条公式）。
+func _native_test_project(point: Vector2, ring_transform: Transform3D, camera: Transform3D,
+		projection: Projection, viewport: Vector2) -> Vector2:
+	var world: Vector3 = ring_transform * Vector3(point.x, point.y, 0.0)
+	var local: Vector3 = camera.affine_inverse() * world
+	var clip: Vector4 = projection * Vector4(local.x, local.y, local.z, 1.0)
+	if clip.w == 0.0:
+		return Vector2.INF
+	return Vector2((clip.x / clip.w * 0.5 + 0.5) * viewport.x,
+		(-clip.y / clip.w * 0.5 + 0.5) * viewport.y)
+
+
+func _native_test_arc_runs(preview: Preview3D, chart: Chart, ring_transform: Transform3D,
+		camera: Transform3D, projection: Projection, viewport: Vector2, start: float, span: float,
+		steps: int, scale: float, pull: float, split: bool) -> Array:
+	var center := _native_test_project(Vector2.ZERO, ring_transform, camera, projection, viewport)
+	var result: Array = []
+	var run := PackedVector2Array()
+	for i in steps + 1:
+		var design := preview._fx_ring_point(chart, start + span * float(i) / float(steps),
+			preview.time_beat)
+		if design == Vector2.INF:
+			if split:
+				if run.size() >= 2:
+					result.append(run)
+				run = PackedVector2Array()
+			continue
+		var point := _native_test_project(design * scale, ring_transform, camera, projection, viewport)
+		run.append(center.lerp(point, pull))
+	if run.size() >= 2:
+		result.append(run)
+	return result
+
+
+## 暂停菜单和设置弹窗是两个独立 duck 来源：任一打开就压低，全部关闭才恢复。
+func test_audio_duck_sources() -> bool:
+	var run := Playtest.new()
+	ok(not run.is_audio_ducked(), "a fresh playtest is not ducked")
+	run.set_audio_ducked(true, "pause")
+	ok(run.is_audio_ducked(), "pause ducks the mix")
+	run.set_audio_ducked(true, "dialog")
+	ok(run.is_audio_ducked(), "dialog on top of pause stays ducked")
+	run.set_audio_ducked(false, "pause")
+	ok(run.is_audio_ducked(), "closing pause keeps the dialog duck")
+	run.set_audio_ducked(false, "dialog")
+	ok(not run.is_audio_ducked(), "closing the last source restores the mix")
+	run.free()
+	return true
+
+
+## 每帧只保留最后一个鼠标位置，1000Hz 鼠标不会把回放数组撑大。
+
+## Path 尾部：PERFECT/FULL 只留判定字，GREAT 及以下和 FRAY/LOST 才出闪光。
+
+## READY 预热：静态贴图/圆头/菱形必须提前进缓存，实际首击不再烘。
+func test_prewarm_visuals() -> bool:
+	var chart := DemoChart.make_demo()
+	var preview := Preview3D.new()
+	preview.chart_override = chart
+	preview.follow_app = false
+	var before := NoteSkin._cache.size()
+	preview.prewarm_visuals(chart)
+	ok(NoteSkin._cache.size() > before, "prewarm fills the note skin cache")
+	ok(NoteSkin._cache.has("band:sticker:%d:0" % roundi(18.0 * preview._note_scale()
+		* float(preview._skin()["scale"]) * float(preview._skin()["band"]) * 2.0)),
+		"prewarm bakes the fixed tap band width")
+	preview.free()
+	return true
+
+
+## 卡顿日志快照必须包含可定位的字段，不能只有帧时间。
+func test_hitch_snapshot() -> bool:
+	var preview := Preview3D.new()
+	var snap := preview.hitch_snapshot()
+	ok(snap.has("sections_ms") and snap.has("pipeline") and snap.has("tex_pending"),
+		"hitch snapshot carries render sections and upload state")
+	ok(snap.has("video_visible") and snap.has("record_events") == false,
+		"preview snapshot is render-side only")
+	preview.free()
+	return true
+
+## 命中特效统一节奏：本体 1.4×/0.24s，爆点 0.24s，白闪 0.12s。
+func test_unified_hit_fx_timing() -> bool:
+	near(Preview3D.NOTE_POP_SEC, 0.24, 0.0001, "note body pops for 0.24s")
+	near(Preview3D.NOTE_POP_SCALE, 1.4, 0.0001, "note body grows to 1.4x")
+	near(Preview3D.FX_BURST_SEC, 0.24, 0.0001, "every tier burst lasts 0.24s")
+	near(Preview3D.FX_FLASH_SEC, 0.12, 0.0001, "flash is 0.12s")
+	near(Preview3D.note_pop_scale(0.12), 1.3, 0.0001, "halfway pop is already 1.3x")
+	near(Preview3D.PATH_BURST_SEC, 0.36, 0.0001, "path bursts last 0.36s")
+	near(Preview3D.PATH_TRACK_SEC, 0.36, 0.0001, "path track lights last 0.36s")
+	near(Preview3D.PATH_POP_SEC, 0.30, 0.0001, "path star pop lasts 0.30s")
+	near(Preview3D.note_pop_scale(0.15, Preview3D.PATH_POP_SEC), 1.3, 0.0001,
+		"path star is halfway at 0.15s")
+	return true
+
+
+## 只有 Path 头跟随环形变；Path 的爆环和轨道光用自己的 0.36s。
+func test_path_hit_fx_follows_ring() -> bool:
+	var preview := Preview3D.new()
+	preview.add_hit_pulse(Vector2(10, 10), Color.WHITE, "PERFECT", "path", "",
+		{"follow": "path", "local": Vector2(0.5, 0.5)}, Preview3D.PATH_BURST_SEC)
+	var pulse: Dictionary = preview._pulses[0]
+	eq(String(pulse["follow"].get("follow", "")), "path", "path head keeps a live ring anchor")
+	near(float(pulse["fx_sec"]), 0.36, 0.0001, "path pulses keep their own burst length")
+	preview.add_track_hit(90.0, Color.WHITE, 45.0, Preview3D.PATH_TRACK_SEC)
+	near(float(preview._track_hits[0]["sec"]), 0.36, 0.0001, "track light can outlive the default")
+	preview.free()
+	var chart := DemoChart.make_empty({"title": "path pop follow"})
+	var note := Note.new("path", 2.0, 30.0, 60.0)
+	note.end_beat = 6.0
+	note.tail_angle = 180.0
+	note.generate_path_shape()
+	chart.notes = [note]
+	var p2 := Preview3D.new()
+	p2.chart_override = chart
+	p2.follow_app = false
+	p2.size = Vector2(900, 760)
+	root.add_child(p2)
+	p2.add_note_pop("path", note, 2.0)
+	var pop: Dictionary = p2._note_pops[0]
+	var follow: Dictionary = pop.get("follow", {})
+	eq(String(follow.get("follow", "")), "path", "path pop follows the ring instead of a frozen pixel")
+	near(float(pop.get("sec", 0.0)), Preview3D.PATH_POP_SEC, 0.0001, "path pop lasts 0.30s")
+	p2.queue_free()
+	return true
+
+
+func test_replay_move_coalescing() -> bool:
+	var replay := Replay.new()
+	replay.add_move(10.0, Vector2(0.1, 0.2))
+	replay.update_last_move(12.0, Vector2(0.3, 0.4))
+	eq(replay.events.size(), 1, "same-frame moves collapse into one event")
+	near(float(replay.events[0].get("x", 0.0)), 0.3, 0.0001, "latest x wins")
+	near(float(replay.events[0].get("y", 0.0)), 0.4, 0.0001, "latest y wins")
+	replay.add_move(20.0, Vector2(0.5, 0.6))
+	eq(replay.events.size(), 2, "the next frame starts a new move event")
+	return true
+
 func test_native_path_geometry_diff() -> bool:
 	ok(NativeDraw.available(), "native draw extension is loaded for path geometry")
 	var open_points := PackedVector2Array()
@@ -6034,10 +6525,10 @@ func test_playtest_feedback() -> bool:
 	run_preview.hud_options = {"judge_filter": "all"}
 	run._pulse_at(0.0, 0.0, Color.WHITE, "PERFECT", 60.0, "tap", "", Vector2(10, 10))
 	eq(run_preview._pulses.size(), 1, "perfect label still queues when filter allows")
-	# SEEK 的转盘反馈是功能性提示，不跟着「命中特效=关」消失。
+	# SEEK 和其它音符一样受「命中特效」和判定字过滤影响。
 	run_preview.hud_options = {"judge_filter": "below_perfect"}
-	run._pulse_at(0.0, 0.0, Color.WHITE, "PERFECT", 360.0, "seek", "SEEK", Vector2(40, 40))
-	eq(run_preview._pulses.size(), 2, "seek keeps its own burst when effects are off")
+	run._pulse_at(0.0, 0.0, Color.WHITE, "PERFECT", 360.0, "seek", "", Vector2(40, 40))
+	eq(run_preview._pulses.size(), 1, "seek follows the effects switch like other notes")
 	run.free()
 	run_preview.free()
 	# 回放沿用录制倍速；老回放没有 rate 字段时回退 1×。
@@ -9462,6 +9953,34 @@ func test_path_head_ball_scale() -> bool:
 	return true
 
 
+## 旧五角星回到星头球里，命中爆点也从“平面落点环”改成整颗球放大淡出。
+func test_path_head_pop_uses_ball() -> bool:
+	var chart := DemoChart.make_empty({"title": "path head pop"})
+	var note := Note.new("path", 2.0, 30.0, 60.0)
+	note.end_beat = 6.0
+	note.tail_angle = 180.0
+	note.generate_path_shape()
+	chart.notes = [note]
+	var preview := Preview3D.new()
+	preview.follow_app = false
+	preview.chart_override = chart
+	preview.size = Vector2(900, 760)
+	root.add_child(preview)
+	preview.add_note_pop("path", note, 2.0)
+	eq(preview._note_pops.size(), 1, "path head hit queues one pop")
+	var pop: Dictionary = preview._note_pops[0]
+	near(float(pop.get("width", 0.0)), preview.path_head_ball_width(), 0.001,
+		"path pop scales the whole head ball")
+	ok(not pop.has("base") and not pop.has("arc_base"),
+		"path pop no longer draws the flat landing ring")
+	var star := Preview3D._star_polygon(Vector2.ZERO, 10.0)
+	eq(star.size(), 10, "star head is a 10-point polygon")
+	near(star[0].length(), 10.0, 0.001, "star tip reaches its radius")
+	near(star[1].length(), 4.5, 0.001, "star valley is 45% of the radius")
+	preview.queue_free()
+	return true
+
+
 ## 箭头/履带纹合批：每个箭头排队成一个旋转好的四边形，中心、朝向和尺寸都要对。
 func test_path_chevron_batch() -> bool:
 	var preview := Preview3D.new()
@@ -9480,13 +9999,13 @@ func test_path_chevron_batch() -> bool:
 	return true
 
 
-## 爆点按档位逐层减：只有 PERFECT 有外环，GOOD 只剩核心环，BAD 换成细环 + 碎光。
+## 爆点按档位逐层减：Tap 不再画最外环，PERFECT 保留核心环/星，GOOD 只剩核心环。
 func test_hit_fx_tiers() -> bool:
 	var perfect := Preview3D.fx_tier_layers(0)
-	ok((perfect & Preview3D.FX_OUTER_RING) != 0, "PERFECT keeps the outer ring")
+	ok((perfect & Preview3D.FX_CORE_RING) != 0, "PERFECT keeps the core ring")
 	ok((perfect & Preview3D.FX_STAR) != 0, "PERFECT keeps the star")
 	var great := Preview3D.fx_tier_layers(1)
-	ok((great & Preview3D.FX_OUTER_RING) == 0, "GREAT drops the outer ring")
+	ok((great & Preview3D.FX_CORE_RING) != 0, "GREAT keeps the core ring")
 	ok((great & Preview3D.FX_STAR) != 0, "GREAT keeps the star")
 	eq(Preview3D.fx_tier_layers(2), Preview3D.FX_DISK | Preview3D.FX_CORE_RING,
 		"GOOD keeps only the core ring")
@@ -10346,9 +10865,6 @@ func test_note_skin_textures() -> bool:
 	var arrow := NoteSkin.seek_arrow().get_image()
 	ok(arrow.get_pixel(16, 32).a < 0.05, "seek arrow bakes a transparent core for the tint")
 	ok(arrow.get_pixel(26, 32).a > 0.5, "seek arrow bakes its white shell")
-	var stripe := NoteSkin.limit_stripe().get_image()
-	ok(stripe.get_pixel(3, 8).a > 0.8, "limit stripe is opaque in the middle")
-	ok(stripe.get_pixel(0, 8).a < 0.5, "limit stripe fades at its edges")
 	var dot := NoteSkin.dot_core().get_image()
 	ok(dot.get_pixel(32, 32).a > 0.9, "dot core is solid in the middle")
 	ok(dot.get_pixel(2, 2).a < 0.05, "dot core leaves the corner empty")

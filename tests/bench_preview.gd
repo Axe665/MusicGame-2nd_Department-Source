@@ -9,6 +9,10 @@ var t_notes: int = 0
 var t_hud: int = 0
 var t_cursor: int = 0
 var t_track: int = 0
+var t_fx: int = 0
+var t_fx_hits: int = 0
+var t_fx_pops: int = 0
+var t_fx_pulses: int = 0
 var t_other: int = 0
 ## 每帧一次的分母：各层不是同频重绘，_perf_frames 还会被调试打印清零；
 ## 这里按引擎帧累计，sections 才是“每帧成本”。
@@ -70,6 +74,30 @@ func _draw_track_hover(canvas: Control, chart: Chart, t: float) -> void:
 	t_track += Time.get_ticks_usec() - s
 
 
+func _draw_track_hits(canvas: Control, beat: float) -> void:
+	var s := Time.get_ticks_usec()
+	super._draw_track_hits(canvas, beat)
+	var used := Time.get_ticks_usec() - s
+	t_fx += used
+	t_fx_hits += used
+
+
+func _draw_note_pops(canvas: Control) -> void:
+	var s := Time.get_ticks_usec()
+	super._draw_note_pops(canvas)
+	var used := Time.get_ticks_usec() - s
+	t_fx += used
+	t_fx_pops += used
+
+
+func _draw_pulses(canvas: Control) -> void:
+	var s := Time.get_ticks_usec()
+	super._draw_pulses(canvas)
+	var used := Time.get_ticks_usec() - s
+	t_fx += used
+	t_fx_pulses += used
+
+
 ## 采样开始前清空，避免 warmup 帧稀释每帧成本。
 func reset_bench() -> void:
 	t_paths = 0
@@ -78,6 +106,10 @@ func reset_bench() -> void:
 	t_hud = 0
 	t_cursor = 0
 	t_track = 0
+	t_fx = 0
+	t_fx_hits = 0
+	t_fx_pops = 0
+	t_fx_pulses = 0
 	t_other = 0
 	draw_us = 0
 	draw_count = 0
@@ -87,7 +119,8 @@ func reset_bench() -> void:
 
 func summary() -> String:
 	var f := float(maxi(1, bench_frames)) * 1000.0
-	return "paths=%.2f holds=%.2f notes=%.2f hud=%.2f cursor=%.2f track=%.2f" % [
-		float(t_paths) / f, float(t_holds) / f,
-		float(t_notes) / f, float(t_hud) / f, float(t_cursor) / f, float(t_track) / f,
+	return "paths=%.2f holds=%.2f notes=%.2f fx=%.2f hits=%.2f pops=%.2f pulses=%.2f hud=%.2f cursor=%.2f track=%.2f" % [
+		float(t_paths) / f, float(t_holds) / f, float(t_notes) / f, float(t_fx) / f,
+		float(t_fx_hits) / f, float(t_fx_pops) / f, float(t_fx_pulses) / f,
+		float(t_hud) / f, float(t_cursor) / f, float(t_track) / f,
 	]

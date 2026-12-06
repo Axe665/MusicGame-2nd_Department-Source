@@ -41,3 +41,151 @@ static func chevrons(points: PackedVector2Array, spacing: float, min_gap: float,
 	if not available():
 		return {}
 	return _backend.chevrons(points, spacing, min_gap, offset, full_total)
+
+
+## 环采样 + 透视投影一次算完：angles/scales 与返回的屏幕点一一对应，
+## 缺口处返回 Vector2.INF。逐元素等于 GDScript 的 _fx_ring_point + project_design。
+static func project_ring(ring: PackedVector2Array, gaps: PackedByteArray,
+		angles: PackedFloat64Array, scales: PackedFloat64Array,
+		ring_transform: Transform3D, camera_transform: Transform3D,
+		projection: Projection, viewport_size: Vector2) -> PackedVector2Array:
+	if not available() or not _backend.has_method("project_ring"):
+		return PackedVector2Array()
+	return _backend.project_ring(ring, gaps, angles, scales, ring_transform,
+		camera_transform, projection, viewport_size)
+
+
+## 任意设计坐标点整批投影；和 project_design 同一条相机公式。
+static func project_points(points: PackedVector2Array, ring_transform: Transform3D,
+		camera_transform: Transform3D, projection: Projection,
+		viewport_size: Vector2) -> PackedVector2Array:
+	if not available() or not _backend.has_method("project_points"):
+		return PackedVector2Array()
+	return _backend.project_points(points, ring_transform, camera_transform, projection, viewport_size)
+
+
+## Path 本地极坐标（半径 + 角度）整批查环表并投影；缺口返回 INF。
+static func local_points(ring: PackedVector2Array, gaps: PackedByteArray,
+		locals: PackedVector2Array, ring_transform: Transform3D, camera_transform: Transform3D,
+		projection: Projection, viewport_size: Vector2) -> PackedVector2Array:
+	if not available() or not _backend.has_method("local_points"):
+		return PackedVector2Array()
+	return _backend.local_points(ring, gaps, locals, ring_transform, camera_transform,
+		projection, viewport_size)
+
+
+## 环表按角度区间采样 + 投影；返回按缺口切开的 run 数组。
+static func arc_runs(ring: PackedVector2Array, gaps: PackedByteArray, start_deg: float,
+		span_deg: float, steps: int, scale: float, pull: float, split: bool,
+		ring_transform: Transform3D, camera_transform: Transform3D, projection: Projection,
+		viewport_size: Vector2) -> Array:
+	if not available() or not _backend.has_method("arc_runs"):
+		return []
+	return _backend.arc_runs(ring, gaps, start_deg, span_deg, steps, scale, pull, split,
+		ring_transform, camera_transform, projection, viewport_size)
+
+
+## 理想圆（设计半径）投影：Seek 预警弧、Bezel 圆环。
+static func circle_points(radius: float, start_rad: float, span_rad: float, steps: int,
+		ring_transform: Transform3D, camera_transform: Transform3D, projection: Projection,
+		viewport_size: Vector2) -> PackedVector2Array:
+	if not available() or not _backend.has_method("circle_points"):
+		return PackedVector2Array()
+	return _backend.circle_points(radius, start_rad, span_rad, steps, ring_transform,
+		camera_transform, projection, viewport_size)
+
+
+## 屏幕仿射变换下的圆弧（舞台刻度环）。
+static func affine_arc(center: Vector2, x_axis: Vector2, y_axis: Vector2, radius: float,
+		start_rad: float, span_rad: float, steps: int) -> PackedVector2Array:
+	if not available() or not _backend.has_method("affine_arc"):
+		return PackedVector2Array()
+	return _backend.affine_arc(center, x_axis, y_axis, radius, start_rad, span_rad, steps)
+
+
+## 轨道光带网格：每盏灯 × 每条带 × steps+1 个点，一次查表 + 投影。
+static func arc_grid(ring: PackedVector2Array, gaps: PackedByteArray, bases: PackedFloat64Array,
+		half_span: float, steps: int, scales: PackedFloat64Array, ring_transform: Transform3D,
+		camera_transform: Transform3D, projection: Projection,
+		viewport_size: Vector2) -> PackedVector2Array:
+	if not available() or not _backend.has_method("arc_grid"):
+		return PackedVector2Array()
+	return _backend.arc_grid(ring, gaps, bases, half_span, steps, scales, ring_transform,
+		camera_transform, projection, viewport_size)
+
+
+## 轨道光带的逐点颜色/余弦包络：返回 [{band, points, colors}] 每盏灯每条带一条。
+static func glow_lines(projected: PackedVector2Array, steps: int, light_alpha: PackedFloat64Array,
+		light_colors: PackedColorArray, band_lighten: PackedFloat64Array,
+		band_alpha: PackedFloat64Array) -> Array:
+	if not available() or not _backend.has_method("glow_lines"):
+		return []
+	return _backend.glow_lines(projected, steps, light_alpha, light_colors, band_lighten, band_alpha)
+
+
+## 轨道柔光楔形：外缘正向 + 内缘反向的多边形；返回 [{points, colors}]，按缺口切段。
+static func wedges(ring: PackedVector2Array, gaps: PackedByteArray, base_deg: float,
+		span_deg: float, samples: int, scale: float, inner: float, color: Color, alpha: float,
+		ring_transform: Transform3D, camera_transform: Transform3D, projection: Projection,
+		viewport_size: Vector2) -> Array:
+	if not available() or not _backend.has_method("wedges"):
+		return []
+	return _backend.wedges(ring, gaps, base_deg, span_deg, samples, scale, inner, color, alpha,
+		ring_transform, camera_transform, projection, viewport_size)
+
+
+## 两条一一对应的边 → 三角带（Hold 身体、Limit 墙）。
+static func pairs(inner: PackedVector2Array, outer: PackedVector2Array) -> Dictionary:
+	if not available() or not _backend.has_method("pairs"):
+		return {}
+	return _backend.pairs(inner, outer)
+
+
+## 星形/爆点尖角多边形：外/内半径交替，返回 2×count 个点。
+static func spiky(center: Vector2, spin: float, outer: float, inner: float, count: int) -> PackedVector2Array:
+	if not available() or not _backend.has_method("spiky"):
+		return PackedVector2Array()
+	return _backend.spiky(center, spin, outer, inner, count)
+
+
+## Seek 箭形：6 个多边形角点。
+static func chevron(tip: Vector2, direction: Vector2, depth: float) -> PackedVector2Array:
+	if not available() or not _backend.has_method("chevron"):
+		return PackedVector2Array()
+	return _backend.chevron(tip, direction, depth)
+
+
+## 箭头/履带纹：采样点 + 方向 → 展开的四边形角点（4 个/只）。
+static func chevron_quads(points: PackedVector2Array, directions: PackedVector2Array,
+		size: float) -> PackedVector2Array:
+	if not available() or not _backend.has_method("chevron_quads"):
+		return PackedVector2Array()
+	return _backend.chevron_quads(points, directions, size)
+
+
+## 轨迹采样：累计弧长 + 按擦除/无效点切 run。返回 {distances, runs, starts}。
+static func path_metrics(points: PackedVector2Array, erased: Array) -> Dictionary:
+	if not available() or not _backend.has_method("path_metrics"):
+		return {}
+	return _backend.path_metrics(points, erased)
+
+
+## 以 center 为中心缩放一组点（命中爆点的整条音符放大）。
+static func scale_points(points: PackedVector2Array, center: Vector2, factor: float) -> PackedVector2Array:
+	if not available() or not _backend.has_method("scale_points"):
+		return PackedVector2Array()
+	return _backend.scale_points(points, center, factor)
+
+
+
+## 火花顶点/颜色/索引整批生成；返回空字典表示后端不可用，调用方走 GDScript。
+static func sparks(ring: PackedVector2Array, gaps: PackedByteArray,
+		angles: PackedFloat64Array, radii: PackedFloat64Array,
+		sizes: PackedFloat64Array, ages: PackedFloat64Array,
+		lives: PackedFloat64Array, colors: PackedColorArray, octagon: PackedVector2Array,
+		ring_transform: Transform3D, camera_transform: Transform3D,
+		projection: Projection, viewport_size: Vector2) -> Dictionary:
+	if not available() or not _backend.has_method("sparks"):
+		return {}
+	return _backend.sparks(ring, gaps, angles, radii, sizes, ages, lives, colors,
+		octagon, ring_transform, camera_transform, projection, viewport_size)

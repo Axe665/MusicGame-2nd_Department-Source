@@ -57,7 +57,10 @@ static func build_strip(points: PackedVector2Array, half: float, closed: bool = 
 static func draw(canvas: CanvasItem, points: PackedVector2Array, width: float, texture: Texture2D, color: Color, closed: bool = false) -> void:
 	if points.size() < 2 or width <= 0.0:
 		return
-	var strip := build_strip(points, width * 0.5, closed)
+	# 每根 Tap/Hold 头每帧都重建条带；纯几何搬进原生层，GDScript 只做一次提交。
+	var strip := NativeDraw.strip(points, width * 0.5, closed)
+	if strip.is_empty():
+		strip = build_strip(points, width * 0.5, closed)
 	_submit(canvas, strip, texture, color)
 
 
@@ -71,20 +74,23 @@ static func draw_pairs(canvas: CanvasItem, inner: PackedVector2Array, outer: Pac
 	var count := mini(inner.size(), outer.size())
 	if count < 2:
 		return
-	var verts := PackedVector2Array()
-	var uvs := PackedVector2Array()
-	var indices := PackedInt32Array()
-	verts.resize(count * 2)
-	uvs.resize(count * 2)
-	for i in count:
-		verts[i * 2] = inner[i]
-		verts[i * 2 + 1] = outer[i]
-		uvs[i * 2] = Vector2(0.0, 0.0)
-		uvs[i * 2 + 1] = Vector2(1.0, 1.0)
-	for i in count - 1:
-		var b := i * 2
-		indices.append_array(PackedInt32Array([b, b + 1, b + 2, b + 1, b + 3, b + 2]))
-	_submit(canvas, {"points": verts, "uvs": uvs, "indices": indices}, texture, color)
+	var strip := NativeDraw.pairs(inner, outer)
+	if strip.is_empty():
+		var verts := PackedVector2Array()
+		var uvs := PackedVector2Array()
+		var indices := PackedInt32Array()
+		verts.resize(count * 2)
+		uvs.resize(count * 2)
+		for i in count:
+			verts[i * 2] = inner[i]
+			verts[i * 2 + 1] = outer[i]
+			uvs[i * 2] = Vector2(0.0, 0.0)
+			uvs[i * 2 + 1] = Vector2(1.0, 1.0)
+		for i in count - 1:
+			var b := i * 2
+			indices.append_array(PackedInt32Array([b, b + 1, b + 2, b + 1, b + 3, b + 2]))
+		strip = {"points": verts, "uvs": uvs, "indices": indices}
+	_submit(canvas, strip, texture, color)
 
 
 ## 一组带各自颜色的旋转贴图片（箭头/履带纹），一次提交。

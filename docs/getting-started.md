@@ -2,7 +2,7 @@
 
 ## 环境要求
 
-- [Godot 4.7.2](https://godotengine.org/)（Forward+ / Vulkan）
+- [Godot 4.7.2](https://godotengine.org/)（桌面默认 Mobile / Vulkan，可切 OpenGL 兼容）
 - 可选：`ffmpeg`。仓库已内置一份，见 [媒体与音频](media-and-audio.md#内置-ffmpeg)，一般不需要另外安装
 
 ## 运行

@@ -353,19 +353,6 @@ static func limit_body_inner() -> Texture2D:
 	return tex
 
 
-## Limit 警示条纹：中间实、两侧软，沿墙的径向铺（u 是横向）。
-static func limit_stripe() -> Texture2D:
-	if _cache.has("limit_stripe"):
-		return _cache["limit_stripe"]
-	var img := Image.create(8, BAND_H, false, Image.FORMAT_RGBA8)
-	for y in BAND_H:
-		for x in 8:
-			var v := absf((float(x) + 0.5) / 4.0 - 1.0)
-			img.set_pixel(x, y, Color(1, 1, 1, clampf(1.0 - v, 0.0, 1.0)))
-	var tex := ImageTexture.create_from_image(img)
-	_cache["limit_stripe"] = tex
-	return tex
-
 
 # ── 端点圆头 / 小球 / 指示器 ────────────────────────────────────
 
