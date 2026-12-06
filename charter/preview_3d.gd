@@ -298,6 +298,13 @@ var _cap_rad: PackedFloat32Array = []
 var _cap_col: PackedColorArray = []
 var _cap_alpha: PackedFloat32Array = []
 static var _cap_shell_tex: Texture2D
+## 命中特效的圆点（白闪/光斑/中心点）也走实例化：一张硬边圆点贴图，一次 draw call。
+var _fx_dot_multi: MultiMesh
+var _fx_dot_capacity: int = 0
+var _fx_dot_pos: PackedVector2Array = []
+var _fx_dot_rad: PackedFloat32Array = []
+var _fx_dot_col: PackedColorArray = []
+static var _fx_dot_tex: Texture2D
 static var _cap_core_tex: Texture2D
 var _ring_material: StandardMaterial3D
 var _glow_material: StandardMaterial3D
@@ -960,6 +967,13 @@ func _build_layers() -> void:
 	var notes_layer := _layer_nodes["notes"] as Control
 	notes_layer.add_child(shell_node)
 	notes_layer.add_child(core_node)
+	# 命中特效的圆点：放在 fx 层，随该层一起绘制。
+	_fx_dot_multi = _make_dot_multimesh(true)
+	var fx_dot_node := MultiMeshInstance2D.new()
+	fx_dot_node.name = "FxDots"
+	fx_dot_node.multimesh = _fx_dot_multi
+	fx_dot_node.material = _dot_material(_fx_dot_texture())
+	(_layer_nodes["fx"] as Control).add_child(fx_dot_node)
 	# 光标单独一层：鼠标移动只重绘这一层，不再重画整个场景。
 	_cursor_layer = Control.new()
 	_cursor_layer.set_script(load("res://charter/preview_overlay.gd"))
@@ -3195,6 +3209,8 @@ func draw_layer(layer: String, canvas: Control) -> void:
 			if draw_note_layers:
 				_draw_note_pops(canvas)
 			_draw_pulses(canvas)
+			# 特效圆点在这一层最后一次性提交（实例化 draw call）。
+			_flush_fx_dots()
 		"hud_live":
 			_draw_onion(canvas, chart, t)
 			_draw_boundary_controls(canvas, chart)
@@ -3446,6 +3462,11 @@ func hitch_snapshot() -> Dictionary:
 	var video_pos := -1.0
 	if _video != null and _video.stream != null:
 		video_pos = _video.stream_position
+	var vp := get_viewport() if is_inside_tree() else null
+	var calls := 0
+	if vp != null:
+		calls = int(vp.get_render_info(Viewport.RENDER_INFO_TYPE_CANVAS,
+			Viewport.RENDER_INFO_DRAW_CALLS_IN_FRAME))
 	return {
 		"frames": _perf_frames,
 		"sections_ms": sections,
@@ -3466,6 +3487,8 @@ func hitch_snapshot() -> Dictionary:
 		"quality": quality_level,
 		"ring_visible": _viewport_container != null and _viewport_container.visible,
 		"frames_drawn": Engine.get_frames_drawn(),
+		"draw_calls": calls,
+		"objects": int(Performance.get_monitor(Performance.OBJECT_COUNT)),
 	}
 
 
@@ -3659,6 +3682,21 @@ static func _cap_textures() -> Array:
 	return [_cap_shell_tex, _cap_core_tex]
 
 
+## 命中特效用的硬边圆点：和 draw_circle 的边几乎一致（约 1px 抗锯齿），
+## 但可以每个实例染色，整层特效只占一次 draw call。
+static func _fx_dot_texture() -> Texture2D:
+	if _fx_dot_tex == null:
+		var n := 64
+		var img := Image.create(n, n, false, Image.FORMAT_RGBA8)
+		var aa := 0.8 / (float(n) * 0.5)
+		for y in n:
+			for x in n:
+				var p := (Vector2(float(x) + 0.5, float(y) + 0.5) / float(n)) * 2.0 - Vector2.ONE
+				img.set_pixel(x, y, Color(1, 1, 1, 1.0 - smoothstep(1.0 - aa, 1.0, p.length())))
+		_fx_dot_tex = ImageTexture.create_from_image(img)
+	return _fx_dot_tex
+
+
 func _make_dot_multimesh(colors: bool) -> MultiMesh:
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_2D
@@ -3707,6 +3745,36 @@ func _flush_caps() -> void:
 	_cap_rad.resize(0)
 	_cap_col.resize(0)
 	_cap_alpha.resize(0)
+
+
+## 命中特效圆点：`local_*` 是画在 canvas 当前变换下的坐标（可能已被缩放），
+## 实例化需要的是绝对坐标，所以调用方同时给出 `point` 和 `scale`。
+func _queue_fx_dot(canvas: Control, local_point: Vector2, local_radius: float,
+		point: Vector2, scale: float, color: Color) -> void:
+	if _fx_dot_multi == null:
+		canvas.draw_circle(local_point, local_radius, color)
+		return
+	_fx_dot_pos.append(point)
+	_fx_dot_rad.append(local_radius * scale)
+	_fx_dot_col.append(color)
+
+
+func _flush_fx_dots() -> void:
+	if _fx_dot_multi == null:
+		return
+	var count := _fx_dot_pos.size()
+	if _fx_dot_capacity < count:
+		_fx_dot_capacity = maxi(64, maxi(count, _fx_dot_capacity * 2))
+		_fx_dot_multi.instance_count = _fx_dot_capacity
+	for i in count:
+		var diameter := _fx_dot_rad[i] * 2.0
+		var xf := Transform2D(0.0, Vector2(diameter, diameter), 0.0, _fx_dot_pos[i])
+		_fx_dot_multi.set_instance_transform_2d(i, xf)
+		_fx_dot_multi.set_instance_color(i, _fx_dot_col[i])
+	_fx_dot_multi.visible_instance_count = count
+	_fx_dot_pos.resize(0)
+	_fx_dot_rad.resize(0)
+	_fx_dot_col.resize(0)
 
 
 func _screen_affine() -> Array:
@@ -7377,13 +7445,13 @@ func _draw_pulses(canvas: Control) -> void:
 				canvas.draw_set_transform(point, 0.0, Vector2(fx_scale, fx_scale))
 			var fx_point := Vector2.ZERO if scaled else point
 			if kind == "path":
-				_draw_fx_path_head(canvas, fx_point, color, age)
+				_draw_fx_path_head(canvas, fx_point, point, fx_scale, color, age)
 			elif kind == "lock":
-				_draw_fx_lock(canvas, fx_point, age)
+				_draw_fx_lock(canvas, fx_point, point, fx_scale, age)
 			elif label == "MISS":
 				_draw_fx_miss(canvas, fx_point, color, age)
 			else:
-				_draw_fx_burst(canvas, fx_point, color, age, judge_tier_rank(label),
+				_draw_fx_burst(canvas, fx_point, point, fx_scale, color, age, judge_tier_rank(label),
 					float(pulse.get("fx_sec", FX_BURST_SEC)))
 			if scaled:
 				canvas.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
@@ -7519,7 +7587,8 @@ static func _label_fits(pos: Vector2, bounds: Vector2, block: Vector2, ascent: f
 		and pos.y - ascent >= margin and pos.y + block.y <= bounds.y - margin
 
 
-func _draw_fx_path_head(canvas: Control, point: Vector2, _color: Color, age: float) -> void:
+func _draw_fx_path_head(canvas: Control, point: Vector2, center: Vector2, scale: float,
+		_color: Color, age: float) -> void:
 	# Path 头只留白闪 + 一圈扩散环；星头本体由 note pop 放大。
 	if age >= PATH_HEAD_FX_SEC:
 		return
@@ -7527,19 +7596,19 @@ func _draw_fx_path_head(canvas: Control, point: Vector2, _color: Color, age: flo
 	var fade := 1.0 - t
 	var flash := clampf(1.0 - age / 0.10, 0.0, 1.0)
 	if flash > 0.0:
-		canvas.draw_circle(point, 14.0 + 26.0 * flash, Color(1, 1, 1, 0.55 * flash))
-		canvas.draw_circle(point, 8.0 + 8.0 * flash, Color(1, 1, 1, 0.95 * flash))
+		_queue_fx_dot(canvas, point, 14.0 + 26.0 * flash, center, scale, Color(1, 1, 1, 0.55 * flash))
+		_queue_fx_dot(canvas, point, 8.0 + 8.0 * flash, center, scale, Color(1, 1, 1, 0.95 * flash))
 	var main_radius := 12.0 + 104.0 * (1.0 - pow(1.0 - t, 2.4))
 	canvas.draw_arc(point, main_radius, 0.0, TAU, 48, Color(1, 1, 1, 0.85 * fade), 2.0 + 5.0 * fade, false)
 
 
-func _draw_fx_lock(canvas: Control, point: Vector2, age: float) -> void:
+func _draw_fx_lock(canvas: Control, point: Vector2, center: Vector2, scale: float, age: float) -> void:
 	# 在场锁定：一圈快速收束的金环，不写判定字；告诉玩家“已经算上了”。
 	var t := clampf(age / 0.18, 0.0, 1.0)
 	var fade := 1.0 - t
 	canvas.draw_arc(point, lerpf(30.0, 12.0, t), 0.0, TAU, 32,
 		Color(UITheme.KEY_YELLOW.r, UITheme.KEY_YELLOW.g, UITheme.KEY_YELLOW.b, 0.9 * fade), 2.0 + 2.0 * fade, false)
-	canvas.draw_circle(point, 3.0 * fade, Color(1, 1, 1, 0.85 * fade))
+	_queue_fx_dot(canvas, point, 3.0 * fade, center, scale, Color(1, 1, 1, 0.85 * fade))
 
 
 ## 命中爆点的分层：Tap 不再画最外环；PERFECT/GREAT 都有核心环、星和中心光，GOOD 只留核心环，BAD 只留细环和少量碎光。
@@ -7556,8 +7625,8 @@ static func fx_tier_layers(rank: int) -> int:
 	return FX_FLASH | FX_STAR | FX_DISK | FX_CORE_RING
 
 
-func _draw_fx_burst(canvas: Control, point: Vector2, color: Color, age: float, rank: int = 0,
-		sec: float = FX_BURST_SEC) -> void:
+func _draw_fx_burst(canvas: Control, point: Vector2, center: Vector2, scale: float, color: Color,
+		age: float, rank: int = 0, sec: float = FX_BURST_SEC) -> void:
 	# 舞萌式：白闪 + 冲击环 + 四角星；所有档位同一节奏，只差层数和大小。
 	if age >= sec:
 		return
@@ -7567,9 +7636,12 @@ func _draw_fx_burst(canvas: Control, point: Vector2, color: Color, age: float, r
 	var flash := clampf(1.0 - age / FX_FLASH_SEC, 0.0, 1.0)
 	if layers & FX_FLASH and flash > 0.0:
 		var flash_scale := 1.0 if rank == 0 else 0.78
-		canvas.draw_circle(point, (48.0 * flash + 8.0) * flash_scale, Color(color.r, color.g, color.b, 0.18 * flash))
-		canvas.draw_circle(point, (26.0 * flash + 5.0) * flash_scale, Color(1, 1, 1, 0.30 * flash))
-		canvas.draw_circle(point, (13.0 * flash + 3.0) * flash_scale, Color(1, 1, 1, 0.92 * flash))
+		_queue_fx_dot(canvas, point, (48.0 * flash + 8.0) * flash_scale, center, scale,
+			Color(color.r, color.g, color.b, 0.18 * flash))
+		_queue_fx_dot(canvas, point, (26.0 * flash + 5.0) * flash_scale, center, scale,
+			Color(1, 1, 1, 0.30 * flash))
+		_queue_fx_dot(canvas, point, (13.0 * flash + 3.0) * flash_scale, center, scale,
+			Color(1, 1, 1, 0.92 * flash))
 	if layers & FX_STAR and flash > 0.0:
 		# 舞萌式四角星：命中瞬间在音符上炸开一颗星。
 		var spin := -PI * 0.5 + age * 0.9
@@ -7587,7 +7659,8 @@ func _draw_fx_burst(canvas: Control, point: Vector2, color: Color, age: float, r
 		star_outline.append(star_points[0])
 		canvas.draw_polyline(star_outline, Color(1, 1, 1, 0.78 * flash), 2.0, false)
 	if layers & FX_DISK:
-		canvas.draw_circle(point, 30.0 + 42.0 * t, Color(color.r, color.g, color.b, 0.12 * fade))
+		_queue_fx_dot(canvas, point, 30.0 + 42.0 * t, center, scale,
+			Color(color.r, color.g, color.b, 0.12 * fade))
 	if layers & FX_CORE_RING:
 		var core_r := 14.0 + 82.0 * (1.0 - pow(1.0 - t, 3.0))
 		if rank >= 3:
@@ -7603,7 +7676,8 @@ func _draw_fx_burst(canvas: Control, point: Vector2, color: Color, age: float, r
 			var r1 := r0 + 9.0 * fade
 			canvas.draw_line(point + dir * r0, point + dir * r1,
 				Color(color.r, color.g, color.b, 0.70 * fade), 2.2 * fade + 0.5, true)
-	canvas.draw_circle(point, (6.0 if rank >= 3 else 8.0) * fade, Color(color.r, color.g, color.b, fade))
+	_queue_fx_dot(canvas, point, (6.0 if rank >= 3 else 8.0) * fade, center, scale,
+		Color(color.r, color.g, color.b, fade))
 
 
 ## MISS：不延长音符本体，只在判定点炸出碎片 + 一段断轨光，0.18s 收干净。

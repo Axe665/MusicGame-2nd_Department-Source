@@ -269,18 +269,24 @@ AUTO 把「完美演奏」合成为真实输入：Tap、Hold 头、Path 头和 T
 
 ```bash
 godot --path . -- --hitch-log
-# 阈值可调，默认 40ms
-godot --path . -- --hitch-log --hitch-ms=50
+# 阈值可调（毫秒）；默认 auto = 帧预算的 1.8 倍，且不低于最近中位帧的 2 倍
+godot --path . -- --hitch-log --hitch-ms=20
 ```
 
-日志写到 `user://logs/hitch_<时间>.jsonl`，控制台会打印绝对路径。每条记录包含：
+日志写到 `user://logs/hitch_<时间>.jsonl`，控制台会打印绝对路径。两种记录：
+
+- `"kind": "window"`：每约 2 秒一条窗口统计（`p50` / `p95` / `p99` / `max` / `over`）。
+  `over` 是「超过帧预算 1.25 倍的帧数」，`budget` 是当前目标帧时。没有明显掉帧时靠它看趋势。
+- 掉帧记录（出现 `gap_ms`）：只在单帧超过阈值时写，250ms 最多一条。包含：
 
 - `gap_ms` / `frame_ms` / `process_ms`：是主线程 `_process` 慢，还是帧间隔/绘制慢。
+  `gap_ms` 明显大于 `process_ms + preview.draw_ms` 时，时间花在脚本之外（渲染/驱动/合成器）。
 - `phases_us`：sfx / judge / preview / hud / probe 的分段耗时。
 - `preview.sections_ms`：path / hold / notes / fx / hud / bar / cursor 的每帧平均。
 - `preview.pipeline`：五类管线编译计数增量；非零通常意味着首次使用某个材质。
 - `preview.tex_pending` / `tex_cache` / `video_visible` / `video_pos` / `storyboard`：故事板贴图上传、视频 seek 状态。
 - `preview.skin_cache` / `pulses` / `pops` / `sparks`：贴图缓存和特效数量。
+- `preview.draw_calls` / `objects`：当帧的 Canvas draw call 与对象数。
 - `underruns`：音频欠载计数；声音继续但画面停时它应为 0。
 
-只在超阈值时写盘，1 秒最多一条；正常游玩没有这个开关时零开销。READY 后面会预热判定字所有字号和音符贴图，把首次命中的字形栅格化/贴图上传藏到加载层后面。
+正常游玩没有这个开关时零开销。READY 后面会预热判定字所有字号和音符贴图，把首次命中的字形栅格化/贴图上传藏到加载层后面。

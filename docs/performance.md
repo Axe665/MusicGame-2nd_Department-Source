@@ -404,3 +404,22 @@ renderer/rendering_method.web="gl_compatibility"
 
 `tests/perf_harness.gd` 原本就会在有渲染器时输出 `draw_calls_2d` / `objects`；本轮没有新增计数器。
 游戏内调试叠层（`show_debug`）增加一行 `canvas draw calls`，方便在真机直接看批次数量。
+
+## 2026-12-07：命中特效圆点实例化
+
+`draw_circle` 在 Godot 的 2D 批处理里能合一部分，但不是全部。把命中特效的白闪、
+光斑和中心点收进一张 64×64 的硬边圆点贴图 + `MultiMesh`，每实例一个颜色：
+
+| 场景（1280×720，Xvfb） | Canvas draw calls |
+|---|---|
+| `playtest_fx`（改前） | 404 |
+| `playtest_fx`（圆点实例化） | 367 |
+
+- 约 −9%；`playtest`（正常命中）几乎不变，因为同一帧只有一两个爆点。
+- 视觉：4 个爆点同屏逐像素对照，只有 75 个像素（占 0.008%）差 >8/255，全部落在
+  一个爆点的核心环外缘——圆点贴图的抗锯齿比 `draw_circle` 略软。判定字不受影响。
+- 圆点在 `fx` 层末尾统一提交，所以会盖在同一层自己的环上；都是同一色系的半透明，
+  0.24s 的闪一下看不出来。
+- 回退：`MultiMesh` 不可用时仍走 `draw_circle`。
+- 注意：这降的是 CPU 提交，不是 GPU 利用率。continue 做纹理图集能再压一截，但会碰
+  NoteSkin 的每宽度贴图缓存和透明排序，视觉风险大于收益。

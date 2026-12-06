@@ -213,10 +213,14 @@ var _live_motion_pending := false
 var path_input_logging := false
 var _path_input_log: FileAccess
 var _path_input_log_path := ""
-## --hitch-log：只在命令行开关下记录 >40ms 的游玩帧，定位偶发卡顿。
+## --hitch-log：只在命令行开关下记录明显掉帧的游玩帧，定位偶发卡顿。
+## 默认阈值跟帧预算走（1.8×，至少 10ms）：120/240Hz 下 40ms 的门槛会漏掉所有看得见的顿一下。
 var _hitch_log: FileAccess = null
 var _hitch_log_path := ""
-var _hitch_threshold_ms := 40.0
+## 0 = 自动：跟帧预算和最近 2 秒中位帧走，见 `_process`。
+var _hitch_threshold_ms := 0.0
+var _hitch_budget_ms := 22.2
+var _hitch_median_ms := 0.0
 var _hitch_last_usec: int = 0
 var _hitch_last_write_ms: int = 0
 ## 回放：录制本局输入；播放时把录制的事件按时间喂回同一套判定。
@@ -1696,7 +1700,7 @@ func _process(delta: float) -> void:
 		var now_us := Time.get_ticks_usec()
 		if _hitch_last_usec > 0 and _running and not _paused and not _finished and not offline_mode:
 			hitch_gap_ms = float(now_us - _hitch_last_usec) / 1000.0
-			hitch_active = hitch_gap_ms >= _hitch_threshold_ms
+			hitch_active = hitch_gap_ms >= _hitch_limit_ms()
 		_hitch_last_usec = now_us
 	var phase_t := 0
 	if _preview != null:
@@ -3053,6 +3057,8 @@ func _init_hitch_log() -> void:
 		return
 	if not "--hitch-log" in OS.get_cmdline_user_args():
 		return
+	var budget := _frame_budget_ms()
+	_hitch_budget_ms = budget if budget > 0.0 else 22.2
 	for arg in OS.get_cmdline_user_args():
 		if String(arg).begins_with("--hitch-ms="):
 			_hitch_threshold_ms = maxf(1.0, float(String(arg).get_slice("=", 1)))
@@ -3064,15 +3070,27 @@ func _init_hitch_log() -> void:
 		push_warning("hitch log open failed: %s" % _hitch_log_path)
 		return
 	print("[hitch] log=", ProjectSettings.globalize_path(_hitch_log_path),
-		" threshold=", _hitch_threshold_ms, "ms")
+		" threshold=%s budget=%.1fms" % [
+			("%.1fms" % _hitch_threshold_ms) if _hitch_threshold_ms > 0.0 else "auto",
+			_hitch_budget_ms])
 
 
-## 只在真正超阈值时写盘；1 秒内最多一条，避免卡顿本身被日志 I/O 放大。
+## 一帧算不算「看得出来卡了一下」：超过帧预算的 1.8 倍，或超过最近中位帧的 2 倍。
+func _hitch_limit_ms() -> float:
+	if _hitch_threshold_ms > 0.0:
+		return _hitch_threshold_ms
+	var limit := maxf(10.0, _hitch_budget_ms * 1.8)
+	if _hitch_median_ms > 0.0:
+		limit = maxf(limit, _hitch_median_ms * 2.0)
+	return limit
+
+
+## 只在真正超阈值时写盘；250ms 内最多一条，避免卡顿本身被日志 I/O 放大。
 func _write_hitch(frame_ms: float, gap_ms: float, process_ms: float, phases: Dictionary) -> void:
 	if _hitch_log == null:
 		return
 	var now := Time.get_ticks_msec()
-	if now - _hitch_last_write_ms < 1000:
+	if now - _hitch_last_write_ms < 250:
 		return
 	_hitch_last_write_ms = now
 	var snapshot: Dictionary = _preview.hitch_snapshot() if _preview != null else {}
@@ -3099,6 +3117,24 @@ func _write_hitch(frame_ms: float, gap_ms: float, process_ms: float, phases: Dic
 	_hitch_log.flush()
 	print("[hitch] t=", record["t"], " gap=%.1fms frame=%.1fms process=%.1fms beat=%.1f" % [
 		gap_ms, frame_ms, process_ms, float(record["beat"])])
+
+
+func _write_frame_window(n: int, median: float, p95: float, p99: float, worst: float,
+		over: int, budget: float) -> void:
+	if _hitch_log == null:
+		return
+	_hitch_log.store_line(JSON.stringify({
+		"kind": "window",
+		"beat": snappedf(chart.timing.chart_ms_to_beat(_chart_ms()), 0.01) if chart != null else 0.0,
+		"n": n,
+		"p50": snappedf(median, 0.01),
+		"p95": snappedf(p95, 0.01),
+		"p99": snappedf(p99, 0.01),
+		"max": snappedf(worst, 0.01),
+		"over": over,
+		"budget": snappedf(budget, 0.01),
+	}))
+	_hitch_log.flush()
 
 
 func _write_path_input_log(record: Dictionary) -> void:
@@ -3810,13 +3846,23 @@ func _probe_frame_time() -> void:
 	var n := sorted.size()
 	var median := float(sorted[n / 2]) / 1000.0
 	var p95 := float(sorted[int(n * 0.95)]) / 1000.0
+	var p99 := float(sorted[int(n * 0.99)]) / 1000.0
 	var worst := float(sorted[n - 1]) / 1000.0
+	var budget := _frame_budget_ms()
+	# 掉帧窗口：不看相对中位数，直接数「这一帧够不够放一帧」，120/240Hz 下的顿一下才算数。
+	var over := 0
+	if budget > 0.0:
+		for value in sorted:
+			if float(value) / 1000.0 > budget * 1.25:
+				over += 1
 	var spikes := 0
 	for value in sorted:
 		if float(value) > float(sorted[n / 2]) * 2.0:
 			spikes += 1
+	if _hitch_log != null:
+		_write_frame_window(n, median, p95, p99, worst, over, budget)
+		_hitch_median_ms = median
 	# 弱机保护：连续两个统计窗口都装不下目标帧时降一档画质（只降不升，避免来回抖）。
-	var budget := _frame_budget_ms()
 	if budget > 0.0 and median > budget * 1.12:
 		_slow_windows += 1
 		if _slow_windows >= 2 and _preview.quality_level == 0:
