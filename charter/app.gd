@@ -91,7 +91,7 @@ var hud_combo_mode: String = "center"
 var hud_progress_style: String = "ring"
 ## note / ring_in / ring_out / center / off
 var hud_judge_position: String = "ring_out"
-## 判定字档位筛选：all / below_perfect / below_great / below_good / miss_only
+## 判定字档位筛选：all / below_critical / below_perfect / below_great / below_good / miss_only
 var hud_judge_filter: String = "all"
 ## 100 / 85 / 70
 var hud_opacity: int = 100
@@ -754,7 +754,7 @@ func _load_settings() -> void:
 			var judge_pos := String(data.get("hud_judge_position", hud_judge_position))
 			hud_judge_position = judge_pos if judge_pos in ["note", "ring_in", "ring_out", "center", "off"] else "ring_out"
 			var judge_filter := String(data.get("hud_judge_filter", hud_judge_filter))
-			hud_judge_filter = judge_filter if judge_filter in ["all", "below_perfect", "below_great", "below_good", "miss_only"] else "all"
+			hud_judge_filter = judge_filter if judge_filter in ["all", "below_critical", "below_perfect", "below_great", "below_good", "miss_only"] else "all"
 			hud_opacity = int(data.get("hud_opacity", hud_opacity))
 			hud_opacity = hud_opacity if hud_opacity in [100, 85, 70] else 100
 			hud_show_title = bool(data.get("hud_show_title", hud_show_title))

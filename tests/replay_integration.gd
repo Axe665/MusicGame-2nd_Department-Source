@@ -63,8 +63,9 @@ func _ready() -> void:
 	run._seek_replay(1.0)
 	await get_tree().process_frame
 	_check(run._finished, "replay reaches the results screen")
-	_check(int(run._tier_counts.get("PERFECT", 0)) == 1, "recorded press judges as PERFECT")
-	_check(run._sfx_events.size() == int(run._tier_counts.get("PERFECT", 0)),
+	var perfect_like := int(run._tier_counts.get("CRITICAL", 0)) + int(run._tier_counts.get("PERFECT", 0))
+	_check(perfect_like == 1, "recorded press judges as PERFECT")
+	_check(run._sfx_events.size() == perfect_like,
 		"prescheduled hits match the judged hit count")
 	_check(run._replay_index == 2, "events up to the end are dispatched once")
 	_check(is_equal_approx(run._replay_ms, run._replay_total_ms),

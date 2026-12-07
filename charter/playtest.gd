@@ -8,6 +8,10 @@ signal replay_requested(data: Replay)
 signal playtest_settings_requested
 
 const PERFECT_MS := 50.0
+## PERFECT 的子档：±25ms 记 CRITICAL，准确率权重 1.02。
+## 参考太鼓「良」±25ms、Arcaea shiny PURE ±25ms；AP 仍按 PERFECT 统计。
+const CRITICAL_MS := 25.0
+const CRITICAL_WEIGHT := 1.02
 ## 暂停恢复：先在冻结画面上倒计时这么久再继续，给玩家重新就位的时间。
 const RESUME_BUFFER_SEC := 3.0
 ## 最后一拍之后先停这么久再出结算（lazer 的 RESULTS_DISPLAY_DELAY）。
@@ -15,7 +19,7 @@ const RESULTS_HOLD_SEC := 1.0
 const GREAT_MS := 100.0
 const GOOD_MS := 150.0
 ## 判定档从好到差：Hold 的头判和尾判取较差的一档。
-const TIER_ORDER := ["PERFECT", "GREAT", "GOOD", "BAD", "MISS"]
+const TIER_ORDER := ["CRITICAL", "PERFECT", "GREAT", "GOOD", "BAD", "MISS"]
 ## BAD 档：超出 GOOD 但在这一档内算 BAD（不断连、不计命中）。
 ## 200ms 与下一颗的窗口重叠更少，前一颗不容易把按键吃掉。
 const BAD_MS := 200.0
@@ -188,7 +192,7 @@ var _hit_count: int = 0
 var _miss_count: int = 0
 var _accuracy_sum: float = 0.0
 var _judged_total: int = 0
-var _tier_counts: Dictionary = {"PERFECT": 0, "GREAT": 0, "GOOD": 0, "BAD": 0, "MISS": 0}
+var _tier_counts: Dictionary = {"CRITICAL": 0, "PERFECT": 0, "GREAT": 0, "GOOD": 0, "BAD": 0, "MISS": 0}
 var _red_breaks: int = 0
 var _errors: Array[float] = []
 var _error_sum: float = 0.0
@@ -876,10 +880,10 @@ func _refresh_pause_status() -> void:
 	var skin_label := String(Preview3D.skin_presets().get(_preview.note_skin, {}).get("label", _preview.note_skin))
 	var mirror_suffix := "" if mirror_mode == "off" else "，镜像 %s" % _mirror_label()
 	_pause_style.text = "皮肤 %s%s%s" % [skin_label, "，AUTO" if auto_play else "", mirror_suffix]
-	_pause_tiers.text = "PERFECT %d   GREAT %d   GOOD %d   BAD %d   MISS %d" % [
-		int(_tier_counts.get("PERFECT", 0)), int(_tier_counts.get("GREAT", 0)),
-		int(_tier_counts.get("GOOD", 0)), int(_tier_counts.get("BAD", 0)),
-		int(_tier_counts.get("MISS", 0))]
+	_pause_tiers.text = "CRITICAL %d   PERFECT %d   GREAT %d   GOOD %d   BAD %d   MISS %d" % [
+		int(_tier_counts.get("CRITICAL", 0)), int(_tier_counts.get("PERFECT", 0)),
+		int(_tier_counts.get("GREAT", 0)), int(_tier_counts.get("GOOD", 0)),
+		int(_tier_counts.get("BAD", 0)), int(_tier_counts.get("MISS", 0))]
 
 
 func _add_pause_button(parent: VBoxContainer, text: String, callback: Callable) -> void:
@@ -1156,7 +1160,7 @@ func _init_states() -> void:
 	_miss_count = 0
 	_accuracy_sum = 0.0
 	_judged_total = 0
-	_tier_counts = {"PERFECT": 0, "GREAT": 0, "GOOD": 0, "BAD": 0, "MISS": 0}
+	_tier_counts = {"CRITICAL": 0, "PERFECT": 0, "GREAT": 0, "GOOD": 0, "BAD": 0, "MISS": 0}
 	_red_breaks = 0
 	_path_full = 0
 	_path_fray = 0
@@ -2789,7 +2793,11 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 			var held := clampf((release_ms - head_ms) / maxf(1.0, end_ms - head_ms), 0.0, 1.0)
 			held_tier = "GREAT" if held >= 0.5 else "GOOD"
 		# 头判和松手档取较差：头打歪不能靠“最后半拍松手”洗回 PERFECT。
-		var tier := worse_tier(String(state.get("head_tier", "PERFECT")), held_tier)
+		var head_tier := String(state.get("head_tier", "PERFECT"))
+		var tier := worse_tier(head_tier, held_tier)
+		# 尾判没有 Critical 档：头 Critical + 尾 PERFECT 仍然是 Critical。
+		if tier == "PERFECT" and head_tier == "CRITICAL" and held_tier == "PERFECT":
+			tier = "CRITICAL"
 		state["done"] = true
 		_preview.set_note_state(note.id, "hit", beat)
 		_register_hit(tier)
@@ -2799,7 +2807,7 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 			_preview.add_note_pop("hold", note, beat)
 			_pulse_at(note.angle, beat, _tier_color(tier), tier, note.arc_width(), "tap")
 		# 松手不是按键时间样本：bias / UR / 动态 offset 只收头判那一次按下。
-		_add_log("HOLD #%d EARLY RELEASE %s (head %s)" % [note.id, tier, String(state.get("head_tier", "PERFECT"))])
+		_add_log("HOLD #%d EARLY RELEASE %s (head %s)" % [note.id, tier, head_tier])
 		return
 	state.erase("release_ms")
 	if _preview.note_state(note.id) == "slip":
@@ -3957,6 +3965,8 @@ static func worse_tier(a: String, b: String) -> String:
 
 func _tier_for(error_ms: float) -> String:
 	var error := absf(error_ms)
+	if error <= CRITICAL_MS:
+		return "CRITICAL"
 	if error <= PERFECT_MS:
 		return "PERFECT"
 	if error <= GREAT_MS:
@@ -4000,7 +4010,7 @@ static func tail_tier(error_ms: float, dwell_ms := 0.0) -> String:
 ## 命中登记：BAD 只扣准确率，不计命中也不断连。
 ## 判定字下面那行：只分早了还是晚了，不报具体毫秒。
 func _timing_detail(error_ms: float, tier: String) -> String:
-	if not timing_detail or tier == "PERFECT":
+	if not timing_detail or tier in ["CRITICAL", "PERFECT"]:
 		return ""
 	return "FAST" if error_ms < 0.0 else "LATE"
 
@@ -4017,6 +4027,7 @@ func _register_hit(tier: String) -> void:
 
 func _tier_color(tier: String) -> Color:
 	match tier:
+		"CRITICAL": return UITheme.ACCENT
 		"PERFECT": return UITheme.GOLD
 		"GREAT": return UITheme.CYAN
 		"GOOD": return UITheme.MUTED
@@ -4026,7 +4037,8 @@ func _tier_color(tier: String) -> Color:
 
 
 func _add_judgement(tier: String) -> void:
-	var weight := 1.0 if tier == "PERFECT" else (0.7 if tier == "GREAT" else (0.3 if tier == "GOOD" else 0.0))
+	var weight := CRITICAL_WEIGHT if tier == "CRITICAL" \
+		else (1.0 if tier == "PERFECT" else (0.7 if tier == "GREAT" else (0.3 if tier == "GOOD" else 0.0)))
 	_accuracy_sum += weight
 	_judged_total += 1
 	_tier_counts[tier] = int(_tier_counts.get(tier, 0)) + 1
@@ -4325,7 +4337,8 @@ func _finish(hold: bool = true) -> void:
 	var accuracy := _accuracy()
 	var average_error := _mean_error()
 	var full_combo: bool = _judged_total > 0 and _miss_count == 0
-	var all_perfect: bool = full_combo and int(_tier_counts.get("PERFECT", 0)) == _judged_total
+	var perfect_like := int(_tier_counts.get("CRITICAL", 0)) + int(_tier_counts.get("PERFECT", 0))
+	var all_perfect: bool = full_combo and perfect_like == _judged_total
 	var can_replay: bool = replay_source != null if replay_mode else (_record != null and _record.event_count() > 0)
 	var delta := -average_error
 	var can_apply: bool = not auto_play and not replay_mode and _errors.size() >= 8 and absf(delta) >= 1.0 \

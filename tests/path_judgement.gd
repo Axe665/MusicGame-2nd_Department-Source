@@ -615,7 +615,7 @@ func _test_tap_like_path() -> void:
 	run._judge_path(note, tms, note.beat, Vector2.INF)
 	check(bool(run._states[note.id]["done"]), "tap-like path completes at the head")
 	check(bool(run._states[note.id]["tail_judged"]), "tap-like path has no tail phase")
-	check(int(run._tier_counts["PERFECT"]) == 1, "tap-like path scores one head judgement")
+	check(int(run._tier_counts["CRITICAL"]) + int(run._tier_counts["PERFECT"]) == 1, "tap-like path scores one head judgement")
 	check(run._preview.path_cuts.is_empty(), "tap-like path never erases a trail")
 	run.setup(chart, 0.0, "")
 	run.set_process(false)

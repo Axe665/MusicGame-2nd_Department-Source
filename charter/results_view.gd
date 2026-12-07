@@ -25,7 +25,7 @@ const PANEL_RECT := Rect2(24.0, 408.0, 1552.0, 352.0)
 const BAND_FROM := [0.0, 60.0, 70.0, 80.0, 90.0, 95.0]
 const BAND_TO := [60.0, 70.0, 80.0, 90.0, 95.0, 100.0]
 const BAND_LABEL := ["D", "C", "B", "A", "S", "S+"]
-const TIER_ORDER := ["PERFECT", "GREAT", "GOOD", "BAD", "MISS"]
+const TIER_ORDER := ["CRITICAL", "PERFECT", "GREAT", "GOOD", "BAD", "MISS"]
 
 const ACTION_TEXT := {
 	"apply_bias": "把本局偏差写进本谱面",

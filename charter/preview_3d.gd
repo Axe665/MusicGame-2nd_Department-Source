@@ -3347,7 +3347,7 @@ func _free_text_warmup() -> void:
 func _draw_text_warmup(canvas: Control) -> void:
 	var hs := clampf(size.y / 900.0, 0.8, 1.8) 		* clampf(float(hud_options.get("scale", 100)) / 100.0, 0.5, 2.0)
 	var base := 26.0 * hs
-	var labels := ["PERFECT", "GREAT", "GOOD", "BAD", "MISS", "FULL", "FRAY", "LOST"]
+	var labels := ["CRITICAL", "PERFECT", "GREAT", "GOOD", "BAD", "MISS", "FULL", "FRAY", "LOST"]
 	var bold := UITheme.bold_font()
 	var regular := UITheme.FONT_REGULAR
 	var sizes := {}
@@ -7366,15 +7366,27 @@ func _draw_note_pops(canvas: Control) -> void:
 			canvas.draw_polyline(scaled, Color(1, 1, 1, 0.50 * flash), maxf(2.0, width * 0.30), true)
 
 
-## 判定字档位：PERFECT/FULL 最高，MISS/LOST 最低。未知标签保持显示。
+## 判定字档位：CRITICAL 最高，PERFECT/FULL 次之；未知标签保持显示。
 static func judge_tier_rank(label: String) -> int:
 	match label:
-		"PERFECT", "FULL": return 0
+		"CRITICAL": return 0
+		"PERFECT", "FULL": return 1
+		"GREAT": return 2
+		"GOOD", "FRAY": return 3
+		"BAD": return 4
+		"MISS", "LOST": return 5
+	return -1
+
+
+## 命中特效的层数档位：CRITICAL/PERFECT/FULL 同一档；FRAY/LOST 保持旧档。
+static func fx_rank(label: String) -> int:
+	match label:
+		"CRITICAL", "PERFECT", "FULL": return 0
 		"GREAT": return 1
 		"GOOD", "FRAY": return 2
 		"BAD": return 3
-		"MISS", "LOST": return 4
-	return -1
+		"LOST": return 4
+	return 4
 
 
 static func judge_label_visible(label: String, filter: String) -> bool:
@@ -7384,10 +7396,11 @@ static func judge_label_visible(label: String, filter: String) -> bool:
 	if rank < 0:
 		return true
 	match filter:
-		"below_perfect": return rank >= 1
-		"below_great": return rank >= 2
-		"below_good": return rank >= 3
-		"miss_only": return rank >= 4
+		"below_critical": return rank >= 1
+		"below_perfect": return rank >= 2
+		"below_great": return rank >= 3
+		"below_good": return rank >= 4
+		"miss_only": return rank >= 5
 		_: return true
 
 
@@ -7435,7 +7448,7 @@ func _draw_pulses(canvas: Control) -> void:
 		# 星头和锁定环是功能性提示，不受「命中特效」三档影响；Seek 和其它音符一样。
 		var own_fx := kind in ["path", "lock"]
 		# 「PERFECT 特效」关掉时，PERFECT 命中只留判定字。
-		var perfect_burst := label in ["PERFECT", "FULL"] and not show_perfect_fx and not own_fx
+		var perfect_burst := label in ["CRITICAL", "PERFECT", "FULL"] and not show_perfect_fx and not own_fx
 		if (fx_budget != "off" or own_fx) and not perfect_burst:
 			if not own_fx and crowded and index < _pulses.size() - 6:
 				canvas.draw_arc(point, 16.0 + age * 30.0, 0.0, TAU, 16, Color(color.r, color.g, color.b, 0.5 * alpha), 2.0, false)
@@ -7454,7 +7467,7 @@ func _draw_pulses(canvas: Control) -> void:
 			elif label == "MISS":
 				_draw_fx_miss(canvas, fx_point, color, age)
 			else:
-				_draw_fx_burst(canvas, fx_point, point, fx_scale, color, age, judge_tier_rank(label),
+				_draw_fx_burst(canvas, fx_point, point, fx_scale, color, age, fx_rank(label),
 					float(pulse.get("fx_sec", FX_BURST_SEC)))
 			if scaled:
 				canvas.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
@@ -8140,6 +8153,8 @@ func _rank_color(rank: String) -> Color:
 
 func _tier_color(tier: String) -> Color:
 	match tier:
+		"CRITICAL":
+			return UITheme.ACCENT
 		"PERFECT":
 			return UITheme.GOLD
 		"GREAT":

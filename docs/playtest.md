@@ -26,12 +26,15 @@
 
 ## 判定窗口
 
-| 对象 | PERFECT | GREAT | GOOD | BAD | MISS |
-|---|---|---|---|---|---|
-| Tap / Hold 头 / Path 头 / Anchor | ±50 ms | ±100 ms | ±150 ms | ±200 ms | 超过 200 ms |
-| Path 尾 | ±120 ms | ±180 ms | ±300 ms | — | 晚于 300 ms |
-| Seek | 只有 PERFECT 和 MISS 两档 | | | | |
-| Bell | 在场即 PERFECT | | | | 没贴住 |
+| 对象 | CRITICAL | PERFECT | GREAT | GOOD | BAD | MISS |
+|---|---|---|---|---|---|---|
+| Tap / Hold 头 / Path 头 / Anchor | ±25 ms | ±50 ms | ±100 ms | ±150 ms | ±200 ms | 超过 200 ms |
+| Path 尾 | — | ±120 ms | ±180 ms | ±300 ms | — | 晚于 300 ms |
+| Seek | — | 只有 PERFECT / MISS | — | — | — | 漏掉 |
+| Bell | — | 在场即 PERFECT | — | — | — | 没贴住 |
+
+- **CRITICAL** 是 PERFECT 的子档：±25 ms，准确率权重 1.02（全 Critical = 102%）。AP 仍要求全部 PERFECT，CRITICAL 计入 AP。
+- 判定字显示新增「CRITICAL 以下」：只隐藏 CRITICAL，保留 PERFECT 及更低档；「PERFECT 以下」会连 CRITICAL 一起隐藏。
 
 - BAD 不断连，也不计为命中。GREAT 和 GOOD 不断连。
 - 结算的平均偏差 / UR 和「动态 offset」只统计按键时间：Tap、Path 头、Anchor、Hold 头；Hold 尾、Seek、Bell 不进样本。
@@ -72,9 +75,9 @@
 
 ### Hold
 
-Hold 绑定起手的那个键。最终档取**头判和尾判中较差的一档**：在最后 1/2 拍内松手算 PERFECT，更早松手时按已按住的比例降级；头判 GREAT + 尾判 PERFECT 仍是 GREAT，头判 BAD 也不能靠早松手洗回 PERFECT。
+Hold 绑定起手的那个键。最终档取**头判和尾判中较差的一档**：在最后 1/2 拍内松手算 PERFECT，更早松手时按已按住的比例降级；头判 GREAT + 尾判 PERFECT 仍是 GREAT，头判 BAD 也不能靠早松手洗回 PERFECT。尾判没有 CRITICAL 档，所以头 CRITICAL + 尾 PERFECT 仍是 CRITICAL；头 PERFECT + 尾 PERFECT 是 PERFECT。
 
-按住到结尾或提前松手完成时：最终档为 PERFECT 只出轨道光，不出爆点和本体闪光；GREAT / GOOD / BAD 照常出打击特效。
+按住到结尾或提前松手完成时：最终档为 PERFECT 只出轨道光，不出爆点和本体闪光；CRITICAL / GREAT / GOOD / BAD 照常出打击特效。
 
 ### Path
 

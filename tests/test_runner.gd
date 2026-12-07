@@ -2585,10 +2585,19 @@ func test_timing_stats() -> bool:
 	ok(absf(run._unstable_rate() - 115.47) < 0.1, "unstable rate is stddev x10")
 	run.free()
 	var tiers := Playtest.new()
+	eq(tiers._tier_for(25.0), "CRITICAL", "critical ends at 25ms")
+	eq(tiers._tier_for(26.0), "PERFECT", "just past 25ms is perfect")
 	eq(tiers._tier_for(150.0), "GOOD", "good tier ends at 150ms")
 	eq(tiers._tier_for(200.0), "BAD", "200ms late lands in the bad tier")
 	eq(tiers._tier_for(210.0), "MISS", "beyond 200ms is a miss")
 	tiers.free()
+	eq(Playtest.CRITICAL_MS, 25.0, "critical window matches taiko/arcaea shiny")
+	eq(Playtest.CRITICAL_WEIGHT, 1.02, "critical adds a small accuracy bonus")
+	var acc := Playtest.new()
+	acc._add_judgement("CRITICAL")
+	acc._add_judgement("PERFECT")
+	near(acc._accuracy(), 101.0, 0.001, "critical weighs 1.02 in accuracy")
+	acc.free()
 	eq(Playtest.DYNAMIC_SAMPLE_MIN, 8, "dynamic offset waits for 8 hits")
 	eq(Playtest.DYNAMIC_LIMIT_MS, 50.0, "dynamic offset is capped at 50ms")
 	return true
@@ -2605,7 +2614,7 @@ func test_hold_head_and_timing_samples() -> bool:
 	note.end_beat = 6.0
 	chart.notes.append(note)
 	# [起手偏差, 期望最终档]
-	for case in [[0.0, "PERFECT"], [80.0, "GREAT"], [190.0, "BAD"]]:
+	for case in [[0.0, "CRITICAL"], [80.0, "GREAT"], [190.0, "BAD"]]:
 		var head_offset: float = case[0]
 		var expected: String = case[1]
 		var run := Playtest.new()
@@ -6610,8 +6619,11 @@ func test_playtest_feedback() -> bool:
 	return true
 
 
-## 判定字档位筛选：PERFECT 以下 = 隐藏 PERFECT，GREAT 以下继续往下收。
+## 判定字档位筛选：CRITICAL 以下 = 只隐藏 CRITICAL；PERFECT 以下 = 连 PERFECT 一起隐藏。
 func test_judge_label_filter() -> bool:
+	ok(Preview3D.judge_label_visible("CRITICAL", "all"), "all shows CRITICAL")
+	ok(not Preview3D.judge_label_visible("CRITICAL", "below_critical"), "below_critical hides CRITICAL")
+	ok(Preview3D.judge_label_visible("PERFECT", "below_critical"), "below_critical keeps PERFECT")
 	ok(Preview3D.judge_label_visible("PERFECT", "all"), "all shows PERFECT")
 	ok(not Preview3D.judge_label_visible("PERFECT", "below_perfect"), "below_perfect hides PERFECT")
 	ok(Preview3D.judge_label_visible("GREAT", "below_perfect"), "below_perfect keeps GREAT")
