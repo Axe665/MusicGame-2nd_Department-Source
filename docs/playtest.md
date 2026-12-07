@@ -34,6 +34,7 @@
 | Bell | 在场即 PERFECT | | | | 没贴住 |
 
 - BAD 不断连，也不计为命中。GREAT 和 GOOD 不断连。
+- 结算的平均偏差 / UR 和「动态 offset」只统计按键时间：Tap、Path 头、Anchor、Hold 头；Hold 尾、Seek、Bell 不进样本。
 - 只要按键，就能打 Tap、Hold 和 Anchor，不限定键位。
 - **提前接收**：音符离判定环还剩 25% 半径（即预读时间的 25%）时开始接收按键。提前按下按 GOOD 结算，不会直接丢掉。
 - Path 的头尾在窗口内都能命中，不会在窗口一开始就判 Miss。
@@ -71,9 +72,9 @@
 
 ### Hold
 
-Hold 绑定起手的那个键。在最后 1/2 拍内松手算 PERFECT；更早松手时按已按住的比例降级，不断连。
+Hold 绑定起手的那个键。最终档取**头判和尾判中较差的一档**：在最后 1/2 拍内松手算 PERFECT，更早松手时按已按住的比例降级；头判 GREAT + 尾判 PERFECT 仍是 GREAT，头判 BAD 也不能靠早松手洗回 PERFECT。
 
-按住到结尾或提前松手完成时：尾判为 PERFECT 只出轨道光，不出爆点和本体闪光；GREAT / GOOD 照常出打击特效。
+按住到结尾或提前松手完成时：最终档为 PERFECT 只出轨道光，不出爆点和本体闪光；GREAT / GOOD / BAD 照常出打击特效。
 
 ### Path
 

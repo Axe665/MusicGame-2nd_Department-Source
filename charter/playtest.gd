@@ -14,6 +14,8 @@ const RESUME_BUFFER_SEC := 3.0
 const RESULTS_HOLD_SEC := 1.0
 const GREAT_MS := 100.0
 const GOOD_MS := 150.0
+## 判定档从好到差：Hold 的头判和尾判取较差的一档。
+const TIER_ORDER := ["PERFECT", "GREAT", "GOOD", "BAD", "MISS"]
 ## BAD 档：超出 GOOD 但在这一档内算 BAD（不断连、不计命中）。
 ## 200ms 与下一颗的窗口重叠更少，前一颗不容易把按键吃掉。
 const BAD_MS := 200.0
@@ -2670,7 +2672,6 @@ func _judge_seek(note: Note, ms: float, beat: float) -> void:
 		var indices: Array = candidate["indices"]
 		for k in range(indices.size() - 1, -1, -1):
 			_seek_presses.remove_at(int(indices[k]))
-		var press: Dictionary = candidate["judge"]
 		state["done"] = true
 		_preview.set_note_state(note.id, "hit", beat)
 		_register_hit("PERFECT")
@@ -2682,7 +2683,8 @@ func _judge_seek(note: Note, ms: float, beat: float) -> void:
 		_pulse_at(note.angle if narrow else 0.0, beat, color, "PERFECT",
 			note.seek_width() if narrow else 360.0, "seek", "", hit_point)
 		_play_hit("bell", randf_range(0.98, 1.02))
-		_record_error(float(press["time"]) - target, "Seek #%d PERFECT" % note.id, "PERFECT", float(press["time"]))
+		# Seek 只有 PERFECT/MISS，滚轮不是按键时间样本：不喂 bias / UR / 动态 offset。
+		_add_log("Seek #%d PERFECT" % note.id)
 		return
 	if ms > target + window.y:
 		state["done"] = true
@@ -2755,7 +2757,7 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 			_preview.add_track_hit(note.angle, _tier_color(head_tier), note.arc_width())
 			_pulse_at(note.angle, beat, _tier_color(head_tier), head_tier, note.arc_width(), "hold", _timing_detail(head_error, head_tier))
 			_play_hit("don")
-			_add_log("HOLD #%d HEAD %s" % [note.id, head_tier])
+			_record_error(head_error, "HOLD #%d HEAD %s" % [note.id, head_tier], head_tier, float(press["time"]))
 			return
 		if ms > target + HIT_WINDOW_MS:
 			state["done"] = true
@@ -2786,19 +2788,18 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 			var head_ms := float(state["target_ms"])
 			var held := clampf((release_ms - head_ms) / maxf(1.0, end_ms - head_ms), 0.0, 1.0)
 			held_tier = "GREAT" if held >= 0.5 else "GOOD"
+		# 头判和松手档取较差：头打歪不能靠“最后半拍松手”洗回 PERFECT。
+		var tier := worse_tier(String(state.get("head_tier", "PERFECT")), held_tier)
 		state["done"] = true
 		_preview.set_note_state(note.id, "hit", beat)
-		_register_hit(held_tier)
-		_preview.add_track_hit(note.angle, _tier_color(held_tier), note.arc_width())
+		_register_hit(tier)
+		_preview.add_track_hit(note.angle, _tier_color(tier), note.arc_width())
 		# 尾判 PERFECT 不出打击特效：长条自己的完成动画已经够，再叠一层爆点+本体闪光会糊。
-		if held_tier != "PERFECT":
+		if tier != "PERFECT":
 			_preview.add_note_pop("hold", note, beat)
-			_pulse_at(note.angle, beat, _tier_color(held_tier), held_tier, note.arc_width(), "tap")
-		# 提前松手不算时机样本，避免污染平均偏差和动态 offset。
-		if held_tier == "PERFECT":
-			_record_error(release_ms - end_ms, "HOLD #%d COMPLETE PERFECT" % note.id, "PERFECT")
-		else:
-			_add_log("HOLD #%d EARLY RELEASE %s" % [note.id, held_tier])
+			_pulse_at(note.angle, beat, _tier_color(tier), tier, note.arc_width(), "tap")
+		# 松手不是按键时间样本：bias / UR / 动态 offset 只收头判那一次按下。
+		_add_log("HOLD #%d EARLY RELEASE %s (head %s)" % [note.id, tier, String(state.get("head_tier", "PERFECT"))])
 		return
 	state.erase("release_ms")
 	if _preview.note_state(note.id) == "slip":
@@ -2813,7 +2814,8 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 		if tier != "PERFECT":
 			_preview.add_note_pop("hold", note, beat)
 			_pulse_at(note.angle, beat, _tier_color(tier), tier, note.arc_width(), "tap")
-		_record_error(ms - end_ms, "HOLD #%d COMPLETE %s" % [note.id, tier], tier, ms)
+		# 头判已经在按下时进过 timing 样本；完成帧不是按键时间，不再重复记。
+		_add_log("HOLD #%d COMPLETE %s" % [note.id, tier])
 
 
 ## 星星开始沿轨迹移动的时刻：note.slide_start_beat()（wait 夹在 duration 内），再加判定偏移。
@@ -3290,12 +3292,6 @@ func _judge_bell(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 		if not missed.is_empty():
 			_pulse_at(note.center_u * 360.0, beat, UITheme.RED, "MISS", note.bell_width(), "tap", "", missed["center"])
 		_add_log("MISS Bell #%d @%.0fms" % [note.id, target])
-		var dbg: Dictionary = _preview.bell_screen(note, beat)
-		print("[bell-debug] id=%d beat=%.2f mouse=%s center=%s d=%.1f armed=%s sweep_tol=%.0f red=%s" % [
-			note.id, beat, mouse, dbg.get("center", Vector2.INF),
-			mouse.distance_to(dbg.get("center", mouse)) if not dbg.is_empty() else -1.0,
-			state.get("armed", false), Preview3D.BELL_RADIAL_TOLERANCE,
-			_inside_red(mouse, beat)])
 
 
 ## 双押 Anchor：一对算一个判定单元。窗口与 Tap 相同；
@@ -3952,6 +3948,11 @@ static func press_error(press: Dictionary, target: float) -> float:
 		lo = hi
 		hi = swap
 	return clampf(target, lo, hi) - target
+
+
+## Hold 的头判和尾判各管一段：完成时取较差的一档，头打歪不能靠早松手洗回 PERFECT。
+static func worse_tier(a: String, b: String) -> String:
+	return a if TIER_ORDER.find(a) >= TIER_ORDER.find(b) else b
 
 
 func _tier_for(error_ms: float) -> String:

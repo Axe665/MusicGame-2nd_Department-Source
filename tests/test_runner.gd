@@ -88,6 +88,7 @@ func _initialize() -> void:
 		"test_press_assignment",
 		"test_press_space_priority",
 		"test_timing_stats",
+		"test_hold_head_and_timing_samples",
 		"test_nearest_u",
 		"test_pre_read",
 		"test_group_note_speed",
@@ -2590,6 +2591,75 @@ func test_timing_stats() -> bool:
 	tiers.free()
 	eq(Playtest.DYNAMIC_SAMPLE_MIN, 8, "dynamic offset waits for 8 hits")
 	eq(Playtest.DYNAMIC_LIMIT_MS, 50.0, "dynamic offset is capped at 50ms")
+	return true
+
+
+## Hold 头判计入最终档；bias/UR 只收按键时间，Hold 尾和 Seek 不进样本。
+func test_hold_head_and_timing_samples() -> bool:
+	eq(Playtest.worse_tier("PERFECT", "GREAT"), "GREAT", "the worse hold tier wins")
+	eq(Playtest.worse_tier("BAD", "PERFECT"), "BAD", "a bad head cannot be washed by a perfect tail")
+	var chart := DemoChart.make_empty({"title": "hold", "bpm": 120.0})
+	chart.notes.clear()
+	var note := Note.new("hold", 2.0, 30.0, 62.0)
+	note.id = 1
+	note.end_beat = 6.0
+	chart.notes.append(note)
+	# [起手偏差, 期望最终档]
+	for case in [[0.0, "PERFECT"], [80.0, "GREAT"], [190.0, "BAD"]]:
+		var head_offset: float = case[0]
+		var expected: String = case[1]
+		var run := Playtest.new()
+		run.chart = chart
+		run._preview = Preview3D.new()
+		run._preview.chart_override = chart
+		run._preview.follow_app = false
+		run._preview.playtest_mode = true
+		run._preview.size = Vector2(900, 600)
+		run._preview.time_beat = 2.0
+		run._preview.mouse_tilt = false
+		run._init_states()
+		var target: float = run._states[1]["target_ms"]
+		var press_time: float = target + head_offset
+		run._press_assignments[1] = {"time": press_time, "lo": press_time, "hi": press_time,
+			"mouse": Vector2(450, 300), "angle": 30.0, "u": 30.0 / 360.0, "valid": true, "key": 65}
+		run._keys_held[65] = true
+		run._judge_hold(note, press_time, 2.0)
+		eq(run._states[1]["head_tier"], expected, "hold head keeps its own tier")
+		eq(run._errors.size(), 1, "only the head press is a timing sample")
+		near(run._errors[0], head_offset, 0.001, "the head error is the sample")
+		# 最后半拍松手：尾判 PERFECT，但最终档不能被头判洗掉。
+		var release_ms: float = chart.timing.beat_to_chart_ms(5.9)
+		run._keys_held.erase(65)
+		run._release_ms[65] = release_ms
+		run._judge_hold(note, release_ms + Playtest.HOLD_RELEASE_GRACE_MS + 1.0, 5.9)
+		eq(int(run._tier_counts[expected]), 1, "the worse of head/tail is the final tier")
+		eq(run._judged_total, 1, "a hold is one judgement")
+		eq(run._errors.size(), 1, "the release is not a timing sample")
+		run._preview.free()
+		run.free()
+	# Seek 只有 PERFECT/MISS：滚轮不进 bias/UR。
+	var seek_chart := DemoChart.make_empty({"title": "seek", "bpm": 120.0})
+	seek_chart.notes.clear()
+	var seek := Note.new("seek", 4.0, 0.0, 360.0)
+	seek.id = 1
+	seek_chart.notes.append(seek)
+	var seek_run := Playtest.new()
+	seek_run.chart = seek_chart
+	seek_run._preview = Preview3D.new()
+	seek_run._preview.chart_override = seek_chart
+	seek_run._preview.follow_app = false
+	seek_run._preview.size = Vector2(900, 600)
+	seek_run._preview.time_beat = 4.0
+	seek_run._init_states()
+	var seek_target: float = seek_run._states[1]["target_ms"]
+	for i in 2:
+		seek_run._seek_presses.append({"time": seek_target - 140.0, "lo": seek_target - 140.0,
+			"hi": seek_target - 140.0, "orien": 0, "mouse": Vector2(450, 300)})
+	seek_run._judge_seek(seek, seek_target - 140.0, 4.0)
+	eq(int(seek_run._tier_counts["PERFECT"]), 1, "a seek flick is perfect")
+	eq(seek_run._errors.size(), 0, "a seek is not a timing sample")
+	seek_run._preview.free()
+	seek_run.free()
 	return true
 
 
