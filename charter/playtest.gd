@@ -2789,11 +2789,11 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 		state["done"] = true
 		_preview.set_note_state(note.id, "hit", beat)
 		_register_hit(held_tier)
-		# 提前松手 / 按到结尾都补本体闪光：Tap 命中一直有，长条到结尾却只剩一个爆点，
-		# 「PERFECT 特效」关掉时整条长条连反馈都不剩。
-		_preview.add_note_pop("hold", note, beat)
 		_preview.add_track_hit(note.angle, _tier_color(held_tier), note.arc_width())
-		_pulse_at(note.angle, beat, _tier_color(held_tier), held_tier, note.arc_width(), "tap")
+		# 尾判 PERFECT 不出打击特效：长条自己的完成动画已经够，再叠一层爆点+本体闪光会糊。
+		if held_tier != "PERFECT":
+			_preview.add_note_pop("hold", note, beat)
+			_pulse_at(note.angle, beat, _tier_color(held_tier), held_tier, note.arc_width(), "tap")
 		# 提前松手不算时机样本，避免污染平均偏差和动态 offset。
 		if held_tier == "PERFECT":
 			_record_error(release_ms - end_ms, "HOLD #%d COMPLETE PERFECT" % note.id, "PERFECT")
@@ -2808,9 +2808,11 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 		state["done"] = true
 		_preview.set_note_state(note.id, "hit", beat)
 		_register_hit(tier)
-		_preview.add_note_pop("hold", note, beat)
 		_preview.add_track_hit(note.angle, _tier_color(tier), note.arc_width())
-		_pulse_at(note.angle, beat, _tier_color(tier), tier, note.arc_width(), "tap")
+		# 同上：尾判 PERFECT 只留轨道光，不出爆点。
+		if tier != "PERFECT":
+			_preview.add_note_pop("hold", note, beat)
+			_pulse_at(note.angle, beat, _tier_color(tier), tier, note.arc_width(), "tap")
 		_record_error(ms - end_ms, "HOLD #%d COMPLETE %s" % [note.id, tier], tier, ms)
 
 
