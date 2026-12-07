@@ -217,9 +217,10 @@ var _path_input_log_path := ""
 ## 默认阈值跟帧预算走（1.8×，至少 10ms）：120/240Hz 下 40ms 的门槛会漏掉所有看得见的顿一下。
 var _hitch_log: FileAccess = null
 var _hitch_log_path := ""
-## 0 = 自动：跟帧预算和最近 2 秒中位帧走，见 `_process`。
+## 0 = 自动：跟帧预算和最近 2 秒中位帧走，见 `_hitch_limit_ms()`。
 var _hitch_threshold_ms := 0.0
-var _hitch_budget_ms := 22.2
+## 目标帧时；0 = 没设上限（unlimited），只能按相对中位帧判。
+var _hitch_budget_ms := 0.0
 var _hitch_median_ms := 0.0
 var _hitch_last_usec: int = 0
 var _hitch_last_write_ms: int = 0
@@ -347,6 +348,8 @@ var _audio_debug_last_ms: int = 0
 var _audio_debug_start_ms: int = 0
 ## 统一混音的流式 BGM 解码线程（ffmpeg → 原生 ring）。
 var _music_decoder := AudioMix.StreamDecoder.new()
+## 准备层里已经预读过的起播位置（源秒）；NAN = 没预热过。
+var _music_primed_sec: float = NAN
 
 
 func _ready() -> void:
@@ -388,6 +391,8 @@ func _on_audio_device_changed(_device: String) -> void:
 func _reanchor_unified() -> void:
 	if not _unified or _audio == null or _clock == null or _paused or _finished:
 		return
+	# 重锚会换播放位置，准备层那份预读不再对应当前位置。
+	_music_primed_sec = NAN
 	var at_ms := maxf(_start_chart_ms, _clock.clock_ms) if is_finite(_clock.clock_ms) else _start_chart_ms
 	var from_sec := maxf(0.0, (at_ms - float(chart.offset_ms)) / 1000.0 \
 		/ maxf(0.01, _audio_stream_rate))
@@ -1491,6 +1496,32 @@ func _prepare_audio(token: int) -> void:
 		var music_bus := AudioServer.get_bus_index("Music")
 		if music_bus >= 0:
 			AudioServer.set_bus_volume_db(music_bus, -60.0)
+	_prime_music_prefill()
+
+
+## 起播前的同步预读（0.25s 源帧）实测 55–90ms 的阻塞。它原本落在 `_start_play()`
+## 那一帧，就是每局开头都会看到的一次画面卡顿。准备层还盖着屏幕时先付掉。
+func _prime_music_prefill() -> void:
+	_music_primed_sec = NAN
+	if not _unified or _sfx == null or _loaded_audio == null or _loaded_audio_path.is_empty():
+		return
+	if not MediaIO.has_ffmpeg() or chart == null:
+		return
+	var lead_sec := _start_lead_sec()
+	if lead_sec < 0.0:
+		return
+	if not _sfx.start_music_stream(_loaded_audio.get_length()):
+		return
+	if not _restart_music_stream(lead_sec):
+		return
+	_wait_music_prefill(lead_sec)
+	_music_primed_sec = lead_sec
+
+
+## 起播位置换算成源秒（和 `_start_unified_audio` 里的 lead_sec 同一个口径）。
+func _start_lead_sec() -> float:
+	var start_ms := _replay_start_ms if replay_mode else chart.timing.beat_to_chart_ms(_timeline_start_beat)
+	return (start_ms - chart.offset_ms) / 1000.0 / maxf(0.01, _audio_stream_rate)
 
 
 func _start_audio() -> void:
@@ -1569,12 +1600,15 @@ func _start_unified_audio() -> bool:
 		_add_log("统一混音需要 ffmpeg 解码音频；本局回退到两播放器。")
 		return false
 	var rate := int(AudioServer.get_mix_rate())
+	# 准备层里已经开好环并垫满同一个起播位置：别再重建（会丢数据）也别再阻塞。
+	var reuse := not is_nan(_music_primed_sec) and absf(_music_primed_sec - _start_lead_sec()) <= 0.01
 	# 流式解码：常驻 PCM 只有环大小（≤2s），曲长 10 分钟也不涨。
-	_music_decoder.stop()
-	if not _sfx.start_music_stream(_loaded_audio.get_length()):
-		_unified = false
-		_add_log("统一混音需要原生扩展；本局回退到两播放器。")
-		return false
+	if not reuse:
+		_music_decoder.stop()
+		if not _sfx.start_music_stream(_loaded_audio.get_length()):
+			_unified = false
+			_add_log("统一混音需要原生扩展；本局回退到两播放器。")
+			return false
 	var native := _sfx.get_native_stream(_loaded_audio.get_length())
 	if native == null:
 		_unified = false
@@ -1597,15 +1631,18 @@ func _start_unified_audio() -> bool:
 	_hit_player = _audio
 	var lead_sec := (_start_chart_ms - chart.offset_ms) / 1000.0 / maxf(0.01, _audio_stream_rate)
 	if lead_sec >= 0.0:
-		if _restart_music_stream(lead_sec, rate):
-			_wait_music_prefill(lead_sec)
+		if not reuse:
+			if _restart_music_stream(lead_sec, rate):
+				_wait_music_prefill(lead_sec)
 		_audio.play(lead_sec)
 		_set_sfx_anchor(_start_chart_ms, lead_sec)
 	else:
 		_audio_delay_ms = audio_delay_ms(_start_chart_ms, chart.offset_ms)
-		if _restart_music_stream(0.0, rate):
-			_wait_music_prefill(0.0)
+		if not reuse:
+			if _restart_music_stream(0.0, rate):
+				_wait_music_prefill(0.0)
 		_set_sfx_anchor(chart.offset_ms, 0.0)
+	_music_primed_sec = NAN
 	_apply_unified_gains()
 	return true
 
@@ -2752,6 +2789,9 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 		state["done"] = true
 		_preview.set_note_state(note.id, "hit", beat)
 		_register_hit(held_tier)
+		# 提前松手 / 按到结尾都补本体闪光：Tap 命中一直有，长条到结尾却只剩一个爆点，
+		# 「PERFECT 特效」关掉时整条长条连反馈都不剩。
+		_preview.add_note_pop("hold", note, beat)
 		_preview.add_track_hit(note.angle, _tier_color(held_tier), note.arc_width())
 		_pulse_at(note.angle, beat, _tier_color(held_tier), held_tier, note.arc_width(), "tap")
 		# 提前松手不算时机样本，避免污染平均偏差和动态 offset。
@@ -2768,6 +2808,8 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 		state["done"] = true
 		_preview.set_note_state(note.id, "hit", beat)
 		_register_hit(tier)
+		_preview.add_note_pop("hold", note, beat)
+		_preview.add_track_hit(note.angle, _tier_color(tier), note.arc_width())
 		_pulse_at(note.angle, beat, _tier_color(tier), tier, note.arc_width(), "tap")
 		_record_error(ms - end_ms, "HOLD #%d COMPLETE %s" % [note.id, tier], tier, ms)
 
@@ -3058,7 +3100,7 @@ func _init_hitch_log() -> void:
 	if not "--hitch-log" in OS.get_cmdline_user_args():
 		return
 	var budget := _frame_budget_ms()
-	_hitch_budget_ms = budget if budget > 0.0 else 22.2
+	_hitch_budget_ms = maxf(0.0, budget)
 	for arg in OS.get_cmdline_user_args():
 		if String(arg).begins_with("--hitch-ms="):
 			_hitch_threshold_ms = maxf(1.0, float(String(arg).get_slice("=", 1)))
@@ -3070,15 +3112,21 @@ func _init_hitch_log() -> void:
 		push_warning("hitch log open failed: %s" % _hitch_log_path)
 		return
 	print("[hitch] log=", ProjectSettings.globalize_path(_hitch_log_path),
-		" threshold=%s budget=%.1fms" % [
+		" threshold=%s budget=%s" % [
 			("%.1fms" % _hitch_threshold_ms) if _hitch_threshold_ms > 0.0 else "auto",
-			_hitch_budget_ms])
+			("%.1fms" % _hitch_budget_ms) if _hitch_budget_ms > 0.0 else "unlimited",
+		])
 
 
-## 一帧算不算「看得出来卡了一下」：超过帧预算的 1.8 倍，或超过最近中位帧的 2 倍。
+## 一帧算不算「看得出来卡了一下」。
+## 有目标帧时按帧预算；不设上限（unlimited）时没人告诉我们该多快，就按最近中位帧的相对倍数。
 func _hitch_limit_ms() -> float:
 	if _hitch_threshold_ms > 0.0:
 		return _hitch_threshold_ms
+	if _hitch_budget_ms <= 0.0:
+		if _hitch_median_ms > 0.0:
+			return maxf(8.0, _hitch_median_ms * 2.0)
+		return 25.0
 	var limit := maxf(10.0, _hitch_budget_ms * 1.8)
 	if _hitch_median_ms > 0.0:
 		limit = maxf(limit, _hitch_median_ms * 2.0)
@@ -3849,18 +3897,19 @@ func _probe_frame_time() -> void:
 	var p99 := float(sorted[int(n * 0.99)]) / 1000.0
 	var worst := float(sorted[n - 1]) / 1000.0
 	var budget := _frame_budget_ms()
-	# 掉帧窗口：不看相对中位数，直接数「这一帧够不够放一帧」，120/240Hz 下的顿一下才算数。
+	# 掉帧窗口：数「这一帧还装不装得下一帧」，而不是相对中位数。不设上限时没有目标帧，
+	# 就用检测器自己的阈值（相对中位帧）当基准。
+	var ref := budget * 1.25 if budget > 0.0 else _hitch_limit_ms()
 	var over := 0
-	if budget > 0.0:
-		for value in sorted:
-			if float(value) / 1000.0 > budget * 1.25:
-				over += 1
+	for value in sorted:
+		if float(value) / 1000.0 > ref:
+			over += 1
 	var spikes := 0
 	for value in sorted:
 		if float(value) > float(sorted[n / 2]) * 2.0:
 			spikes += 1
 	if _hitch_log != null:
-		_write_frame_window(n, median, p95, p99, worst, over, budget)
+		_write_frame_window(n, median, p95, p99, worst, over, ref)
 		_hitch_median_ms = median
 	# 弱机保护：连续两个统计窗口都装不下目标帧时降一档画质（只降不升，避免来回抖）。
 	if budget > 0.0 and median > budget * 1.12:

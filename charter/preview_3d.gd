@@ -12,6 +12,8 @@ signal command_selected(command: AlphaCommand)
 const RING_WIDTH := 4.0
 const GLOW_WIDTH := 18.0
 const PREVIEW_MARGIN := 1.24
+## 判定环投影阴影的带宽。阴影的位移取它的一半，上沿才贴着环线。
+const RING_SHADOW_WIDTH := 30.0
 ## 鼠标视差的最大倾斜角（度）。试玩固定 7°，编辑器预览用这个值。
 const MOUSE_TILT_DEGREES := 11.0
 ## Path / Trace 的视觉尺寸：相对旧版 ×2。只放大笔画与头尾，不改轨迹几何与判定。
@@ -1147,7 +1149,8 @@ func _build_3d() -> void:
 	_ring_root.add_child(_bezel_mesh)
 	_build_bezel_gpu()
 	_shadow_mesh = MeshInstance3D.new()
-	_shadow_mesh.position = Vector3(0, -26, -2)
+	# 阴影带贴着环线往下投：位移取半个带宽，环带的上沿正好压在环线上，中间不漏缝。
+	_shadow_mesh.position = Vector3(0, -RING_SHADOW_WIDTH * 0.5, -2)
 	_ring_root.add_child(_shadow_mesh)
 	_glow_mesh = MeshInstance3D.new()
 	_ring_root.add_child(_glow_mesh)
@@ -1510,7 +1513,7 @@ func _update_ring_mesh(chart: Chart, beat: float) -> void:
 	var normals := ribbon_normals(ring)
 	_ring_surface.update(ring, normals, gaps, _ring_line_width)
 	_glow_surface.update(ring, normals, gaps, _ring_glow_width)
-	_shadow_surface.update(ring, normals, gaps, 30.0)
+	_shadow_surface.update(ring, normals, gaps, RING_SHADOW_WIDTH)
 	_last_mesh_beat = beat
 	_mesh_dirty = false
 

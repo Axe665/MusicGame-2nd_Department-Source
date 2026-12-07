@@ -423,3 +423,21 @@ renderer/rendering_method.web="gl_compatibility"
 - 回退：`MultiMesh` 不可用时仍走 `draw_circle`。
 - 注意：这降的是 CPU 提交，不是 GPU 利用率。continue 做纹理图集能再压一截，但会碰
   NoteSkin 的每宽度贴图缓存和透明排序，视觉风险大于收益。
+
+### 试玩开局那一帧的卡顿
+
+`--hitch-log` 在真机（RX 7600M XT / 240Hz / 无帧率上限）抓到的问题不是偶发，而是**每局开局必现**：
+
+| 位置 | gap | 脚本 |
+|---|---|---|
+| 进局瞬间（countdown 结束） | 55–93ms | `_process` < 2ms |
+
+根因是统一混音的**起播前同步预读**：`_wait_music_prefill()` 在 `_start_play()` 里忙等解码线程把 0.25s
+源帧推进原生环（最多等 1s，实测 50–90ms）。这段时间画面完全不动，而音频线程不受影响，
+所以表现为「只有画面卡」。
+
+改法：把「开环 + 预读」提前到准备层（`_prepare_audio()` 结束时），起播时如果位置没变就直接复用，
+不再重建环、不再阻塞。测量：`_start_audio()` 从 ~90ms 降到 **2.1ms**，开局那一帧的 gap 从 93ms 降到 42ms。
+
+剩下的 ~40ms 不在脚本里（`_process` 全程 < 8ms，也没有 video 依赖：关掉视频同样有），
+目前怀疑是引擎/驱动的首帧提交，继续用 `--hitch-log` 跟踪。
