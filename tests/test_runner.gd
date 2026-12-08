@@ -4466,24 +4466,29 @@ Animation,Foreground,Centre,"anim.png",10,10,4,120,1
 	board.invalidate()
 	ok(board._ensure_sampler(), "the native storyboard sampler is available")
 	var mismatches := 0
-	for ti in times.size():
-		var frame := board.sample_flat(float(times[ti]))
-		var shot: Array = slow[ti]
-		if frame.count != shot.size():
-			mismatches += 1
-			continue
-		for i in frame.count:
-			var state: Storyboard.State = frame.states[i]
-			var ref: Dictionary = shot[i]
-			if frame.sprites[i] != ref["sprite"] \
-					or state.pos.distance_to(ref["pos"]) > 0.0001 \
-					or state.scale.distance_to(ref["scale"]) > 0.0001 \
-					or absf(state.rotation - float(ref["rotation"])) > 0.0001 \
-					or absf(state.alpha - float(ref["alpha"])) > 0.0001 \
-					or state.colour != ref["colour"] \
-					or state.frame != int(ref["frame"]) \
-					or state.additive != bool(ref["additive"]):
+	# 正放和倒放各比一遍：命令游标回退/跳转也要和 GDScript 一致。
+	for reversed in [false, true]:
+		var order: Array = range(times.size())
+		if reversed:
+			order.reverse()
+		for ti in order:
+			var frame := board.sample_flat(float(times[ti]))
+			var shot: Array = slow[ti]
+			if frame.count != shot.size():
 				mismatches += 1
+				continue
+			for i in frame.count:
+				var state: Storyboard.State = frame.states[i]
+				var ref: Dictionary = shot[i]
+				if frame.sprites[i] != ref["sprite"] \
+						or state.pos.distance_to(ref["pos"]) > 0.0001 \
+						or state.scale.distance_to(ref["scale"]) > 0.0001 \
+						or absf(state.rotation - float(ref["rotation"])) > 0.0001 \
+						or absf(state.alpha - float(ref["alpha"])) > 0.0001 \
+						or state.colour != ref["colour"] \
+						or state.frame != int(ref["frame"]) \
+						or state.additive != bool(ref["additive"]):
+					mismatches += 1
 	eq(mismatches, 0, "native storyboard sampling matches the GDScript fallback")
 	# 只读路径也要能切回 GDScript（扩展缺失/旧 DLL 的回退）。
 	board.use_native = false
