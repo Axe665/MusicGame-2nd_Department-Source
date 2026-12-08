@@ -7176,7 +7176,9 @@ func _draw_onion(canvas: Control, chart: Chart, beat: float) -> void:
 
 
 func _draw_boundary_controls(canvas: Control, chart: Chart) -> void:
-	if not show_debug and not (_app != null and _app.boundary_mode):
+	# 试玩只认 show_debug：环编辑器开着 boundary_mode 时，这几百个 draw_rect
+	# 会跟着进试玩，每帧白烧一截帧时间。
+	if not show_debug and (playtest_mode or _app == null or not _app.boundary_mode):
 		return
 	var shape := _active_shape()
 	if shape == null:
@@ -8687,6 +8689,14 @@ func _segment_near_band(band: Array[Vector2], from: Vector2, to: Vector2, tolera
 		if pair.size() >= 2 and pair[0].distance_to(pair[1]) <= tolerance:
 			return true
 	return false
+
+
+## 判定用的金键中心：只投一个点。bell_screen 会采样整条弧（10–96 个点），
+## 每帧给每个已预备的铃都调一次太贵；这里和弧带中点同角同半径。
+func bell_center_screen(note: Note, beat: float) -> Vector2:
+	if get_chart() == null:
+		return Vector2.INF
+	return _arc_point_scaled(note.center_u * 360.0, beat, _note_visual_radius(note, beat))
 
 
 ## 金键的屏幕形态：外圈取弧带中点，圆心取圆心金点。

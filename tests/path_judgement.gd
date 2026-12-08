@@ -398,8 +398,8 @@ func _test_playtest() -> void:
 		tracker.cleared[group] = 1
 	tracker.next_gate = tracker.group_count - 1
 	_at(run, 3351.0, head)
-	check(int(run._tier_counts["GOOD"]) == 1 and run._miss_count == 0,
-		"missing only the last group earns GOOD instead of a miss")
+	check(int(run._tier_counts.get("GOOD", 0)) == 0 and run._miss_count == 1,
+		"missing only the last group is a normal MISS, not a free GOOD")
 
 	_reset(run, chart)
 	head = run._preview.path_point(note, 0.0, 2.0)
@@ -687,10 +687,31 @@ func _test_bell_judgement() -> void:
 		"a single frame sweeping across the gold note arms it")
 	run._judge_bell(band, target, beat, point)
 	check(bool(run._states[1]["done"]), "the gold note resolves on the judgement line")
-	check(int(run._tier_counts["PERFECT"]) == 1, "presence scores a PERFECT")
+	check(int(run._tier_counts.get("GOOD", 0)) == 1,
+		"sweeping across the gold note 105ms early scores GOOD")
 	check(run._combo == 1, "a gold note adds combo")
-	check(run._errors.is_empty(), "a gold note never feeds BIA")
+	check(run._errors.size() == 1 and is_equal_approx(run._errors[0], -105.0),
+		"a gold note feeds one timing sample at the closest approach")
 	run.queue_free()
+	await process_frame
+
+	# 停在键上：每帧距离都相等，取离判定线最近的那一帧，结算为 PERFECT。
+	var parked := Playtest.new()
+	parked.path_input_logging = false
+	root.add_child(parked)
+	await process_frame
+	parked.setup(chart, 0.0, "")
+	parked.set_process(false)
+	parked._preview.prepare_playtest_frame(beat, 0.0)
+	parked._judge_bell(band, target - 105.0, beat, point)
+	parked._judge_bell(band, target - 40.0, beat, point)
+	parked._judge_bell(band, target, beat, point)
+	check(bool(parked._states[1]["done"]), "a parked cursor still resolves on the line")
+	check(int(parked._tier_counts.get("PERFECT", 0)) == 1,
+		"a parked cursor scores PERFECT from the closest approach")
+	check(parked._errors.size() == 1 and is_equal_approx(parked._errors[0], -40.0),
+		"tied distances pick the frame nearest the judgement line")
+	parked.queue_free()
 	await process_frame
 
 	var miss := Playtest.new()
@@ -829,9 +850,10 @@ func _test_press_interval() -> void:
 	run.setup(chart, 0.0, "")
 	run.set_process(false)
 	run._last_frame_ms = 33.0
+	run._last_judge_ms = 967.0
 	var span: Vector2 = run._input_interval(1000.0)
-	check(is_equal_approx(span.y - span.x, 33.0), "a press spans the last frame")
-	run._last_frame_ms = 400.0
+	check(is_equal_approx(span.y - span.x, 33.0), "a press spans the judge-clock gap")
+	run._last_judge_ms = 0.0
 	check(is_equal_approx(run._input_interval(1000.0).x, 1000.0 - Playtest.INPUT_SPAN_MAX_MS), "a long stall stops widening at the cap")
 	run._preview.prepare_playtest_frame(1.0, 0.0)
 	var point: Vector2 = run._preview.note_head_screen(tap, 1.0)
@@ -909,8 +931,8 @@ func _test_real_motion() -> void:
 	app.playtest_offset_ms = 0.0
 
 
-## 画面追赶期：判定几何必须用这一帧画出来的拍号（不能画 visual、判 audio），
-## 单帧不瞬移，追上后自动回到音频拍。
+## 卡顿后的时钟行为：判定只认音频拍；画面落后不超过 VISUAL_SNAP_MS 时逐帧追，
+## 超过就直落回音频（否则画的和判的会差快一秒）。
 func _test_catchup_beat_sync() -> void:
 	var chart := _chart()
 	var run := Playtest.new()
@@ -920,7 +942,6 @@ func _test_catchup_beat_sync() -> void:
 	run.setup(chart, 0.0, "")
 	run.set_process(false)
 	run._preview.mouse_tilt = false
-	# Path 身体第 2 拍起手：音频钟落后 500ms 后这颗 Path 仍在判定范围内。
 	var base_ms := chart.timing.beat_to_chart_ms(2.0)
 	run._visual_ms = base_ms
 	run._last_chart_ms = -INF
@@ -928,39 +949,28 @@ func _test_catchup_beat_sync() -> void:
 	run._process(1.0 / 60.0)
 	check(is_equal_approx(run._preview.time_beat, run._judge_beat_now),
 		"a normal frame judges at the drawn beat")
-	# 卡顿 500ms：音频钟一次跳 500ms，画面从原处逐帧追。
-	run._clock.start(base_ms + 500.0, Time.get_ticks_usec())
-	run._process(0.5)
-	var hitched_gap := run._last_chart_ms - run._visual_ms
-	check(hitched_gap > 200.0, "a 500ms hitch leaves the display behind the audio clock")
-	var synced := is_equal_approx(run._preview.time_beat, run._judge_beat_now)
-	var close := true
-	var max_jump := 0.0
-	var prev_visual := run._visual_ms
-	var prev_gap := hitched_gap
+	# 小卡顿 100ms：画面逐帧追，判定仍按音频拍。
+	run._clock.start(base_ms + 100.0, Time.get_ticks_usec())
+	run._process(1.0 / 60.0)
+	var lag := run._last_chart_ms - run._visual_ms
+	check(lag > 20.0, "a 100ms hitch leaves the display behind the audio clock")
+	check(is_equal_approx(run._judge_beat_now, chart.timing.chart_ms_to_beat(run._last_chart_ms)),
+		"judgement uses the audio beat while the display catches up")
 	var frames := 0
-	while frames < 240:
+	while frames < 60 and run._last_chart_ms - run._visual_ms > 0.001:
 		frames += 1
-		var audio_ms := run._last_chart_ms + 1000.0 / 60.0
-		run._clock.start(audio_ms, Time.get_ticks_usec())
+		run._clock.start(run._last_chart_ms + 1000.0 / 60.0, Time.get_ticks_usec())
 		run._process(1.0 / 60.0)
-		synced = synced and is_equal_approx(run._preview.time_beat, run._judge_beat_now)
-		max_jump = maxf(max_jump, run._visual_ms - prev_visual)
-		prev_visual = run._visual_ms
-		var gap := run._last_chart_ms - run._visual_ms
-		close = close and gap >= -0.01 and gap <= prev_gap + 0.01
-		prev_gap = gap
-		if gap <= 0.001:
-			break
-	check(synced, "every catch-up frame judges at the drawn beat")
-	check(close, "the catch-up gap only shrinks, the display never leads the audio clock")
-	check(max_jump <= VisualClock.MAX_STEP_MS + VisualClock.CATCHUP_MS + 0.01,
-		"no frame advances the display faster than the catch-up step")
-	check(frames > 1, "the hitch takes more than one frame to catch up")
-	check(frames < 120, "a 500ms hitch converges in about a second")
-	var audio_beat := chart.timing.chart_ms_to_beat(run._last_chart_ms)
-	check(is_equal_approx(run._judge_beat_now, audio_beat),
-		"judgement geometry rejoins the audio beat after catch-up")
+	check(frames > 1, "a short hitch takes more than one frame to catch up")
+	check(is_equal_approx(run._visual_ms, run._last_chart_ms), "the display converges to the audio clock")
+	# 长卡顿 500ms：直接落回音频，画面不再落后。
+	var before := run._last_chart_ms
+	run._clock.start(before + 500.0, Time.get_ticks_usec())
+	run._process(1.0 / 60.0)
+	check(absf(run._last_chart_ms - run._visual_ms) < 1.0,
+		"a long hitch snaps the display to the audio clock")
+	check(is_equal_approx(run._judge_beat_now, chart.timing.chart_ms_to_beat(run._last_chart_ms)),
+		"judgement follows the audio clock through a long hitch")
 	check(absf(run._last_chart_ms - run._visual_ms) <= VisualClock.SNAP_MS,
 		"the display clock rejoins the audio clock")
 	run.queue_free()

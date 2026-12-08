@@ -98,6 +98,9 @@ func _initialize() -> void:
 		"test_accuracy_display_modes",
 		"test_anchor_and_bell_samples",
 		"test_hold_head_and_timing_samples",
+		"test_seek_tiering",
+		"test_hold_tail_bands",
+		"test_unknown_note_not_counted",
 		"test_primed_decoder_kept",
 		"test_preview_fit_ignores_unused_shapes",
 		"test_nearest_u",
@@ -379,6 +382,7 @@ func _initialize() -> void:
 		"test_audio_clock_far_error_reanchor",
 		"test_audio_clock_rate",
 		"test_playtest_input_interval",
+		"test_judge_span_substeps",
 		"test_calibration_offset",
 		"test_chart_offset_for_bias",
 		"test_audio_buffer_override",
@@ -2654,7 +2658,7 @@ func test_accuracy_weights_and_limit_penalty() -> bool:
 	return true
 
 
-## 预期样本：Tap/Hold/Seek/Bell=1、带轨迹 Path=2、无轨迹 Path=1、Anchor=2；断连再 +1。
+## 预期样本：Tap/Hold/Seek/Bell=1、带轨迹 Path=2、无轨迹 Path=1、Anchor 对=2、单颗=1；断连再 +1。
 func test_expected_sample_projection() -> bool:
 	var chart := DemoChart.make_empty({"title": "samples", "bpm": 120.0})
 	chart.notes.clear()
@@ -2689,11 +2693,11 @@ func test_expected_sample_projection() -> bool:
 	run.chart = chart
 	run._init_states()
 	eq(run._limit_zones, 2, "two Limit regions are counted")
-	eq(run._base_expected, 11,
-		"tap/hold/seek/bell=1, trail=2, flat=1, anchor pair=2, lone anchor=2")
-	eq(run._expected_total(), 11, "no breaks keeps the base total")
+	eq(run._base_expected, 10,
+		"tap/hold/seek/bell=1, trail=2, flat=1, anchor pair=2, lone anchor=1")
+	eq(run._expected_total(), 10, "no breaks keeps the base total")
 	run._red_breaks = 1
-	eq(run._expected_total(), 12, "each Limit break adds one expected sample")
+	eq(run._expected_total(), 11, "each Limit break adds one expected sample")
 	run.free()
 	return true
 
@@ -2758,10 +2762,55 @@ func test_anchor_and_bell_samples() -> bool:
 	anchor_run._init_states()
 	var anchor_target := float(anchor_run._states[1]["target_ms"])
 	anchor_run._judge_anchor(lone, anchor_target + Playtest.HIT_WINDOW_MS + 1.0, 2.0)
-	eq(anchor_run._judged_total, 2, "an unpaired anchor miss counts two samples")
-	eq(anchor_run._miss_count, 2, "an unpaired anchor miss counts two misses")
-	eq(anchor_run._base_expected, 2, "a lone anchor expects two samples")
+	eq(anchor_run._judged_total, 1, "an unpaired anchor miss counts one sample")
+	eq(anchor_run._miss_count, 1, "an unpaired anchor miss counts one miss")
+	eq(anchor_run._base_expected, 1, "a lone anchor expects one sample")
 	anchor_run.free()
+	# 单颗 Anchor 可打：正常 Tap 窗口内按键，档位取按键误差，1 个样本 +1 连击。
+	var hit_run := Playtest.new()
+	hit_run._preview = preview
+	hit_run.chart = anchor_chart
+	hit_run._init_states()
+	var hit_target := float(hit_run._states[1]["target_ms"])
+	hit_run._press_assignments[1] = {"time": hit_target + 40.0, "lo": hit_target + 40.0,
+		"hi": hit_target + 40.0, "mouse": Vector2(450, 300), "angle": 0.0,
+		"u": 0.0, "valid": true, "key": 65}
+	hit_run._judge_anchor(lone, hit_target + 40.0, 2.0)
+	eq(bool(hit_run._states[1]["done"]), true, "an unpaired anchor resolves on a press")
+	eq(int(hit_run._tier_counts["PERFECT"]), 1, "an unpaired anchor is graded from the press error")
+	eq(hit_run._judged_total, 1, "a single anchor hit is one sample")
+	eq(hit_run._combo, 1, "a single anchor hit adds one combo")
+	eq(hit_run._errors.size(), 1, "a single anchor hit feeds one timing sample")
+	near(hit_run._errors[0], 40.0, 0.001, "the anchor sample is the press error")
+	hit_run.free()
+	# 伙伴被禁用时，启用的一颗按单颗 Anchor 结算，不再是不可打的空转。
+	var pair_chart := DemoChart.make_empty({"title": "anchor-disabled", "bpm": 120.0})
+	pair_chart.notes.clear()
+	var pair_a := Note.new("anchor", 2.0, 0.0, 0.0)
+	pair_a.id = 1
+	pair_a.pair_id = "P"
+	var pair_b := Note.new("anchor", 2.0, 180.0, 0.0)
+	pair_b.id = 2
+	pair_b.pair_id = "P"
+	pair_b.enabled = false
+	pair_chart.notes = [pair_a, pair_b]
+	preview.chart_override = pair_chart
+	preview.prepare_playtest_frame(2.0, 0.0)
+	var disabled_run := Playtest.new()
+	disabled_run._preview = preview
+	disabled_run.chart = pair_chart
+	disabled_run._init_states()
+	eq(disabled_run._states.size(), 1, "a disabled partner is not judged")
+	eq(bool(disabled_run._states[1].get("anchor_unpaired", false)), true,
+		"an anchor whose partner is disabled becomes a single judgement point")
+	eq(disabled_run._base_expected, 1, "the disabled partner does not add samples")
+	var disabled_target := float(disabled_run._states[1]["target_ms"])
+	disabled_run._press_assignments[1] = {"time": disabled_target + 10.0,
+		"lo": disabled_target + 10.0, "hi": disabled_target + 10.0,
+		"mouse": Vector2(450, 300), "angle": 0.0, "u": 0.0, "valid": true, "key": 65}
+	disabled_run._judge_anchor(pair_a, disabled_target + 10.0, 2.0)
+	eq(disabled_run._combo, 1, "the enabled anchor is hittable with a disabled partner")
+	disabled_run.free()
 	var bell_chart := DemoChart.make_empty({"title": "bell-samples", "bpm": 120.0})
 	bell_chart.notes.clear()
 	var bell := Note.new("bell", 2.0, 0.0, 30.0)
@@ -2776,9 +2825,11 @@ func test_anchor_and_bell_samples() -> bool:
 	bell_run._init_states()
 	bell_run._states[1]["armed"] = true
 	bell_run._judge_bell(bell, float(bell_run._states[1]["target_ms"]), 2.0, Vector2.ZERO)
-	eq(int(bell_run._tier_counts["PERFECT"]), 1, "a Bell hit is PERFECT")
+	eq(int(bell_run._tier_counts["CRITICAL"]), 1, "a Bell on the line is CRITICAL")
 	eq(bell_run._judged_total, 1, "a Bell hit is one accuracy sample")
-	near(bell_run._accuracy(), 100.0, 0.001, "a perfect Bell gives 100%")
+	near(bell_run._accuracy(), 102.0, 0.001, "a critical Bell gives 102%")
+	eq(bell_run._errors.size(), 1, "a Bell hit feeds one timing sample")
+	near(bell_run._errors[0], 0.0, 0.001, "the Bell sample is the closest contact time")
 	bell_run.free()
 	var missed_run := Playtest.new()
 	missed_run._preview = preview
@@ -2795,7 +2846,7 @@ func test_anchor_and_bell_samples() -> bool:
 	return true
 
 
-## Hold 头判计入最终档；bias/UR 只收按键时间，Hold 尾和 Seek 不进样本。
+## Hold 头判计入最终档；bias/UR 只收按键时间，Hold 尾不进样本（Seek 进）。
 func test_hold_head_and_timing_samples() -> bool:
 	eq(Playtest.worse_tier("PERFECT", "GREAT"), "GREAT", "the worse hold tier wins")
 	eq(Playtest.worse_tier("BAD", "PERFECT"), "BAD", "a bad head cannot be washed by a perfect tail")
@@ -2868,7 +2919,8 @@ func test_hold_head_and_timing_samples() -> bool:
 	tail_run._keys_held.erase(65)
 	tail_run._release_ms[65] = early_ms
 	tail_run._judge_hold(tail_note, early_ms + Playtest.HOLD_RELEASE_GRACE_MS + 1.0, 3.0)
-	eq(int(tail_run._tier_counts["GOOD"]), 1, "an early release can still be GOOD")
+	eq(int(tail_run._tier_counts["BAD"]), 1, "releasing a quarter of the way through is BAD")
+	eq(int(tail_run._tier_counts.get("GOOD", 0)), 0, "a short hold no longer falls back to a free GOOD")
 	eq(tail_run._preview._note_pops.size(), pops_after_head + 1, "a non-perfect tail keeps its burst")
 	tail_run._preview.free()
 	tail_run.free()
@@ -2902,7 +2954,7 @@ func test_hold_head_and_timing_samples() -> bool:
 		"holding to the end never adds a tail burst, even with a GREAT head")
 	end_run._preview.free()
 	end_run.free()
-	# Seek 只有 PERFECT/MISS：滚轮不进 bias/UR。
+	# Seek 按完成 flick 的那一格分档，并进一个时间样本。
 	var seek_chart := DemoChart.make_empty({"title": "seek", "bpm": 120.0})
 	seek_chart.notes.clear()
 	var seek := Note.new("seek", 4.0, 0.0, 360.0)
@@ -2921,10 +2973,119 @@ func test_hold_head_and_timing_samples() -> bool:
 		seek_run._seek_presses.append({"time": seek_target - 140.0, "lo": seek_target - 140.0,
 			"hi": seek_target - 140.0, "orien": 0, "mouse": Vector2(450, 300)})
 	seek_run._judge_seek(seek, seek_target - 140.0, 4.0)
-	eq(int(seek_run._tier_counts["PERFECT"]), 1, "a seek flick is perfect")
-	eq(seek_run._errors.size(), 0, "a seek is not a timing sample")
+	eq(int(seek_run._tier_counts["GOOD"]), 1, "an early seek flick is graded GOOD")
+	eq(seek_run._errors.size(), 1, "a seek feeds one timing sample")
+	near(seek_run._errors[0], -140.0, 0.001, "the seek sample is the completing notch time")
 	seek_run._preview.free()
 	seek_run.free()
+	return true
+
+
+## Seek 也按完成 flick 的那一格分档，并且进一个时间样本。
+func test_seek_tiering() -> bool:
+	var chart := DemoChart.make_empty({"title": "seek-tier", "bpm": 120.0})
+	chart.notes.clear()
+	var seek := Note.new("seek", 4.0, 0.0, 360.0)
+	seek.id = 1
+	chart.notes.append(seek)
+	for case in [[0.0, "CRITICAL"], [40.0, "PERFECT"], [80.0, "GREAT"], [130.0, "GOOD"]]:
+		var offset: float = case[0]
+		var expected: String = case[1]
+		var run := Playtest.new()
+		run.chart = chart
+		run._preview = Preview3D.new()
+		run._preview.chart_override = chart
+		run._preview.follow_app = false
+		run._preview.playtest_mode = true
+		run._preview.size = Vector2(900, 600)
+		run._preview.time_beat = 4.0
+		run._init_states()
+		var target := float(run._states[1]["target_ms"])
+		for _tick in 2:
+			run._seek_presses.append({"time": target + offset, "lo": target + offset,
+				"hi": target + offset, "orien": 0, "mouse": Vector2(450, 300)})
+		run._judge_seek(seek, target + offset, 4.0)
+		eq(bool(run._states[1]["done"]), true, "a seek resolves by its completion notch")
+		eq(int(run._tier_counts.get(expected, 0)), 1,
+			"a seek %sms late is %s" % [offset, expected])
+		eq(run._errors.size(), 1, "a seek feeds one timing sample")
+		near(run._errors[0], offset, 0.001, "the seek sample is the completing notch time")
+		run._preview.free()
+		run.free()
+	return true
+
+
+## Hold 尾判按实际按住的比例分 5 档；不足 10% 整颗 MISS。
+func test_hold_tail_bands() -> bool:
+	eq(Playtest.hold_tail_tier(0.95), "CRITICAL", "held 95% is critical")
+	eq(Playtest.hold_tail_tier(0.75), "GREAT", "held 75% is great")
+	eq(Playtest.hold_tail_tier(0.50), "GOOD", "held 50% is good")
+	eq(Playtest.hold_tail_tier(0.20), "BAD", "held 20% is bad")
+	eq(Playtest.hold_tail_tier(0.05), "MISS", "held 5% is a miss")
+	var chart := DemoChart.make_empty({"title": "hold-bands", "bpm": 120.0})
+	chart.notes.clear()
+	var note := Note.new("hold", 2.0, 30.0, 62.0)
+	note.id = 1
+	note.end_beat = 8.0
+	chart.notes.append(note)
+	var run := Playtest.new()
+	run.chart = chart
+	run._preview = Preview3D.new()
+	run._preview.chart_override = chart
+	run._preview.follow_app = false
+	run._preview.playtest_mode = true
+	run._preview.size = Vector2(900, 600)
+	run._preview.time_beat = 2.0
+	run._init_states()
+	var target := float(run._states[1]["target_ms"])
+	run._press_assignments[1] = {"time": target, "lo": target, "hi": target,
+		"mouse": Vector2(450, 300), "angle": 30.0, "u": 30.0 / 360.0, "valid": true, "key": 65}
+	run._keys_held[65] = true
+	run._judge_hold(note, target, 2.0)
+	var end_ms := float(run._states[1]["end_ms"])
+	var release_ms := target + (end_ms - target) * 0.05
+	run._keys_held.erase(65)
+	run._release_ms[65] = release_ms
+	run._judge_hold(note, release_ms + Playtest.HOLD_RELEASE_GRACE_MS + 1.0, 2.0)
+	eq(int(run._tier_counts["MISS"]), 1, "a hold released under 10% is a MISS")
+	eq(run._miss_count, 1, "the MISS tail is one miss")
+	eq(run._combo, 0, "the MISS tail breaks combo")
+	eq(run._judged_total, 1, "the MISS tail is the hold's one accuracy sample")
+	eq(run._errors.size(), 1, "only the head press is a timing sample")
+	run._preview.free()
+	run.free()
+	return true
+
+
+## 未知音符类型不参与判定，也不进准确率分母；校验器要报错。
+func test_unknown_note_not_counted() -> bool:
+	var chart := DemoChart.make_empty({"title": "unknown-note", "bpm": 120.0})
+	chart.notes.clear()
+	var tap := Note.new("tap", 2.0, 0.0, 60.0)
+	tap.id = 1
+	chart.notes.append(tap)
+	var bogus := Note.from_dict({"id": 2, "type": "mystery", "beat": 3.0})
+	chart.notes.append(bogus)
+	eq(bogus.type, "mystery", "from_dict keeps an unknown type")
+	var run := Playtest.new()
+	run.chart = chart
+	run._preview = Preview3D.new()
+	run._preview.chart_override = chart
+	run._preview.follow_app = false
+	run._preview.playtest_mode = true
+	run._preview.size = Vector2(900, 600)
+	run._init_states()
+	eq(run._base_expected, 1, "only the tap is counted in the expected denominator")
+	eq(run._ordered_notes.size(), 1, "unknown types are not judged")
+	var issues := Validator.validate(chart, false)
+	var found := false
+	for issue in Validator.errors(issues):
+		if String(issue.get("message", "")).contains("未知"):
+			found = true
+			break
+	ok(found, "validator reports the unknown note type")
+	run._preview.free()
+	run.free()
 	return true
 
 
@@ -7924,23 +8085,29 @@ func test_ring_sector_and_tail_tier() -> bool:
 	eq(Preview3D.ring_sector(22.6), 1, "just after the boundary moves to sector 1")
 	eq(Preview3D.ring_sector(90.0), 2, "sector 2 centred on right")
 	eq(Preview3D.ring_sector(337.6), 0, "wrap-around closes back into sector 0")
-	# 星尾独立档位：PERFECT ±120 / GREAT ±180 / GOOD ±300；早到不 Miss。
+	# 星尾独立档位：CRITICAL 晚到 ≤25ms（早到 ≤25ms 也算）/ PERFECT ±120 /
+	# GREAT ±180 / GOOD ±300 / BAD 300–350ms，早到不 Miss。
+	eq(Playtest.tail_tier(-10.0), "CRITICAL", "a tail within 25ms early is critical")
+	eq(Playtest.tail_tier(10.0), "CRITICAL", "a tail within 25ms late is critical")
 	eq(Playtest.tail_tier(-119.0), "PERFECT", "tail within 120ms is perfect")
 	eq(Playtest.tail_tier(121.0), "GREAT", "tail 121ms is great")
 	eq(Playtest.tail_tier(-181.0), "GOOD", "tail 181ms early is good")
-	eq(Playtest.tail_tier(301.0), "MISS", "late tail beyond 300ms is a miss")
+	eq(Playtest.tail_tier(301.0), "BAD", "late tail past GOOD is BAD, not a miss")
+	eq(Playtest.tail_tier(401.0), "MISS", "late tail beyond BAD_MS is a miss")
 	eq(Playtest.tail_tier(-360.0), "GOOD", "early tail never falls to miss")
 	eq(Playtest.tail_tier(-203.6), "GOOD", "the one real-log outlier drops to good under the tighter window")
 	# 星星入尾区参考：入口 0ms / 终点 dwell 都算 PERFECT；
 	# 早到用 dwell/4 扩展，晚到仍按终点。
 	eq(Playtest.tail_tier(0.0, 472.0), "PERFECT", "tail at the zone entry is perfect")
 	eq(Playtest.tail_tier(472.0, 472.0), "PERFECT", "tail at the slide end is still perfect")
+	eq(Playtest.tail_tier(472.0 + 10.0, 472.0), "CRITICAL", "a tail just after the end is critical")
 	eq(Playtest.tail_tier(-238.0, 472.0), "PERFECT", "early tail up to the dwell-extended perfect is perfect")
 	eq(Playtest.tail_tier(-268.0, 472.0), "GREAT", "early tail past the extended perfect is great")
 	eq(Playtest.tail_tier(-300.0, 472.0), "GOOD", "early tail past the extended great is good")
 	eq(Playtest.tail_tier(-400.0, 472.0), "GOOD", "very early tail stays good")
 	eq(Playtest.tail_tier(472.0 + 121.0, 472.0), "GREAT", "late tail is measured from the end")
-	eq(Playtest.tail_tier(472.0 + 301.0, 472.0), "MISS", "late tail beyond end + 300 is a miss")
+	eq(Playtest.tail_tier(472.0 + 301.0, 472.0), "BAD", "late tail past end + 300 is BAD")
+	eq(Playtest.tail_tier(472.0 + 401.0, 472.0), "MISS", "late tail beyond the BAD window is a miss")
 	eq(Playtest.tail_tier(472.0 + 100.0, 472.0), "PERFECT", "completion after the end but inside the window")
 	return true
 
@@ -9661,19 +9828,63 @@ func test_audio_clock_rate() -> bool:
 	return true
 
 
-## 按键不确定度按谱面时间算：_last_frame_ms 是墙钟，倍速下要乘回 playback_rate。
+## 按键不确定度按音频时钟算：渲染帧长只决定「多久判一次」，不决定区间。
+class JudgeSpanProbe:
+	extends Playtest
+
+	var calls: Array[float] = []
+
+	func _judge_all(ms: float, _beat: float) -> void:
+		calls.append(ms)
+
+
+func test_judge_span_substeps() -> bool:
+	var p := JudgeSpanProbe.new()
+	p._last_judge_ms = 1000.0
+	p._judge_span(1016.7, 0.0)
+	eq(p.calls.size(), 5, "a 16.7ms frame is resolved in 4.17ms substeps plus the final tick")
+	var widest := 0.0
+	for i in range(1, p.calls.size()):
+		widest = maxf(widest, p.calls[i] - p.calls[i - 1])
+	ok(widest <= Playtest.JUDGE_STEP_MS + 0.001, "no substep is wider than the judge step")
+	near(p.calls[p.calls.size() - 1], 1016.7, 0.001, "the last tick lands on the audio clock")
+	p.calls.clear()
+	p._last_judge_ms = 1000.0
+	p._judge_span(1400.0, 0.0)
+	eq(p.calls.size(), 1, "a seek or a long pause resolves in one tick")
+	near(p.calls[0], 1400.0, 0.001, "the single tick uses the current audio clock")
+	p.calls.clear()
+	p._last_judge_ms = 1200.0
+	p._judge_span(1100.0, 0.0)
+	eq(p.calls.size(), 1, "a backwards clock resolves in one tick")
+	near(p.calls[0], 1100.0, 0.001, "the backwards tick does not accumulate misses twice")
+	p.calls.clear()
+	p._last_judge_ms = -1.0
+	p._judge_span(500.0, 0.0)
+	eq(p.calls.size(), 1, "the first tick after start never walks the whole chart in substeps")
+	p.free()
+	return true
+
+
 func test_playtest_input_interval() -> bool:
 	var p := Playtest.new()
 	p._last_frame_ms = 16.0
-	p.playback_rate = 1.0
-	near(p._input_interval(1000.0).x, 984.0, 0.001, "1× keeps the frame span")
+	p._last_judge_ms = 984.0
+	near(p._input_interval(1000.0).x, 984.0, 0.001, "the span is the real judge-clock gap")
 	p.playback_rate = 2.0
-	near(p._input_interval(1000.0).x, 968.0, 0.001, "2× doubles the span in chart time")
-	p.playback_rate = 0.5
-	near(p._input_interval(1000.0).x, 992.0, 0.001, "0.5× halves the span in chart time")
+	near(p._input_interval(1000.0).x, 984.0, 0.001, "playback_rate is already inside the clock")
 	p._last_frame_ms = 100.0
-	p.playback_rate = 2.0
-	near(p._input_interval(1000.0).x, 940.0, 0.001, "a long frame is still capped at 60ms")
+	p._last_judge_ms = 960.0
+	near(p._input_interval(1000.0).x, 960.0, 0.001, "a 100ms frame does not widen the span")
+	p._last_judge_ms = 0.0
+	near(p._input_interval(1000.0).x, 1000.0 - Playtest.INPUT_SPAN_MAX_MS, 0.001,
+		"a long stall stops widening at 200ms")
+	p._last_frame_ms = 16.0
+	p.playback_rate = 1.0
+	p._last_judge_ms = 1001.0
+	near(p._input_interval(1000.0).x, 984.0, 0.001, "a backwards clock falls back to the frame span")
+	p._last_judge_ms = -1.0
+	near(p._input_interval(1000.0).x, 984.0, 0.001, "before the first judge tick it uses the frame span")
 	p.free()
 	return true
 

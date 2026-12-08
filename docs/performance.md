@@ -441,3 +441,28 @@ renderer/rendering_method.web="gl_compatibility"
 
 剩下的 ~40ms 不在脚本里（`_process` 全程 < 8ms，也没有 video 依赖：关掉视频同样有），
 目前怀疑是引擎/驱动的首帧提交，继续用 `--hitch-log` 跟踪。
+
+## 2026-12-09：真机 hitch 复现与两个误报/真阻塞
+
+用户在 RX 7600M XT / 2560×1440@240Hz 上带 `--hitch-log` 跑了 5 局（Apollo 谱 1029 音符）。
+
+### 开局 GO 帧（每局必现）
+
+| 位置 | gap | process | draw | underruns |
+|---|---|---|---|---|
+| 倒计时结束、第一颗可打之前（beat ≈ −3） | 78–91ms | 0.9–1.5ms | 0–2.4ms | 0 |
+
+脚本里没有这 80ms：`tex_pending=0`、`tex_cache=235`、`pipeline` 和下一帧完全相同。READY 层只是 `visible=false`，没有 free；首次懒创建（音符贴图、判定字字形、管线）都已经在 READY 阶段付过。剩下的时间是首帧 present/合成器重配/3D 子视口首帧，和上面「试玩开局那一帧的卡顿」是同一处，GDScript 侧没有可改的路径。
+
+### 中段 953ms 阻塞
+
+`gap_ms=953` 而 `frame_ms=270` 不矛盾：引擎把 `delta` 截到 `max_physics_steps_per_frame / physics_ticks_per_second`（默认 8 / 30 ≈ 267ms），所以 270 已经是封顶值，说明这是一次 ≥267ms 的真实阻塞。阻塞期间没有 `_process`，`_perf_frames` 不增长；该 2s 窗口里的 116 帧是阻塞前后的帧，`sections_ms[5]=8.36` 是「阻塞总时长 ÷ 116」摊到最后一层（hud）上的结果，不是 HUD 每帧 8ms（基准 0.16ms/帧）。结论：同样是 canvas 提交/RS/驱动级阻塞，不是脚本。
+
+### 修掉的两处
+
+- `_draw_boundary_controls` 的开关原来是 `show_debug or _app.boundary_mode`：环编辑器开着边界模式时，试玩的 `hud_live` 会每帧画每个顶点句柄和选中段高亮（几百个 `draw_rect`）。现在试玩只认 `show_debug`。
+- `_frame_budget_ms()` 每个统计窗口重读 `screen_get_refresh_rate()`；VRR 会把瞬时刷新率报到 40/125Hz，预算就在 25ms ↔ 8ms 之间跳。现在一局内取见过的最高刷新率，阈值稳定。
+
+### 判定与渲染帧解耦
+
+详见 [playtest.md#时钟](playtest.md#时钟)：判定几何改用音频拍号，判定按 ≤4.17ms 子步补算，按键区间来自音频时钟（上限 200ms）；画面时钟在落后超过 200ms 时直接落回音频。
