@@ -6396,8 +6396,10 @@ func _draw_hold_sector(canvas: Control, chart: Chart, note: Note, t: float, pre:
 	var duration := maxf(0.001, note.duration())
 	var head_start := _spawn_beat(chart, note.beat, note.group_id)
 	var read := maxf(0.001, note.beat - head_start)
-	var outer_scale := clampf((t - head_start) / read, 0.0, 1.0)
-	var inner_scale := clampf((t - note.beat - duration + read) / read, 0.0, 1.0)
+	# 视觉头和尾都要跟判定带一样吃 hs；否则 HS≠1 的导入谱上，头会画在判定位置后面。
+	var speed := note.speed_scale()
+	var outer_scale := clampf((t - head_start) / read * speed, 0.0, 1.0)
+	var inner_scale := clampf((t - note.beat - duration + read) / read * speed, 0.0, 1.0)
 	# 尾端压到环上（inner_scale 到 1）后不再返回：退化成零宽的最后一帧要留着，
 	# 让尾端光带停在环上淡出，而不是当帧消失。
 	if outer_scale <= 0.005:
@@ -6681,23 +6683,61 @@ func _draw_length_band(canvas: Control, chart: Chart, angle: float, width: float
 		return dot
 	# 省电档也只是降采样，不能再低到把长条画成折线。
 	var steps := clampi(int(width / (4.0 if note_detail_fine else 6.0)), 16, 96)
-	var points := PackedVector2Array()
+	# 缺口必须把长条切成多段：以前 split=false 会在断口上画一条直线，
+	# 光标也按那条弦判定。正常无缺口时 runs.size()==1，走和以前完全相同的路径。
+	var runs: Array = []
 	if _ring_arc_ready(chart, t):
-		var runs := _ring_arc_runs(chart, t, angle - width * 0.5, width, steps, radius, 1.0, false)
-		if not runs.is_empty():
-			points = runs[0]
-	if points.is_empty():
+		runs = _ring_arc_runs(chart, t, angle - width * 0.5, width, steps, radius, 1.0, true)
+	if runs.is_empty():
 		var design := _band_design
 		design.clear()
+		var current := PackedVector2Array()
 		for i in steps + 1:
 			var sample_angle := angle - width * 0.5 + width * float(i) / float(steps)
 			var data := _boundary_point(chart, fposmod(sample_angle, 360.0) / 360.0, t)
 			if bool(data.get("gap", false)):
+				if current.size() > 1:
+					runs.append(current)
+				current = PackedVector2Array()
 				continue
-			design.append(data.point * radius)
-		if design.size() < 2:
-			return Vector2(INF, INF)
-		points = _project_design_points(design)
+			current.append(data.point * radius)
+		if current.size() > 1:
+			runs.append(current)
+		var projected_runs: Array = []
+		for piece_design: PackedVector2Array in runs:
+			var projected := _project_design_points(piece_design)
+			if projected.size() >= 2:
+				projected_runs.append(projected)
+		runs = projected_runs
+	if runs.is_empty():
+		return Vector2(INF, INF)
+	if runs.size() > 1:
+		var longest: PackedVector2Array = runs[0]
+		var center_point: Vector2 = longest[longest.size() / 2]
+		var cap_scale := ns * float(_skin()["scale"])
+		for piece: PackedVector2Array in runs:
+			if piece.size() < 2:
+				continue
+			if piece.size() > longest.size():
+				longest = piece
+				center_point = piece[piece.size() / 2]
+			_stroke_band(canvas, piece, color, 18.0 * ns, alpha, -1.0, 0.35 if note_glow else 0.0)
+			if _compat_drawing:
+				for cap in [piece[0], piece[-1]]:
+					canvas.draw_circle(cap, 12.0 * cap_scale, Color(0, 0, 0, 0.66 * alpha))
+					canvas.draw_circle(cap, 9.5 * cap_scale, Color(1, 1, 1, 0.94 * alpha))
+					canvas.draw_circle(cap, 6.0 * cap_scale, Color(color.r, color.g, color.b, alpha))
+			else:
+				_queue_cap(piece[0], 12.0 * cap_scale, color, alpha)
+				_queue_cap(piece[-1], 12.0 * cap_scale, color, alpha)
+		if _compat_drawing:
+			canvas.draw_circle(center_point, 8.0 * cap_scale, Color(0, 0, 0, 0.55 * alpha))
+			canvas.draw_circle(center_point, 6.0 * cap_scale, Color(1, 1, 1, 0.96 * alpha))
+			canvas.draw_circle(center_point, 3.0 * cap_scale, color)
+		else:
+			_queue_cap(center_point, 8.0 * cap_scale, color, alpha)
+		return center_point
+	var points: PackedVector2Array = runs[0]
 	if points.size() < 2:
 		return Vector2(INF, INF)
 	# 胶囊本体（黑描边 + 白边 + 色带 + 高光）永远画；画质项只决定最外层柔光。

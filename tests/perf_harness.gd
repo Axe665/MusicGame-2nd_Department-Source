@@ -307,8 +307,24 @@ func _with_ring(mode: String) -> void:
 	await _frames(4)
 
 
+## 给 playtest 压力谱加演出指令：filter/jline 是每帧扫描的大头，不能没有覆盖。
+func _with_alpha_commands(chart: Chart) -> void:
+	for i in 200:
+		var flash := AlphaCommand.new("FLASH", 390.0 + float(i) * 0.5)
+		flash.id = "perf_flash_%d" % i
+		flash.duration = 2.0
+		chart.commands.append(flash)
+	for i in 20:
+		var line := AlphaCommand.new("JLINE", 395.0 + float(i) * 5.0)
+		line.id = "perf_jline_%d" % i
+		line.duration = 8.0
+		chart.commands.append(line)
+	chart.version += 1
+
+
 func _with_playtest() -> void:
 	var chart := _chart()
+	_with_alpha_commands(chart)
 	var sb_dir := ""
 	for arg in OS.get_cmdline_user_args():
 		var text := String(arg)
@@ -349,13 +365,7 @@ func _with_playtest() -> void:
 		print("PERF playtest.storyboard_ms=%.2f" % sb_ms)
 		print("PERF playtest.storyboard_draws=%d" % probe.draws)
 		probe.queue_free()
-	# 覆盖层每帧重建的纯 CPU 成本（和帧间隔分开：帧间隔有引擎地板）。
-	var draws := maxi(1, int(preview.draw_count))
-	var overlay_ms := float(preview.total_us) / float(draws) / 1000.0
-	_metrics["playtest.overlay_ms"] = overlay_ms
-	_metrics["playtest.overlay_draws"] = float(preview.draw_count)
-	print("PERF playtest.overlay_ms=%.2f" % overlay_ms)
-	print("PERF playtest.overlay_draws=%d" % int(preview.draw_count))
+	# 分层画布后 draw_overlay 不再被调用，overlay_ms/draws 永远是 0；只看 sections。
 	print("PERF playtest.sections %s" % preview.summary())
 	preview.queue_free()
 	await _frames(4)
@@ -388,11 +398,7 @@ func _with_playtest_swipe() -> void:
 		preview.time_beat = 400.0 + _beat_offset(index + 1, chart)
 		var angle := deg_to_rad(float(index) * 12.0)
 		preview.mouse_screen = center + Vector2(cos(angle), sin(angle) * 0.82) * 300.0)
-	var draws := maxi(1, int(preview.draw_count))
-	var overlay_ms := float(preview.total_us) / float(draws) / 1000.0
-	_metrics["playtest_swipe.overlay_ms"] = overlay_ms
-	print("PERF playtest_swipe.overlay_ms=%.2f" % overlay_ms)
-	print("PERF playtest_swipe.overlay_draws=%d" % int(preview.draw_count))
+	# 分层画布后 draw_overlay 不再被调用，overlay_ms/draws 永远是 0；只看 sections。
 	print("PERF playtest_swipe.sections %s" % preview.summary())
 	preview.queue_free()
 	await _frames(4)
@@ -434,11 +440,7 @@ func _with_playtest_fx() -> void:
 		preview.add_track_hit(angle, Color(1, 0.8, 0.9), 30.0)
 		preview.add_hit_pulse(center + Vector2(cos(deg_to_rad(angle)), sin(deg_to_rad(angle))) * 210.0,
 			Color(1, 0.8, 0.9), "PERFECT", "tap", ""))
-	var draws := maxi(1, int(preview.draw_count))
-	var overlay_ms := float(preview.total_us) / float(draws) / 1000.0
-	_metrics["playtest_fx.overlay_ms"] = overlay_ms
-	print("PERF playtest_fx.overlay_ms=%.2f" % overlay_ms)
-	print("PERF playtest_fx.overlay_draws=%d" % int(preview.draw_count))
+	# 分层画布后 draw_overlay 不再被调用，overlay_ms/draws 永远是 0；只看 sections。
 	print("PERF playtest_fx.sections %s" % preview.summary())
 	preview.queue_free()
 	await _frames(4)
