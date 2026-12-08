@@ -1,7 +1,7 @@
 class_name ResultsView
 extends Control
 
-## 试玩结算页：三环（封面 / 五档占比 / 评级刻度）＋ 右列数字 ＋ 底部动作。
+## 试玩结算页：三环（封面 / 六档占比 / 评级刻度）＋ 右列数字 ＋ 底部动作。
 ## 只管显示与入场动画；动作通过 action(id) 交回 Playtest，音频通过信号交给它播。
 ## 版式按 1600×900 设计，整体等比缩放居中，窗口比例变化时不会把环拉成椭圆。
 
@@ -122,7 +122,9 @@ func _build_right_column() -> void:
 	var column := VBoxContainer.new()
 	column.position = RIGHT_RECT.position
 	column.size = RIGHT_RECT.size
-	column.add_theme_constant_override("separation", 12)
+	# 六档明细比原来的五档多一行；间距压到 8，整列底部停在页脚上方 28px。
+	# 保持 12 会撑到 796，回放/导出这一排直接压到页脚按钮上。
+	column.add_theme_constant_override("separation", 8)
 	_design.add_child(column)
 
 	# 准确率 + 个人最佳
@@ -207,7 +209,7 @@ func _build_right_column() -> void:
 	UITheme.style_mono(_path_line, 13, UITheme.MUTED)
 	column.add_child(_path_line)
 
-	# 五档明细
+	# 六档明细
 	var tiers := VBoxContainer.new()
 	tiers.add_theme_constant_override("separation", 5)
 	column.add_child(tiers)
@@ -676,7 +678,7 @@ class GradeRing:
 
 	## 外圈评级刻度的扫开进度 0–1。
 	var reveal := 0.0
-	## 内圈五档占比环的扫开进度 0–1。
+	## 内圈六档占比环的扫开进度 0–1。
 	var donut_reveal := 0.0
 	var accuracy := -1.0
 	## 入场时指针跟着滚动的数值走；-1 = 用最终准确率。
@@ -758,7 +760,7 @@ class GradeRing:
 			])
 			draw_colored_polygon(points, UITheme.ACCENT)
 
-		# 内圈：五档占比。
+		# 内圈：六档占比。
 		var donut_radius := radius - 108.0
 		var donut_width := 24.0
 		draw_arc(center, donut_radius, 0.0, TAU, 96, Color(1, 1, 1, 0.06), donut_width, true)

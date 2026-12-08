@@ -10977,6 +10977,10 @@ func test_results_view_data() -> bool:
 	eq(view._meta.text, "Insane  9.7★  C", "the meta line carries the chart level")
 	eq(view._path_line.text, "Path  FULL 42    FRAY 5    LOST 1", "path results are summarised")
 	eq(view._buttons["apply_bias"].disabled, true, "actions honour their enabled flag")
+	var column: VBoxContainer = view._action_row.get_parent()
+	var column_bottom := ResultsView.RIGHT_RECT.position.y + column.get_combined_minimum_size().y
+	ok(column_bottom <= view._footer.position.y - 16.0,
+		"the right column clears the footer buttons")
 	view.queue_free()
 	return true
 
