@@ -22,7 +22,8 @@ Godot 4.7 GDExtension：把编辑器/试玩每帧重建的绘制几何和故事�
 | `project_ring(ring, gaps, angles, scales, ring_xform, camera_xform, projection, viewport)` | `PackedVector2Array` 屏幕点（缺口为 `Vector2.INF`） | `Preview3D._fx_ring_point` + `project_design` |
 | `project_points(points, ring_xform, camera_xform, projection, viewport)` | `PackedVector2Array` 屏幕点（非有限输入为 `Vector2.INF`） | `Preview3D.project_design` 逐点 |
 | `sparks(ring, gaps, angles, radii, sizes, ages, lives, colors, octagon, ring_xform, camera_xform, projection, viewport)` | `{points, colors, indices}` | `Preview3D._draw_track_sparks` |
-| `TamakiStoryboardSampler.setup(sprites)` / `.sample(ms)` | `{count, indices, pos, scale, rotation, alpha, colour, frame, additive}` | `Storyboard.sample_flat()` 的逐帧状态求值 |
+| `TamakiStoryboardSampler.setup(sprites, texture_index)` / `.sample(ms)` | `{count, indices, pos, scale, rotation, alpha, colour, frame, additive}` | `Storyboard.sample_flat()` 的逐帧状态求值 |
+| `.set_textures(textures, sizes, boost, version)` / `.draw_layer(canvas, indices, ms, ...)` | 直接向 CanvasItem 提交一层故事板 | `Preview3D._draw_storyboard_layers` 的原生直绘 |
 | `local_points(ring, gaps, locals, ring_xform, camera_xform, projection, viewport)` | `PackedVector2Array` 屏幕点（Path 本地极坐标 → 设计 → 相机） | `Preview3D._path_local_design` + `project_design` 逐点 |
 | `arc_runs(ring, gaps, start_deg, span_deg, steps, scale, pull, split, ring_xform, camera_xform, projection, viewport)` | `Array[PackedVector2Array]`，按缺口切段（`split=false` 时跳过缺口保持一段） | `Preview3D._arc_point_scaled` 循环 + 屏幕中心 lerp |
 | `circle_points(radius, start_rad, span_rad, steps, ring_xform, camera_xform, projection, viewport)` | `PackedVector2Array` 理想圆屏幕点 | `Preview3D._draw_seek_warning_arc` |

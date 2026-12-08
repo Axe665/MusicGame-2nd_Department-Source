@@ -738,6 +738,9 @@ var _flat_sprites: Array = []
 var use_native := true
 var _sampler: Object = null
 var _sampler_ready := false
+## 每个 sprite 的贴图编号；同一条 path 共用一个编号，贴图按编号打包传给原生层。
+var _texture_paths := PackedStringArray()
+var _texture_index := PackedInt32Array()
 
 
 func build_index() -> void:
@@ -771,6 +774,58 @@ func invalidate() -> void:
 	_flat_ms = -INF
 	_sampler = null
 	_sampler_ready = false
+	_texture_paths = PackedStringArray()
+	_texture_index = PackedInt32Array()
+
+
+## 同 path 的 sprite 共用一个贴图槽。路径顺序就是返回数组的顺序。
+func _ensure_texture_index() -> void:
+	if _texture_index.size() == sprites.size():
+		return
+	var seen: Dictionary = {}
+	_texture_paths = PackedStringArray()
+	_texture_index = PackedInt32Array()
+	_texture_index.resize(sprites.size())
+	for i in sprites.size():
+		var path: String = (sprites[i] as Sprite).path
+		var slot := int(seen.get(path, -1))
+		if slot < 0:
+			slot = _texture_paths.size()
+			seen[path] = slot
+			_texture_paths.append(path)
+		_texture_index[i] = slot
+
+
+## 去重后的 storyboard 素材路径；预览按这个顺序解析并传贴图。
+func texture_paths() -> PackedStringArray:
+	_ensure_texture_index()
+	return _texture_paths
+
+
+## 当前库是否支持直接提交一层故事板（比 GDScript 逐 sprite draw_* 快）。
+func has_native_draw() -> bool:
+	if not _ensure_sampler():
+		return false
+	return _sampler.has_method("draw_layer")
+
+
+## 贴图只在缓存代次变化时交给原生层一次；之后 draw_layer 不再逐 sprite 查 Resource。
+func set_textures(textures: Array, sizes: PackedVector2Array, boost: PackedFloat64Array,
+		version: int) -> bool:
+	if not _ensure_sampler() or not _sampler.has_method("set_textures"):
+		return false
+	_sampler.call("set_textures", textures, sizes, boost, version)
+	return true
+
+
+## 原生层直接画一层；成功返回绘制数量，失败返回 -1（调用方走 GDScript 回退）。
+func draw_layer(canvas_rid: RID, indices: PackedInt32Array, ms: float,
+		field_scale: float, field_offset: Vector2, additive_only: bool,
+		view_size: Vector2) -> int:
+	if not has_native_draw():
+		return -1
+	return int(_sampler.call("draw_layer", canvas_rid, indices, ms, field_scale, field_offset,
+		additive_only, view_size))
 
 
 ## 换谱/准备阶段预热原生求值器：大谱面 setup 要几十毫秒，别留到第一帧游玩。
@@ -788,7 +843,8 @@ func _ensure_sampler() -> bool:
 	var sampler := NativeDraw.storyboard_sampler()
 	if sampler == null:
 		return false
-	if not bool(sampler.setup(sprites)):
+	_ensure_texture_index()
+	if not bool(sampler.setup(sprites, _texture_index)):
 		return false
 	_sampler = sampler
 	return true

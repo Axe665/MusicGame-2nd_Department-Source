@@ -1,11 +1,15 @@
 #include "storyboard_sampler.h"
 
+#include <godot_cpp/classes/rendering_server.hpp>
+#include <godot_cpp/classes/texture2d.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/packed_color_array.hpp>
 #include <godot_cpp/variant/packed_float64_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/packed_vector2_array.hpp>
+#include <godot_cpp/variant/rect2.hpp>
+#include <godot_cpp/variant/transform2d.hpp>
 
 #include <cmath>
 
@@ -66,8 +70,14 @@ TamakiStoryboardSampler::TamakiStoryboardSampler() {}
 TamakiStoryboardSampler::~TamakiStoryboardSampler() {}
 
 void TamakiStoryboardSampler::_bind_methods() {
-	ClassDB::bind_method(D_METHOD("setup", "sprites"), &TamakiStoryboardSampler::setup);
+	ClassDB::bind_method(D_METHOD("setup", "sprites", "texture_index"), &TamakiStoryboardSampler::setup,
+			DEFVAL(PackedInt32Array()));
 	ClassDB::bind_method(D_METHOD("sample", "ms"), &TamakiStoryboardSampler::sample);
+	ClassDB::bind_method(D_METHOD("set_textures", "textures", "sizes", "boost", "version"),
+			&TamakiStoryboardSampler::set_textures);
+	ClassDB::bind_method(D_METHOD("draw_layer", "canvas", "indices", "ms", "field_scale",
+			"field_offset", "additive_only", "view_size"),
+			&TamakiStoryboardSampler::draw_layer);
 	ClassDB::bind_method(D_METHOD("sprite_count"), &TamakiStoryboardSampler::sprite_count);
 	ClassDB::bind_method(D_METHOD("clear"), &TamakiStoryboardSampler::clear);
 }
@@ -82,9 +92,11 @@ int TamakiStoryboardSampler::sprite_count() const {
 	return (int)sprites.size();
 }
 
-bool TamakiStoryboardSampler::setup(const Array &p_sprites) {
+bool TamakiStoryboardSampler::setup(const Array &p_sprites,
+		const PackedInt32Array &p_texture_index) {
 	clear();
 	sprites.reserve(p_sprites.size());
+	const bool has_texture_index = p_texture_index.size() >= p_sprites.size();
 	for (int i = 0; i < p_sprites.size(); i++) {
 		Object *obj = p_sprites[i];
 		if (obj == nullptr) {
@@ -92,6 +104,8 @@ bool TamakiStoryboardSampler::setup(const Array &p_sprites) {
 		}
 		Sprite sprite;
 		sprite.base = obj->get("pos");
+		sprite.origin = obj->get("origin");
+		sprite.texture_index = has_texture_index ? p_texture_index[i] : -1;
 		Array command_list = obj->get("commands");
 		sprite.has_commands = !command_list.is_empty();
 		sprite.start_time = obj->get("start_time");
@@ -358,6 +372,119 @@ TamakiStoryboardSampler::State TamakiStoryboardSampler::sample_state(
 	fill_state(p_sprite, p_ms, alpha, state);
 	r_visible = true;
 	return state;
+}
+
+Vector2 TamakiStoryboardSampler::anchor_for(int p_origin, Vector2 p_size) {
+	switch (p_origin) {
+		case 1:
+			return Vector2(p_size.x * 0.5f, 0.0f);
+		case 2:
+			return Vector2(p_size.x, 0.0f);
+		case 3:
+			return Vector2(0.0f, p_size.y * 0.5f);
+		case 4:
+			return p_size * 0.5f;
+		case 5:
+			return Vector2(p_size.x, p_size.y * 0.5f);
+		case 6:
+			return Vector2(0.0f, p_size.y);
+		case 7:
+			return Vector2(p_size.x * 0.5f, p_size.y);
+		case 8:
+			return p_size;
+		default:
+			return Vector2();
+	}
+}
+
+Color TamakiStoryboardSampler::item_colour(const Color &p_base, double p_alpha, bool p_additive,
+		Vector2 p_size, Vector2 p_scale, Vector2 p_canvas) {
+	Color colour = p_base;
+	if (colour.r > 0.94f && colour.g > 0.94f && colour.b > 0.94f) {
+		if (p_size.x * p_size.y <= 16.0f && p_scale.x > p_canvas.x * 0.5f) {
+			colour = Color(0.0f, 0.0f, 0.0f, colour.a);
+		}
+	}
+	colour.a = (float)CLAMP(p_alpha, 0.0, 1.0) * colour.a;
+	if (p_additive) {
+		colour.a *= 0.35f;
+	}
+	return colour;
+}
+
+bool TamakiStoryboardSampler::sprite_intersects(Vector2 p_view, Vector2 p_pos, Vector2 p_size,
+		Vector2 p_anchor, Vector2 p_scale, double p_rotation) {
+	const Vector2 center = p_pos + ((p_size * 0.5f - p_anchor) * p_scale).rotated((real_t)p_rotation);
+	const real_t radius = (p_size * p_scale).length() * 0.5f + 4.0f;
+	return Rect2(Vector2(), p_view).grow(radius).has_point(center);
+}
+
+bool TamakiStoryboardSampler::set_textures(const Array &p_textures,
+		const PackedVector2Array &p_sizes, const PackedFloat64Array &p_boost, int p_version) {
+	if (p_version == texture_version) {
+		return true;
+	}
+	texture_version = p_version;
+	texture_rids.clear();
+	texture_sizes.clear();
+	texture_boost.clear();
+	texture_rids.reserve(p_textures.size());
+	for (int i = 0; i < p_textures.size(); i++) {
+		Texture2D *texture = Object::cast_to<Texture2D>(p_textures[i]);
+		texture_rids.push_back(texture != nullptr ? texture->get_rid() : RID());
+		texture_sizes.push_back(i < p_sizes.size() ? p_sizes[i] : Vector2());
+		texture_boost.push_back(i < p_boost.size() ? (real_t)p_boost[i] : (real_t)1.0);
+	}
+	return true;
+}
+
+int TamakiStoryboardSampler::draw_layer(const RID &p_canvas, const PackedInt32Array &p_indices,
+		double p_ms, real_t p_field_scale, Vector2 p_field_offset, bool p_additive_only,
+		Vector2 p_view_size) {
+	if (!configured || !p_canvas.is_valid()) {
+		return 0;
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (rs == nullptr) {
+		return 0;
+	}
+	int drawn = 0;
+	for (int k = 0; k < p_indices.size(); k++) {
+		const int index = p_indices[k];
+		if (index < 0 || index >= (int)sprites.size()) {
+			continue;
+		}
+		Sprite &sprite = sprites[index];
+		bool visible = false;
+		const State state = sample_state(sprite, p_ms, visible);
+		if (!visible || state.additive != p_additive_only) {
+			continue;
+		}
+		const int tex_index = sprite.texture_index;
+		if (tex_index < 0 || tex_index >= (int)texture_rids.size()) {
+			continue;
+		}
+		const RID texture_rid = texture_rids[tex_index];
+		if (!texture_rid.is_valid()) {
+			continue;
+		}
+		const Vector2 size = texture_sizes[tex_index];
+		const Vector2 pos = p_field_offset + state.pos * p_field_scale;
+		const Vector2 sprite_scale = state.scale * p_field_scale * texture_boost[tex_index];
+		const double rotation = state.rotation * Math::PI / 180.0;
+		const Vector2 anchor = anchor_for(sprite.origin, size);
+		if (!sprite_intersects(p_view_size, pos, size, anchor, sprite_scale, rotation)) {
+			continue;
+		}
+		const Color colour = item_colour(state.colour, state.alpha, state.additive,
+				size, sprite_scale, p_view_size);
+		rs->canvas_item_add_set_transform(p_canvas,
+				Transform2D((real_t)rotation, sprite_scale, 0.0f, pos));
+		rs->canvas_item_add_texture_rect(p_canvas, Rect2(-anchor, size), texture_rid, false, colour);
+		drawn++;
+	}
+	rs->canvas_item_add_set_transform(p_canvas, Transform2D());
+	return drawn;
 }
 
 Dictionary TamakiStoryboardSampler::sample(double p_ms) {

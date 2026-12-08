@@ -188,6 +188,8 @@ func _initialize() -> void:
 		"test_storyboard_command_cursor",
 		"test_storyboard_fast_state_matches_object_state",
 		"test_storyboard_native_sample_matches",
+		"test_storyboard_native_draw_layer",
+		"test_storyboard_texture_slots",
 		"test_storyboard_subfolder_asset_path",
 		"test_storyboard_replaces_packaged_background",
 		"test_storyboard_timeline_rows",
@@ -4494,6 +4496,57 @@ Animation,Foreground,Centre,"anim.png",10,10,4,120,1
 	board.use_native = false
 	board.invalidate()
 	eq(board.sample_flat(1234.0).count, (slow[8] as Array).size(), "fallback still samples")
+	return true
+
+
+## 同 path 共用一个贴图槽；原生直绘按槽取 RID，不逐 sprite 查 Resource。
+func test_storyboard_texture_slots() -> bool:
+	var board := Storyboard.parse(
+		"""[Events]
+Sprite,Background,Centre,"a.png",100,100
+Sprite,Foreground,Centre,"a.png",200,200
+Sprite,Overlay,Centre,"b.png",300,300
+""")
+	var paths := board.texture_paths()
+	eq(paths.size(), 2, "two unique storyboard textures")
+	eq(board._texture_index.size(), 3, "one slot per sprite")
+	eq(board._texture_index[0], board._texture_index[1], "the same path shares a slot")
+	ok(board._texture_index[2] != board._texture_index[0], "a different path gets a new slot")
+	return true
+
+
+## 原生直绘：一层一次调用，返回实际提交的 sprite 数；图层/透明度/剔除语义和回退一致。
+func test_storyboard_native_draw_layer() -> bool:
+	var board := Storyboard.parse(
+		"""[Events]
+Sprite,Background,Centre,"a.png",100,100
+ F,0,0,1000,,1
+Sprite,Background,Centre,"a.png",200,200
+ F,0,0,1000,,1
+Sprite,Background,Centre,"a.png",300,300
+ F,0,0,1000,,0
+ F,0,600,1000,,1
+""")
+	board.build_index()
+	ok(board.has_native_draw(), "native storyboard draw is available")
+	var image := Image.create(2, 2, false, Image.FORMAT_RGBA8)
+	image.fill(Color.WHITE)
+	var texture := ImageTexture.create_from_image(image)
+	var textures: Array = [texture]
+	var sizes := PackedVector2Array([Vector2(2, 2)])
+	var boost := PackedFloat64Array([1.0])
+	ok(board.set_textures(textures, sizes, boost, 1), "textures are uploaded once")
+	var control := Control.new()
+	root.add_child(control)
+	var indices := PackedInt32Array([0, 1, 2])
+	var expected := board.sample_flat(500.0, false).count
+	var drawn := board.draw_layer(control.get_canvas_item(), indices, 500.0, 1.0,
+		Vector2.ZERO, false, Vector2(640, 480))
+	eq(drawn, expected, "native draw submits every visible sprite")
+	var additive := board.draw_layer(control.get_canvas_item(), indices, 500.0, 1.0,
+		Vector2.ZERO, true, Vector2(640, 480))
+	eq(additive, 0, "an additive layer skips non-additive sprites")
+	control.queue_free()
 	return true
 
 

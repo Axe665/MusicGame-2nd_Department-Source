@@ -232,6 +232,16 @@ var _sb_render_items: Array = []
 ## 采样后按图层分桶：每层只遍历自己的对象，不用 7 个层各扫一遍全部 items。
 var _sb_layer_items: Dictionary = {}
 var _sb_additive_layer_items: Dictionary = {}
+## 原生直绘：每层只传索引，求值/剔除/变换/贴图都在 C++。测试可关掉走回退。
+var _use_native_storyboard_draw := true
+var _sb_native_draw := false
+var _sb_native_paths := PackedStringArray()
+var _sb_native_textures: Array = []
+var _sb_native_sizes := PackedVector2Array()
+var _sb_native_boost := PackedFloat64Array()
+var _sb_native_tex_generation := -1
+## 图层名 → 该层 sprite 下标（文件顺序）。
+var _sb_layer_indices: Dictionary = {}
 ## 引用文件的全路径只拼一次（以前每帧每张图都要 get_file() + 拼接）。
 var _sb_priority: PackedStringArray = PackedStringArray()
 var _sb_priority_index: int = 0
@@ -386,6 +396,23 @@ class PathStroke:
 	var endpoints_key := ""
 	var head_screen := Vector2(INF, INF)
 	var tail_screen := Vector2(INF, INF)
+	## 每条 run 在整条轨迹上的弧长起点 / 整条弧长：只在重投影或裁切时重建。
+	var run_offsets := PackedFloat64Array()
+	var run_total := 0.0
+
+	func build_run_grid() -> void:
+		if distances.is_empty():
+			run_offsets = PackedFloat64Array()
+			run_total = 0.0
+			return
+		var last: int = distances.size() - 1
+		run_offsets.resize(run_starts.size())
+		for i in run_starts.size():
+			if i == 0 and head_distance >= 0.0:
+				run_offsets[i] = head_distance
+			else:
+				run_offsets[i] = distances[clampi(int(run_starts[i]), 0, last)]
+		run_total = distances[last]
 
 	func clear_geometry() -> void:
 		bands.clear()
@@ -587,6 +614,8 @@ var path_cut_versions: Dictionary = {}
 var _path_sector_cache: Dictionary = {}
 ## 星头判定结果（试玩时由 Playtest 写入）：{hit: bool, beat: float}。
 var _path_head_state: Dictionary = {}
+## get() 的默认值共用一份空字典，别每条 Path 每帧新建一个 {}。
+var _empty_note_state: Dictionary = {}
 ## 试玩判定结果（note.id -> "hit" / "miss" / "holding"）：
 ## 判定一出来音符就退场；hold 头部命中后只隐藏头部，长条继续画。
 var note_states: Dictionary = {}
@@ -3844,6 +3873,49 @@ func _queue_storyboard_redraw() -> void:
 			layer.queue_redraw()
 
 
+## 原生直绘的静态索引：素材路径去重、每层 sprite 下标。换谱时建一次。
+func _build_storyboard_native_draw() -> void:
+	_sb_native_draw = false
+	_sb_native_paths = PackedStringArray()
+	_sb_native_textures = []
+	_sb_native_sizes = PackedVector2Array()
+	_sb_native_boost = PackedFloat64Array()
+	_sb_native_tex_generation = -1
+	_sb_layer_indices.clear()
+	if _storyboard == null:
+		return
+	var refs := _storyboard.texture_paths()
+	_sb_native_paths.resize(refs.size())
+	for i in refs.size():
+		_sb_native_paths[i] = _storyboard_asset_path(refs[i])
+	var buckets: Dictionary = {}
+	for i in _storyboard.sprites.size():
+		var layer_name: String = (_storyboard.sprites[i] as Storyboard.Sprite).layer
+		if not buckets.has(layer_name):
+			buckets[layer_name] = []
+		(buckets[layer_name] as Array).append(i)
+	for layer_name in buckets:
+		_sb_layer_indices[layer_name] = PackedInt32Array(buckets[layer_name])
+	_sb_native_draw = _use_native_storyboard_draw and _storyboard.has_native_draw()
+
+
+## 贴图缓存有变化时重排一次；数量是去重后的素材数，不是 sprite 数。
+func _refresh_storyboard_native_textures() -> void:
+	if _sb_native_tex_generation == _tex_generation:
+		return
+	_sb_native_tex_generation = _tex_generation
+	_sb_native_textures.clear()
+	_sb_native_sizes.resize(_sb_native_paths.size())
+	_sb_native_boost.resize(_sb_native_paths.size())
+	for i in _sb_native_paths.size():
+		var texture: Texture2D = storyboard_texture(_sb_native_paths[i], false)
+		_sb_native_textures.append(texture)
+		_sb_native_sizes[i] = texture.get_size() if texture != null else Vector2.ZERO
+		_sb_native_boost[i] = float(_tex_boost.get(_sb_native_paths[i], 1.0))
+	_storyboard.set_textures(_sb_native_textures, _sb_native_sizes, _sb_native_boost,
+		_sb_native_tex_generation)
+
+
 ## 谱面切换时重建 storyboard 缓存。
 ## 换谱/切标签后把故事板缓存清掉并重画（否则会一直显示上一个谱的故事板层）。
 func invalidate_storyboard() -> void:
@@ -3860,6 +3932,8 @@ func invalidate_storyboard() -> void:
 	_sb_render_items = []
 	_sb_layer_items.clear()
 	_sb_additive_layer_items.clear()
+	_sb_native_draw = false
+	_sb_layer_indices.clear()
 	_refresh_background_layering()
 	_update_storyboard_clip_rects()
 	# 五个故事板层都要重画：以前漏了 add_fg，切谱后加色元素会留在画面上。
@@ -3910,6 +3984,7 @@ func _ensure_storyboard(chart: Chart) -> void:
 	_update_storyboard_clip_rects()
 	_storyboard_replaces_background = _storyboard.replaces_background(String(chart.metadata.get("background", "")))
 	_storyboard.warm_native()
+	_build_storyboard_native_draw()
 	_refresh_background_layering()
 
 ## READY 等待开场素材。后续素材跟着时间轴提前请求。
@@ -3935,7 +4010,11 @@ func _update_storyboard_textures(chart: Chart, beat: float, opening_end_ms: floa
 		_sb_keepalive_ms = now
 		# CanvasItem keeps its draw commands while paused, so a visible
 		# sprite can remain on screen without touching the texture getter.
-		for state: Storyboard.State in _sb_render_items:
+		var live_items: Array = _sb_render_items
+		if _sb_native_draw:
+			var live_ms: float = chart.timing.beat_to_chart_ms(beat) - chart.offset_ms
+			live_items = _storyboard.sample_flat(live_ms).states
+		for state: Storyboard.State in live_items:
 			if show_storyboard_background or state.layer not in ["Background", "Video"]:
 				keep_storyboard_texture(_storyboard_asset_path(state.path), now)
 		for full in _sb_priority:
@@ -4079,6 +4158,7 @@ func _take_parsed_board() -> void:
 	_storyboard_dir = dir
 	_sb_wide_detected = _detect_wide(board)
 	_storyboard.warm_native()
+	_build_storyboard_native_draw()
 	var chart := get_chart()
 	if chart != null:
 		_storyboard_replaces_background = _storyboard.replaces_background(String(chart.metadata.get("background", "")))
@@ -4315,6 +4395,26 @@ func _draw_storyboard_layers(canvas: Control, chart: Chart, t: float, layers: Ar
 		return
 	var skip_background := not show_storyboard_background
 	var ms := chart.timing.beat_to_chart_ms(t) - chart.offset_ms
+	var view_size := canvas.size
+	# 原生直绘：每层一次 C++ 调用，求值/剔除/变换/贴图都在原生层。
+	# 采样、分桶和逐 sprite 的 draw_* 只在扩展缺失或测试强制回退时执行。
+	if _sb_native_draw:
+		_refresh_storyboard_native_textures()
+		var native_layout := _storyboard_layout(view_size)
+		var native_ok := true
+		for layer_name in layers:
+			if skip_background and (layer_name == "Background" or layer_name == "Video"):
+				continue
+			var indices: PackedInt32Array = _sb_layer_indices.get(layer_name, PackedInt32Array())
+			if indices.is_empty():
+				continue
+			var drew := _storyboard.draw_layer(canvas.get_canvas_item(), indices, ms,
+				float(native_layout["scale"]), native_layout["offset"], additive_only, view_size)
+			if drew < 0:
+				native_ok = false
+				break
+		if native_ok:
+			return
 	if absf(ms - _sb_sample_ms) >= maxf(0.0001, _sb_sample_interval):
 		_sb_sample_ms = ms
 		# 热路径：State 对象原地复用，不再每帧给每个对象建 Dictionary。
@@ -4327,7 +4427,6 @@ func _draw_storyboard_layers(canvas: Control, chart: Chart, t: float, layers: Ar
 			if not target.has(key):
 				target[key] = []
 			(target[key] as Array).append(state)
-	var view_size := canvas.size
 	var layout := _storyboard_layout(view_size)
 	var scale: float = layout["scale"]
 	var offset: Vector2 = layout["offset"]
@@ -5023,9 +5122,8 @@ func _draw_path_trail(canvas: Control, chart: Chart, note: Note, t: float, proje
 	if stroke == null:
 		return
 	var runs: Array[PackedVector2Array] = _path_stroke_runs(chart, note, t, projection_key, count)
-	var grid := _path_run_grid(note)
-	var run_offsets: Array[float] = grid[0]
-	var stroke_total: float = float(grid[1])
+	var run_offsets := stroke.run_offsets
+	var stroke_total := stroke.run_total
 	var ns := _note_scale()
 	var band_width := 5.0 * PATH_SIZE_SCALE * ns * float(_skin()["band"])
 	var dense_paths := visible_count > 24
@@ -5111,6 +5209,8 @@ func _draw_paths(canvas: Control, chart: Chart, t: float, _pre: float) -> void:
 	var projection_key: String = "%s|%s|%s" % [_mesh_key(chart, t), _last_view_key, size]
 	_path_setup_stamp = "%d|%.4f|%.4f" % [chart.version, flow_scale, chart.note_fall_ms()]
 	_path_now_ms = chart.timing.beat_to_chart_ms(t)
+	# 环心一帧只投一次；以前每条 Path 在自己的分支里各算一遍。
+	var screen_center := project_design(Vector2.ZERO)
 	# Draw the active paths last while retaining their relative order and colors.
 	for active_pass: bool in [false, true]:
 		for i in visible.size():
@@ -5125,7 +5225,8 @@ func _draw_paths(canvas: Control, chart: Chart, t: float, _pre: float) -> void:
 				trail_tint = trail_tint.darkened(0.18 * float(i % 4))
 			var dim: float = 1.0 if active else PATH_RELAY_DIM
 			var selected: bool = selected_note != null and selected_note.id == note.id
-			_draw_one_path(canvas, chart, note, t, projection_key, visible.size(), tint, trail_tint, dim, active, selected)
+			_draw_one_path(canvas, chart, note, t, projection_key, visible.size(), tint, trail_tint,
+				dim, active, selected, screen_center)
 
 
 
@@ -5431,6 +5532,7 @@ func _path_stroke_runs(chart: Chart, note: Note, beat: float, projection_key: St
 				stroke.distances[i] = distance
 			stroke.runs = split_path_runs(stroke.points, stroke.erased, stroke.run_starts)
 		_trim_run_head_to_cut(stroke, note, count)
+		stroke.build_run_grid()
 		stroke.count = count
 		stroke.clear_geometry()
 	return stroke.runs
@@ -5503,19 +5605,15 @@ static func _chevron_quad_points(samples: Array[PathChevron], size: float) -> Pa
 	return out
 
 
-## 每个可见 run 在整条轨迹上的绝对弧长起点 + 整条轨迹弧长（箭头按固定弧长排布用）。
+## 兼容测试/调试的读取口；热路径直接读 stroke.run_offsets，不再每帧建数组。
 func _path_run_grid(note: Note) -> Array:
 	var stroke: PathStroke = _path_strokes.get(note)
 	var offsets: Array[float] = []
-	if stroke == null or stroke.distances.is_empty():
+	if stroke == null:
 		return [offsets, 0.0]
-	var last: int = stroke.distances.size() - 1
-	for i in stroke.run_starts.size():
-		if i == 0 and stroke.head_distance >= 0.0:
-			offsets.append(stroke.head_distance)
-			continue
-		offsets.append(float(stroke.distances[clampi(int(stroke.run_starts[i]), 0, last)]))
-	return [offsets, float(stroke.distances[last])]
+	for value in stroke.run_offsets:
+		offsets.append(value)
+	return [offsets, stroke.run_total]
 
 
 func _prepare_path_stroke(chart: Chart, note: Note) -> PathStroke:
@@ -5539,7 +5637,9 @@ func _prepare_path_stroke(chart: Chart, note: Note) -> PathStroke:
 	return stroke
 
 
-func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, projection_key: String, visible_count: int, accent: Color, trail_accent: Color, dim: float, active: bool, selected: bool) -> void:
+func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, projection_key: String,
+		visible_count: int, accent: Color, trail_accent: Color, dim: float, active: bool,
+		selected: bool, screen_center: Vector2) -> void:
 	var stroke := _prepare_path_stroke(chart, note)
 	var total := stroke.setup_total
 	if total <= 0.001:
@@ -5643,7 +5743,8 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 	#   环上的圆 = 落点标记（预读出现，头判后淡出）
 	#   下落的星星 = 星形 + 光晕（从圆心飞到圆上；击中后继续落到圆上再淡出，
 	#   打空则停在圆上淡出）
-	var head_state: Dictionary = _path_head_state.get(note.id, {})
+	# 不传 {} 默认值：缺失时 get() 直接返回默认，不额外分配一个空字典。
+	var head_state: Dictionary = _path_head_state.get(note.id, _empty_note_state)
 	var state_beat := float(head_state.get("beat", note.beat))
 	var head_hit := bool(head_state.get("hit", true))
 	var fade_start := maxf(note.beat, state_beat) if head_hit else state_beat
@@ -5683,9 +5784,8 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 		var point: Vector2 = _path_screen_point(chart, note, note.path_motion_beat(progress), t, false)
 		var alpha: float = dim * end_fade * group_mul * head_alpha
 		if alpha > 0.001 and _valid_point(point):
-			var center: Vector2 = project_design(Vector2.ZERO)
 			# 下落途中只画素圆，不画箭头；箭头等星头落到环上、开始划了才出现。
-			_draw_path_head_ball(canvas, center.lerp(point, fall_ratio), Vector2.ZERO,
+			_draw_path_head_ball(canvas, screen_center.lerp(point, fall_ratio), Vector2.ZERO,
 				ball_width, accent, alpha)
 	elif not trail_on:
 		var tap_fade: float = head_alpha * dim * group_mul * end_fade
@@ -5700,7 +5800,7 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 		if ball_dim > 0.001 and _valid_point(point):
 			var direction := _path_head_tangent(chart, note, t, rel, point)
 			if t < note.beat + wait:
-				var inward: Vector2 = (project_design(Vector2.ZERO) - point).normalized()
+				var inward: Vector2 = (screen_center - point).normalized()
 				if not inward.is_zero_approx():
 					var turn: float = 0.0 if direction.is_zero_approx() else inward.angle_to(direction)
 					direction = inward.rotated(turn * smoothstep(0.0, 1.0, wait_state.x))

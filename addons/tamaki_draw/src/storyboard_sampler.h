@@ -10,6 +10,7 @@
 #include <godot_cpp/variant/packed_float64_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/packed_vector2_array.hpp>
+#include <godot_cpp/variant/rid.hpp>
 #include <godot_cpp/variant/vector2.hpp>
 
 #include <vector>
@@ -43,6 +44,8 @@ public:
 private:
 	struct Sprite {
 		Vector2 base;
+		int origin = 0;
+		int texture_index = -1;
 		bool has_commands = false;
 		bool has_alpha = false;
 		double start_time = 0.0;
@@ -75,6 +78,11 @@ private:
 	PackedColorArray out_colours;
 	PackedInt32Array out_frames;
 	PackedByteArray out_additive;
+	// 贴图按去重后的素材编号缓存；纹理代次变化时由 set_textures() 整体刷新。
+	std::vector<RID> texture_rids;
+	std::vector<Vector2> texture_sizes;
+	std::vector<real_t> texture_boost;
+	int texture_version = -1;
 
 	const Command *command_at(Sprite &p_sprite, int p_kind, double p_ms) const;
 	State sample_state(Sprite &p_sprite, double p_ms, bool &r_visible) const;
@@ -83,13 +91,25 @@ private:
 	static Vector2 sample_vec2(const Command &p_command, double p_ms, Vector2 p_fallback);
 	static Color sample_colour(const Command &p_command, double p_ms);
 	static double apply_easing(int p_id, double p_t);
+	static Vector2 anchor_for(int p_origin, Vector2 p_size);
+	static Color item_colour(const Color &p_base, double p_alpha, bool p_additive,
+			Vector2 p_size, Vector2 p_scale, Vector2 p_canvas);
+	static bool sprite_intersects(Vector2 p_view, Vector2 p_pos, Vector2 p_size,
+			Vector2 p_anchor, Vector2 p_scale, double p_rotation);
 
 protected:
 	static void _bind_methods();
 
 public:
-	bool setup(const Array &p_sprites);
+	bool setup(const Array &p_sprites, const PackedInt32Array &p_texture_index = PackedInt32Array());
 	Dictionary sample(double p_ms);
+	// 贴图数组和尺寸只在纹理代次变化时刷新，draw_layer 不再逐 sprite 查 Resource。
+	bool set_textures(const Array &p_textures, const PackedVector2Array &p_sizes,
+			const PackedFloat64Array &p_boost, int p_version);
+	// 直接向 CanvasItem 提交一层故事板：C++ 里完成求值、剔除、变换和贴图。
+	int draw_layer(const RID &p_canvas, const PackedInt32Array &p_indices, double p_ms,
+			real_t p_field_scale, Vector2 p_field_offset, bool p_additive_only,
+			Vector2 p_view_size);
 	int sprite_count() const;
 	void clear();
 
