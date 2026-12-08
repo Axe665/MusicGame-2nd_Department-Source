@@ -1,3 +1,4 @@
+#include "storyboard_sampler.h"
 #include "tamaki_draw.h"
 
 #include <godot_cpp/core/class_db.hpp>
@@ -13,6 +14,7 @@ void initialize_tamaki_draw(ModuleInitializationLevel p_level) {
 		return;
 	}
 	ClassDB::register_class<TamakiDraw>();
+	ClassDB::register_class<TamakiStoryboardSampler>();
 	TamakiDraw::get_singleton();
 }
 

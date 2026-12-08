@@ -3909,6 +3909,7 @@ func _ensure_storyboard(chart: Chart) -> void:
 	_sb_wide_detected = _detect_wide(board)
 	_update_storyboard_clip_rects()
 	_storyboard_replaces_background = _storyboard.replaces_background(String(chart.metadata.get("background", "")))
+	_storyboard.warm_native()
 	_refresh_background_layering()
 
 ## READY 等待开场素材。后续素材跟着时间轴提前请求。
@@ -4077,6 +4078,7 @@ func _take_parsed_board() -> void:
 	_storyboard = board
 	_storyboard_dir = dir
 	_sb_wide_detected = _detect_wide(board)
+	_storyboard.warm_native()
 	var chart := get_chart()
 	if chart != null:
 		_storyboard_replaces_background = _storyboard.replaces_background(String(chart.metadata.get("background", "")))

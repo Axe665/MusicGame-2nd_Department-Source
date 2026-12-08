@@ -187,6 +187,7 @@ func _initialize() -> void:
 		"test_storyboard_build_recomputes_bounds",
 		"test_storyboard_command_cursor",
 		"test_storyboard_fast_state_matches_object_state",
+		"test_storyboard_native_sample_matches",
 		"test_storyboard_subfolder_asset_path",
 		"test_storyboard_replaces_packaged_background",
 		"test_storyboard_timeline_rows",
@@ -4420,6 +4421,74 @@ func test_storyboard_fast_state_matches_object_state() -> bool:
 	for i in frame.count:
 		eq(frame.sprites[i], dict[i]["sprite"], "flat sampling keeps file order")
 		eq(frame.states[i].alpha, float(dict[i]["alpha"]), "flat sampling keeps alpha")
+	return true
+
+
+## 原生求值器常开：结果必须和 GDScript 逐字段一致（缓动、动画帧、翻转、加色都覆盖）。
+func test_storyboard_native_sample_matches() -> bool:
+	ok(NativeDraw.available(), "native draw extension is loaded for storyboard sampling")
+	var text := """[Events]
+Sprite,Background,Centre,"a.png",320,240
+ M,0,0,1000,100,100,300,240
+ S,0,0,1500,1,1.5
+ R,0,0,2000,0,90
+ C,0,0,1000,255,0,0,0,0,255
+ F,0,0,1000,,1
+ F,0,1200,2000,,0
+ V,0,800,1200,1,1,2,2
+ P,0,600,900
+ A,0,700,800
+Sprite,Overlay,TopLeft,"ease.png",0,0
+ F,4,0,1000,0,1
+Sprite,Foreground,BottomRight,"pow.png",640,480
+ F,35,0,1000,0,1
+Animation,Foreground,Centre,"anim.png",10,10,4,120,1
+ F,0,500,2500,1,0.2
+"""
+	var board := Storyboard.parse(text, "t.osb")
+	var times := [0.0, 1.0, 250.0, 500.0, 750.0, 900.0, 1000.0, 1100.0,
+		1234.0, 1500.0, 2000.0, 2500.0, 3000.0]
+	board.use_native = false
+	board.invalidate()
+	var slow: Array = []
+	for ms in times:
+		var frame := board.sample_flat(ms)
+		var shot: Array = []
+		for i in frame.count:
+			var state: Storyboard.State = frame.states[i]
+			shot.append({
+				"sprite": frame.sprites[i], "pos": state.pos, "scale": state.scale,
+				"rotation": state.rotation, "alpha": state.alpha, "colour": state.colour,
+				"frame": state.frame, "additive": state.additive,
+			})
+		slow.append(shot)
+	board.use_native = true
+	board.invalidate()
+	ok(board._ensure_sampler(), "the native storyboard sampler is available")
+	var mismatches := 0
+	for ti in times.size():
+		var frame := board.sample_flat(float(times[ti]))
+		var shot: Array = slow[ti]
+		if frame.count != shot.size():
+			mismatches += 1
+			continue
+		for i in frame.count:
+			var state: Storyboard.State = frame.states[i]
+			var ref: Dictionary = shot[i]
+			if frame.sprites[i] != ref["sprite"] \
+					or state.pos.distance_to(ref["pos"]) > 0.0001 \
+					or state.scale.distance_to(ref["scale"]) > 0.0001 \
+					or absf(state.rotation - float(ref["rotation"])) > 0.0001 \
+					or absf(state.alpha - float(ref["alpha"])) > 0.0001 \
+					or state.colour != ref["colour"] \
+					or state.frame != int(ref["frame"]) \
+					or state.additive != bool(ref["additive"]):
+				mismatches += 1
+	eq(mismatches, 0, "native storyboard sampling matches the GDScript fallback")
+	# 只读路径也要能切回 GDScript（扩展缺失/旧 DLL 的回退）。
+	board.use_native = false
+	board.invalidate()
+	eq(board.sample_flat(1234.0).count, (slow[8] as Array).size(), "fallback still samples")
 	return true
 
 

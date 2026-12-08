@@ -733,6 +733,11 @@ var _flat_ms := -INF
 var _flat_frame := Frame.new()
 var _flat_states: Array = []
 var _flat_sprites: Array = []
+## 原生求值器：可用时每帧只算一次 C++，GDScript 只把结果写回 State。
+## 测试或扩展缺失时设为 false，退回下面的 GDScript 采样。
+var use_native := true
+var _sampler: Object = null
+var _sampler_ready := false
 
 
 func build_index() -> void:
@@ -764,6 +769,29 @@ func invalidate() -> void:
 	_cache_ms = -INF
 	_cache_result = []
 	_flat_ms = -INF
+	_sampler = null
+	_sampler_ready = false
+
+
+## 换谱/准备阶段预热原生求值器：大谱面 setup 要几十毫秒，别留到第一帧游玩。
+func warm_native() -> void:
+	_ensure_sampler()
+
+
+## 懒建原生求值器：解析完成后第一次采样时 setup 一次，之后每帧 sample。
+func _ensure_sampler() -> bool:
+	if _sampler_ready:
+		return _sampler != null
+	_sampler_ready = true
+	if not use_native:
+		return false
+	var sampler := NativeDraw.storyboard_sampler()
+	if sampler == null:
+		return false
+	if not bool(sampler.setup(sprites)):
+		return false
+	_sampler = sampler
+	return true
 
 
 func index_stats() -> Dictionary:
@@ -1232,12 +1260,46 @@ func add_command(sprite: Sprite, kind: String, easing: int, start: float, end: f
 
 ## 热路径采样：按图层顺序排好，返回可复用的 State 对象列表。
 ## 返回的 Frame 会被复用，调用方要当场用完；预览/试玩走这条，编辑器画布走 sample()。
-func sample_flat(ms: float) -> Frame:
+func sample_flat(ms: float, use_sampler: bool = true) -> Frame:
 	if ms == _flat_ms:
 		return _flat_frame
+	_flat_ms = ms
+	if use_sampler and _ensure_sampler():
+		var native: Dictionary = _sampler.sample(ms)
+		if not native.is_empty():
+			var count := int(native.get("count", 0))
+			var indices: PackedInt32Array = native.get("indices", PackedInt32Array())
+			var positions: PackedVector2Array = native.get("pos", PackedVector2Array())
+			var scales: PackedVector2Array = native.get("scale", PackedVector2Array())
+			var rotations: PackedFloat64Array = native.get("rotation", PackedFloat64Array())
+			var alphas: PackedFloat64Array = native.get("alpha", PackedFloat64Array())
+			var colours: PackedColorArray = native.get("colour", PackedColorArray())
+			var frames: PackedInt32Array = native.get("frame", PackedInt32Array())
+			var additive: PackedByteArray = native.get("additive", PackedByteArray())
+			if indices.size() >= count and positions.size() >= count \
+					and scales.size() >= count and rotations.size() >= count \
+					and alphas.size() >= count and colours.size() >= count \
+					and frames.size() >= count and additive.size() >= count:
+				_flat_states.clear()
+				_flat_sprites.clear()
+				for i in count:
+					var sprite := sprites[indices[i]] as Sprite
+					var state := sprite._state
+					state.pos = positions[i]
+					state.scale = scales[i]
+					state.rotation = rotations[i]
+					state.alpha = alphas[i]
+					state.colour = colours[i]
+					state.frame = frames[i]
+					state.additive = additive[i] != 0
+					_flat_states.append(state)
+					_flat_sprites.append(sprite)
+				_flat_frame.states = _flat_states
+				_flat_frame.sprites = _flat_sprites
+				_flat_frame.count = count
+				return _flat_frame
 	if not _index_ready:
 		build_index()
-	_flat_ms = ms
 	var bucket: Array = _buckets.get(int(floor(ms / BUCKET_MS)), [])
 	_flat_states.clear()
 	_flat_sprites.clear()
@@ -1270,7 +1332,8 @@ func sample_flat(ms: float) -> Frame:
 func sample(ms: float) -> Array[Dictionary]:
 	if ms == _cache_ms:
 		return _cache_result
-	var frame := sample_flat(ms)
+	# 编辑器画布每次编辑都会 invalidate()；不能每帧重建原生求值器。
+	var frame := sample_flat(ms, false)
 	_cache_ms = ms
 	var result: Array[Dictionary] = []
 	for k in frame.count:

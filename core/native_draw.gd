@@ -189,3 +189,16 @@ static func sparks(ring: PackedVector2Array, gaps: PackedByteArray,
 		return {}
 	return _backend.sparks(ring, gaps, angles, radii, sizes, ages, lives, colors,
 		octagon, ring_transform, camera_transform, projection, viewport_size)
+
+
+## storyboard 逐帧状态求值器（TamakiStoryboardSampler）。旧库没有这个类时返回 null，
+## 调用方回退到 GDScript 的 sample_flat()。
+static func storyboard_sampler() -> Object:
+	if not available():
+		return null
+	if not ClassDB.class_exists("TamakiStoryboardSampler"):
+		return null
+	var sampler: Object = ClassDB.instantiate("TamakiStoryboardSampler")
+	if sampler == null or not sampler.has_method("setup") or not sampler.has_method("sample"):
+		return null
+	return sampler

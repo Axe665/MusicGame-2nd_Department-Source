@@ -1,7 +1,7 @@
 # Tamaki Draw（原生几何）
 
-Godot 4.7 GDExtension：把编辑器/试玩每帧重建的绘制几何从 GDScript 搬到原生层。
-只算顶点，不碰材质、颜色、透明度、绘制顺序；GDScript 仍负责 `ArrayMesh` / canvas 提交。
+Godot 4.7 GDExtension：把编辑器/试玩每帧重建的绘制几何和故事板状态从 GDScript 搬到原生层。
+只算几何/数值，不碰材质、绘制顺序；GDScript 仍负责 `ArrayMesh` / canvas 提交。
 
 ## 为什么
 
@@ -22,6 +22,7 @@ Godot 4.7 GDExtension：把编辑器/试玩每帧重建的绘制几何从 GDScri
 | `project_ring(ring, gaps, angles, scales, ring_xform, camera_xform, projection, viewport)` | `PackedVector2Array` 屏幕点（缺口为 `Vector2.INF`） | `Preview3D._fx_ring_point` + `project_design` |
 | `project_points(points, ring_xform, camera_xform, projection, viewport)` | `PackedVector2Array` 屏幕点（非有限输入为 `Vector2.INF`） | `Preview3D.project_design` 逐点 |
 | `sparks(ring, gaps, angles, radii, sizes, ages, lives, colors, octagon, ring_xform, camera_xform, projection, viewport)` | `{points, colors, indices}` | `Preview3D._draw_track_sparks` |
+| `TamakiStoryboardSampler.setup(sprites)` / `.sample(ms)` | `{count, indices, pos, scale, rotation, alpha, colour, frame, additive}` | `Storyboard.sample_flat()` 的逐帧状态求值 |
 | `local_points(ring, gaps, locals, ring_xform, camera_xform, projection, viewport)` | `PackedVector2Array` 屏幕点（Path 本地极坐标 → 设计 → 相机） | `Preview3D._path_local_design` + `project_design` 逐点 |
 | `arc_runs(ring, gaps, start_deg, span_deg, steps, scale, pull, split, ring_xform, camera_xform, projection, viewport)` | `Array[PackedVector2Array]`，按缺口切段（`split=false` 时跳过缺口保持一段） | `Preview3D._arc_point_scaled` 循环 + 屏幕中心 lerp |
 | `circle_points(radius, start_rad, span_rad, steps, ring_xform, camera_xform, projection, viewport)` | `PackedVector2Array` 理想圆屏幕点 | `Preview3D._draw_seek_warning_arc` |
@@ -42,6 +43,9 @@ Godot 4.7 GDExtension：把编辑器/试玩每帧重建的绘制几何从 GDScri
 
 ## 回退
 
+故事板的原生求值器从 `NativeDraw.storyboard_sampler()` 获取；旧库没有
+`TamakiStoryboardSampler` 时返回 null，`Storyboard` 自动回退到 GDScript 采样。
+
 GDScript 侧统一走 `core/native_draw.gd`（`NativeDraw`）：
 
 ```gdscript
@@ -56,6 +60,7 @@ if NativeDraw.available():
 ## 文件
 
 - `src/tamaki_draw.h/.cpp`：单例与全部几何函数。
+- `src/storyboard_sampler.h/.cpp`：故事板逐帧状态求值（`TamakiStoryboardSampler`）。
 - `src/register_types.cpp`：注册入口（`MODULE_INITIALIZATION_LEVEL_SCENE`）。
 - `SConstruct`：godot-cpp 构建脚本。
 - `bin/`：Linux/Windows 预编译库（release/debug）。CI 不编译原生库，所以必须提交。
