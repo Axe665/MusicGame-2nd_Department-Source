@@ -89,6 +89,7 @@ func _initialize() -> void:
 		"test_press_space_priority",
 		"test_timing_stats",
 		"test_hold_head_and_timing_samples",
+		"test_primed_decoder_kept",
 		"test_nearest_u",
 		"test_pre_read",
 		"test_group_note_speed",
@@ -2640,12 +2641,46 @@ func test_hold_head_and_timing_samples() -> bool:
 		var release_ms: float = chart.timing.beat_to_chart_ms(5.9)
 		run._keys_held.erase(65)
 		run._release_ms[65] = release_ms
+		var pops_before_release := run._preview._note_pops.size()
 		run._judge_hold(note, release_ms + Playtest.HOLD_RELEASE_GRACE_MS + 1.0, 5.9)
 		eq(int(run._tier_counts[expected]), 1, "the worse of head/tail is the final tier")
 		eq(run._judged_total, 1, "a hold is one judgement")
 		eq(run._errors.size(), 1, "the release is not a timing sample")
+		eq(run._preview._note_pops.size(), pops_before_release,
+			"a perfect tail adds no burst, even when the head raised the final tier")
 		run._preview.free()
 		run.free()
+	# 尾判 GREAT/GOOD 仍要出打击特效。
+	var tail_chart := DemoChart.make_empty({"title": "hold-tail", "bpm": 120.0})
+	tail_chart.notes.clear()
+	var tail_note := Note.new("hold", 2.0, 30.0, 62.0)
+	tail_note.id = 1
+	tail_note.end_beat = 6.0
+	tail_chart.notes.append(tail_note)
+	var tail_run := Playtest.new()
+	tail_run.chart = tail_chart
+	tail_run._preview = Preview3D.new()
+	tail_run._preview.chart_override = tail_chart
+	tail_run._preview.follow_app = false
+	tail_run._preview.playtest_mode = true
+	tail_run._preview.size = Vector2(900, 600)
+	tail_run._preview.time_beat = 2.0
+	tail_run._preview.mouse_tilt = false
+	tail_run._init_states()
+	var tail_target: float = tail_run._states[1]["target_ms"]
+	tail_run._press_assignments[1] = {"time": tail_target, "lo": tail_target, "hi": tail_target,
+		"mouse": Vector2(450, 300), "angle": 30.0, "u": 30.0 / 360.0, "valid": true, "key": 65}
+	tail_run._keys_held[65] = true
+	tail_run._judge_hold(tail_note, tail_target, 2.0)
+	var pops_after_head := tail_run._preview._note_pops.size()
+	var early_ms: float = tail_chart.timing.beat_to_chart_ms(3.0)
+	tail_run._keys_held.erase(65)
+	tail_run._release_ms[65] = early_ms
+	tail_run._judge_hold(tail_note, early_ms + Playtest.HOLD_RELEASE_GRACE_MS + 1.0, 3.0)
+	eq(int(tail_run._tier_counts["GOOD"]), 1, "an early release can still be GOOD")
+	eq(tail_run._preview._note_pops.size(), pops_after_head + 1, "a non-perfect tail keeps its burst")
+	tail_run._preview.free()
+	tail_run.free()
 	# Seek 只有 PERFECT/MISS：滚轮不进 bias/UR。
 	var seek_chart := DemoChart.make_empty({"title": "seek", "bpm": 120.0})
 	seek_chart.notes.clear()
@@ -2669,6 +2704,14 @@ func test_hold_head_and_timing_samples() -> bool:
 	eq(seek_run._errors.size(), 0, "a seek is not a timing sample")
 	seek_run._preview.free()
 	seek_run.free()
+	return true
+
+
+## 起播时准备层预读过的解码线程必须留着：停掉后 BGM 只响预读的一小段就静音。
+func test_primed_decoder_kept() -> bool:
+	ok(Playtest.keep_primed_decoder(1.5, 1.505), "a matching prefill reuses the live decoder")
+	ok(not Playtest.keep_primed_decoder(1.5, 2.0), "a different start restarts the decoder")
+	ok(not Playtest.keep_primed_decoder(NAN, 0.0), "no prefill restarts the decoder")
 	return true
 
 
@@ -10800,7 +10843,7 @@ func test_path_exit_fade() -> bool:
 
 func test_hud_accuracy_radius_limit() -> bool:
 	var preview := Preview3D.new()
-	preview._max_design_radius = 500.0
+	preview._max_design_radius = 500.0 * Preview3D.PLAY_RING_SCALE
 	preview.size = Vector2(1600, 900)
 	var roomy := [Vector2(800, 450), Vector2(0.7, 0), Vector2(0, 0.7)]
 	near(preview._hud_accuracy_radius(roomy, 506.0, 1.0), 522.5, 0.01,
@@ -10809,6 +10852,8 @@ func test_hud_accuracy_radius_limit() -> bool:
 	var fitted: float = preview._hud_accuracy_radius(tight, 506.0, 1.0)
 	ok(fitted < 522.5, "a ring near the screen edge pulls the arc inward")
 	ok(fitted * 0.9 <= 447.01, "the clamped arc stays inside the window")
+	near(Preview3D.PLAY_RING_SCALE * 330.0, 420.0, 0.001,
+		"the default play ring sits on the 420 design line")
 	preview.free()
 	return true
 

@@ -1530,6 +1530,12 @@ func _start_lead_sec() -> float:
 	return (start_ms - chart.offset_ms) / 1000.0 / maxf(0.01, _audio_stream_rate)
 
 
+## 准备层预读过的位置和本次起播位置一致时，解码线程和环里的数据可以直接复用；
+## 起播时别把它停掉，否则只剩预读的一小段，之后 BGM 静音。
+static func keep_primed_decoder(primed_sec: float, lead_sec: float) -> bool:
+	return not is_nan(primed_sec) and absf(primed_sec - lead_sec) <= 0.01
+
+
 func _start_audio() -> void:
 	_sfx_pre_scheduled = false
 	_last_chart_ms = -INF
@@ -1541,7 +1547,11 @@ func _start_audio() -> void:
 	_visual_ms = _start_chart_ms
 	_audio_start_chart_ms = chart.offset_ms
 	# 重开/重进时先停掉旧播放器，避免音频叠加。统一模式下两个变量指向同一个节点。
-	_music_decoder.stop()
+	# 但准备层刚预读过同一个起播位置时，解码线程必须留着继续喂环：停掉就只剩预读的
+	# 一小段，之后 BGM 静音，拖一下进度（重新起解码）才恢复。
+	var start_lead := (_start_chart_ms - chart.offset_ms) / 1000.0 / maxf(0.01, _audio_stream_rate)
+	if not keep_primed_decoder(_music_primed_sec, start_lead):
+		_music_decoder.stop()
 	var previous_player := _audio
 	if _audio != null:
 		_audio.stop()
@@ -1607,7 +1617,7 @@ func _start_unified_audio() -> bool:
 		return false
 	var rate := int(AudioServer.get_mix_rate())
 	# 准备层里已经开好环并垫满同一个起播位置：别再重建（会丢数据）也别再阻塞。
-	var reuse := not is_nan(_music_primed_sec) and absf(_music_primed_sec - _start_lead_sec()) <= 0.01
+	var reuse := keep_primed_decoder(_music_primed_sec, _start_lead_sec())
 	# 流式解码：常驻 PCM 只有环大小（≤2s），曲长 10 分钟也不涨。
 	if not reuse:
 		_music_decoder.stop()
@@ -1640,6 +1650,9 @@ func _start_unified_audio() -> bool:
 		if not reuse:
 			if _restart_music_stream(lead_sec, rate):
 				_wait_music_prefill(lead_sec)
+		# 上一局/上一段回放留在原生 sched 环里的未来事件会把新预排堵在队列后面
+		# （回放开头整段没打击音，拖一下进度才恢复）。和双播放器路径、seek 一样先清环。
+		_sfx.reset_native(lead_sec)
 		_audio.play(lead_sec)
 		_set_sfx_anchor(_start_chart_ms, lead_sec)
 	else:
@@ -1647,6 +1660,7 @@ func _start_unified_audio() -> bool:
 		if not reuse:
 			if _restart_music_stream(0.0, rate):
 				_wait_music_prefill(0.0)
+		_sfx.reset_native(0.0)
 		_set_sfx_anchor(chart.offset_ms, 0.0)
 	_music_primed_sec = NAN
 	_apply_unified_gains()
@@ -2802,8 +2816,8 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 		_preview.set_note_state(note.id, "hit", beat)
 		_register_hit(tier)
 		_preview.add_track_hit(note.angle, _tier_color(tier), note.arc_width())
-		# 尾判 PERFECT 不出打击特效：长条自己的完成动画已经够，再叠一层爆点+本体闪光会糊。
-		if tier != "PERFECT":
+		# 尾判只看松手档：尾判 PERFECT 就不出爆点/本体闪光，哪怕头判是 Critical 把最终档抬上去。
+		if held_tier != "PERFECT":
 			_preview.add_note_pop("hold", note, beat)
 			_pulse_at(note.angle, beat, _tier_color(tier), tier, note.arc_width(), "tap")
 		# 松手不是按键时间样本：bias / UR / 动态 offset 只收头判那一次按下。
@@ -2818,10 +2832,8 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 		_preview.set_note_state(note.id, "hit", beat)
 		_register_hit(tier)
 		_preview.add_track_hit(note.angle, _tier_color(tier), note.arc_width())
-		# 同上：尾判 PERFECT 只留轨道光，不出爆点。
-		if tier != "PERFECT":
-			_preview.add_note_pop("hold", note, beat)
-			_pulse_at(note.angle, beat, _tier_color(tier), tier, note.arc_width(), "tap")
+		# 按住到结尾，尾判恒为 PERFECT：只留轨道光，不补爆点/本体闪光。
+		# 头判的反馈在按下那一刻已经给过，这里再爆一次会糊。
 		# 头判已经在按下时进过 timing 样本；完成帧不是按键时间，不再重复记。
 		_add_log("HOLD #%d COMPLETE %s" % [note.id, tier])
 

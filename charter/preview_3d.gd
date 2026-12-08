@@ -12,6 +12,9 @@ signal command_selected(command: AlphaCommand)
 const RING_WIDTH := 4.0
 const GLOW_WIDTH := 18.0
 const PREVIEW_MARGIN := 1.24
+## 判定环统一放大到金线内侧那条装饰线（设计半径 420）的位置。
+## 金线/外圈/舞台保持原位，环外的装饰用 1/PLAY_RING_SCALE 抵消父节点缩放。
+const PLAY_RING_SCALE := 420.0 / 330.0
 ## 判定环投影阴影的带宽。阴影的位移取它的一半，上沿才贴着环线。
 const RING_SHADOW_WIDTH := 30.0
 ## 鼠标视差的最大倾斜角（度）。试玩固定 7°，编辑器预览用这个值。
@@ -1148,6 +1151,12 @@ func _build_3d() -> void:
 	_bezel_mesh = MeshInstance3D.new()
 	_ring_root.add_child(_bezel_mesh)
 	_build_bezel_gpu()
+	# 判定环放大后，装饰（圆盘/舞台/金线/外圈）留在原设计半径：抵消父节点缩放。
+	var decor_scale := Vector3.ONE / PLAY_RING_SCALE
+	for decor in [_disc_mesh, _beams_mesh, _rim_mesh, _stage_mesh, _bezel_mesh]:
+		(decor as Node3D).scale = decor_scale
+	# 外圈有固定的 z 偏移，父节点缩放会把它推远；这里抵消掉，保持原来的投影大小。
+	_rim_mesh.position = Vector3(0, 0, -34.0 / PLAY_RING_SCALE)
 	_shadow_mesh = MeshInstance3D.new()
 	# 阴影带贴着环线往下投：位移取半个带宽，环带的上沿正好压在环线上，中间不漏缝。
 	_shadow_mesh.position = Vector3(0, -RING_SHADOW_WIDTH * 0.5, -2)
@@ -1467,7 +1476,7 @@ func _update_transform(beat: float) -> bool:
 	if key == _last_view_key:
 		return false
 	_last_view_key = key
-	_ring_root.transform = ring_transform(rotation, tilt_x, tilt_y, zoom, ellipse, _tilt)
+	_ring_root.transform = ring_transform(rotation, tilt_x, tilt_y, zoom * PLAY_RING_SCALE, ellipse, _tilt)
 	var fit_key := "%.3f|%.3f|%.3f|%d|%.0f|%.0f|%.1f" % [zoom, ellipse, dolly, 1 if playtest_mode else 0, size.x, size.y,
 		0.0]
 	if fit_key != _last_fit_key:
@@ -1482,10 +1491,12 @@ func _update_transform(beat: float) -> bool:
 func _ensure_design_radius(chart: Chart) -> float:
 	if _max_design_radius > 0.0 or chart == null:
 		return _max_design_radius
-	_max_design_radius = 520.0
+	_max_design_radius = 0.0
 	for shape in chart.sorted_shapes():
 		for data in shape.sample_points(32):
 			_max_design_radius = maxf(_max_design_radius, (data.point as Vector2).length())
+	# 判定环按 PLAY_RING_SCALE 放大；520 是原来的取景下限，别让大形状被裁掉。
+	_max_design_radius = maxf(520.0, _max_design_radius * PLAY_RING_SCALE)
 	return _max_design_radius
 
 
@@ -4378,7 +4389,9 @@ static func _storyboard_anchor(origin: int, sprite_size: Vector2) -> Vector2:
 
 func _draw_flat_stage(canvas: Control, chart: Chart, t: float) -> void:
 	var affine := _screen_affine()
-	for radius in [360.0, 420.0, 620.0]:
+	# 装饰不跟着判定环放大，换算回设计半径再投影。
+	var decor := 1.0 / PLAY_RING_SCALE
+	for radius in [360.0 * decor, 420.0 * decor, 620.0 * decor]:
 		var points := PackedVector2Array()
 		for i in 97:
 			var a := TAU * float(i) / 96.0
@@ -4389,8 +4402,8 @@ func _draw_flat_stage(canvas: Control, chart: Chart, t: float) -> void:
 		var a := deg_to_rad(angle)
 		for offset in [-2.0, 2.0]:
 			var normal: Vector2 = Vector2(-sin(a), cos(a)) * offset
-			var p0 := _affine_point(Vector2(cos(a), sin(a)) * 520.0 + normal, affine)
-			var p1 := _affine_point(Vector2(cos(a), sin(a)) * 590.0 + normal, affine)
+			var p0 := _affine_point(Vector2(cos(a), sin(a)) * 520.0 * decor + normal, affine)
+			var p1 := _affine_point(Vector2(cos(a), sin(a)) * 590.0 * decor + normal, affine)
 			canvas.draw_line(p0, p1, Color(0.56, 0.62, 0.72, 0.10), 1.0, false)
 
 
@@ -7965,7 +7978,7 @@ func _hud_ring_radius(t: float) -> float:
 	_ensure_design_radius(get_chart())
 	if _max_design_radius > 0.0:
 		var affine := _screen_affine()
-		return _max_design_radius * (affine[1] as Vector2).length()
+		return _max_design_radius / PLAY_RING_SCALE * (affine[1] as Vector2).length()
 	var center := project_design(Vector2.ZERO)
 	var radius := 0.0
 	for u in [0.0, 0.25, 0.5, 0.75]:
@@ -8004,7 +8017,7 @@ func _draw_ring_gauge(canvas: Control, progress: float, accuracy: float, s: floa
 	if _max_design_radius <= 0.0 or String(hud_options.get("progress_style", "ring")) != "ring":
 		return
 	var affine := _screen_affine()
-	var band_r := _max_design_radius * 1.012
+	var band_r := _max_design_radius / PLAY_RING_SCALE * 1.012
 	_hud_arc(canvas, affine, 0.0, 360.0, band_r, _hud_tint(Color(1, 1, 1, 0.10), op), 8.0 * s)
 	_hud_arc(canvas, affine, 90.0, 90.0 - 360.0 * progress, band_r, _hud_tint(Color(1, 1, 1, 0.78), op), 8.0 * s)
 	var head := 90.0 - 360.0 * progress
@@ -8024,7 +8037,7 @@ func _draw_ring_gauge(canvas: Control, progress: float, accuracy: float, s: floa
 
 ## 准度弧半径：保持外圈 1.045R，但压到窗口内；环太大放不下时贴到白带内缘。
 func _hud_accuracy_radius(affine: Array, band_r: float, s: float) -> float:
-	var want := _max_design_radius * 1.045
+	var want := _max_design_radius / PLAY_RING_SCALE * 1.045
 	# 设计空间的圆投影成屏幕椭圆：用包围盒换算「每单位半径占多少像素」。
 	var ux := sqrt(affine[1].x * affine[1].x + affine[2].x * affine[2].x)
 	var uy := sqrt(affine[1].y * affine[1].y + affine[2].y * affine[2].y)

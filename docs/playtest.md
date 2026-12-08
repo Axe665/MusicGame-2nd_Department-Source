@@ -77,7 +77,7 @@
 
 Hold 绑定起手的那个键。最终档取**头判和尾判中较差的一档**：在最后 1/2 拍内松手算 PERFECT，更早松手时按已按住的比例降级；头判 GREAT + 尾判 PERFECT 仍是 GREAT，头判 BAD 也不能靠早松手洗回 PERFECT。尾判没有 CRITICAL 档，所以头 CRITICAL + 尾 PERFECT 仍是 CRITICAL；头 PERFECT + 尾 PERFECT 是 PERFECT。
 
-按住到结尾或提前松手完成时：最终档为 PERFECT 只出轨道光，不出爆点和本体闪光；CRITICAL / GREAT / GOOD / BAD 照常出打击特效。
+尾判特效只看**尾判本身**：按住到结尾（尾判恒为 PERFECT）或最后 1/2 拍内松手（尾判 PERFECT）都只出轨道光，不出爆点和本体闪光；尾判 GREAT / GOOD 才出打击特效。头判是 CRITICAL 也不会让尾判补一次特效。
 
 ### Path
 
