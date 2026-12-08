@@ -14,6 +14,7 @@ signal dragged(indices: Array, bases: Array, delta: Vector2)
 signal released()
 
 var board: Storyboard = null
+var chart: Chart = null
 var dir := ""
 var playhead_ms := 0.0
 ## 主选中项（属性面板用）；selected_items 是全部选中。
@@ -26,8 +27,8 @@ var locked_layers: Dictionary = {}
 var zoom := 1.0
 var pan := Vector2.ZERO
 var show_grid := true
-## field = 只适配安全框；content = 连超宽背景一起适配（默认，编辑器里看整张图）。
-var fit_mode := "content"
+## field = 严格按实际游玩裁剪矩形；content = 连超宽背景一起适配。
+var fit_mode := "field"
 ## 「适配内容」时算一次的包围盒（播放中不重算，免得画面每帧缩放跳动）。
 var _bounds_cache := Rect2()
 var _bounds_valid := false
@@ -100,39 +101,70 @@ func _ready() -> void:
 func _wide() -> bool:
 	if _wide_cache >= 0:
 		return _wide_cache == 1
-	# 和 Preview3D 用同一套宽屏判定：只看 pos 会漏掉靠 M/MX 移到 854 场的对象，
-	# 编辑器就会按 4:3 画、和试玩/导出对不上。
-	var wide := board != null and Preview3D._detect_wide(board)
+	# 和 Preview3D 用同一套判定：谱面 metadata 优先，再按内容猜。
+	# 只查 metadata 或只查 pos 都会让编辑器和试玩各画一个场。
+	var wide := false
+	if chart != null and bool(chart.metadata.get("widescreen", false)):
+		wide = true
+	elif board != null:
+		wide = Preview3D._detect_wide(board)
 	_wide_cache = 1 if wide else 0
 	return wide
 
 
 func field_width() -> float:
-	return 854.0 if _wide() else 640.0
+	return Storyboard.field_rect(_wide()).size.x
+
+
+## 设计坐标里的安全框（宽屏 -107..747，4:3 0..640）。
+func field_bounds() -> Rect2:
+	return Storyboard.field_rect(_wide())
+
+
+func set_chart(value: Chart) -> void:
+	chart = value
+	_wide_cache = -1
+	queue_redraw()
+
+
+## 试玩判定环在设计坐标里的半径：和 Preview3D 的相机取景同一套公式。
+func ring_radius_design() -> float:
+	var max_radius := 0.0
+	if chart != null:
+		var used := {chart.default_shape_id: true}
+		for key in chart.sorted_shape_keys():
+			used[String(key.get("shape_id", ""))] = true
+		for shape_id in used:
+			var shape: BoundaryShape = chart.get_shape(String(shape_id))
+			if shape == null:
+				continue
+			for data in shape.sample_points(32):
+				max_radius = maxf(max_radius, (data.point as Vector2).length())
+	max_radius = maxf(520.0, max_radius * Preview3D.PLAY_RING_SCALE)
+	return Preview3D.PLAY_RING_TARGET / (max_radius * 1.06) * 240.0
 
 
 ## 设计坐标 → 画布坐标的缩放/偏移。fit_mode = content 时把安全框和当前可见
 ## 对象的包围盒一起装进画布，超宽背景才看得到。
 func _layout() -> Dictionary:
-	var field := field_width()
-	var bounds := Rect2(Vector2.ZERO, Vector2(field, 480.0))
+	var bounds := field_bounds()
 	if fit_mode == "content" and _bounds_valid:
 		bounds = _bounds_cache
-	var margin := 0.94
-	var base := minf(size.x / maxf(1.0, bounds.size.x * 1.12),
-		size.y / maxf(1.0, bounds.size.y * 1.12)) * margin
-	var scale := base * zoom
-	var offset := size * 0.5 - bounds.get_center() * scale + pan
+	var scale := minf(size.x / maxf(1.0, bounds.size.x),
+		size.y / maxf(1.0, bounds.size.y)) * zoom
+	# field 模式固定设计 320,240 居中；content 模式才按内容包围盒居中。
+	var center := Vector2(320.0, 240.0) if fit_mode == "field" else bounds.get_center()
+	var offset := size * 0.5 - center * scale + pan
 	return {"scale": scale, "offset": offset, "bounds": bounds}
 
 
 ## 安全框 + 当前播放头可见对象的包围盒；限制在安全框 3 倍以内，
 ## 免得某个被 M 命令丢到 10000 的 sprite 把整张画布缩成一点。
-func _compute_content_bounds(field_bounds: Rect2, ms: float) -> Rect2:
-	var bounds := field_bounds
+func _compute_content_bounds(field_bounds_in: Rect2, ms: float) -> Rect2:
+	var bounds := field_bounds_in
 	if board == null or dir.is_empty():
 		return bounds
-	var limit := Rect2(field_bounds.position - field_bounds.size, field_bounds.size * 3.0)
+	var limit := Rect2(field_bounds_in.position - field_bounds_in.size, field_bounds_in.size * 3.0)
 	for item in board.sample(ms):
 		if float(item.get("alpha", 0.0)) <= 0.004:
 			continue
@@ -171,7 +203,9 @@ func _compute_content_bounds(field_bounds: Rect2, ms: float) -> Rect2:
 ## 安全框在画布上的矩形（框外压暗、命中判定都按它）。
 func field_rect() -> Rect2:
 	var layout := _layout()
-	return Rect2(layout["offset"], Vector2(field_width(), 480.0) * float(layout["scale"]))
+	var bounds := field_bounds()
+	var scale: float = layout["scale"]
+	return Rect2((layout["offset"] as Vector2) + bounds.position * scale, bounds.size * scale)
 
 
 ## 滚轮缩放：光标下的设计点保持不动。
@@ -200,7 +234,7 @@ func fit_content() -> void:
 	_fit_pending.clear()
 	_fit_texture_sizes.clear()
 	_fit_ms = playhead_ms
-	_bounds_cache = _compute_content_bounds(Rect2(Vector2.ZERO, Vector2(field_width(), 480.0)), _fit_ms)
+	_bounds_cache = _compute_content_bounds(field_bounds(), _fit_ms)
 	if _fit_pending.is_empty():
 		_fit_texture_sizes.clear()
 	_bounds_valid = true
@@ -297,7 +331,7 @@ func _process(_delta: float) -> void:
 	if not _fit_pending.is_empty():
 		Preview3D.request_storyboard_texture(_fit_pending.keys()[0])
 		return
-	_bounds_cache = _compute_content_bounds(Rect2(Vector2.ZERO, Vector2(field_width(), 480.0)), _fit_ms)
+	_bounds_cache = _compute_content_bounds(field_bounds(), _fit_ms)
 	_fit_texture_sizes.clear()
 	queue_redraw()
 
@@ -336,15 +370,19 @@ func _draw() -> void:
 	if show_grid:
 		var step := 32.0 * scale
 		if step >= 4.0:
-			var field := field_width()
+			var field := field_bounds()
 			var grid_colour := Color(1, 1, 1, 0.05)
-			var x := offset.x
-			while x <= offset.x + field * scale + 0.5:
-				draw_line(Vector2(x, offset.y), Vector2(x, offset.y + 480.0 * scale), grid_colour, 1.0)
+			var x0: float = offset.x + field.position.x * scale
+			var y0: float = offset.y + field.position.y * scale
+			var x1: float = x0 + field.size.x * scale
+			var y1: float = y0 + field.size.y * scale
+			var x := x0
+			while x <= x1 + 0.5:
+				draw_line(Vector2(x, y0), Vector2(x, y1), grid_colour, 1.0)
 				x += step
-			var y := offset.y
-			while y <= offset.y + 480.0 * scale + 0.5:
-				draw_line(Vector2(offset.x, y), Vector2(offset.x + field * scale, y), grid_colour, 1.0)
+			var y := y0
+			while y <= y1 + 0.5:
+				draw_line(Vector2(x0, y), Vector2(x1, y), grid_colour, 1.0)
 				y += step
 	_items = board.sample(playhead_ms)
 	for item in _items:
@@ -404,6 +442,11 @@ func _draw_mask(ci: Control) -> void:
 		Color(0.32, 0.85, 0.82, 0.18), 1.0)
 	ci.draw_line(Vector2(field.get_center().x, field.position.y), Vector2(field.get_center().x, field.end.y),
 		Color(0.32, 0.85, 0.82, 0.18), 1.0)
+	# 判定环/舞台的圆形参考：让作者看到实际可玩区域，而不是只有安全框四角。
+	var ring_radius := ring_radius_design() * float(_layout()["scale"])
+	if ring_radius > 1.0:
+		ci.draw_arc(field.get_center(), ring_radius, 0.0, TAU, 96,
+			Color(0.37, 0.92, 0.86, 0.38), 1.5, true)
 
 
 ## 选中框 + 框选矩形。

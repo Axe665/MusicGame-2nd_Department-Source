@@ -39,6 +39,8 @@ const SEEK_OUT := Color("#FFB067")
 const VIOLET := Color("#9C8CFF")
 const RED := Color("#D94B3D")
 const GREEN := Color("#86C97A")
+## 超过 100% 的 SS 评级：冷银，和 S+ 的金色分开。
+const SILVER := Color("#D5DCE6")
 const WHITE := Color("#FFFFFF")
 
 
@@ -47,6 +49,7 @@ const WHITE := Color("#FFFFFF")
 ## 试玩评级色：HUD 与结算页共用一套，改档位只改这里。
 static func rank_color(rank: String) -> Color:
 	match rank:
+		"SS": return SILVER
 		"S+": return ACCENT
 		"S": return GOLD
 		"A": return MINT

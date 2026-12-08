@@ -465,7 +465,7 @@ func show_data(data: Dictionary) -> void:
 		String(data.get("grade", "—"))
 	)
 
-	_target_accuracy = maxf(0.0, float(data.get("accuracy", -1.0)))
+	_target_accuracy = float(data.get("accuracy", -1.0))
 	var band := String(data.get("grade", "—"))
 	_grade.text = band
 	_badge_style.bg_color = UITheme.rank_color(band)
@@ -609,12 +609,13 @@ func _apply_intro(t: float) -> void:
 		# 指针到位：读数定住，剩下的 0.5% 直接补齐，避免等级都弹了数字还在爬。
 		eased = 1.0
 	_ring.donut_reveal = eased
+	var has_accuracy := _target_accuracy >= 0.0
 	var shown := _target_accuracy * eased
-	_accuracy.text = "%.2f" % shown if _target_accuracy > 0.0 else "—"
-	_ring.shown_accuracy = shown
+	_accuracy.text = "%.2f" % shown if has_accuracy else "—"
+	_ring.shown_accuracy = shown if has_accuracy else -1.0
 	_ring.queue_redraw()
 	# tick 跟显示的数字走：数字变一位才响，和游标/读数的速度一致；到位就停。
-	if _intro_active and not settled:
+	if _intro_active and not settled and has_accuracy:
 		var step := int(floor(shown * 100.0 + 0.0001))
 		if step != _last_tick_step:
 			_last_tick_step = step

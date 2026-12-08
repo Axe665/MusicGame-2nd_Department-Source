@@ -192,6 +192,11 @@ var _hit_count: int = 0
 var _miss_count: int = 0
 var _accuracy_sum: float = 0.0
 var _judged_total: int = 0
+## 本局从起点开始预期产生的判定样本数（Anchor 对 = 2、带轨迹 Path = 2）。
+## HUD 的累加/递减投影用它，不用当前已判数量。
+var _base_expected: int = 0
+## 谱面里的 Limit 区数量：每次断连扣 2% / 这个数，合计最多 2%。
+var _limit_zones: int = 0
 var _tier_counts: Dictionary = {"CRITICAL": 0, "PERFECT": 0, "GREAT": 0, "GOOD": 0, "BAD": 0, "MISS": 0}
 var _red_breaks: int = 0
 var _errors: Array[float] = []
@@ -1059,6 +1064,8 @@ func _set_paused(value: bool) -> void:
 		if _path_judgement_toggle != null:
 			_path_judgement_toggle.set_pressed_no_signal(bool(_preview.show_path_judgement) if _preview != null else false)
 		_refresh_pause_status()
+		# 暂停时 HUD 若还露在遮罩后面，也要回到最终准确率，而不是继续投影。
+		_update_hud_state()
 		Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 	elif replay_mode or offline_mode or not _running:
 		# 回放、离线导出和还没开打（加载/开局倒计时）不插缓冲。
@@ -1160,6 +1167,8 @@ func _init_states() -> void:
 	_miss_count = 0
 	_accuracy_sum = 0.0
 	_judged_total = 0
+	_base_expected = 0
+	_limit_zones = 0
 	_tier_counts = {"CRITICAL": 0, "PERFECT": 0, "GREAT": 0, "GOOD": 0, "BAD": 0, "MISS": 0}
 	_red_breaks = 0
 	_path_full = 0
@@ -1270,6 +1279,12 @@ func _init_states() -> void:
 	_judge_from = 0
 	while _judge_from < _ordered_notes.size() and bool(_states[_ordered_notes[_judge_from].id]["done"]):
 		_judge_from += 1
+	# 预期样本只在开局（或回放 seek 重算）时确定一次；Limit 断连再动态补样本。
+	_limit_zones = 0
+	for region in chart.regions:
+		if String(region.kind) == "limit":
+			_limit_zones += 1
+	_base_expected = _count_expected_samples()
 	# 从播放头开始 + AUTO：0 会让 _auto_step 同一帧把之前所有音符都补按一遍，
 	# 长谱直接卡住。从第一颗还没结束的音符起。
 	_auto_index = _judge_from
@@ -1416,6 +1431,31 @@ func _judgement_notes() -> Array[Note]:
 		result.append(Preview3D.build_path_chain_note(note, chain) if chain.size() > 1 else note)
 	result.sort_custom(func(a: Note, b: Note) -> bool: return a.beat < b.beat)
 	return result
+
+
+## 从当前起点往后，每个判定单元会产生多少准确率样本。
+## Anchor 一对是一个判定单元，命中/失误都记 2 个样本；成对的副锚点不重复计。
+func _count_expected_samples() -> int:
+	var total := 0
+	for i in range(_judge_from, _ordered_notes.size()):
+		var note := _ordered_notes[i]
+		var state: Dictionary = _states[note.id]
+		if bool(state.get("done", false)):
+			continue
+		match note.type:
+			"path":
+				total += 2 if note.show_trail else 1
+			"anchor":
+				if bool(state.get("anchor_unpaired", false)) or bool(state.get("anchor_owner", false)):
+					total += 2
+			_:
+				total += 1
+	return total
+
+
+## 预期样本总数 = 开局基数 + 本局已经发生的 Limit 断连（每次断连多一个 MISS 样本）。
+func _expected_total() -> int:
+	return _base_expected + _red_breaks
 
 
 func _load_playtest_stream(path: String) -> AudioStream:
@@ -3317,7 +3357,7 @@ func _judge_bell(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 
 ## 双押 Anchor：一对算一个判定单元。窗口与 Tap 相同；
 ## 光标在任一锚点 140px 内、两次按键相差 ≤40ms 才成立，档位取较差的一次。
-## 命中与失误都只记一次，连击与准确率也只算一个样本。
+## 命中与失误都记 2 个准确率样本；失误只断一次连击。
 func _judge_anchor_pairs(ms: float, beat: float) -> void:
 	for owner_id in _anchor_owner_ids:
 		var state: Dictionary = _states[owner_id]
@@ -3333,8 +3373,8 @@ func _judge_anchor_pairs(ms: float, beat: float) -> void:
 		var owner_note: Note = _note_index.get(owner_id)
 		var partner_note: Note = _note_index.get(partner_id)
 		# 判定区跟着胶囊当前的位置：整段胶囊都接按键。
-		var band_a := _preview.note_live_band(owner_note, beat)
-		var band_b := _preview.note_live_band(partner_note, beat)
+		var band_a := _preview.note_judge_band(owner_note, beat)
+		var band_b := _preview.note_judge_band(partner_note, beat)
 		var tolerance := POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius("anchor"))
 		var pending: Array = state.get("anchor_pending", [])
 		# 第一键只留 40ms 等第二键；超时就不算同一组多押。
@@ -3387,7 +3427,8 @@ func _judge_anchor_pairs(ms: float, beat: float) -> void:
 			state["anchor_pending"] = []
 			_preview.set_note_state(owner_id, "miss")
 			_preview.set_note_state(partner_id, "miss")
-			_miss_count += 1
+			_miss_count += 2
+			_add_judgement("MISS")
 			_add_judgement("MISS")
 			_combo = 0
 			_pulse_at(owner_note.angle, beat, UITheme.RED, "MISS", owner_note.anchor_width())
@@ -3441,7 +3482,8 @@ func _judge_anchor(note: Note, ms: float, beat: float) -> void:
 	if ms > target + HIT_WINDOW_MS:
 		state["done"] = true
 		_preview.set_note_state(note.id, "miss")
-		_miss_count += 1
+		_miss_count += 2
+		_add_judgement("MISS")
 		_add_judgement("MISS")
 		_combo = 0
 		_pulse_at(note.angle, beat, UITheme.RED, "MISS", 70.0)
@@ -3462,9 +3504,7 @@ func _judge_red(ms: float, beat: float, mouse: Vector2) -> void:
 		var polygon := _preview.red_region_polygon(region, beat)
 		var inside := polygon.size() >= 3 and Geometry2D.is_point_in_polygon(mouse, polygon)
 		if limit_dwell_break(state, inside, step_sec, RED_LIMIT_SEC):
-			_red_breaks += 1
-			_miss_count += 1
-			_add_judgement("MISS")
+			_register_limit_break()
 			# 红区断连：真的清空连击，并在红区中心炸一次红色反馈。
 			_combo = 0
 			var center := Vector2.ZERO
@@ -3473,6 +3513,21 @@ func _judge_red(ms: float, beat: float, mouse: Vector2) -> void:
 			if not polygon.is_empty():
 				_preview.add_hit_pulse(center / float(polygon.size()), UITheme.RED, "LIMIT", "tap")
 			_add_log("LIMIT #%d BREAK @ %.0fms" % [region.id, ms])
+
+
+## Limit 断连：多记一个 MISS（断 FC），再由 `_limit_penalty` 扣固定准度。
+## 每个区最多断一次，所以罚分总额自然不超过 2%。
+func _register_limit_break() -> void:
+	_red_breaks += 1
+	_miss_count += 1
+	_add_judgement("MISS")
+
+
+## 每次 Limit 断连扣 2.0% / 区数，总罚分封顶 2.0%。
+func _limit_penalty() -> float:
+	if _limit_zones <= 0 or _red_breaks <= 0:
+		return 0.0
+	return minf(2.0, 2.0 * float(_red_breaks) / float(_limit_zones))
 
 
 ## 红区驻留：进入的那一帧不计时（否则会把进区之前的时间也记成停留）；
@@ -3682,13 +3737,13 @@ func _press_target(note: Note, ms: float, beat: float) -> Dictionary:
 	match note.type:
 		"tap":
 			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
-				_preview.note_live_band(note, beat, 0.0),
+				_preview.note_judge_band(note, beat, 0.0),
 				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius(note.type)), 0.0)
 		"hold":
 			if bool(state.get("started", false)):
 				return {}
 			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
-				_preview.note_live_band(note, beat, HOLD_ARC_PAD),
+				_preview.note_judge_band(note, beat, HOLD_ARC_PAD),
 				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius(note.type)), HOLD_ARC_PAD)
 		"path":
 			if bool(state.get("head_judged", false)) or ms < target - EARLY_MS:
@@ -3829,7 +3884,7 @@ func _add_log(line: String) -> void:
 func _update_hud_state() -> void:
 	if _preview == null or chart == null:
 		return
-	var accuracy := _accuracy()
+	var accuracy := _hud_accuracy_display()
 	_preview.hud_accuracy = accuracy
 	_preview.hud_rating = _rating(accuracy)
 	_preview.hud_errors = _errors.slice(maxi(0, _errors.size() - 64))
@@ -3844,7 +3899,31 @@ func _update_hud_state() -> void:
 func _accuracy() -> float:
 	if _judged_total <= 0:
 		return -1.0
-	return 100.0 * _accuracy_sum / float(_judged_total)
+	return maxf(0.0, 100.0 * _accuracy_sum / float(_judged_total) - _limit_penalty())
+
+
+## 游玩 HUD 按设置投影；暂停、结算和结算入场一律用最终准确率。
+func _hud_accuracy_display() -> float:
+	var mode := String(_app.accuracy_mode) if _app != null else "static"
+	if not _running or _paused or _finished:
+		return _accuracy()
+	return display_accuracy(mode, _accuracy_sum, _judged_total, _expected_total(), _limit_penalty())
+
+
+## 纯函数：static = 当前最终准确率；add 从 0 累加；down 从 102 递减。
+## expected 含 Limit 断连补出的样本；显示夹在 0..102。
+static func display_accuracy(mode: String, weight_sum: float, judged_total: int,
+		expected: int, penalty: float) -> float:
+	if mode == "add" or mode == "down":
+		if expected <= 0:
+			return 0.0
+		var base := 100.0 * weight_sum / float(expected)
+		if mode == "down":
+			base = 100.0 * (weight_sum + CRITICAL_WEIGHT * float(expected - judged_total)) / float(expected)
+		return clampf(base - penalty, 0.0, 102.0)
+	if judged_total <= 0:
+		return -1.0
+	return maxf(0.0, 100.0 * weight_sum / float(judged_total) - penalty)
 
 
 ## 基准模式：给每颗接近判定时间的 Tap 塞一个“完美”按键，制造真实特效负载。
@@ -4060,6 +4139,8 @@ func _add_judgement(tier: String) -> void:
 static func _rating(accuracy: float) -> String:
 	if accuracy < 0.0:
 		return "—"
+	if accuracy > 100.0:
+		return "SS"
 	if accuracy >= 95.0:
 		return "S+"
 	if accuracy >= 90.0:
@@ -4453,14 +4534,21 @@ static func chart_offset_for_bias(current_offset_ms: float, bias_ms: float) -> f
 	return clampf(current_offset_ms - bias_ms, -10000.0, 10000.0)
 
 
+## PB 失效判定用稳定的谱面音符总数；判定样本数会随 Anchor/Path 口径变化。
+func _pb_note_count() -> int:
+	return chart.notes.size() if chart != null else 0
+
+
 ## 只有正常打完的真人局才写 PB；新纪录顺手把这一局存成该谱面的最佳回放。
+## 音符数用稳定的谱面音符总数（不是判定样本数），Anchor/Path 不会让记录无故失效。
 func _record_best(accuracy: float) -> Dictionary:
 	if chart == null or auto_play or replay_mode or _judged_total <= 0:
 		return {}
 	var chart_key := PlaytestPB.key(chart_path, String(chart.difficulty))
 	if chart_key.is_empty():
 		return {}
-	var stored := PlaytestPB.entry(chart_key, _judged_total)
+	var note_count := _pb_note_count()
+	var stored := PlaytestPB.entry(chart_key, note_count)
 	var stored_accuracy := float(stored.get("accuracy", -1.0))
 	if stored.is_empty() or accuracy > stored_accuracy:
 		var replay_path := PlaytestPB.replay_path(chart_key)
@@ -4469,7 +4557,7 @@ func _record_best(accuracy: float) -> Dictionary:
 				"accuracy": accuracy,
 				"grade": _rating(accuracy),
 				"max_combo": _max_combo,
-				"note_count": _judged_total,
+				"note_count": note_count,
 				"played_at": int(Time.get_unix_time_from_system()),
 				"replay": replay_path,
 			}
@@ -4561,7 +4649,7 @@ func _play_best_replay() -> void:
 	if chart == null:
 		return
 	var chart_key := PlaytestPB.key(chart_path, String(chart.difficulty))
-	var stored := PlaytestPB.entry(chart_key, _judged_total)
+	var stored := PlaytestPB.entry(chart_key, _pb_note_count())
 	var path := String(stored.get("replay", ""))
 	if path.is_empty() or not FileAccess.file_exists(path):
 		_notify_result("最佳回放已失效（谱面改过或文件被删）")

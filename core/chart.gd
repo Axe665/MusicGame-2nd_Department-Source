@@ -40,6 +40,11 @@ var project_main_path: String = ""
 ## 缓存版本：音符/关键帧/红区/事件/音频长度/offset 一旦变化就 +1。
 ## App.touch_chart()（拖动中）与 App._after_change()（提交）都会调 mark_dirty()。
 var version: int = 0
+## 演出指令排序/分类缓存：jline/filter 每帧都要查，别每帧 duplicate+sort。
+var _sorted_commands_cache: Array[AlphaCommand] = []
+var _sorted_commands_version := -1
+var _category_commands_cache: Dictionary = {}
+var _category_commands_version := -1
 ## 音符/形状两套版本：拖形状帧时只让形状缓存失效，不能把 1 万音符的排序缓存也冲掉。
 var note_version: int = 0
 var ring_version: int = 0
@@ -728,17 +733,25 @@ func notes_at(beat: float, tolerance: float = 0.001) -> Array[Note]:
 
 
 func sorted_commands() -> Array[AlphaCommand]:
-	var result := commands.duplicate()
-	result.sort_custom(func(a: AlphaCommand, b: AlphaCommand) -> bool: return a.beat < b.beat)
-	return result
+	if _sorted_commands_version != version:
+		_sorted_commands_cache = commands.duplicate()
+		_sorted_commands_cache.sort_custom(func(a: AlphaCommand, b: AlphaCommand) -> bool: return a.beat < b.beat)
+		_sorted_commands_version = version
+	return _sorted_commands_cache
 
 
 func commands_in(category: String) -> Array[AlphaCommand]:
+	if _category_commands_version != version:
+		_category_commands_cache.clear()
+		_category_commands_version = version
+	if _category_commands_cache.has(category):
+		return _category_commands_cache[category]
 	var result: Array[AlphaCommand] = []
 	for command in commands:
 		if command.category() == category:
 			result.append(command)
 	result.sort_custom(func(a: AlphaCommand, b: AlphaCommand) -> bool: return a.beat < b.beat)
+	_category_commands_cache[category] = result
 	return result
 
 
@@ -747,6 +760,7 @@ func add_command(command_name: String, beat: float) -> AlphaCommand:
 	var command := AlphaCommand.new(command_name, maxf(0.0, beat))
 	command.id = next_command_id()
 	commands.append(command)
+	version += 1
 	return command
 
 
@@ -755,6 +769,7 @@ func remove_command(command: AlphaCommand) -> bool:
 	if index < 0:
 		return false
 	commands.remove_at(index)
+	version += 1
 	return true
 
 

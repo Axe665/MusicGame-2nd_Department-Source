@@ -291,9 +291,9 @@ var _overlay: Control
 var _cursor_layer: Control
 ## 分层 overlay：每层一个 CanvasItem，只有内容变化的层才 queue_redraw。
 ## 顺序就是绘制顺序（下 → 上），和 draw_overlay() 的历史顺序一致。
-const OVERLAY_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes", "fx", "preview", "hud_live", "hud_static"]
+const OVERLAY_LAYERS: Array[String] = ["stage", "track", "combo", "limit", "seek", "path", "hold", "bars", "notes", "fx", "preview", "hud_live", "hud_static"]
 ## 时间/镜头/几何变化时，这些层都要重画（含 FX 与 HUD：游戏内元素同帧）。
-const OVERLAY_SCENE_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "limit", "path", "hold", "bars", "notes", "fx", "preview"]
+const OVERLAY_SCENE_LAYERS: Array[String] = ["stage", "track", "combo", "limit", "seek", "path", "hold", "bars", "notes", "fx", "preview"]
 
 ## HUD 拆两层只为绘制顺序（连击要压在轨迹下面），和场景层同帧重画。
 ## 早先按 16.7ms/50ms 门限限频：60Hz 屏上 16.7ms 门限会隔帧通过，HUD 实际只有 30Hz；
@@ -698,6 +698,11 @@ const FILTER_ALWAYS_ON := false
 ## 进入预览/试玩的瞬间，肉眼看不到。
 const FILTER_WARMUP_FRAMES := 3
 var _filter_warmup_left: int = FILTER_WARMUP_FRAMES
+## 同一帧 _filter_state 会被 process/draw 调 3 次，缓存一份就够。
+var _filter_cache_chart: Chart = null
+var _filter_cache_t := NAN
+var _filter_cache_version := -1
+var _filter_cache_state: Dictionary = {}
 var quality_level: int = 0
 ## 音符弧带采样精度：true = 1/4°（全画质），false = 1/6°（省电，边缘略方）。
 var note_detail_fine: bool = true
@@ -864,12 +869,13 @@ func _make_storyboard_draw(clip: Control, node_name: String, flag: String, mater
 
 ## 安全框（854×480 或 640×480）在预览里的矩形：宽屏场按高度铺满，编辑器预览用 contain。
 func _storyboard_field_rect() -> Rect2:
-	var field := _storyboard_field_width()
+	var wide := _storyboard_field_width() == Storyboard.FIELD_WIDTH_WIDE
 	var scale := size.y / Storyboard.FIELD_HEIGHT
 	if storyboard_fit:
-		scale = minf(size.x / field, size.y / Storyboard.FIELD_HEIGHT)
-	var field_size := Vector2(field, Storyboard.FIELD_HEIGHT) * scale
-	return Rect2((size - field_size) * 0.5, field_size)
+		scale = minf(size.x / Storyboard.field_rect(wide).size.x, size.y / Storyboard.FIELD_HEIGHT)
+	var bounds := Storyboard.field_rect(wide)
+	var offset := size * 0.5 - Vector2(320.0, 240.0) * scale
+	return Rect2(offset + bounds.position * scale, bounds.size * scale)
 
 
 ## 把 5 个裁剪容器摆到安全框上；绘制子节点铺满容器（坐标从安全框左上角算）。
@@ -1022,10 +1028,8 @@ func _build_layers() -> void:
 	add_child(_cursor_layer)
 	_cursor_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_viewport_container.visible = use_3d_ring and show_playfield
-	# storyboard 的 Background 层要垫在 3D 判定环下面，Foreground/Overlay 走 _overlay。
-	# 故事板统一裁到安全框：裁剪容器 = 安全框，绘制子节点铺满它。
-	# 背景/加色背景在 3D 判定环下面；Foreground 在环上面、音符下面；
-	# Overlay 在音符上面、光标下面；加色前景沿用原来的最上层。
+	# 整张故事板都垫在 3D 判定环、音符、HUD 和光标下面；Foreground/Overlay 只影响
+	# 故事板内部的遮挡顺序。故事板统一裁到安全框：裁剪容器 = 安全框，绘制子节点铺满它。
 	_storyboard_bg_clip = Control.new()
 	_storyboard_bg_clip.name = "StoryboardBackgroundClip"
 	_storyboard_bg_clip.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -1051,10 +1055,11 @@ func _build_layers() -> void:
 	_storyboard_add_fg_clip.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_storyboard_add_fg_clip.clip_contents = true
 	add_child(_storyboard_add_fg_clip)
+	move_child(_storyboard_add_fg_clip, _viewport_container.get_index())
 	_storyboard_add_fg = _make_storyboard_draw(_storyboard_add_fg_clip, "StoryboardAdditiveFront", "storyboard_additive", add_fg_material)
 	_storyboard_add_fg.set("additive_front", true)
 
-	# Foreground：盖住判定环，但在音符下面。
+	# Foreground：和 Background 一样在判定环下面，只保证故事板内部顺序。
 	_storyboard_fg_clip = Control.new()
 	_storyboard_fg_clip.name = "StoryboardForegroundClip"
 	_storyboard_fg_clip.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -1063,7 +1068,7 @@ func _build_layers() -> void:
 	move_child(_storyboard_fg_clip, _viewport_container.get_index())
 	_storyboard_fg = _make_storyboard_draw(_storyboard_fg_clip, "StoryboardForeground", "storyboard_front", null)
 
-	# Overlay：压在音符上面，光标层下面。
+	# Overlay：故事板内部最上层，但仍低于判定环/音符/HUD。
 	_storyboard_top_clip = Control.new()
 	_storyboard_top_clip.name = "StoryboardOverlayClip"
 	_storyboard_top_clip.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -1071,6 +1076,8 @@ func _build_layers() -> void:
 	add_child(_storyboard_top_clip)
 	move_child(_storyboard_top_clip, _viewport_container.get_index())
 	_storyboard_top = _make_storyboard_draw(_storyboard_top_clip, "StoryboardOverlay", "storyboard_overlay", null)
+	# 加色前景放在故事板内部最上层，但仍整体低于判定环/音符/HUD。
+	move_child(_storyboard_add_fg_clip, _viewport_container.get_index())
 
 	_update_storyboard_clip_rects()
 	# 图层是在 _ready 里建的，构造期间可能已经设过明暗，这里补一次。
@@ -1288,7 +1295,7 @@ func _process(_delta: float) -> void:
 	_update_filter_visibility(chart, t)
 	# 残影历史帧必须在主视口这一帧画完之前抓上一帧；用 UPDATE_ONCE 每帧抓一次。
 	var trail_live := false
-	if not chart.commands.is_empty():
+	if not chart.commands_in(AlphaCommand.CATEGORY_FILTER).is_empty():
 		trail_live = float(_filter_state(chart, t).get("uniforms", {}).get("trail", 0.0)) > 0.001
 	if _trail_viewport != null:
 		if trail_live:
@@ -1575,8 +1582,8 @@ static func jline_state(chart: Chart, t: float) -> Dictionary:
 	if chart == null:
 		return {"active": false}
 	var active: Array[AlphaCommand] = []
-	for command in chart.sorted_commands():
-		if not command.enabled or command.category() != AlphaCommand.CATEGORY_JLINE:
+	for command in chart.commands_in(AlphaCommand.CATEGORY_JLINE):
+		if not command.enabled:
 			continue
 		if t < command.beat - 0.0001 or t > command.end_beat() + 0.0001:
 			continue
@@ -1902,6 +1909,22 @@ func set_video_paused(value: bool) -> void:
 		_video.paused = value
 
 
+## VideoStreamPlayer 4.7 没有 stretch_mode；按视频纹理尺寸给一个 cover 矩形，
+## 和曲绘的 STRETCH_KEEP_ASPECT_COVERED 一致，避免 4:3/21:9 把 BGA 拉扁。
+func _update_video_aspect() -> void:
+	var texture := _video.get_video_texture()
+	if texture == null:
+		return
+	var video_size := texture.get_size()
+	if video_size.x <= 0.0 or video_size.y <= 0.0 or size.x <= 0.0 or size.y <= 0.0:
+		return
+	_video.set_anchors_and_offsets_preset(Control.PRESET_TOP_LEFT)
+	var scale := maxf(size.x / video_size.x, size.y / video_size.y)
+	var draw_size := video_size * scale
+	_video.position = (size - draw_size) * 0.5
+	_video.size = draw_size
+
+
 func _update_video(chart: Chart, beat: float) -> void:
 	var path := chart.video_path
 	if path.is_empty():
@@ -1925,6 +1948,7 @@ func _update_video(chart: Chart, beat: float) -> void:
 	if _video.stream == null:
 		return
 	_video.modulate = Color(1, 1, 1, video_alpha(chart.video_opacity, background_brightness))
+	_update_video_aspect()
 	if not is_equal_approx(_video.speed_scale, playback_rate):
 		_video.speed_scale = maxf(0.1, playback_rate)
 	if video_paused:
@@ -4362,7 +4386,7 @@ func draw_storyboard_additive_background(canvas: Control) -> void:
 	_draw_storyboard_layers(canvas, chart, get_time_beat(), ["Video", "Background", "Fail", "Pass"], true)
 
 
-## Foreground 层：判定环之上、音符之下。
+## Foreground 层：故事板内部顺序在背景之上，仍低于判定环/音符/HUD。
 func draw_storyboard_front(canvas: Control) -> void:
 	var chart := get_chart()
 	if chart == null:
@@ -4370,7 +4394,7 @@ func draw_storyboard_front(canvas: Control) -> void:
 	_draw_storyboard_layers(canvas, chart, get_time_beat(), ["Foreground"], false)
 
 
-## Overlay 层：压在音符上面。
+## Overlay 层：故事板内部最上层，仍低于判定环/音符/HUD。
 func draw_storyboard_overlay(canvas: Control) -> void:
 	var chart := get_chart()
 	if chart == null:
@@ -8572,7 +8596,8 @@ func _ring_radius_px(beat: float) -> float:
 
 
 ## 金色弧带的屏幕折线（radius_scale 用于从圆心长出来的接近动画）。
-func bell_band_points(note: Note, beat: float, radius_scale: float = 1.0) -> Array[Vector2]:
+func bell_band_points(note: Note, beat: float, radius_scale: float = 1.0,
+		with_gaps: bool = false) -> Array[Vector2]:
 	var chart := get_chart()
 	var points: Array[Vector2] = []
 	if chart == null:
@@ -8584,6 +8609,8 @@ func bell_band_points(note: Note, beat: float, radius_scale: float = 1.0) -> Arr
 		var angle := note.center_u * 360.0 - width * 0.5 + width * float(i) / float(steps)
 		var data := _boundary_point(chart, fposmod(angle, 360.0) / 360.0, beat)
 		if bool(data.get("gap", false)):
+			if with_gaps and points.size() > 0 and points[-1].is_finite():
+				points.append(Vector2.INF)
 			continue
 		var p := project_design((data.point as Vector2) * radius)
 		if _valid_point(p):
@@ -8593,10 +8620,10 @@ func bell_band_points(note: Note, beat: float, radius_scale: float = 1.0) -> Arr
 
 ## 在场判定：贴住画出来的位置算（Bell 到达前从圆心飞向环）；提前站在判定环上也算。
 func bell_contains(note: Note, beat: float, point: Vector2, tolerance := BELL_RADIAL_TOLERANCE) -> bool:
-	var live := bell_live_band(note, beat)
+	var live := bell_live_band(note, beat, true)
 	if live.size() >= 2 and JudgeMath.trace_distance(point, live) <= tolerance:
 		return true
-	var ring := bell_band_points(note, beat)
+	var ring := bell_band_points(note, beat, 1.0, true)
 	return ring.size() >= 2 and JudgeMath.trace_distance(point, ring) <= tolerance
 
 
@@ -8605,9 +8632,9 @@ func bell_contains(note: Note, beat: float, point: Vector2, tolerance := BELL_RA
 func bell_swept_contains(note: Note, beat: float, from: Vector2, to: Vector2, tolerance := BELL_RADIAL_TOLERANCE) -> bool:
 	if from.distance_to(to) < 0.5:
 		return bell_contains(note, beat, to, tolerance)
-	if _segment_near_band(bell_live_band(note, beat), from, to, tolerance):
+	if _segment_near_band(bell_live_band(note, beat, true), from, to, tolerance):
 		return true
-	return _segment_near_band(bell_band_points(note, beat), from, to, tolerance)
+	return _segment_near_band(bell_band_points(note, beat, 1.0, true), from, to, tolerance)
 
 
 func _segment_near_band(band: Array[Vector2], from: Vector2, to: Vector2, tolerance := BELL_RADIAL_TOLERANCE) -> bool:
@@ -8631,17 +8658,18 @@ func bell_screen(note: Note, beat: float) -> Dictionary:
 
 
 ## 和 _draw_bell 同一套飞入几何：特效跟着可见位置走（含过线外移）。
-func bell_live_band(note: Note, beat: float) -> Array[Vector2]:
+func bell_live_band(note: Note, beat: float, with_gaps: bool = false) -> Array[Vector2]:
 	var chart := get_chart()
 	var empty: Array[Vector2] = []
 	if chart == null:
 		return empty
-	return bell_band_points(note, beat, _note_visual_radius(note, beat))
+	return bell_band_points(note, beat, _note_visual_radius(note, beat), with_gaps)
 
 
 
 ## 判定用：判定时刻（beat）环上条带的屏幕折线，宽度为角度 width。
-func note_band_points(angle_deg: float, width_deg: float, beat: float, scale: float = 1.0) -> PackedVector2Array:
+func note_band_points(angle_deg: float, width_deg: float, beat: float, scale: float = 1.0,
+		with_gaps: bool = false) -> PackedVector2Array:
 	var chart := get_chart()
 	var points := PackedVector2Array()
 	if chart == null:
@@ -8659,6 +8687,8 @@ func note_band_points(angle_deg: float, width_deg: float, beat: float, scale: fl
 		var a := angle_deg - width * 0.5 + width * float(i) / float(steps)
 		var data := _boundary_point(chart, fposmod(a, 360.0) / 360.0, beat)
 		if bool(data.get("gap", false)):
+			if with_gaps and points.size() > 0 and points[-1].is_finite():
+				points.append(Vector2.INF)
 			continue
 		var p := project_design((data.point as Vector2) * scale)
 		if _valid_point(p):
@@ -8667,11 +8697,16 @@ func note_band_points(angle_deg: float, width_deg: float, beat: float, scale: fl
 
 
 ## 音符此刻画在屏幕上的条带（含飞入和过线半径），和绘制走同一套几何。
-func note_live_band(note: Note, beat: float, pad: float = 0.0) -> PackedVector2Array:
+func note_live_band(note: Note, beat: float, pad: float = 0.0, with_gaps: bool = false) -> PackedVector2Array:
 	var chart := get_chart()
 	if chart == null:
 		return PackedVector2Array()
-	return note_band_points(note.angle, note.arc_width() + pad, beat, _note_visual_radius(note, beat))
+	return note_band_points(note.angle, note.arc_width() + pad, beat, _note_visual_radius(note, beat), with_gaps)
+
+
+## 判定用条带：缺口处插 INF，trace_distance 不会把缺口两边连成一条假弦。
+func note_judge_band(note: Note, beat: float, pad: float = 0.0) -> PackedVector2Array:
+	return note_live_band(note, beat, pad, true)
 
 
 
@@ -8819,21 +8854,22 @@ func _draw_alpha_commands(canvas: Control, chart: Chart, t: float) -> void:
 		return
 	var area := canvas.get_rect()
 	var chips: Array[String] = []
-	for command in chart.commands:
+	for command in chart.commands_in(AlphaCommand.CATEGORY_FILTER):
 		if not command.enabled:
 			continue
+		if t < command.beat - 0.0001 or t > command.end_beat() + 0.0001:
+			continue
+		# 滤镜在起手段包络为 0 也要显示，否则刚好停在起始拍会以为没生效。
+		chips.append("%s %.0f%%" % [command.label(), command.envelope_at(t) * 100.0])
+	for command in chart.commands_in(AlphaCommand.CATEGORY_TEXT):
+		if not command.enabled:
+			continue
+		if t < command.beat - 0.0001 or t > command.end_beat() + 0.0001:
+			continue
 		var env := command.envelope_at(t)
-		var in_window := t >= command.beat - 0.0001 and t <= command.end_beat() + 0.0001
-		if not in_window:
-			continue
-		if command.category() == AlphaCommand.CATEGORY_FILTER:
-			# 滤镜在起手段包络为 0 也要显示，否则刚好停在起始拍会以为没生效。
-			chips.append("%s %.0f%%" % [command.label(), env * 100.0])
-			continue
 		if env <= 0.01:
 			continue
-		if command.category() == AlphaCommand.CATEGORY_TEXT:
-			_draw_text_command(canvas, area, command, env)
+		_draw_text_command(canvas, area, command, env)
 	if chips.is_empty():
 		return
 	var font := UITheme.bold_font()
@@ -8943,8 +8979,8 @@ func _text_command_at(pos: Vector2) -> AlphaCommand:
 		return null
 	var t := get_time_beat()
 	var found: AlphaCommand = null
-	for command in chart.sorted_commands():
-		if not command.enabled or command.category() != AlphaCommand.CATEGORY_TEXT:
+	for command in chart.commands_in(AlphaCommand.CATEGORY_TEXT):
+		if not command.enabled:
 			continue
 		if command.text_value("content", "").is_empty():
 			continue
@@ -9271,6 +9307,18 @@ func warm_up_filters() -> void:
 
 ## 把当前拍点上所有启用中的滤镜指令合成为一组 shader 参数。
 func _filter_state(chart: Chart, t: float) -> Dictionary:
+	if chart != null and chart == _filter_cache_chart and is_equal_approx(t, _filter_cache_t) \
+			and chart.version == _filter_cache_version and not _filter_cache_state.is_empty():
+		return _filter_cache_state
+	var state := _build_filter_state(chart, t)
+	_filter_cache_chart = chart
+	_filter_cache_t = t
+	_filter_cache_version = chart.version if chart != null else -1
+	_filter_cache_state = state
+	return state
+
+
+func _build_filter_state(chart: Chart, t: float) -> Dictionary:
 	var state := {
 		"brightness": 0.0, "contrast": 1.0, "saturation": 1.0, "hue_shift": 0.0,
 		"vignette": 0.0, "zoom": 1.0, "pixelate": 0.0, "glitch": 0.0, "invert": 0.0,
@@ -9285,8 +9333,8 @@ func _filter_state(chart: Chart, t: float) -> Dictionary:
 		return {"uniforms": state, "active": false, "region": {}}
 	var active := false
 	var last_filter: AlphaCommand = null
-	for command in chart.commands:
-		if not command.enabled or command.category() != AlphaCommand.CATEGORY_FILTER:
+	for command in chart.commands_in(AlphaCommand.CATEGORY_FILTER):
+		if not command.enabled:
 			continue
 		var env := command.envelope_at(t)
 		var in_window := t >= command.beat - 0.0001 and t <= command.end_beat() + 0.0001
@@ -9394,7 +9442,7 @@ func _update_filter_visibility(chart: Chart, t: float) -> void:
 	if _filter_warmup_left > 0:
 		_set_filter_visible(true)
 		return
-	if chart == null or chart.commands.is_empty():
+	if chart == null or chart.commands_in(AlphaCommand.CATEGORY_FILTER).is_empty():
 		_set_filter_visible(false)
 		return
 	_set_filter_visible(bool(_filter_state(chart, t).get("active", false)))
@@ -9410,6 +9458,8 @@ func _set_filter_visible(active: bool) -> void:
 
 func _apply_filters(chart: Chart, t: float) -> void:
 	if _filter_layer == null:
+		return
+	if chart == null or chart.commands_in(AlphaCommand.CATEGORY_FILTER).is_empty():
 		return
 	var state: Dictionary = _filter_state(chart, t)
 	# 没有滤镜生效时层本身由 _update_filter_visibility() 隐藏，这里不再写恒等 uniform。

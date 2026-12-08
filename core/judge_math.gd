@@ -135,6 +135,8 @@ static func trace_distance(point: Vector2, polyline: Array[Vector2]) -> float:
 	for i in range(polyline.size() - 1):
 		var a := polyline[i]
 		var b := polyline[i + 1]
+		if not a.is_finite() or not b.is_finite():
+			continue
 		var ab := b - a
 		var denom := ab.length_squared()
 		var t := 0.0 if denom <= EPS else clampf((point - a).dot(ab) / denom, 0.0, 1.0)

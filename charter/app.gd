@@ -100,6 +100,8 @@ var hud_show_difficulty: bool = true
 var hud_show_percent: bool = false
 var hud_show_time: bool = false
 var hud_show_watermark: bool = false
+## HUD 准度显示：static（最终准确率）/ add（从 0 累加）/ down（从 102 递减）。
+var accuracy_mode: String = "static"
 ## 背景明暗（百分比，100 = 默认观感）：静图和 BGA 共用。
 
 ## 试玩时鼠标左右键是否算 Tap（关掉后移动/滚轮照常）。
@@ -762,6 +764,8 @@ func _load_settings() -> void:
 			hud_show_percent = bool(data.get("hud_show_percent", hud_show_percent))
 			hud_show_time = bool(data.get("hud_show_time", hud_show_time))
 			hud_show_watermark = bool(data.get("hud_show_watermark", hud_show_watermark))
+			var acc_mode := String(data.get("accuracy_mode", accuracy_mode))
+			accuracy_mode = acc_mode if acc_mode in ["static", "add", "down"] else "static"
 			mouse_keys = bool(data.get("mouse_keys", mouse_keys))
 			show_storyboard = bool(data.get("show_storyboard", show_storyboard))
 			show_storyboard_background = bool(data.get("show_storyboard_background", show_storyboard_background))
@@ -1136,7 +1140,7 @@ func save_settings() -> void:
 		"hud_judge_position": hud_judge_position, "hud_judge_filter": hud_judge_filter, "hud_opacity": hud_opacity,
 		"hud_show_title": hud_show_title, "hud_show_difficulty": hud_show_difficulty,
 		"hud_show_percent": hud_show_percent, "hud_show_time": hud_show_time,
-		"hud_show_watermark": hud_show_watermark,
+		"hud_show_watermark": hud_show_watermark, "accuracy_mode": accuracy_mode,
 		"mouse_keys": mouse_keys, "use_3d_ring": use_3d_ring,
 		"flow_down": time_flows_down, "vertical_stretch": vertical_stretch, "hud_visible": hud_visible,
 		"show_storyboard": show_storyboard, "show_storyboard_background": show_storyboard_background,

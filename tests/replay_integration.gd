@@ -65,6 +65,11 @@ func _ready() -> void:
 	_check(run._finished, "replay reaches the results screen")
 	var perfect_like := int(run._tier_counts.get("CRITICAL", 0)) + int(run._tier_counts.get("PERFECT", 0))
 	_check(perfect_like == 1, "recorded press judges as PERFECT")
+	_check(is_equal_approx(run._accuracy(), 102.0), "one CRITICAL is 102% accuracy")
+	_check(run._base_expected == 1 and run._expected_total() == 1,
+		"the replay projects one expected sample")
+	_check(Playtest._rating(run._accuracy()) == "SS", "102% is SS")
+	_check(Playtest._rating(100.0) == "S+", "100.00% stays S+")
 	_check(run._sfx_events.size() == perfect_like,
 		"prescheduled hits match the judged hit count")
 	_check(run._replay_index == 2, "events up to the end are dispatched once")
@@ -89,6 +94,8 @@ func _ready() -> void:
 	await mid.setup(mid_chart, 30.0, "")
 	_check(bool(mid._states[long_hold.id]["done"]), "a note whose head already passed is skipped")
 	_check(not bool(mid._states[later_tap.id]["done"]), "a note after the start point is still judged")
+	_check(mid._base_expected == 1 and mid._expected_total() == 1,
+		"the expected total only counts notes from the current start")
 	# 播放头停在最后一颗之后（或末尾空拍区）时，继续游玩必须还能玩：
 	# 起点之后没有音符就退回开头，否则整局都没有可判定的音符。
 	_check(is_equal_approx(Playtest.playable_start_beat(mid_chart, 30.0), 30.0),

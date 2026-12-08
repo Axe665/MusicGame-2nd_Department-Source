@@ -28,6 +28,11 @@ class EditorClockFakeApp extends Node:
 		return latency
 
 
+## 准度显示模式测试用：Playtest 只读 accuracy_mode。
+class AccuracyModeFakeApp extends Node:
+	var accuracy_mode := "static"
+
+
 func _initialize() -> void:
 	var tests := [
 		"test_timing",
@@ -88,6 +93,10 @@ func _initialize() -> void:
 		"test_press_assignment",
 		"test_press_space_priority",
 		"test_timing_stats",
+		"test_accuracy_weights_and_limit_penalty",
+		"test_expected_sample_projection",
+		"test_accuracy_display_modes",
+		"test_anchor_and_bell_samples",
 		"test_hold_head_and_timing_samples",
 		"test_primed_decoder_kept",
 		"test_preview_fit_ignores_unused_shapes",
@@ -201,6 +210,10 @@ func _initialize() -> void:
 		"test_storyboard_drag_cancel_restores",
 		"test_storyboard_close_dialog_unique",
 		"test_storyboard_wide_detection",
+		"test_storyboard_field_rect",
+		"test_storyboard_canvas_default",
+		"test_judge_trace_skips_gaps",
+		"test_alpha_command_cache",
 		"test_replay_mirror_restore",
 		"test_replay_infer_mirror",
 		"test_video_export_start_from_replay",
@@ -353,11 +366,13 @@ func _initialize() -> void:
 		"test_grade_scale",
 		"test_grade_fraction",
 		"test_results_view_data",
+		"test_results_zero_accuracy",
 		"test_results_intro_settles_on_badge",
 		"test_note_skin_textures",
 		"test_note_band_no_outline",
 		"test_note_band_strip",
 		"test_playtest_pb_round_trip",
+		"test_playtest_pb_schema_migration",
 		"test_results_hold",
 		"test_results_backdrop_blur",
 		"test_audio_clock",
@@ -2608,6 +2623,178 @@ func test_timing_stats() -> bool:
 	return true
 
 
+## 权重 1.02 / 1.0 / 0.7 / 0.3 / 0；Limit 每次断连多记一个 MISS 并扣固定罚分。
+func test_accuracy_weights_and_limit_penalty() -> bool:
+	var crit := Playtest.new()
+	for i in 10:
+		crit._add_judgement("CRITICAL")
+	near(crit._accuracy(), 102.0, 0.001, "all CRITICAL is 102%")
+	crit._add_judgement("PERFECT")
+	near(crit._accuracy(), 100.0 * 11.2 / 11.0, 0.001, "mixed critical/perfect keeps the 102% weight")
+	crit.free()
+	var run := Playtest.new()
+	run._accuracy_sum = 4.0
+	run._judged_total = 4
+	run._limit_zones = 4
+	near(run._accuracy(), 100.0, 0.001, "no limit break means no penalty")
+	run._register_limit_break()
+	eq(run._red_breaks, 1, "a limit break is counted")
+	eq(run._miss_count, 1, "a limit break adds one MISS and breaks FC")
+	eq(run._judged_total, 5, "the limit MISS is one accuracy sample")
+	eq(int(run._tier_counts["MISS"]), 1, "the limit MISS lands in the MISS tier")
+	near(run._accuracy(), 79.5, 0.001, "one break in four zones costs 0.5%")
+	run._red_breaks = 3
+	near(run._limit_penalty(), 1.5, 0.001, "three breaks in four zones cost 1.5%")
+	run._red_breaks = 5
+	near(run._limit_penalty(), 2.0, 0.001, "the limit penalty caps at 2%")
+	run._limit_zones = 0
+	run._red_breaks = 1
+	near(run._limit_penalty(), 0.0, 0.001, "a chart without Limit regions cannot be penalised")
+	run.free()
+	return true
+
+
+## 预期样本：Tap/Hold/Seek/Bell=1、带轨迹 Path=2、无轨迹 Path=1、Anchor=2；断连再 +1。
+func test_expected_sample_projection() -> bool:
+	var chart := DemoChart.make_empty({"title": "samples", "bpm": 120.0})
+	chart.notes.clear()
+	var tap := Note.new("tap", 1.0, 0.0, 60.0)
+	tap.id = 1
+	var hold := Note.new("hold", 2.0, 30.0, 60.0)
+	hold.id = 2
+	hold.end_beat = 3.0
+	var seek := Note.new("seek", 3.0, 0.0, 360.0)
+	seek.id = 3
+	var bell := Note.new("bell", 4.0, 0.0, 30.0)
+	bell.id = 4
+	var trail := Note.new("path", 5.0, 0.0, 60.0)
+	trail.id = 5
+	trail.end_beat = 6.0
+	trail.show_trail = true
+	var flat := Note.new("path", 6.0, 0.0, 60.0)
+	flat.id = 6
+	flat.end_beat = 7.0
+	flat.show_trail = false
+	var anchor_a := Note.new("anchor", 7.0, 0.0, 0.0)
+	anchor_a.id = 7
+	anchor_a.pair_id = "P"
+	var anchor_b := Note.new("anchor", 7.0, 180.0, 0.0)
+	anchor_b.id = 8
+	anchor_b.pair_id = "P"
+	var lone := Note.new("anchor", 8.0, 90.0, 0.0)
+	lone.id = 9
+	chart.notes = [tap, hold, seek, bell, trail, flat, anchor_a, anchor_b, lone]
+	chart.regions = [Region.new(1, 0.0, 8.0), Region.new(2, 0.0, 8.0)]
+	var run := Playtest.new()
+	run.chart = chart
+	run._init_states()
+	eq(run._limit_zones, 2, "two Limit regions are counted")
+	eq(run._base_expected, 11,
+		"tap/hold/seek/bell=1, trail=2, flat=1, anchor pair=2, lone anchor=2")
+	eq(run._expected_total(), 11, "no breaks keeps the base total")
+	run._red_breaks = 1
+	eq(run._expected_total(), 12, "each Limit break adds one expected sample")
+	run.free()
+	return true
+
+
+## HUD 投影：add 从 0 到最终，down 从 102 到最终；暂停/结算一律用最终值。
+func test_accuracy_display_modes() -> bool:
+	eq(Playtest.display_accuracy("add", 0.0, 0, 10, 0.0), 0.0, "add starts at 0")
+	near(Playtest.display_accuracy("add", 10.0, 10, 10, 0.0), 100.0, 0.001, "add ends at final")
+	near(Playtest.display_accuracy("add", 9.0, 10, 10, 2.0), 88.0, 0.001, "add applies the limit penalty")
+	near(Playtest.display_accuracy("down", 0.0, 0, 10, 0.0), 102.0, 0.001, "down starts at 102")
+	near(Playtest.display_accuracy("down", 0.7, 1, 10, 0.0), 98.8, 0.001,
+		"one GREAT drops the down projection")
+	near(Playtest.display_accuracy("down", 10.0, 10, 10, 0.0), 100.0, 0.001, "down ends at final")
+	near(Playtest.display_accuracy("down", 10.0, 10, 10, 2.0), 98.0, 0.001,
+		"down ends at the penalised final")
+	near(Playtest.display_accuracy("static", 10.0, 10, 10, 2.0), 98.0, 0.001,
+		"static ignores the expected total")
+	eq(Playtest.display_accuracy("static", 0.0, 0, 10, 0.0), -1.0, "static with no data stays empty")
+	var run := Playtest.new()
+	var app := AccuracyModeFakeApp.new()
+	run._app = app
+	run._running = true
+	run._base_expected = 10
+	app.accuracy_mode = "add"
+	eq(run._hud_accuracy_display(), 0.0, "the HUD uses the add start value")
+	run._accuracy_sum = 10.0
+	run._judged_total = 10
+	near(run._hud_accuracy_display(), 100.0, 0.001, "the HUD add projection ends at final")
+	app.accuracy_mode = "down"
+	run._accuracy_sum = 0.0
+	run._judged_total = 0
+	near(run._hud_accuracy_display(), 102.0, 0.001, "the HUD uses the down start value")
+	run._accuracy_sum = 10.0
+	run._judged_total = 10
+	near(run._hud_accuracy_display(), 100.0, 0.001, "the HUD down projection ends at final")
+	app.accuracy_mode = "add"
+	run._paused = true
+	run._accuracy_sum = 5.0
+	run._judged_total = 10
+	near(run._hud_accuracy_display(), 50.0, 0.001, "pause always shows the final accuracy")
+	run.free()
+	app.free()
+	return true
+
+
+## Anchor 命中/失误都算 2 个样本；Bell 命中 PERFECT、漏掉 MISS，各 1 个样本。
+func test_anchor_and_bell_samples() -> bool:
+	var anchor_chart := DemoChart.make_empty({"title": "anchor-samples", "bpm": 120.0})
+	anchor_chart.notes.clear()
+	var lone := Note.new("anchor", 2.0, 0.0, 0.0)
+	lone.id = 1
+	anchor_chart.notes = [lone]
+	var preview := Preview3D.new()
+	preview._ready()
+	preview.chart_override = anchor_chart
+	preview.playtest_mode = true
+	preview.time_beat = 2.0
+	preview.prepare_playtest_frame(2.0, 0.0)
+	var anchor_run := Playtest.new()
+	anchor_run._preview = preview
+	anchor_run.chart = anchor_chart
+	anchor_run._init_states()
+	var anchor_target := float(anchor_run._states[1]["target_ms"])
+	anchor_run._judge_anchor(lone, anchor_target + Playtest.HIT_WINDOW_MS + 1.0, 2.0)
+	eq(anchor_run._judged_total, 2, "an unpaired anchor miss counts two samples")
+	eq(anchor_run._miss_count, 2, "an unpaired anchor miss counts two misses")
+	eq(anchor_run._base_expected, 2, "a lone anchor expects two samples")
+	anchor_run.free()
+	var bell_chart := DemoChart.make_empty({"title": "bell-samples", "bpm": 120.0})
+	bell_chart.notes.clear()
+	var bell := Note.new("bell", 2.0, 0.0, 30.0)
+	bell.id = 1
+	bell_chart.notes = [bell]
+	preview.chart_override = bell_chart
+	preview.time_beat = 2.0
+	preview.prepare_playtest_frame(2.0, 0.0)
+	var bell_run := Playtest.new()
+	bell_run._preview = preview
+	bell_run.chart = bell_chart
+	bell_run._init_states()
+	bell_run._states[1]["armed"] = true
+	bell_run._judge_bell(bell, float(bell_run._states[1]["target_ms"]), 2.0, Vector2.ZERO)
+	eq(int(bell_run._tier_counts["PERFECT"]), 1, "a Bell hit is PERFECT")
+	eq(bell_run._judged_total, 1, "a Bell hit is one accuracy sample")
+	near(bell_run._accuracy(), 100.0, 0.001, "a perfect Bell gives 100%")
+	bell_run.free()
+	var missed_run := Playtest.new()
+	missed_run._preview = preview
+	missed_run.chart = bell_chart
+	missed_run._init_states()
+	var missed_target := float(missed_run._states[1]["target_ms"])
+	missed_run._judge_bell(bell, missed_target + Playtest.BELL_WINDOW_MS + 1.0, 2.0,
+		Vector2(1.0e6, 1.0e6))
+	eq(int(missed_run._tier_counts["MISS"]), 1, "a missed Bell is MISS")
+	eq(missed_run._judged_total, 1, "a missed Bell is one accuracy sample")
+	eq(missed_run._combo, 0, "a missed Bell breaks the combo")
+	missed_run.free()
+	preview.free()
+	return true
+
+
 ## Hold 头判计入最终档；bias/UR 只收按键时间，Hold 尾和 Seek 不进样本。
 func test_hold_head_and_timing_samples() -> bool:
 	eq(Playtest.worse_tier("PERFECT", "GREAT"), "GREAT", "the worse hold tier wins")
@@ -2834,7 +3021,7 @@ func test_press_assignment() -> bool:
 	live._assign_presses(ms, 4.0)
 	ok(live._press_assignments.size() == 1, "one press cannot be spent twice in a frame")
 	live.free()
-	# 双押 Anchor：命中连击 +2、两个准确率样本；失败整对只记 1 MISS。
+	# 双押 Anchor：命中连击 +2、两个准确率样本；失败整对也记 2 个 MISS 样本（连击只断一次）。
 	var anchor_chart := DemoChart.make_empty({"bpm": 120.0})
 	anchor_chart.notes.clear()
 	var anchor_a := Note.new("anchor", 4.0, 0.0, 0.0)
@@ -2867,8 +3054,8 @@ func test_press_assignment() -> bool:
 	miss_run.chart = anchor_chart
 	miss_run._init_states()
 	miss_run._judge_anchor_pairs(pair_ms + Playtest.HIT_WINDOW_MS + 20.0, 4.0)
-	eq(miss_run._miss_count, 1, "a failed pair counts one miss")
-	eq(miss_run._judged_total, 1, "a failed pair counts one accuracy sample")
+	eq(miss_run._miss_count, 2, "a failed pair counts two miss samples")
+	eq(miss_run._judged_total, 2, "a failed pair counts two accuracy samples")
 	miss_run.free()
 	preview.free()
 	return true
@@ -4928,6 +5115,60 @@ func test_storyboard_wide_detection() -> bool:
 	ok(Preview3D._detect_wide(moved), "a move command reaching x > 641 marks it wide")
 	var vectored := Storyboard.parse("[Events]\nSprite,Foreground,Centre,\"a.png\",320,240\n V,0,0,,427,240\n", "t.osb")
 	ok(Preview3D._detect_wide(vectored), "vector scale 427 is the 854-wide letterbox trick")
+	return true
+
+
+## 宽屏故事板以 320,240 为中心；640 场从 0 开始。编辑器和试玩共用这一份。
+func test_storyboard_field_rect() -> bool:
+	eq(Storyboard.field_rect(false), Rect2(0.0, 0.0, 640.0, 480.0), "4:3 field starts at 0")
+	eq(Storyboard.field_rect(true), Rect2(-107.0, 0.0, 854.0, 480.0), "wide field is -107..747")
+	return true
+
+
+## 画布默认严格按实际游玩画面：设计 320,240 落在画布中心，不再缩到内容包围盒。
+func test_storyboard_canvas_default() -> bool:
+	var chart := Chart.new()
+	chart.metadata["widescreen"] = true
+	var board := Storyboard.parse("[Events]\nSprite,Background,Centre,\"a.png\",800,240\n F,0,0,1000,,1\n", "t.osb")
+	var canvas := StoryboardCanvas.new()
+	root.add_child(canvas)
+	canvas.size = Vector2(1560, 700)
+	canvas.set_chart(chart)
+	canvas.set_board(board, "user://")
+	canvas.fit_field()
+	var layout := canvas._layout()
+	var mapped: Vector2 = (layout["offset"] as Vector2) + Vector2(320.0, 240.0) * float(layout["scale"])
+	near(mapped.x, canvas.size.x * 0.5, 0.01, "design 320 is centered horizontally")
+	near(mapped.y, canvas.size.y * 0.5, 0.01, "design 240 is centered vertically")
+	var field := canvas.field_rect()
+	near(field.get_center().x, canvas.size.x * 0.5, 0.01, "the safe frame is centered")
+	near(field.size.x, 854.0 * float(layout["scale"]), 0.01, "the safe frame is 854 design units wide")
+	near(canvas.ring_radius_design(), 166.76, 0.2, "the default play ring guide matches the camera fit")
+	canvas.queue_free()
+	return true
+
+
+## 判定条带在缺口处插 INF，trace_distance 不能把缺口两边连成一条假弦。
+func test_judge_trace_skips_gaps() -> bool:
+	var bridged := PackedVector2Array([Vector2(0, 0), Vector2(INF, INF), Vector2(10, 0)])
+	ok(JudgeMath.trace_distance(Vector2(5, 0), bridged) > 1000.0,
+		"a gap breaks the trace instead of forming a chord")
+	var solid := PackedVector2Array([Vector2(0, 0), Vector2(10, 0)])
+	near(JudgeMath.trace_distance(Vector2(5, 0), solid), 0.0, 0.0001,
+		"a continuous band still hits")
+	return true
+
+
+## 演出指令的排序/分类缓存：同一版本复用，命令改动后按新顺序重建。
+func test_alpha_command_cache() -> bool:
+	var chart := Chart.new()
+	var late := chart.add_command("FLASH", 8.0)
+	var early := chart.add_command("FLASH", 2.0)
+	eq(chart.commands_in(AlphaCommand.CATEGORY_FILTER).size(), 2, "both filters are indexed")
+	eq(chart.sorted_commands()[0], early, "commands are sorted by beat")
+	late.beat = 1.0
+	chart.version += 1
+	eq(chart.sorted_commands()[0], late, "changing the chart version rebuilds the cache")
 	return true
 
 
@@ -10099,6 +10340,54 @@ func test_playtest_pb_round_trip() -> bool:
 	return true
 
 
+## v1 记录（按判定样本数）升级时整体作废，旧最佳回放一起清掉，之后写 v2。
+func test_playtest_pb_schema_migration() -> bool:
+	var previous_path := PlaytestPB.path_override
+	var previous_dir := PlaytestPB.replay_dir_override
+	var path := "user://test_playtest_pb_legacy.json"
+	var dir := "user://test_playtest_pb_replays"
+	PlaytestPB.path_override = path
+	PlaytestPB.replay_dir_override = dir
+	var abs_path := ProjectSettings.globalize_path(path)
+	var abs_dir := ProjectSettings.globalize_path(dir)
+	var old_replay := abs_dir.path_join("old.replay")
+	DirAccess.remove_absolute(abs_path)
+	DirAccess.remove_absolute(old_replay)
+	DirAccess.make_dir_recursive_absolute(abs_dir)
+	var legacy := FileAccess.open(abs_path, FileAccess.WRITE)
+	legacy.store_string(JSON.stringify({"schema_version": 1, "entries": {
+		PlaytestPB.key("user://charts/a.json", "Insane"): {"accuracy": 99.0, "note_count": 12}}}))
+	legacy.close()
+	var replay := FileAccess.open(old_replay, FileAccess.WRITE)
+	replay.store_string("legacy")
+	replay.close()
+	eq(PlaytestPB.SCHEMA, 2, "the PB schema is 2")
+	eq(PlaytestPB.load_all().size(), 0, "schema 1 entries are discarded")
+	ok(not FileAccess.file_exists(abs_path), "the legacy PB file is erased once")
+	ok(not FileAccess.file_exists(old_replay), "legacy best replays are erased")
+	ok(PlaytestPB.put(PlaytestPB.key("user://charts/a.json", "Insane"),
+		{"accuracy": 99.0, "note_count": 12}), "new records can be written")
+	var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(abs_path))
+	ok(parsed is Dictionary, "the new PB file is valid JSON")
+	eq(int((parsed as Dictionary).get("schema_version", 0)), 2, "new records use schema 2")
+	var chart := DemoChart.make_empty({"title": "pb", "bpm": 120.0})
+	chart.notes.clear()
+	var note := Note.new("tap", 1.0, 0.0, 60.0)
+	note.id = 1
+	chart.notes = [note]
+	var run := Playtest.new()
+	run.chart = chart
+	run._judged_total = 99
+	eq(run._pb_note_count(), 1, "PB uses chart.notes.size(), not the judged sample total")
+	run.free()
+	PlaytestPB.path_override = previous_path
+	PlaytestPB.replay_dir_override = previous_dir
+	DirAccess.remove_absolute(abs_path)
+	DirAccess.remove_absolute(old_replay)
+	DirAccess.remove_absolute(abs_dir)
+	return true
+
+
 func test_playtest_ui_builds() -> bool:
 	var run := Playtest.new()
 	run._build_ui()
@@ -11033,6 +11322,10 @@ func test_hud_accuracy_radius_limit() -> bool:
 
 
 func test_grade_scale() -> bool:
+	eq(Playtest._rating(100.0), "S+", "100.00 is still S+")
+	eq(Playtest._rating(100.01), "SS", "anything above 100 is SS")
+	eq(Playtest._rating(102.0), "SS", "a full CRITICAL run is SS")
+	eq(UITheme.rank_color("SS"), UITheme.SILVER, "SS uses the silver rank colour")
 	eq(Playtest._rating(97.5), "S+", "97.5 is S+")
 	eq(Playtest._rating(95.0), "S+", "95 is the S+ floor")
 	eq(Playtest._rating(94.9), "S", "94.9 is S")
@@ -11051,6 +11344,7 @@ func test_grade_fraction() -> bool:
 	near(ResultsView.grade_fraction(95.0), 5.0 / 6.0, 0.0001, "95 starts S+")
 	near(ResultsView.grade_fraction(97.5), 5.5 / 6.0, 0.0001, "97.5 sits mid S+")
 	near(ResultsView.grade_fraction(100.0), 1.0, 0.0001, "100 closes the ring")
+	near(ResultsView.grade_fraction(102.0), 1.0, 0.0001, "above 100 keeps the pointer at full")
 	return true
 
 
@@ -11108,6 +11402,28 @@ func test_results_view_data() -> bool:
 	var column_bottom := ResultsView.RIGHT_RECT.position.y + column.get_combined_minimum_size().y
 	ok(column_bottom <= view._footer.position.y - 16.0,
 		"the right column clears the footer buttons")
+	view.queue_free()
+	return true
+
+
+## 打了但全 MISS 是 0.00%，只有完全没有准确率（未开局/空谱）才显示破折号。
+func test_results_zero_accuracy() -> bool:
+	var view := ResultsView.new()
+	root.add_child(view)
+	var base := {
+		"grade": "D", "judged": 5, "title": "T", "artist": "A", "difficulty": "Easy",
+		"tiers": {"MISS": 5}, "reduce_motion": true,
+	}
+	var zero := base.duplicate()
+	zero["accuracy"] = 0.0
+	view.show_data(zero)
+	eq(view._accuracy.text, "0.00", "a scored zero shows 0.00, not a dash")
+	var empty := base.duplicate()
+	empty["accuracy"] = -1.0
+	empty["grade"] = "—"
+	empty["judged"] = 0
+	view.show_data(empty)
+	eq(view._accuracy.text, "—", "an empty run still shows a dash")
 	view.queue_free()
 	return true
 

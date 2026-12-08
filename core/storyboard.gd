@@ -12,6 +12,15 @@ const LAYERS := ["Video", "Background", "Fail", "Pass", "Foreground", "Overlay"]
 const FIELD_WIDTH := 640.0
 const FIELD_HEIGHT := 480.0
 const FIELD_WIDTH_WIDE := 854.0
+## osu! 宽屏场以 320,240 为中心，左右各多 107；640 场从 0 开始。
+const FIELD_ORIGIN_WIDE := -107.0
+
+
+## 故事板设计坐标里的安全框；编辑器和试玩/导出共用这一份。
+static func field_rect(wide: bool) -> Rect2:
+	if wide:
+		return Rect2(FIELD_ORIGIN_WIDE, 0.0, FIELD_WIDTH_WIDE, FIELD_HEIGHT)
+	return Rect2(0.0, 0.0, FIELD_WIDTH, FIELD_HEIGHT)
 const MAX_SEGMENTS_PER_KIND := 2048
 ## 热路径的命令种类下标：和 timeline 的字符串键一一对应。
 const MOVE := 0

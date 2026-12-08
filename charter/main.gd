@@ -77,6 +77,7 @@ const HUD_OPTIONS := [
 	{"key": "hud_show_percent", "label": "左上：进度%", "choices": [["显示", 140], ["隐藏", 141]]},
 	{"key": "hud_show_time", "label": "左上：用时", "choices": [["显示", 142], ["隐藏", 143]]},
 	{"key": "hud_show_watermark", "label": "左上：试玩水印", "choices": [["显示", 144], ["隐藏", 145]]},
+	{"key": "accuracy_mode", "label": "准度显示", "choices": [["静态", 220], ["累加", 221], ["递减", 222]]},
 ]
 var _canvas: ChartCanvas
 var _event_track: EventTrack
@@ -1415,6 +1416,8 @@ func _hud_index(key: String) -> int:
 			return 0 if _app.hud_show_time else 1
 		"hud_show_watermark":
 			return 0 if _app.hud_show_watermark else 1
+		"accuracy_mode":
+			return ["static", "add", "down"].find(_app.accuracy_mode)
 	return -1
 
 
@@ -1442,6 +1445,8 @@ func _set_hud_index(key: String, index: int) -> void:
 			_app.hud_show_time = index == 0
 		"hud_show_watermark":
 			_app.hud_show_watermark = index == 0
+		"accuracy_mode":
+			_app.accuracy_mode = ["static", "add", "down"][clampi(index, 0, 2)]
 
 
 ## 当前选项落在第几个子项（-1 = 自定义，不勾任何一项）。
