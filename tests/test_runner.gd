@@ -2682,6 +2682,36 @@ func test_hold_head_and_timing_samples() -> bool:
 	eq(tail_run._preview._note_pops.size(), pops_after_head + 1, "a non-perfect tail keeps its burst")
 	tail_run._preview.free()
 	tail_run.free()
+	# 按住到结尾：尾判恒为 PERFECT，头判再差也不补尾判特效。
+	var end_chart := DemoChart.make_empty({"title": "hold-end", "bpm": 120.0})
+	end_chart.notes.clear()
+	var end_note := Note.new("hold", 2.0, 30.0, 62.0)
+	end_note.id = 1
+	end_note.end_beat = 6.0
+	end_chart.notes.append(end_note)
+	var end_run := Playtest.new()
+	end_run.chart = end_chart
+	end_run._preview = Preview3D.new()
+	end_run._preview.chart_override = end_chart
+	end_run._preview.follow_app = false
+	end_run._preview.playtest_mode = true
+	end_run._preview.size = Vector2(900, 600)
+	end_run._preview.time_beat = 2.0
+	end_run._preview.mouse_tilt = false
+	end_run._init_states()
+	var end_target: float = end_run._states[1]["target_ms"]
+	end_run._press_assignments[1] = {"time": end_target + 80.0, "lo": end_target + 80.0,
+		"hi": end_target + 80.0, "mouse": Vector2(450, 300), "angle": 30.0,
+		"u": 30.0 / 360.0, "valid": true, "key": 65}
+	end_run._keys_held[65] = true
+	end_run._judge_hold(end_note, end_target + 80.0, 2.0)
+	var end_pops := end_run._preview._note_pops.size()
+	end_run._judge_hold(end_note, end_chart.timing.beat_to_chart_ms(6.0) + 1.0, 6.0)
+	eq(int(end_run._tier_counts["GREAT"]), 1, "the head tier is kept when held to the end")
+	eq(end_run._preview._note_pops.size(), end_pops,
+		"holding to the end never adds a tail burst, even with a GREAT head")
+	end_run._preview.free()
+	end_run.free()
 	# Seek 只有 PERFECT/MISS：滚轮不进 bias/UR。
 	var seek_chart := DemoChart.make_empty({"title": "seek", "bpm": 120.0})
 	seek_chart.notes.clear()
@@ -10869,8 +10899,8 @@ func test_hud_accuracy_radius_limit() -> bool:
 	var fitted: float = preview._hud_accuracy_radius(tight, 506.0, 1.0)
 	ok(fitted < 522.5, "a ring near the screen edge pulls the arc inward")
 	ok(fitted * 0.9 <= 447.01, "the clamped arc stays inside the window")
-	near(Preview3D.PLAY_RING_SCALE * 330.0, 445.0, 0.001,
-		"the default play ring sits between the 420 line and the 470 gold line")
+	near(Preview3D.PLAY_RING_SCALE * 330.0, 383.0, 0.001,
+		"the default play ring sits between the two inner stage lines")
 	preview.free()
 	return true
 

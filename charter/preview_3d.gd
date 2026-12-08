@@ -12,9 +12,10 @@ signal command_selected(command: AlphaCommand)
 const RING_WIDTH := 4.0
 const GLOW_WIDTH := 18.0
 const PREVIEW_MARGIN := 1.24
-## 判定环放大到金线内侧装饰线（420）与金线（470）中间，设计半径 445。
+## 判定环放大到两条内侧装饰线（360 与 420）中间，设计半径 383。
+## 舞台线在 z=-30，透视后会缩 ~2%；按投影后的视觉中点取 383，屏幕两侧留白相等。
 ## 金线/外圈/舞台保持原位，环外的装饰用 1/PLAY_RING_SCALE 抵消父节点缩放。
-const PLAY_RING_TARGET := 445.0
+const PLAY_RING_TARGET := 383.0
 const PLAY_RING_SCALE := PLAY_RING_TARGET / 330.0
 ## 判定环投影阴影的带宽。阴影的位移取它的一半，上沿才贴着环线。
 const RING_SHADOW_WIDTH := 30.0
@@ -477,6 +478,8 @@ var _chevron_points := PackedVector2Array()
 var _chevron_tints: PackedColorArray = PackedColorArray()
 var _chevron_groups: Array[Vector2i] = []
 var _path_overlap_samples: Dictionary[Note, PackedVector2Array] = {}
+## 同一帧里 Hold 身体和头尾各算一次扇形；按 note 缓存这一帧的弧点，第二次直接复用。
+var _hold_arc_cache: Dictionary = {}
 var _overlap_paths: Array[Note] = []
 var _overlap_any: bool = false
 var _sorted_notes_chart: Chart = null
@@ -6275,22 +6278,31 @@ func _draw_hold_sector(canvas: Control, chart: Chart, note: Note, t: float, pre:
 		return
 	var outer := PackedVector2Array()
 	var inner := PackedVector2Array()
-	if _ring_arc_ready(chart, t):
-		var outs := _ring_arc_runs(chart, t, note.angle - half, width, steps, 1.0, outer_scale, false)
-		var ins := _ring_arc_runs(chart, t, note.angle - half, width, steps, 1.0, inner_scale, false)
-		if not outs.is_empty() and not ins.is_empty():
-			outer = outs[0]
-			inner = ins[0]
-	if outer.is_empty():
-		var center := project_design(Vector2.ZERO)
-		for i in steps + 1:
-			var angle := note.angle - half + width * float(i) / float(steps)
-			var data := _boundary_point(chart, fposmod(angle, 360.0) / 360.0, t)
-			if bool(data.get("gap", false)):
-				continue
-			var edge := project_design(data.point)
-			outer.append(center.lerp(edge, outer_scale))
-			inner.append(center.lerp(edge, inner_scale))
+	var cached: Dictionary = _hold_arc_cache.get(note.id, {})
+	if not cached.is_empty() and is_equal_approx(float(cached["t"]), t) \
+			and is_equal_approx(float(cached["outer"]), outer_scale) \
+			and is_equal_approx(float(cached["inner"]), inner_scale):
+		outer = cached["points_outer"]
+		inner = cached["points_inner"]
+	else:
+		if _ring_arc_ready(chart, t):
+			var outs := _ring_arc_runs(chart, t, note.angle - half, width, steps, 1.0, outer_scale, false)
+			var ins := _ring_arc_runs(chart, t, note.angle - half, width, steps, 1.0, inner_scale, false)
+			if not outs.is_empty() and not ins.is_empty():
+				outer = outs[0]
+				inner = ins[0]
+		if outer.is_empty():
+			var center := project_design(Vector2.ZERO)
+			for i in steps + 1:
+				var angle := note.angle - half + width * float(i) / float(steps)
+				var data := _boundary_point(chart, fposmod(angle, 360.0) / 360.0, t)
+				if bool(data.get("gap", false)):
+					continue
+				var edge := project_design(data.point)
+				outer.append(center.lerp(edge, outer_scale))
+				inner.append(center.lerp(edge, inner_scale))
+		_hold_arc_cache[note.id] = {"t": t, "outer": outer_scale, "inner": inner_scale,
+			"points_outer": outer, "points_inner": inner}
 	if outer.size() < 2:
 		return
 	if part == 0:
@@ -6329,6 +6341,7 @@ static func hold_stack_alpha(lead_beats: float, pre_beats: float) -> float:
 
 
 func _draw_holds(canvas: Control, chart: Chart, t: float, pre: float) -> void:
+	_hold_arc_cache.clear()
 	var ns := _note_scale()
 	var visible: Array[Note] = []
 	# 回溯窗口按真实最长音符算：写死 128 拍会白扫上千颗短音符。

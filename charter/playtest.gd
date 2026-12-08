@@ -2816,8 +2816,9 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 		_preview.set_note_state(note.id, "hit", beat)
 		_register_hit(tier)
 		_preview.add_track_hit(note.angle, _tier_color(tier), note.arc_width())
-		# 尾判只看松手档：尾判 PERFECT 就不出爆点/本体闪光，哪怕头判是 Critical 把最终档抬上去。
-		if held_tier != "PERFECT":
+		# 尾判 >= PERFECT（PERFECT 或更好）不出爆点/本体闪光；只有 < PERFECT 才补。
+		# 尾判没有 Critical 档，所以这里等价于「尾判不是 PERFECT」，但按档位写更直观。
+		if Preview3D.judge_tier_rank(held_tier) > Preview3D.judge_tier_rank("PERFECT"):
 			_preview.add_note_pop("hold", note, beat)
 			_pulse_at(note.angle, beat, _tier_color(tier), tier, note.arc_width(), "tap")
 		# 松手不是按键时间样本：bias / UR / 动态 offset 只收头判那一次按下。
