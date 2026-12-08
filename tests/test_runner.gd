@@ -90,6 +90,7 @@ func _initialize() -> void:
 		"test_timing_stats",
 		"test_hold_head_and_timing_samples",
 		"test_primed_decoder_kept",
+		"test_preview_fit_ignores_unused_shapes",
 		"test_nearest_u",
 		"test_pre_read",
 		"test_group_note_speed",
@@ -2712,6 +2713,22 @@ func test_primed_decoder_kept() -> bool:
 	ok(Playtest.keep_primed_decoder(1.5, 1.505), "a matching prefill reuses the live decoder")
 	ok(not Playtest.keep_primed_decoder(1.5, 2.0), "a different start restarts the decoder")
 	ok(not Playtest.keep_primed_decoder(NAN, 0.0), "no prefill restarts the decoder")
+	return true
+
+
+## 取景半径只看真正会出现的形状；定义了但没接进形状帧的形状不该把预览拉远。
+func test_preview_fit_ignores_unused_shapes() -> bool:
+	var chart := DemoChart.make_empty({"title": "radius", "bpm": 120.0})
+	chart.shapes["BIG"] = BoundaryShape.circle("BIG", 900.0, 8)
+	var preview := Preview3D.new()
+	preview.chart_override = chart
+	eq(preview._ensure_design_radius(chart), 520.0,
+		"an unused shape does not zoom the preview out")
+	chart.shape_keys.append({"beat": 4.0, "shape_id": "BIG"})
+	preview._max_design_radius = -1.0
+	near(preview._ensure_design_radius(chart), 900.0 * Preview3D.PLAY_RING_SCALE, 0.01,
+		"a shape used by a key frame drives the fit")
+	preview.free()
 	return true
 
 
@@ -10852,8 +10869,8 @@ func test_hud_accuracy_radius_limit() -> bool:
 	var fitted: float = preview._hud_accuracy_radius(tight, 506.0, 1.0)
 	ok(fitted < 522.5, "a ring near the screen edge pulls the arc inward")
 	ok(fitted * 0.9 <= 447.01, "the clamped arc stays inside the window")
-	near(Preview3D.PLAY_RING_SCALE * 330.0, 420.0, 0.001,
-		"the default play ring sits on the 420 design line")
+	near(Preview3D.PLAY_RING_SCALE * 330.0, 445.0, 0.001,
+		"the default play ring sits between the 420 line and the 470 gold line")
 	preview.free()
 	return true
 

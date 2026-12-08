@@ -12,9 +12,10 @@ signal command_selected(command: AlphaCommand)
 const RING_WIDTH := 4.0
 const GLOW_WIDTH := 18.0
 const PREVIEW_MARGIN := 1.24
-## 判定环统一放大到金线内侧那条装饰线（设计半径 420）的位置。
+## 判定环放大到金线内侧装饰线（420）与金线（470）中间，设计半径 445。
 ## 金线/外圈/舞台保持原位，环外的装饰用 1/PLAY_RING_SCALE 抵消父节点缩放。
-const PLAY_RING_SCALE := 420.0 / 330.0
+const PLAY_RING_TARGET := 445.0
+const PLAY_RING_SCALE := PLAY_RING_TARGET / 330.0
 ## 判定环投影阴影的带宽。阴影的位移取它的一半，上沿才贴着环线。
 const RING_SHADOW_WIDTH := 30.0
 ## 鼠标视差的最大倾斜角（度）。试玩固定 7°，编辑器预览用这个值。
@@ -1492,7 +1493,14 @@ func _ensure_design_radius(chart: Chart) -> float:
 	if _max_design_radius > 0.0 or chart == null:
 		return _max_design_radius
 	_max_design_radius = 0.0
-	for shape in chart.sorted_shapes():
+	# 只看实际会出现的形状：定义了但没有任何形状帧的形状不该把镜头拉远。
+	var used := {chart.default_shape_id: true}
+	for key in chart.sorted_shape_keys():
+		used[String(key.get("shape_id", ""))] = true
+	for shape_id in used:
+		var shape: BoundaryShape = chart.get_shape(String(shape_id))
+		if shape == null:
+			continue
 		for data in shape.sample_points(32):
 			_max_design_radius = maxf(_max_design_radius, (data.point as Vector2).length())
 	# 判定环按 PLAY_RING_SCALE 放大；520 是原来的取景下限，别让大形状被裁掉。
