@@ -205,6 +205,7 @@ func _build_right_column() -> void:
 	_ur = _stat(stats, "不稳定率 UR")
 	_bias = _stat(stats, "平均偏差 ms")
 	_limit = _stat(stats, "Limit 断连")
+	_miss = _stat(stats, "MISS 音符 / 断连")
 	_path_line = Label.new()
 	UITheme.style_mono(_path_line, 13, UITheme.MUTED)
 	var summary := HBoxContainer.new()
@@ -501,6 +502,7 @@ func show_data(data: Dictionary) -> void:
 	_ur.text = "%.2f" % float(data.get("ur", 0.0))
 	_bias.text = "%+.1f" % float(data.get("bias", 0.0))
 	_limit.text = "%d" % int(data.get("limit_breaks", 0))
+	_miss.text = "%d / %d" % [int(data.get("miss_notes", 0)), int(data.get("miss_breaks", 0))]
 	_path_line.text = "Path  FULL %d    FRAY %d    LOST %d" % [
 		int(data.get("path_full", 0)), int(data.get("path_fray", 0)), int(data.get("path_lost", 0)),
 	]
@@ -878,6 +880,7 @@ var _combo: Label
 var _ur: Label
 var _bias: Label
 var _limit: Label
+var _miss: Label
 var _path_line: Label
 var _early_line: Label
 var _tier_bars: Dictionary = {}

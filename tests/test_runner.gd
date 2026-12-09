@@ -99,6 +99,9 @@ func _initialize() -> void:
 		"test_accuracy_weights_and_limit_penalty",
 		"test_expected_sample_projection",
 		"test_per_note_accuracy_shares",
+		"test_accuracy_closes_on_finish",
+		"test_miss_notes_and_breaks",
+		"test_seek_window_tier",
 		"test_accuracy_display_modes",
 		"test_bell_samples",
 		"test_hold_head_and_timing_samples",
@@ -2790,9 +2793,9 @@ func test_per_note_accuracy_shares() -> bool:
 	eq(run._combo, 1, "the Path head still adds combo")
 	eq(int(run._tier_counts["CRITICAL"]), 1, "the results bar counts the head tier once")
 	run._settle(note, "PERFECT", INF, 1, "", -1.0, false,
-		0.5 * Playtest.path_tail_weight("FULL"), true, "", true, false)
+		Playtest.path_tail_half("FULL", "CRITICAL"), true, "", true, false)
 	eq(run._judged_total, 1, "the Path tail adds the note's single count")
-	near(run._accuracy(), 101.0, 0.001, "head CRITICAL + tail FULL = 1.01")
+	near(run._accuracy(), 102.0, 0.001, "head CRITICAL + tail FULL = 1.02, same as any other note")
 	eq(int(run._tier_counts["CRITICAL"]), 1, "the tail adds no second bar entry")
 	eq(int(run._tier_counts.get("PERFECT", 0)), 0, "the tail adds no timing tier to the bar")
 	eq(run._combo, 2, "the Path still adds two combo")
@@ -2803,7 +2806,7 @@ func test_per_note_accuracy_shares() -> bool:
 	miss_run._settle(note, "MISS", INF, 1, "", -1.0, false,
 		0.5 * Playtest._tier_weight("MISS"), true, "MISS", false)
 	miss_run._settle(note, "PERFECT", INF, 1, "", -1.0, false,
-		0.5 * Playtest.path_tail_weight("FULL"), true, "", true, false)
+		Playtest.path_tail_half("FULL", "MISS"), true, "", true, false)
 	near(miss_run._accuracy(), 50.0, 0.001, "head MISS + tail FULL = 0.5")
 	miss_run.free()
 	var fray_run := Playtest.new()
@@ -2811,8 +2814,16 @@ func test_per_note_accuracy_shares() -> bool:
 	fray_run._settle(note, "CRITICAL", 0.0, 1, "", -1.0, false,
 		0.5 * Playtest._tier_weight("CRITICAL"), true, "CRITICAL", false)
 	fray_run._settle(note, "MISS", INF, 1, "", -1.0, false,
-		0.5 * Playtest.path_tail_weight("FRAY"), true, "", true, false)
+		Playtest.path_tail_half("FRAY", "CRITICAL"), true, "", true, false)
 	near(fray_run._accuracy(), 81.0, 0.001, "head CRITICAL + tail FRAY = 0.81 (tail half 0.3)")
+	near(Playtest.path_tail_half("FULL", "CRITICAL"), 0.51, 0.0001,
+		"a critical head lifts the FULL tail half so the whole Path reaches 1.02")
+	near(Playtest.path_tail_half("FULL", "PERFECT"), 0.5, 0.0001,
+		"without a critical head the FULL tail is still half")
+	near(Playtest.path_tail_half("FULL", "MISS"), 0.5, 0.0001,
+		"a missed head still earns the full tail half")
+	near(Playtest.path_tail_half("FRAY", "CRITICAL"), 0.3, 0.0001,
+		"the critical lift only applies to FULL")
 	near(0.5 * Playtest.path_tail_weight("FULL"), 0.5, 0.0001, "tail FULL contributes 0.5")
 	near(0.5 * Playtest.path_tail_weight("FRAY"), 0.3, 0.0001, "tail FRAY contributes 0.3")
 	near(Playtest.path_tail_weight("LOST"), 0.0, 0.0001, "tail LOST weighs 0")
@@ -2843,6 +2854,51 @@ func test_per_note_accuracy_shares() -> bool:
 	eq(mixed._miss_count, 1, "a Limit break still breaks FC")
 	eq(int(mixed._tier_counts["MISS"]), 1, "a Limit break still shows as MISS on the bar")
 	mixed.free()
+	return true
+
+
+## 结算前必须把没落账的音符补齐：Path 头半份先进了 Σ、尾没进分母时准度会虚高。
+func test_accuracy_closes_on_finish() -> bool:
+	var run := Playtest.new()
+	var path := Note.new("path", 1.0, 0.0, 60.0)
+	path.id = 1
+	path.end_beat = 2.0
+	path.show_trail = true
+	run._ordered_notes.append(path)
+	run._states[1] = {"done": false, "head_judged": true, "head_tier": "CRITICAL",
+		"tail_judged": false, "path_tracker": PathProgress.new()}
+	run._accuracy_sum = 0.51
+	run._settle_pending_notes()
+	eq(run._judged_total, 1, "the pending tail closes the denominator")
+	near(run._accuracy(), 51.0, 0.001, "head half plus a LOST tail is 0.51, never 105%")
+	eq(int(run._tier_counts["MISS"]), 0, "the forced tail adds no second bar entry")
+	eq(run._path_lost, 1, "the forced tail lands in the Path counters")
+	eq(bool(run._states[1]["done"]), true, "the note is closed")
+	run.free()
+	return true
+
+
+## 结算页把“漏了几颗音符”和“断了几次连击”分开：一颗 Path 头尾各断一次只算一颗。
+func test_miss_notes_and_breaks() -> bool:
+	var run := Playtest.new()
+	var note := Note.new("tap", 1.0, 0.0, 60.0)
+	note.id = 1
+	run._states[1] = {"done": false}
+	run._settle(note, "MISS", INF, 1, "", -1.0, false, 0.0, true, "MISS", false)
+	run._settle(note, "MISS", INF, 1, "", -1.0, false, 0.0, true, "", true, false)
+	eq(run._missed_notes(), 1, "one note stays one note even when both halves break")
+	eq(run._miss_count, 2, "the break counter still counts every break")
+	run.free()
+	return true
+
+
+## Seek 的手势窗口 ±150 比 BAD 的 130 宽：窗内超出 BAD 仍算 BAD，不判 MISS。
+func test_seek_window_tier() -> bool:
+	eq(Playtest._seek_tier(0.0), "CRITICAL", "a centred seek is critical")
+	eq(Playtest._seek_tier(100.0), "GOOD", "inside BAD keeps its tier")
+	eq(Playtest._seek_tier(140.0), "BAD", "past BAD but inside the gesture window is BAD")
+	eq(Playtest._seek_tier(-140.0), "BAD", "the early edge behaves the same")
+	eq(Playtest._seek_tier(180.0), "MISS", "past the gesture window is a miss")
 	return true
 
 

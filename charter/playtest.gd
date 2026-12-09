@@ -2770,7 +2770,7 @@ func _judge_seek(note: Note, ms: float, beat: float) -> void:
 		var judge: Dictionary = candidate.get("judge", {})
 		var press_time := float(judge.get("time", target))
 		var error := press_error(judge, target)
-		var tier := _tier_for(error)
+		var tier := _seek_tier(error)
 		_preview.set_note_state(note.id, "hit", beat)
 		_settle(note, tier, press_time - target, 1,
 			"Seek #%d %s" % [note.id, tier], press_time)
@@ -3042,9 +3042,9 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 			var tail_error := finish_ms - entry_chart
 			state["tail_hit"] = true
 			state["path_tail_state"] = "FULL"
-			# 尾半份 FULL = 1.0；结算条不再记第二档（头已经记过这一颗）。
+			# 尾半份：头判 CRITICAL 时补到 0.51，整颗 Path 和其它音符一样能到 1.02。
 			_settle(note, "PERFECT", INF, 1, "", -1.0, false,
-				0.5 * path_tail_weight("FULL"), true, "", true, false)
+				path_tail_half("FULL", String(state.get("head_tier", ""))), true, "", true, false)
 			_preview.add_track_hit(note.tail_angle, UITheme.MINT, 0.0, Preview3D.PATH_TRACK_SEC)
 			_play_hit("tail", randf_range(0.98, 1.02))
 			_add_log("PATH #%d TAIL FULL" % note.id)
@@ -3916,6 +3916,15 @@ func _accuracy() -> float:
 	return maxf(0.0, 100.0 * _accuracy_sum / float(_judged_total) - _limit_penalty())
 
 
+## 真正漏掉的音符数（一颗只算一次），和断连次数分开显示。
+func _missed_notes() -> int:
+	var total := 0
+	for state in _states.values():
+		if bool(state.get("missed", false)):
+			total += 1
+	return total
+
+
 ## 游玩 HUD 按设置投影；暂停、结算和结算入场一律用最终准确率。
 func _hud_accuracy_display() -> float:
 	var mode := String(_app.accuracy_mode) if _app != null else "static"
@@ -4090,6 +4099,14 @@ func _tier_for(error_ms: float) -> String:
 	return JudgeMath.tier_for(error_ms)
 
 
+## Seek 的手势窗口 ±150 比 BAD 的 130 宽：窗内但超出 BAD 的滚轮按 BAD 记，
+## 不判 MISS，否则会记成失误却同时播命中音、把音符设成命中状态。
+static func _seek_tier(error_ms: float) -> String:
+	if absf(error_ms) > SEEK_WINDOW_MS:
+		return "MISS"
+	return JudgeMath.tier_for(clampf(error_ms, -BAD_MS, BAD_MS))
+
+
 ## 星尾三态权重：身体走完并踩进尾区 = FULL 1.0，只走了一部分 = FRAY 0.6，
 ## 完全没动 = LOST 0。尾判不再按时间误差分 CRITICAL/PERFECT/…。
 static func path_tail_weight(state: String) -> float:
@@ -4097,6 +4114,14 @@ static func path_tail_weight(state: String) -> float:
 		"FULL": return 1.0
 		"FRAY": return 0.6
 	return 0.0
+
+
+## 尾半份的权重。头判 CRITICAL 且尾 FULL 时补到 0.51，让整颗 Path 和其它音符
+## 一样能到 1.02（尾没有时间维度，所以 CP 奖励只在这一种组合下给）。
+static func path_tail_half(state: String, head_tier: String) -> float:
+	if state == "FULL" and head_tier == "CRITICAL":
+		return 0.5 * CRITICAL_WEIGHT
+	return 0.5 * path_tail_weight(state)
 
 
 ## 命中登记：BAD 只扣准确率，不计命中也不断连。
@@ -4122,6 +4147,10 @@ func _settle(note: Note, tier: String, error: float, combo_samples: int = 1,
 	if tier == "MISS":
 		_miss_count += combo_samples
 		_combo = 0
+		# 结算页要分开“漏了几颗音符”和“断了几次连击”：一颗 Path 头尾各断一次，
+		# 但音符只漏一颗。
+		if _states.has(note.id):
+			_states[note.id]["missed"] = true
 	elif tier != "BAD":
 		_hit_count += combo_samples
 		_combo += combo_samples
@@ -4446,10 +4475,53 @@ func _input(event: InputEvent) -> void:
 			get_viewport().set_input_as_handled()
 
 
+## 结算前把还没落账的音符补上。Path 头的半份先进了 Σ、分母要等尾判才 +1，
+## 所以尾没结算时准度会虚高（BPM ≥ 375 时尾判截止晚于结算，或对局提前结束）。
+## 不播特效/音效，只落判定。
+func _settle_pending_notes() -> void:
+	var mouse: Vector2 = _preview.mouse_screen if _preview != null else Vector2.ZERO
+	for note in _ordered_notes:
+		var state: Dictionary = _states[note.id]
+		if bool(state.get("done", false)):
+			continue
+		if note.type == "path" and note.show_trail:
+			var tracker: PathProgress = state["path_tracker"]
+			if not bool(state.get("head_judged", false)):
+				state["head_hit"] = false
+				state["head_tier"] = "MISS"
+				state["head_judged"] = true
+				tracker.confirm_head(mouse)
+				_settle(note, "MISS", INF, 1, "", -1.0, false, 0.0, true, "MISS", false)
+			if not bool(state.get("tail_judged", false)):
+				var tail_state := _path_tail_state(state, tracker)
+				state["path_tail_state"] = tail_state
+				match tail_state:
+					"FULL": _path_full += 1
+					"FRAY": _path_fray += 1
+					"LOST": _path_lost += 1
+				_settle(note, "PERFECT" if tail_state == "FULL" else "MISS", INF, 1, "", -1.0,
+					false, path_tail_half(tail_state, String(state.get("head_tier", ""))),
+					true, "", true, false)
+				state["tail_judged"] = true
+			state["done"] = true
+			continue
+		if note.type == "anchor":
+			# 伙伴由 owner 一起结算；先遇到伙伴就跳过。
+			if not bool(state.get("anchor_owner", false)):
+				continue
+			var partner_id := int(state.get("anchor_pair_id", -1))
+			if _states.has(partner_id):
+				_states[partner_id]["done"] = true
+			_settle(note, "MISS", INF, 2, "", -1.0, true, 0.0, true, "MISS")
+			continue
+		_settle(note, "MISS", INF)
+
+
 func _finish(hold: bool = true) -> void:
 	if _finished:
 		return
 	_finished = true
+	_settle_pending_notes()
 	if _replay_bar != null:
 		_replay_bar.visible = false
 	if _record != null and not replay_mode:
@@ -4503,6 +4575,8 @@ func _finish(hold: bool = true) -> void:
 		"creator": String(chart.metadata.get("creator", "")) if chart != null else "",
 		"max_combo": _max_combo,
 		"judged": _judged_total,
+		"miss_notes": _missed_notes(),
+		"miss_breaks": _miss_count,
 		"ur": _unstable_rate(),
 		"bias": average_error,
 		"limit_breaks": _red_breaks,
