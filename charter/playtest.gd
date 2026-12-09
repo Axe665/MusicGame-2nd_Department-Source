@@ -71,12 +71,11 @@ const PATH_INPUT_CAPACITY := 2048
 const PATH_LOG_LIMIT_BYTES := 4 * 1024 * 1024
 ## 尾区早到 GOOD 的基础窗口；实际早到窗口取 max(这个, Perfect 扩展值)。
 const PATH_TAIL_SWEEP_EARLY_MS := 300.0
-## 星尾自己的档位窗口（连续滑动有鼠标延迟，比 Tap 宽）。
-## 120/180/300 是 maimai ±233/366/600 的收紧版，并跟着 Tap 的 50/100/150 一起收紧。
+## 星尾完成窗口（连续滑动有鼠标延迟，比 Tap 宽）。
+## 120/300 是 maimai ±233/600 的收紧版；尾判不再分计时档，只留 FULL/FRAY/LOST。
 const TAIL_PERFECT_MS := 120.0
-const TAIL_GREAT_MS := 180.0
 const TAIL_GOOD_MS := 300.0
-## 尾判的 BAD 带和 Tap 的 BAD 档同宽（GOOD 之后 20ms），再晚才 MISS。
+## 尾判的 BAD 带和 Tap 的 BAD 档同宽（GOOD 之后 20ms），再晚才 LOST。
 const TAIL_BAD_MS := TAIL_GOOD_MS + (BAD_MS - GOOD_MS)
 ## 尾区停留最多把 Perfect/Great 的早到窗口扩到 GOOD 窗口（300ms）。
 const TAIL_EXT_MAX_MS := 300.0
@@ -1273,9 +1272,10 @@ func _init_states() -> void:
 		if note.type != "anchor" or paired.has(note.id):
 			continue
 		var partner := chart.anchor_partner(note)
-		# 伙伴被禁用/不在本局判定列表里时，这颗就是单颗 Anchor，按普通判定点处理。
+		# Anchor 只认成对的：伙伴不存在/被禁用/不在本局判定列表里时，整颗跳过——
+		# 不判、不计连击、不占准确率份额，也不进分母。
 		if partner == null or not _note_index.has(partner.id):
-			_states[note.id]["anchor_unpaired"] = true
+			_states[note.id]["done"] = true
 			continue
 		var owner := note if note.id < partner.id else partner
 		var other := partner if owner == note else note
@@ -1459,7 +1459,7 @@ func _judgement_notes() -> Array[Note]:
 
 
 ## 从当前起点往后有多少颗会被准确率计数的音符（一颗 Note 一个样本，不是部件数）。
-## Path（有/无轨迹）、Anchor 对、单颗 Anchor 都算 1；未知类型和 Limit 不进分母。
+## Path（有/无轨迹）、Anchor 对都算 1；单颗 Anchor 直接跳过，未知类型和 Limit 不进分母。
 func _count_expected_samples() -> int:
 	var total := 0
 	for i in range(_judge_from, _ordered_notes.size()):
@@ -1469,8 +1469,8 @@ func _count_expected_samples() -> int:
 			continue
 		match note.type:
 			"anchor":
-				# 成对的只有 owner 计数；伙伴不重复进分母。
-				if bool(state.get("anchor_owner", false)) or bool(state.get("anchor_unpaired", false)):
+				# 成对的只有 owner 计数；伙伴不重复进分母，单颗 Anchor 已在开局跳过。
+				if bool(state.get("anchor_owner", false)):
 					total += 1
 			"tap", "hold", "path", "bell", "seek":
 				total += 1
@@ -2738,8 +2738,6 @@ func _judge_all(ms: float, beat: float) -> void:
 				_judge_path(note, ms, beat, mouse)
 			"seek":
 				_judge_seek(note, ms, beat)
-			"anchor":
-				_judge_anchor(note, ms, beat)
 			"bell":
 				_judge_bell(note, ms, beat, mouse)
 	_judge_red(ms, beat, mouse)
@@ -2959,6 +2957,16 @@ func _judge_tap_path(note: Note, ms: float, beat: float) -> void:
 	_add_log("PATH #%d TAP-LIKE %s" % [note.id, tier])
 
 
+## 星尾三态只看身体：身体走完且踩进尾区 = FULL；有部分推进 = FRAY；完全没动 = LOST。
+func _path_tail_state(state: Dictionary, tracker: PathProgress) -> String:
+	if tracker.body_ready() and is_finite(float(state.get("path_finish_ms", INF))):
+		return "FULL"
+	if tracker.next_gate > 1 or tracker.coverage > 0.0 \
+			or bool(state.get("path_tail_touched", false)):
+		return "FRAY"
+	return "LOST"
+
+
 func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 	if not note.show_trail:
 		_judge_tap_path(note, ms, beat)
@@ -2989,9 +2997,10 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 				tracker.confirm_head(press.get("mouse", mouse) as Vector2)
 				_write_path_input_log({"kind": "head", "note": note.id, "time_ms": ms,
 					"error_ms": head_error, "mouse": _path_log_point(press.get("mouse", Vector2.INF))})
-				# 星头只记连击/命中，不给准确率份额；这一颗由星尾统一记一次。
+				# 星头先落半份准确率（不加音符分母），结算条记头判档；正主是同尾的另半份。
 				_settle(note, tier, head_error, 1,
-					"PATH #%d HEAD %s" % [note.id, tier], float(press["time"]), false, -1.0, false)
+					"PATH #%d HEAD %s" % [note.id, tier], float(press["time"]), false,
+					0.5 * _tier_weight(tier), true, tier, false)
 				_play_hit("don", randf_range(0.98, 1.02))
 				# 星头用实际的星头屏幕位置，平面星星（V / 折线）也能炸在正确的位置。
 				_pulse_at(note.path_head_angle(), beat, _tier_color(tier), tier, note.arc_width(),
@@ -3006,7 +3015,10 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 			elif ms > head_ms + HIT_WINDOW_MS:
 				state["head_hit"] = false
 				state["head_tier"] = "MISS"
-				_settle(note, "MISS", INF, 1, "", -1.0, false, -1.0, false)
+				# 头漏不结束整颗：头半份记 0（结算条补 MISS），身体继续从起点走。
+				tracker.confirm_head(mouse)
+				_settle(note, "MISS", INF, 1, "", -1.0, false,
+					0.5 * _tier_weight("MISS"), true, "MISS", false)
 				_pulse_at(note.path_head_angle(), beat, UITheme.RED, "MISS", note.arc_width(),
 					"tap", "", Vector2.INF, {}, Preview3D.PATH_BURST_SEC)
 				_add_log("PATH #%d HEAD MISS" % note.id)
@@ -3025,45 +3037,36 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 		var dwell := float(state.get("path_tail_dwell_ms", 0.0))
 		var end_sample := float(state.get("path_tail_end_ms", tail_ms))
 		var finish_ms := float(state["path_finish_ms"])
-		if is_finite(finish_ms):
+		var tail_state := _path_tail_state(state, tracker)
+		if tail_state == "FULL":
 			var tail_error := finish_ms - entry_chart
-			var tier := tail_tier(tail_error, dwell)
 			state["tail_hit"] = true
-			# 这一颗 Path 的准确率份额在这里落账：头尾权重取平均，结算条取较差档。
-			var head_tier := String(state.get("head_tier", ""))
-			var weight := _tier_weight(tier)
-			var bar_tier := tier
-			if not head_tier.is_empty():
-				weight = _average_weight(head_tier, tier)
-				bar_tier = worse_tier(head_tier, tier)
-			_settle(note, tier, INF, 1, "", -1.0, false, weight, true, bar_tier)
-			_preview.add_track_hit(note.tail_angle, _tier_color(tier), 0.0, Preview3D.PATH_TRACK_SEC)
-			# 尾判只落一个状态字（FULL/FRAY/LOST），不再叠一档 CRITICAL/PERFECT/…。
+			state["path_tail_state"] = "FULL"
+			# 尾半份 FULL = 1.0；结算条不再记第二档（头已经记过这一颗）。
+			_settle(note, "PERFECT", INF, 1, "", -1.0, false,
+				0.5 * path_tail_weight("FULL"), true, "", true, false)
+			_preview.add_track_hit(note.tail_angle, UITheme.MINT, 0.0, Preview3D.PATH_TRACK_SEC)
 			_play_hit("tail", randf_range(0.98, 1.02))
-			_add_log("PATH #%d TAIL %s" % [note.id, tier])
+			_add_log("PATH #%d TAIL FULL" % note.id)
 			state["tail_judged"] = true
 			tracker.mark_complete()
-			_write_path_input_log({"kind": "tail", "note": note.id, "tier": tier,
+			_write_path_input_log({"kind": "tail", "note": note.id, "state": "FULL",
 				"error_ms": tail_error, "end_error_ms": finish_ms - tail_ms,
 				"dwell_ms": dwell, "coverage": tracker.coverage})
 		elif ms > end_sample + TAIL_BAD_MS:
-			# 尾区没走完就是普通 MISS：不再给“只剩最后一组”的免费 GOOD。
+			# 时间窗内没踩进尾区：按身体进度分 FRAY / LOST，不再给时间档位。
 			var remaining := tracker.remaining_groups()
 			state["tail_hit"] = false
-			var head_tier := String(state.get("head_tier", ""))
-			var weight := _average_weight(head_tier, "MISS") if not head_tier.is_empty() else 0.0
-			_settle(note, "MISS", INF, 1, "", -1.0, false, weight, true, "MISS")
-			_pulse_at(note.tail_angle, beat, UITheme.RED, "MISS", note.tail_width,
-				"tap", "", Vector2.INF, {}, Preview3D.PATH_BURST_SEC)
-			_add_log("PATH #%d TAIL MISS (remaining %d)" % [note.id, remaining])
+			state["path_tail_state"] = tail_state
+			_settle(note, "MISS", INF, 1, "", -1.0, false,
+				0.5 * path_tail_weight(tail_state), true, "", true, false)
+			_add_log("PATH #%d TAIL %s (remaining %d)" % [note.id, tail_state, remaining])
 			state["tail_judged"] = true
-			_write_path_input_log({"kind": "tail", "note": note.id, "tier": "MISS",
+			_write_path_input_log({"kind": "tail", "note": note.id, "state": tail_state,
 				"coverage": tracker.coverage, "next": tracker.next_index,
 				"remaining": remaining})
 	if state["tail_judged"] and not state["done"]:
-		var head_ok := bool(state["head_hit"])
-		var tail_ok := bool(state["tail_hit"])
-		var status := "FULL" if head_ok and tail_ok else ("FRAY" if head_ok or tail_ok else "LOST")
+		var status := String(state.get("path_tail_state", "LOST"))
 		match status:
 			"FULL": _path_full += 1
 			"FRAY": _path_fray += 1
@@ -3130,6 +3133,11 @@ func _update_path_progress(note: Note, state: Dictionary, tracker: PathProgress,
 
 func _feed_path_sample(state: Dictionary, tracker: PathProgress, point: Vector2, ms: float, projected: PackedVector2Array, radius: float, start_ms: float, tail_radius: float) -> void:
 	tracker.feed(point, ms, projected, radius, start_ms, radius / tracker.contact_radius)
+	# 尾区接触也算身体有推进：FULL 没成的 FRAY 判定的兜底。
+	if ms >= start_ms and point.is_finite() and tail_radius > 0.0 and not projected.is_empty() \
+			and projected[projected.size() - 1].is_finite() \
+			and point.distance_to(projected[projected.size() - 1]) <= tail_radius:
+		state["path_tail_touched"] = true
 	if is_finite(float(state["path_finish_ms"])):
 		return
 	var ref := float(state.get("path_tail_ref_ms", float(state["end_ms"])))
@@ -3498,36 +3506,6 @@ static func _near_anchor(point: Vector2, band_a: PackedVector2Array, band_b: Pac
 	return _distance_to_polyline(point, band_a) <= tolerance or _distance_to_polyline(point, band_b) <= tolerance
 
 
-## 成对的 Anchor 已经在 _judge_anchor_pairs 里整对结算；单颗（旧谱或伙伴被禁用）
-## 按普通判定点处理：正常 Tap 窗口命中一次，档位取按键误差，失误只记 1 个 MISS。
-func _judge_anchor(note: Note, ms: float, beat: float) -> void:
-	var state: Dictionary = _states[note.id]
-	if not bool(state.get("anchor_unpaired", false)):
-		return
-	var target := float(state["target_ms"])
-	if ms < target - EARLY_MS:
-		return
-	var press := _take_assigned_press(note.id)
-	if not press.is_empty():
-		var error := press_error(press, target)
-		var tier := _tier_for(error)
-		_preview.set_note_state(note.id, "hit")
-		_preview.add_note_pop("anchor", note, beat)
-		_preview.add_track_hit(note.angle, _tier_color(tier), note.anchor_width())
-		_settle(note, tier, error, 1,
-			"ANCHOR #%d %s (unpaired)" % [note.id, tier], float(press["time"]))
-		_pulse_at(note.angle, beat, _tier_color(tier), tier, note.anchor_width(),
-			"tap", _timing_detail(error, tier))
-		_play_hit("anchor")
-		_add_log("ANCHOR #%d %s (unpaired)" % [note.id, tier])
-		return
-	if ms > target + HIT_WINDOW_MS:
-		_preview.set_note_state(note.id, "miss")
-		_settle(note, "MISS", INF)
-		_pulse_at(note.angle, beat, UITheme.RED, "MISS", note.anchor_width())
-		_add_log("MISS Anchor #%d (unpaired)" % note.id)
-
-
 func _judge_red(ms: float, beat: float, mouse: Vector2) -> void:
 	for region in chart.regions:
 		var state: Dictionary = _red_states[region.id]
@@ -3786,13 +3764,6 @@ func _press_target(note: Note, ms: float, beat: float) -> Dictionary:
 			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
 				_preview.path_head_arc(note, beat),
 				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius("path")), 0.0)
-		"anchor":
-			# 成对 Anchor 由 _judge_anchor_pairs 整对收键；单颗旧锚点按 Tap 收。
-			if not bool(state.get("anchor_unpaired", false)):
-				return {}
-			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
-				_preview.note_judge_band(note, beat, 0.0),
-				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius(note.type)), 0.0)
 	return {}
 
 
@@ -4119,40 +4090,13 @@ func _tier_for(error_ms: float) -> String:
 	return JudgeMath.tier_for(error_ms)
 
 
-## 星尾档位：连续滑动有鼠标延迟，窗口比 Tap 宽一档。
-## 尾判档位。参考点是「星星进入尾区」：
-## - 早到按 entry 算，Perfect/Great 用尾区停留/4 扩展（maimai 的 dwell 补偿）；
-## - 晚到按 end 算，避免“跟着星星走到终点”反而被判晚。
-## 这样尾区入口和终点都会落在 PERFECT，符合 maimai
-## “贴着星星划”和“等星星进最后区再划”判得一样”的设计。
-static func tail_tier(error_ms: float, dwell_ms := 0.0) -> String:
-	var dwell := maxf(0.0, dwell_ms)
-	var extension := minf(dwell * 0.25, TAIL_EXT_MAX_MS)
-	var perfect_early := TAIL_PERFECT_MS + extension
-	var great_early := maxf(TAIL_GREAT_MS + extension, perfect_early)
-	if error_ms < 0.0:
-		var early := -error_ms
-		if early <= CRITICAL_MS:
-			return "CRITICAL"
-		if early <= perfect_early:
-			return "PERFECT"
-		if early <= great_early:
-			return "GREAT"
-		# maimai 的滑条早到永远不会 Miss（Fast Good）。
-		return "GOOD"
-	var late := error_ms - dwell
-	# 晚到只管比终点更晚的一段；尾区里提前完成（late <= 0）仍是 PERFECT。
-	if late > 0.0 and late <= CRITICAL_MS:
-		return "CRITICAL"
-	if late <= TAIL_PERFECT_MS:
-		return "PERFECT"
-	if late <= TAIL_GREAT_MS:
-		return "GREAT"
-	if late <= TAIL_GOOD_MS:
-		return "GOOD"
-	if late <= TAIL_BAD_MS:
-		return "BAD"
-	return "MISS"
+## 星尾三态权重：身体走完并踩进尾区 = FULL 1.0，只走了一部分 = FRAY 0.6，
+## 完全没动 = LOST 0。尾判不再按时间误差分 CRITICAL/PERFECT/…。
+static func path_tail_weight(state: String) -> float:
+	match state:
+		"FULL": return 1.0
+		"FRAY": return 0.6
+	return 0.0
 
 
 ## 命中登记：BAD 只扣准确率，不计命中也不断连。
@@ -4166,12 +4110,13 @@ func _timing_detail(error_ms: float, tier: String) -> String:
 ## 判定结算的唯一入口：结束标记、连击、命中/失误数和 timing 样本都从这里走。
 ## `combo_samples` 按部件记连击（Anchor 对、Path 头尾 = 2）；准确率由 `accuracy_share`
 ## 决定是否给这一颗音符记一份，`weight_override` < 0 用档位默认权重，`bar_tier` 决定
-## 结算条目落在哪一档。`error` 传 INF 表示这次不喂 timing 样本；`finished=false` 给
-## Path 头/尾这种分段落账用（音符要到状态块才真正结束）。
+## 结算条目落在哪一档。`count_note` / `count_entry` 分别控制是否加音符分母和结算条
+## （Path 头只加半份权重，尾加另半份但不再加结算条）。`error` 传 INF 表示这次不喂
+## timing 样本；`finished=false` 给 Path 头/尾这种分段落账用（音符要到状态块才真正结束）。
 func _settle(note: Note, tier: String, error: float, combo_samples: int = 1,
 		label: String = "", time_ms: float = -1.0, finished: bool = true,
 		weight_override: float = -1.0, accuracy_share: bool = true,
-		bar_tier: String = "") -> void:
+		bar_tier: String = "", count_note: bool = true, count_entry: bool = true) -> void:
 	if finished:
 		_states[note.id]["done"] = true
 	if tier == "MISS":
@@ -4182,7 +4127,7 @@ func _settle(note: Note, tier: String, error: float, combo_samples: int = 1,
 		_combo += combo_samples
 		_max_combo = maxi(_max_combo, _combo)
 	if accuracy_share:
-		_add_judgement(tier, weight_override, true, bar_tier)
+		_add_judgement(tier, weight_override, true, bar_tier, count_note, count_entry)
 	if is_finite(error):
 		_record_error(error, label, tier, time_ms)
 
@@ -4202,26 +4147,30 @@ func _tier_color(tier: String) -> Color:
 static func _tier_weight(tier: String) -> float:
 	match tier:
 		"CRITICAL": return CRITICAL_WEIGHT
-		"PERFECT": return 0.90
-		"GREAT": return 0.70
+		"PERFECT": return 1.00
+		"GREAT": return 0.85
 		"GOOD": return 0.60
 		"BAD": return 0.30
 	return 0.0
 
 
-## Path / Anchor 的一颗音符由两个部件组成：准确率取两权重平均，结算条取较差档位。
+## Anchor 的一颗音符由两次按键组成：准确率取两权重平均，结算条取较差档位。
 static func _average_weight(a: String, b: String) -> float:
 	return (_tier_weight(a) + _tier_weight(b)) * 0.5
 
 
 ## `accuracy_share=false` 只落结算条（Limit 断连），不进准确率分母。
+## `count_note=false` 加权重但不加音符分母（Path 头只占半份）；`count_entry=false`
+## 不往结算条再记一档（Path 尾沿用头的那一条）。
 func _add_judgement(tier: String, weight_override: float = -1.0, accuracy_share: bool = true,
-		bar_tier: String = "") -> void:
+		bar_tier: String = "", count_note: bool = true, count_entry: bool = true) -> void:
 	if accuracy_share:
 		_accuracy_sum += weight_override if weight_override >= 0.0 else _tier_weight(tier)
-		_judged_total += 1
-	var count_tier := bar_tier if not bar_tier.is_empty() else tier
-	_tier_counts[count_tier] = int(_tier_counts.get(count_tier, 0)) + 1
+		if count_note:
+			_judged_total += 1
+	if count_entry:
+		var count_tier := bar_tier if not bar_tier.is_empty() else tier
+		_tier_counts[count_tier] = int(_tier_counts.get(count_tier, 0)) + 1
 
 
 static func _rating(accuracy: float) -> String:

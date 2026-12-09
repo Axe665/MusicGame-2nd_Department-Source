@@ -398,8 +398,8 @@ func _test_playtest() -> void:
 		tracker.cleared[group] = 1
 	tracker.next_gate = tracker.group_count - 1
 	_at(run, 3351.0, head)
-	check(int(run._tier_counts.get("GOOD", 0)) == 0 and run._miss_count == 1,
-		"missing only the last group is a normal MISS, not a free GOOD")
+	check(bool(run._states[1]["tail_judged"]) and int(run._path_fray) == 1 and run._miss_count == 1,
+		"missing only the last group is FRAY, not a free GOOD")
 
 	_reset(run, chart)
 	head = run._preview.path_point(note, 0.0, 2.0)
@@ -411,7 +411,8 @@ func _test_playtest() -> void:
 	run._queue_path_motion(tail, 3000.0)
 	_at(run, 3300.0, tail + Vector2(400, 300))
 	check(bool(run._states[1]["tail_hit"]), "input batch preserves a full fast slide between frames")
-	check(int(run._tier_counts["PERFECT"]) == 1, "fast slide scores its actual contact time")
+	check(int(run._path_full) == 1 and run._judged_total == 1,
+		"fast slide completes the tail FULL share")
 	var tail_labels: Array[String] = []
 	for pulse in run._preview._pulses:
 		tail_labels.append(String(pulse["label"]))
@@ -421,6 +422,27 @@ func _test_playtest() -> void:
 	var hits := run._hit_count
 	_at(run, 3120.0, tail)
 	check(run._hit_count == hits, "tail is scored exactly once")
+
+	# 头漏掉不结束整颗：身体还能从起点继续，尾判照样能 FULL。
+	_reset(run, chart)
+	run._states[1]["head_judged"] = false
+	run._states[1]["head_hit"] = false
+	head = run._preview.path_point(note, 0.0, 2.0)
+	tail = run._preview.path_point(note, 4.0, 2.0)
+	bend = run._preview.path_point(note, 2.0, 6.0)
+	var head_ms := float(run._states[1]["target_ms"])
+	_at(run, head_ms + Playtest.HIT_WINDOW_MS + 1.0, head)
+	check(bool(run._states[1]["head_judged"]) and not bool(run._states[1]["head_hit"]),
+		"a missed head does not end the whole Path")
+	check((run._states[1]["path_tracker"] as PathProgress).next_gate > 0,
+		"a missed head still unlocks the body from group 0")
+	run._queue_path_motion(head, head_ms + 140.0)
+	run._queue_path_motion(bend, 2000.0)
+	run._queue_path_motion(tail, 3000.0)
+	_at(run, 3000.0, tail)
+	check(bool(run._states[1]["tail_hit"]) and run._path_full == 1,
+		"a missed head can still earn a FULL tail")
+	check(absf(run._accuracy() - 50.0) < 0.001, "head MISS + tail FULL scores only the tail half")
 
 	_reset(run, chart)
 	_at(run, 1000.0, head)
@@ -460,7 +482,7 @@ func _test_playtest() -> void:
 	for path in chart.notes:
 		run._judge_path(path, 2960.0, 5.92, Vector2.INF)
 	check(bool(run._states[1]["tail_hit"]) and bool(run._states[2]["tail_hit"]), "AUTO completes simultaneous paths through ordered checks")
-	check(int(run._tier_counts["PERFECT"]) == 2, "AUTO keeps both tails inside the perfect window")
+	check(run._path_full == 2 and run._judged_total == 2, "AUTO keeps both tails FULL")
 
 	_reset(run, chart)
 	run._queue_path_motion(head, 1000.0)
@@ -505,7 +527,8 @@ func _test_playtest() -> void:
 	run._key_presses.append(Playtest.auto_press_payload(1000.0, off_center_head, short_note.angle, KEY_A))
 	_at(run, 1000.0, off_center_head)
 	check(bool(run._states[1]["head_hit"]), "head accepts its normal hit-area tolerance")
-	check(run._judged_total == 0, "the Path head does not take an accuracy share")
+	check(run._judged_total == 0, "the Path head adds no note count")
+	check(run._accuracy_sum > 0.0, "the Path head adds its half accuracy weight")
 	check(run._preview.path_cuts.is_empty(), "hitting the head does not erase the trail")
 	tracker = run._states[1]["path_tracker"]
 	check(tracker.next_index > 1, "accepted off-centre head does not leave the body blocked at checkpoint zero")
