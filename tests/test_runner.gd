@@ -98,6 +98,7 @@ func _initialize() -> void:
 		"test_overlay_layer_order",
 		"test_accuracy_weights_and_limit_penalty",
 		"test_expected_sample_projection",
+		"test_per_note_accuracy_shares",
 		"test_accuracy_display_modes",
 		"test_anchor_and_bell_samples",
 		"test_hold_head_and_timing_samples",
@@ -2623,7 +2624,7 @@ func test_timing_stats() -> bool:
 	var acc := Playtest.new()
 	acc._add_judgement("CRITICAL")
 	acc._add_judgement("PERFECT")
-	near(acc._accuracy(), 101.0, 0.001, "critical weighs 1.02 in accuracy")
+	near(acc._accuracy(), 96.0, 0.001, "critical 1.02 and perfect 0.90 average to 96%")
 	acc.free()
 	eq(Playtest.DYNAMIC_SAMPLE_MIN, 8, "dynamic offset waits for 8 hits")
 	eq(Playtest.DYNAMIC_LIMIT_MS, 50.0, "dynamic offset is capped at 50ms")
@@ -2691,14 +2692,15 @@ func test_overlay_layer_order() -> bool:
 	return true
 
 
-## 权重 1.02 / 1.0 / 0.7 / 0.5 / 0；Limit 每次断连多记一个 MISS 并扣固定罚分。
+## 权重 CRITICAL 1.02 / PERFECT 0.90 / GREAT 0.70 / GOOD 0.60 / BAD 0.30 / MISS 0；
+## Limit 每次断连只补一个结算条 MISS，不进准确率分母，再扣固定罚分。
 func test_accuracy_weights_and_limit_penalty() -> bool:
 	var crit := Playtest.new()
 	for i in 10:
 		crit._add_judgement("CRITICAL")
 	near(crit._accuracy(), 102.0, 0.001, "all CRITICAL is 102%")
 	crit._add_judgement("PERFECT")
-	near(crit._accuracy(), 100.0 * 11.2 / 11.0, 0.001, "mixed critical/perfect keeps the 102% weight")
+	near(crit._accuracy(), 100.0 * 11.1 / 11.0, 0.001, "mixed critical/perfect keeps the 102% weight")
 	crit.free()
 	var run := Playtest.new()
 	run._accuracy_sum = 4.0
@@ -2708,9 +2710,9 @@ func test_accuracy_weights_and_limit_penalty() -> bool:
 	run._register_limit_break()
 	eq(run._red_breaks, 1, "a limit break is counted")
 	eq(run._miss_count, 1, "a limit break adds one MISS and breaks FC")
-	eq(run._judged_total, 5, "the limit MISS is one accuracy sample")
-	eq(int(run._tier_counts["MISS"]), 1, "the limit MISS lands in the MISS tier")
-	near(run._accuracy(), 79.5, 0.001, "one break in four zones costs 0.5%")
+	eq(run._judged_total, 4, "a limit break does not add an accuracy sample")
+	eq(int(run._tier_counts["MISS"]), 1, "the limit break lands in the MISS tier")
+	near(run._accuracy(), 99.5, 0.001, "one break in four zones costs 0.5%")
 	run._red_breaks = 3
 	near(run._limit_penalty(), 1.5, 0.001, "three breaks in four zones cost 1.5%")
 	run._red_breaks = 5
@@ -2722,7 +2724,8 @@ func test_accuracy_weights_and_limit_penalty() -> bool:
 	return true
 
 
-## 预期样本：Tap/Hold/Seek/Bell=1、带轨迹 Path=2、无轨迹 Path=1、Anchor 对=2、单颗=1；断连再 +1。
+## 预期分母按音符计：Tap/Hold/Seek/Bell/Path（有无轨迹）/Anchor 对/单颗都算 1；
+## Limit 断连不加样本。
 func test_expected_sample_projection() -> bool:
 	var chart := DemoChart.make_empty({"title": "samples", "bpm": 120.0})
 	chart.notes.clear()
@@ -2757,12 +2760,68 @@ func test_expected_sample_projection() -> bool:
 	run.chart = chart
 	run._init_states()
 	eq(run._limit_zones, 2, "two Limit regions are counted")
-	eq(run._base_expected, 10,
-		"tap/hold/seek/bell=1, trail=2, flat=1, anchor pair=2, lone anchor=1")
-	eq(run._expected_total(), 10, "no breaks keeps the base total")
+	eq(run._base_expected, 8,
+		"tap/hold/seek/bell/trail/flat/anchor pair/lone anchor each count one note")
+	eq(run._expected_total(), 8, "no breaks keeps the base total")
 	run._red_breaks = 1
-	eq(run._expected_total(), 11, "each Limit break adds one expected sample")
+	eq(run._expected_total(), 8, "a Limit break does not add an accuracy sample")
 	run.free()
+	return true
+
+
+## 准确率按音符记账：Path 头不占份额、尾按头尾平均；混合谱每颗 Note 只进一次分母。
+func test_per_note_accuracy_shares() -> bool:
+	eq(Playtest._tier_weight("CRITICAL"), 1.02, "CRITICAL weighs 1.02")
+	eq(Playtest._tier_weight("PERFECT"), 0.90, "PERFECT weighs 0.90")
+	eq(Playtest._tier_weight("GREAT"), 0.70, "GREAT weighs 0.70")
+	eq(Playtest._tier_weight("GOOD"), 0.60, "GOOD weighs 0.60")
+	eq(Playtest._tier_weight("BAD"), 0.30, "BAD weighs 0.30")
+	eq(Playtest._tier_weight("MISS"), 0.0, "MISS weighs 0")
+	near(Playtest._average_weight("CRITICAL", "GOOD"), 0.81, 0.001,
+		"a path head/tail pair averages its weights")
+	# 带轨迹 Path：头 CRITICAL 只加连击，尾 GOOD 才是这一颗的份额。
+	var run := Playtest.new()
+	var note := Note.new("path", 1.0, 0.0, 60.0)
+	note.id = 1
+	run._states[1] = {"done": false}
+	run._settle(note, "CRITICAL", 0.0, 1, "", -1.0, false, -1.0, false)
+	eq(run._judged_total, 0, "the Path head adds no accuracy share")
+	eq(run._combo, 1, "the Path head still adds combo")
+	run._settle(note, "GOOD", INF, 1, "", -1.0, false,
+		Playtest._average_weight("CRITICAL", "GOOD"), true,
+		Playtest.worse_tier("CRITICAL", "GOOD"))
+	eq(run._judged_total, 1, "the Path tail adds the note's single share")
+	near(run._accuracy(), 81.0, 0.001, "the Path share averages head and tail")
+	eq(int(run._tier_counts["GOOD"]), 1, "the results bar uses the worse tier")
+	eq(int(run._tier_counts.get("CRITICAL", 0)), 0, "the head adds no second bar entry")
+	eq(run._combo, 2, "the Path still adds two combo")
+	run.free()
+	# 混合谱：Tap、带轨迹 Path、Anchor 对各占一颗；Limit 断连不改分母。
+	var chart := DemoChart.make_empty({"title": "mixed-shares", "bpm": 120.0})
+	chart.notes.clear()
+	var tap := Note.new("tap", 1.0, 0.0, 60.0)
+	tap.id = 1
+	var path := Note.new("path", 2.0, 0.0, 60.0)
+	path.id = 2
+	path.end_beat = 3.0
+	path.show_trail = true
+	var anchor_a := Note.new("anchor", 3.0, 0.0, 0.0)
+	anchor_a.id = 3
+	anchor_a.pair_id = "P"
+	var anchor_b := Note.new("anchor", 3.0, 180.0, 0.0)
+	anchor_b.id = 4
+	anchor_b.pair_id = "P"
+	chart.notes = [tap, path, anchor_a, anchor_b]
+	var mixed := Playtest.new()
+	mixed.chart = chart
+	mixed._init_states()
+	eq(mixed._base_expected, 3, "tap, trail path and anchor pair each count one note")
+	eq(mixed._expected_total(), 3, "the projection uses note counts")
+	mixed._register_limit_break()
+	eq(mixed._expected_total(), 3, "a Limit break never changes the denominator")
+	eq(mixed._miss_count, 1, "a Limit break still breaks FC")
+	eq(int(mixed._tier_counts["MISS"]), 1, "a Limit break still shows as MISS on the bar")
+	mixed.free()
 	return true
 
 
@@ -2807,8 +2866,8 @@ func test_accuracy_display_modes() -> bool:
 	return true
 
 
-## Anchor 命中/失误都算 2 个样本；Bell 在场即 PERFECT（准确率按 CRITICAL 权重），
-## 漏掉 MISS，各 1 个样本；Bell 不进 timing 样本。
+## Anchor 按音符计 1 个准确率份额；Bell 在场即 PERFECT（准确率按 CRITICAL 权重），
+## 漏掉 MISS，各 1 份；Bell 不进 timing 样本。
 func test_anchor_and_bell_samples() -> bool:
 	var anchor_chart := DemoChart.make_empty({"title": "anchor-samples", "bpm": 120.0})
 	anchor_chart.notes.clear()
@@ -2911,6 +2970,29 @@ func test_anchor_and_bell_samples() -> bool:
 	eq(missed_run._judged_total, 1, "a missed Bell is one accuracy sample")
 	eq(missed_run._combo, 0, "a missed Bell breaks the combo")
 	missed_run.free()
+	# 纯 Bell 谱全接：每颗都是一个音符份额，且按 CRITICAL 权重记，整谱也是 102%。
+	var all_bell_chart := DemoChart.make_empty({"title": "bell-all", "bpm": 120.0})
+	all_bell_chart.notes.clear()
+	for i in 3:
+		var multi := Note.new("bell", 2.0 + float(i) * 2.0, float(i) * 90.0, 30.0)
+		multi.id = i + 1
+		all_bell_chart.notes.append(multi)
+	preview.chart_override = all_bell_chart
+	var all_run := Playtest.new()
+	all_run._preview = preview
+	all_run.chart = all_bell_chart
+	all_run._init_states()
+	for multi in all_bell_chart.notes:
+		var multi_beat := 2.0 + float(multi.id - 1) * 2.0
+		preview.time_beat = multi_beat
+		preview.prepare_playtest_frame(multi_beat, 0.0)
+		all_run._states[multi.id]["armed"] = true
+		all_run._judge_bell(multi, float(all_run._states[multi.id]["target_ms"]),
+			multi_beat, Vector2.ZERO)
+	eq(all_run._judged_total, 3, "every Bell is one note share")
+	eq(int(all_run._tier_counts["PERFECT"]), 3, "every Bell stays a PERFECT on the bar")
+	near(all_run._accuracy(), 102.0, 0.001, "an all-Bell chart still peaks at 102%")
+	all_run.free()
 	preview.free()
 	return true
 
@@ -3251,7 +3333,7 @@ func test_press_assignment() -> bool:
 	live._assign_presses(ms, 4.0)
 	ok(live._press_assignments.size() == 1, "one press cannot be spent twice in a frame")
 	live.free()
-	# 双押 Anchor：命中连击 +2、两个准确率样本；失败整对也记 2 个 MISS 样本（连击只断一次）。
+	# 双押 Anchor：命中连击 +2、准确率 1 个份额；失败整对也记 1 个 MISS 份额（连击只断一次）。
 	var anchor_chart := DemoChart.make_empty({"bpm": 120.0})
 	anchor_chart.notes.clear()
 	var anchor_a := Note.new("anchor", 4.0, 0.0, 0.0)
@@ -3277,15 +3359,33 @@ func test_press_assignment() -> bool:
 	pair_run._judge_anchor_pairs(pair_ms, 4.0)
 	eq(pair_run._combo, 2, "an anchor pair adds two combo")
 	eq(pair_run._hit_count, 2, "both anchors count as hits")
-	eq(pair_run._judged_total, 2, "both anchors count for accuracy")
+	eq(pair_run._judged_total, 1, "an anchor pair is one note share")
+	near(pair_run._accuracy(), 102.0, 0.001, "two CRITICAL presses average to 1.02")
 	pair_run.free()
+	# 一按 CRITICAL、一按 GREAT：准确率取平均，结算条取较差档。
+	var avg_run := Playtest.new()
+	avg_run._preview = preview
+	avg_run.chart = anchor_chart
+	avg_run._init_states()
+	var avg_a := pair_ms + 24.0
+	var avg_b := pair_ms + 60.0
+	avg_run._key_presses = [
+		{"time": avg_a, "lo": avg_a, "hi": avg_a, "mouse": point_a, "key": 65},
+		{"time": avg_b, "lo": avg_b, "hi": avg_b, "mouse": point_b, "key": 66},
+	]
+	avg_run._judge_anchor_pairs(avg_b, 4.0)
+	eq(avg_run._judged_total, 1, "an anchor pair is still one note share")
+	near(avg_run._accuracy(), 86.0, 0.001, "the pair averages CRITICAL 1.02 and GREAT 0.70")
+	eq(int(avg_run._tier_counts["GREAT"]), 1, "the pair's bar uses the worse tier")
+	eq(int(avg_run._tier_counts.get("CRITICAL", 0)), 0, "the better press adds no second bar entry")
+	avg_run.free()
 	var miss_run := Playtest.new()
 	miss_run._preview = preview
 	miss_run.chart = anchor_chart
 	miss_run._init_states()
 	miss_run._judge_anchor_pairs(pair_ms + Playtest.HIT_WINDOW_MS + 20.0, 4.0)
 	eq(miss_run._miss_count, 2, "a failed pair counts two miss samples")
-	eq(miss_run._judged_total, 2, "a failed pair counts two accuracy samples")
+	eq(miss_run._judged_total, 1, "a failed pair is one note share")
 	miss_run.free()
 	preview.free()
 	return true

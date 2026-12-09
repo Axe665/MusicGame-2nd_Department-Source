@@ -505,6 +505,7 @@ func _test_playtest() -> void:
 	run._key_presses.append(Playtest.auto_press_payload(1000.0, off_center_head, short_note.angle, KEY_A))
 	_at(run, 1000.0, off_center_head)
 	check(bool(run._states[1]["head_hit"]), "head accepts its normal hit-area tolerance")
+	check(run._judged_total == 0, "the Path head does not take an accuracy share")
 	check(run._preview.path_cuts.is_empty(), "hitting the head does not erase the trail")
 	tracker = run._states[1]["path_tracker"]
 	check(tracker.next_index > 1, "accepted off-centre head does not leave the body blocked at checkpoint zero")

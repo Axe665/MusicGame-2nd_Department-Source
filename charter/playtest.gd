@@ -200,8 +200,9 @@ var _red_states: Dictionary = {}
 var _hit_count: int = 0
 var _miss_count: int = 0
 var _accuracy_sum: float = 0.0
+## 已判音符数（准确率分母）；Anchor 对、带轨迹 Path 各算 1 颗，不是部件数。
 var _judged_total: int = 0
-## 本局从起点开始预期产生的判定样本数（Anchor 对 = 2、带轨迹 Path = 2）。
+## 本局从起点开始预期判定的音符数（Anchor 对、Path 都算 1）。
 ## HUD 的累加/递减投影用它，不用当前已判数量。
 var _base_expected: int = 0
 ## 谱面里的 Limit 区数量：每次断连扣 2% / 这个数，合计最多 2%。
@@ -1300,7 +1301,7 @@ func _init_states() -> void:
 	_judge_from = 0
 	while _judge_from < _ordered_notes.size() and bool(_states[_ordered_notes[_judge_from].id]["done"]):
 		_judge_from += 1
-	# 预期样本只在开局（或回放 seek 重算）时确定一次；Limit 断连再动态补样本。
+	# 预期音符数只在开局（或回放 seek 重算）时确定一次；Limit 断连不改分母。
 	_limit_zones = 0
 	for region in chart.regions:
 		if String(region.kind) == "limit":
@@ -1457,9 +1458,8 @@ func _judgement_notes() -> Array[Note]:
 	return result
 
 
-## 从当前起点往后，每个判定单元会产生多少准确率样本。
-## Anchor 一对是一个判定单元，命中/失误都记 2 个样本；成对的副锚点不重复计。
-## 无法配对的单颗 Anchor 只算 1 个样本；未知类型不进分母。
+## 从当前起点往后有多少颗会被准确率计数的音符（一颗 Note 一个样本，不是部件数）。
+## Path（有/无轨迹）、Anchor 对、单颗 Anchor 都算 1；未知类型和 Limit 不进分母。
 func _count_expected_samples() -> int:
 	var total := 0
 	for i in range(_judge_from, _ordered_notes.size()):
@@ -1468,21 +1468,18 @@ func _count_expected_samples() -> int:
 		if bool(state.get("done", false)):
 			continue
 		match note.type:
-			"path":
-				total += 2 if note.show_trail else 1
 			"anchor":
-				if bool(state.get("anchor_owner", false)):
-					total += 2
-				elif bool(state.get("anchor_unpaired", false)):
+				# 成对的只有 owner 计数；伙伴不重复进分母。
+				if bool(state.get("anchor_owner", false)) or bool(state.get("anchor_unpaired", false)):
 					total += 1
-			"tap", "hold", "bell", "seek":
+			"tap", "hold", "path", "bell", "seek":
 				total += 1
 	return total
 
 
-## 预期样本总数 = 开局基数 + 本局已经发生的 Limit 断连（每次断连多一个 MISS 样本）。
+## 准确率分母 = 音符数；Limit 断连不再补样本，只扣固定罚分。
 func _expected_total() -> int:
-	return _base_expected + _red_breaks
+	return _base_expected
 
 
 func _load_playtest_stream(path: String) -> AudioStream:
@@ -2988,11 +2985,13 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 				var head_error := press_error(press, head_ms)
 				var tier := _tier_for(head_error)
 				state["head_hit"] = true
+				state["head_tier"] = tier
 				tracker.confirm_head(press.get("mouse", mouse) as Vector2)
 				_write_path_input_log({"kind": "head", "note": note.id, "time_ms": ms,
 					"error_ms": head_error, "mouse": _path_log_point(press.get("mouse", Vector2.INF))})
+				# 星头只记连击/命中，不给准确率份额；这一颗由星尾统一记一次。
 				_settle(note, tier, head_error, 1,
-					"PATH #%d HEAD %s" % [note.id, tier], float(press["time"]), false)
+					"PATH #%d HEAD %s" % [note.id, tier], float(press["time"]), false, -1.0, false)
 				_play_hit("don", randf_range(0.98, 1.02))
 				# 星头用实际的星头屏幕位置，平面星星（V / 折线）也能炸在正确的位置。
 				_pulse_at(note.path_head_angle(), beat, _tier_color(tier), tier, note.arc_width(),
@@ -3006,7 +3005,8 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 				state["head_judged"] = true
 			elif ms > head_ms + HIT_WINDOW_MS:
 				state["head_hit"] = false
-				_settle(note, "MISS", INF, 1, "", -1.0, false)
+				state["head_tier"] = "MISS"
+				_settle(note, "MISS", INF, 1, "", -1.0, false, -1.0, false)
 				_pulse_at(note.path_head_angle(), beat, UITheme.RED, "MISS", note.arc_width(),
 					"tap", "", Vector2.INF, {}, Preview3D.PATH_BURST_SEC)
 				_add_log("PATH #%d HEAD MISS" % note.id)
@@ -3029,7 +3029,14 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 			var tail_error := finish_ms - entry_chart
 			var tier := tail_tier(tail_error, dwell)
 			state["tail_hit"] = true
-			_settle(note, tier, INF, 1, "", -1.0, false)
+			# 这一颗 Path 的准确率份额在这里落账：头尾权重取平均，结算条取较差档。
+			var head_tier := String(state.get("head_tier", ""))
+			var weight := _tier_weight(tier)
+			var bar_tier := tier
+			if not head_tier.is_empty():
+				weight = _average_weight(head_tier, tier)
+				bar_tier = worse_tier(head_tier, tier)
+			_settle(note, tier, INF, 1, "", -1.0, false, weight, true, bar_tier)
 			_preview.add_track_hit(note.tail_angle, _tier_color(tier), 0.0, Preview3D.PATH_TRACK_SEC)
 			# 尾判只落一个状态字（FULL/FRAY/LOST），不再叠一档 CRITICAL/PERFECT/…。
 			_play_hit("tail", randf_range(0.98, 1.02))
@@ -3043,7 +3050,9 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 			# 尾区没走完就是普通 MISS：不再给“只剩最后一组”的免费 GOOD。
 			var remaining := tracker.remaining_groups()
 			state["tail_hit"] = false
-			_settle(note, "MISS", INF, 1, "", -1.0, false)
+			var head_tier := String(state.get("head_tier", ""))
+			var weight := _average_weight(head_tier, "MISS") if not head_tier.is_empty() else 0.0
+			_settle(note, "MISS", INF, 1, "", -1.0, false, weight, true, "MISS")
 			_pulse_at(note.tail_angle, beat, UITheme.RED, "MISS", note.tail_width,
 				"tap", "", Vector2.INF, {}, Preview3D.PATH_BURST_SEC)
 			_add_log("PATH #%d TAIL MISS (remaining %d)" % [note.id, remaining])
@@ -3374,9 +3383,9 @@ func _judge_bell(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 		_add_log("MISS Bell #%d @%.0fms" % [note.id, target])
 
 
-## 双押 Anchor：一对算一个判定单元。窗口与 Tap 相同；
-## 光标在任一锚点 140px 内、两次按键相差 ≤40ms 才成立，档位取较差的一次。
-## 命中与失误都记 2 个准确率样本；失误只断一次连击。
+## 双押 Anchor：一对算一个判定单元（准确率 1 份、连击 +2）。
+## 光标在任一锚点 140px 内、两次按键相差 ≤40ms 才成立，准确率取两次权重的平均，
+## 档位取较差的一次；失误只断一次连击、准确率记 1 个 MISS。
 func _judge_anchor_pairs(ms: float, beat: float) -> void:
 	for owner_id in _anchor_owner_ids:
 		var state: Dictionary = _states[owner_id]
@@ -3421,6 +3430,8 @@ func _judge_anchor_pairs(ms: float, beat: float) -> void:
 		if not picked.is_empty():
 			var worse := float(picked["error"])
 			var tier := _tier_for(worse)
+			var tier_a := _tier_for(press_error(picked["a"], target))
+			var tier_b := _tier_for(press_error(picked["b"], target))
 			partner_state["done"] = true
 			state["anchor_pending"] = []
 			_preview.set_note_state(owner_id, "hit")
@@ -3429,9 +3440,10 @@ func _judge_anchor_pairs(ms: float, beat: float) -> void:
 			_preview.add_note_pop("anchor", partner_note, beat)
 			_preview.add_track_hit(owner_note.angle, _tier_color(tier), owner_note.anchor_width())
 			_preview.add_track_hit(partner_note.angle, _tier_color(tier), partner_note.anchor_width())
-			# 两颗都算完整命中：连击 +2、准确率两个样本、档位计数 +2。
+			# 两颗算完整命中：连击 +2，但准确率只有一颗的份额，权重取两按平均。
 			_settle(owner_note, tier, worse, 2,
-				"ANCHOR PAIR #%d/#%d %s" % [owner_id, partner_id, tier], float(picked["time"]))
+				"ANCHOR PAIR #%d/#%d %s" % [owner_id, partner_id, tier], float(picked["time"]),
+				true, _average_weight(tier_a, tier_b), true, worse_tier(tier_a, tier_b))
 			# 只给主音符一个爆点，副音符只放大。
 			_pulse_at(owner_note.angle, beat, _tier_color(tier), tier, owner_note.anchor_width(),
 				"tap", _timing_detail(worse, tier))
@@ -3442,7 +3454,8 @@ func _judge_anchor_pairs(ms: float, beat: float) -> void:
 			state["anchor_pending"] = []
 			_preview.set_note_state(owner_id, "miss")
 			_preview.set_note_state(partner_id, "miss")
-			_settle(owner_note, "MISS", INF, 2)
+			# 整对失误：连击清零、断 FC，但准确率仍是这一颗的一个 MISS 份额。
+			_settle(owner_note, "MISS", INF, 2, "", -1.0, true, 0.0, true, "MISS")
 			_pulse_at(owner_note.angle, beat, UITheme.RED, "MISS", owner_note.anchor_width())
 			_add_log("MISS Anchor PAIR #%d/#%d" % [owner_id, partner_id])
 
@@ -3540,12 +3553,12 @@ func _judge_red(ms: float, beat: float, mouse: Vector2) -> void:
 			_add_log("LIMIT #%d BREAK @ %.0fms" % [region.id, ms])
 
 
-## Limit 断连：多记一个 MISS（断 FC），再由 `_limit_penalty` 扣固定准度。
-## 每个区最多断一次，所以罚分总额自然不超过 2%。
+## Limit 断连：断 FC/AP 并扣固定准度；它不是音符，只在结算条补一个 MISS，
+## 不进准确率分母（否则断连会稀释已判音符的权重）。
 func _register_limit_break() -> void:
 	_red_breaks += 1
 	_miss_count += 1
-	_add_judgement("MISS")
+	_add_judgement("MISS", -1.0, false)
 
 
 ## 每次 Limit 断连扣 2.0% / 区数，总罚分封顶 2.0%。
@@ -3941,7 +3954,7 @@ func _hud_accuracy_display() -> float:
 
 
 ## 纯函数：static = 当前最终准确率；add 从 0 累加；down 从 102 递减。
-## expected 含 Limit 断连补出的样本；显示夹在 0..102。
+## expected 是音符数；显示夹在 0..102。
 static func display_accuracy(mode: String, weight_sum: float, judged_total: int,
 		expected: int, penalty: float) -> float:
 	if mode == "add" or mode == "down":
@@ -4150,23 +4163,26 @@ func _timing_detail(error_ms: float, tier: String) -> String:
 	return "FAST" if error_ms < 0.0 else "LATE"
 
 
-## 判定结算的唯一入口：结束标记、连击、命中/失误数、准确率样本和 timing 样本都从这里走。
-## `error` 传 INF 表示这次不喂 timing 样本；`finished=false` 给 Path 头/尾这种
-## 分段落账用（音符要到状态块才真正结束）。`weight` < 0 用档位默认权重。
-func _settle(note: Note, tier: String, error: float, samples: int = 1,
+## 判定结算的唯一入口：结束标记、连击、命中/失误数和 timing 样本都从这里走。
+## `combo_samples` 按部件记连击（Anchor 对、Path 头尾 = 2）；准确率由 `accuracy_share`
+## 决定是否给这一颗音符记一份，`weight_override` < 0 用档位默认权重，`bar_tier` 决定
+## 结算条目落在哪一档。`error` 传 INF 表示这次不喂 timing 样本；`finished=false` 给
+## Path 头/尾这种分段落账用（音符要到状态块才真正结束）。
+func _settle(note: Note, tier: String, error: float, combo_samples: int = 1,
 		label: String = "", time_ms: float = -1.0, finished: bool = true,
-		weight: float = -1.0) -> void:
+		weight_override: float = -1.0, accuracy_share: bool = true,
+		bar_tier: String = "") -> void:
 	if finished:
 		_states[note.id]["done"] = true
 	if tier == "MISS":
-		_miss_count += samples
+		_miss_count += combo_samples
 		_combo = 0
 	elif tier != "BAD":
-		_hit_count += samples
-		_combo += samples
+		_hit_count += combo_samples
+		_combo += combo_samples
 		_max_combo = maxi(_max_combo, _combo)
-	for _i in samples:
-		_add_judgement(tier, weight)
+	if accuracy_share:
+		_add_judgement(tier, weight_override, true, bar_tier)
 	if is_finite(error):
 		_record_error(error, label, tier, time_ms)
 
@@ -4182,12 +4198,30 @@ func _tier_color(tier: String) -> Color:
 	return UITheme.INK
 
 
-func _add_judgement(tier: String, weight_override: float = -1.0) -> void:
-	var weight := weight_override if weight_override >= 0.0 else (CRITICAL_WEIGHT if tier == "CRITICAL" \
-		else (1.0 if tier == "PERFECT" else (0.7 if tier == "GREAT" else (0.5 if tier == "GOOD" else 0.0))))
-	_accuracy_sum += weight
-	_judged_total += 1
-	_tier_counts[tier] = int(_tier_counts.get(tier, 0)) + 1
+## 单颗音符的准确率权重：CRITICAL 带 >100 的 SS 奖励，其余档位按判定质量递减。
+static func _tier_weight(tier: String) -> float:
+	match tier:
+		"CRITICAL": return CRITICAL_WEIGHT
+		"PERFECT": return 0.90
+		"GREAT": return 0.70
+		"GOOD": return 0.60
+		"BAD": return 0.30
+	return 0.0
+
+
+## Path / Anchor 的一颗音符由两个部件组成：准确率取两权重平均，结算条取较差档位。
+static func _average_weight(a: String, b: String) -> float:
+	return (_tier_weight(a) + _tier_weight(b)) * 0.5
+
+
+## `accuracy_share=false` 只落结算条（Limit 断连），不进准确率分母。
+func _add_judgement(tier: String, weight_override: float = -1.0, accuracy_share: bool = true,
+		bar_tier: String = "") -> void:
+	if accuracy_share:
+		_accuracy_sum += weight_override if weight_override >= 0.0 else _tier_weight(tier)
+		_judged_total += 1
+	var count_tier := bar_tier if not bar_tier.is_empty() else tier
+	_tier_counts[count_tier] = int(_tier_counts.get(count_tier, 0)) + 1
 
 
 static func _rating(accuracy: float) -> String:
