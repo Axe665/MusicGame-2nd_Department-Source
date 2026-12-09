@@ -477,8 +477,8 @@ renderer/rendering_method.web="gl_compatibility"
 `draw_layer("preview")` 又调两次同一个查询，等于每帧 3 次 O(n)。表现是 p50 不动、
 p95 抬高——基线 0.1/0.2ms 的场景被顶到 2–3ms，CI `perf` 一直红。
 
-修法：`get_selected_notes()` 在 `selected_notes.is_empty()` 时直接返回（没选中就没有
-结果，不需要看 chart）。同机对照：
+修法：`get_selected_notes()` 空选直接返回；有选中时走 `Chart.notes_by_id()` 的
+id→音符缓存（O(选中数)），不再遍历 `chart.notes`。同机对照：
 
 | 场景（10k 音符，headless） | main p95 | 修前 p95 | 修后 p95 |
 |---|---|---|---|
@@ -487,5 +487,6 @@ p95 抬高——基线 0.1/0.2ms 的场景被顶到 2–3ms，CI `perf` 一直�
 
 修后 `perf_harness --scenario=all` 第一次 `PERF_TOTAL ok=1 scenarios=9 failed=0`。
 
-**不要**在每帧路径上调 `App.get_selected_note(s)` 这类「扫全谱找选中」的接口；
-需要每帧读选中状态时，先看空选是不是 O(1)。
+**不要**在每帧路径上手写 `for note in chart.notes: if selected.has(note.id)`；
+需要按 id 取音符时用 `Chart.notes_by_id()`（带版本缓存）。空选必须先返回，别让
+"没有选中"也付一次全谱扫描。

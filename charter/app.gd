@@ -2197,7 +2197,9 @@ func copy_selected_notes() -> void:
 	var notes := selection_with_partners()
 	if notes.is_empty():
 		return
-	var base_beat := notes[0].beat
+	var base_beat := INF
+	for note in notes:
+		base_beat = minf(base_beat, note.beat)
 	for note in notes:
 		var data := note.to_dict()
 		data["beat"] = note.beat - base_beat
@@ -2285,12 +2287,14 @@ func clear_selection() -> void:
 
 func get_selected_notes() -> Array[Note]:
 	var result: Array[Note] = []
-	# 没选中时直接返回：这个函数被 Preview3D 每帧调用，空选也扫一遍全谱
-	# 在 10k 音符谱上就是每帧一次的 O(n) 扫描。
+	# 这个函数被 Preview3D 和画布每帧调用：空选直接返回，否则走 Chart 的
+	# id→音符缓存（O(选中数)），不能遍历全谱。
 	if chart == null or selected_notes.is_empty():
 		return result
-	for note in chart.notes:
-		if selected_notes.has(note.id):
+	var by_id := chart.notes_by_id()
+	for id in selected_notes:
+		var note: Note = by_id.get(id)
+		if note != null:
 			result.append(note)
 	return result
 

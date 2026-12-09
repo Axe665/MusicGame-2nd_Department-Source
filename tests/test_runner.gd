@@ -45,6 +45,7 @@ func _initialize() -> void:
 		"test_ring_compat_rules",
 		"test_boundary_batch",
 		"test_boundary_frame",
+		"test_selected_note_lookup",
 		"test_live_edit_notifications",
 		"test_background_chart_snapshot",
 		"test_self_intersection",
@@ -832,6 +833,40 @@ func test_boundary_frame() -> bool:
 	var after := preview._boundary_point(chart, 0.0, 0.0)
 	near((after.point as Vector2).distance_to(before.point), 10.0, 0.0001, "live geometry edits invalidate prepared samples at unchanged time")
 	preview.free()
+	return true
+
+
+## 选中查询走 id→音符缓存（不再每帧扫全谱），陈旧的 id 要丢掉。
+func test_selected_note_lookup() -> bool:
+	var chart := DemoChart.make_empty({"title": "select", "bpm": 120.0})
+	chart.notes.clear()
+	var a := Note.new("tap", 1.0, 0.0, 60.0)
+	a.id = 1
+	var b := Note.new("tap", 2.0, 0.0, 60.0)
+	b.id = 2
+	chart.notes = [a, b]
+	var app = load("res://charter/app.gd").new()
+	app.chart = chart
+	app.selected_notes.assign([2])
+	eq(app.get_selected_notes().size(), 1, "one selected id returns one note")
+	eq(app.get_selected_notes()[0].id, 2, "the lookup returns the right note")
+	app.selected_notes.assign([1, 2])
+	eq(app.get_selected_notes().size(), 2, "two selected ids return two notes")
+	app.selected_notes.assign([1, 99])
+	eq(app.get_selected_notes().size(), 1, "a stale id is dropped")
+	# 复制按最早拍对齐，不依赖选中顺序。
+	app.selected_notes.assign([2, 1])
+	app.copy_selected_notes()
+	eq(app.clipboard_notes.size(), 2, "copying keeps both notes")
+	var offsets: Array[float] = []
+	for data in app.clipboard_notes:
+		offsets.append(float(data["beat"]))
+	offsets.sort()
+	near(offsets[0], 0.0, 0.0001, "the earliest beat becomes the paste anchor")
+	near(offsets[1], 1.0, 0.0001, "relative spacing survives the copy")
+	app.selected_notes.clear()
+	eq(app.get_selected_notes().size(), 0, "an empty selection is empty")
+	app.free()
 	return true
 
 
