@@ -530,6 +530,8 @@ arecord -D hw:<card>,<device> -f FLOAT_LE -r 48000 -c 2 -t wav \
   ```
 - WASAPI 独占模式下很多 loopback 方案会失效；独占测试用物理 loopback，并记录“其他应用是否被静音”。
 - 注意：`get_output_latency()` 在 Windows/PipeWire 上本身有 29–58ms 抖动（`docs/limitations.md:29`），不要把它当基准真值。
+- 2026-12-09：本机实测 PulseAudio/PipeWire 下 `get_output_latency()` 只报 0.011ms，而实际队列是 128×4/48000 = 10.67ms。`App.latency_sec()` 现在在驱动值低于队列 3/4 时改用队列兜底，判定时钟会比以前多扣约 10.7ms。
+- 同一天试过把缓冲请求降到 1ms（64 帧）：引擎的 PulseAudio period 有 **128 帧下限**，`pactl` 里 `node.latency` 仍然是 128/48000，所以压不下来，配置保持 3ms。真人打击音“下一个混音块”的 0–10.7ms 抖动因此没法靠这个旋钮消除。
 
 ### 5.5 分析
 

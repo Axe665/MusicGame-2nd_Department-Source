@@ -1109,18 +1109,25 @@ func _apply_saved_audio_device() -> void:
 	AudioServer.set_output_device(pick_audio_device(audio_device, AudioServer.get_output_device_list()))
 
 
-## 时钟用的输出延迟。手动值优先；驱动报 0（ALSA）时用请求缓冲兜底，
-## 否则时钟完全不扣延迟，音符会比声音早到。
-static func latency_sec(driver_sec: float, override_ms: float, buffer_ms: int) -> float:
+## 时钟用的输出延迟。手动值优先；驱动报得比实际队列还低时用队列兜底
+## （Godot 在 PulseAudio 上会报 ~0.01ms，信它等于完全不扣延迟，音符会比声音早到）。
+## `queue_sec` = period 帧数 × 队列倍数 / 采样率，是引擎实际排队的最小时长。
+static func latency_sec(driver_sec: float, override_ms: float, queue_sec: float) -> float:
 	if override_ms > 0.0:
 		return clampf(override_ms / 1000.0, 0.0, 0.25)
-	if driver_sec > 0.0:
+	var queue := clampf(queue_sec, 0.0, 0.25)
+	# 队列是下限，驱动值低于它的 3/4 就不可信。
+	if driver_sec > 0.0 and driver_sec >= queue * 0.75:
 		return clampf(driver_sec, 0.0, 0.25)
-	return clampf(float(buffer_ms) / 1000.0, 0.0, 0.25)
+	return queue
 
 
 func effective_latency_sec() -> float:
-	return latency_sec(AudioServer.get_output_latency(), audio_latency_ms, audio_buffer_ms)
+	var rate := maxf(1.0, AudioServer.get_mix_rate())
+	# 引擎的 PulseAudio/ALSA period 有 128 帧下限：设 1ms 实际还是 128 帧。
+	var frames := float(maxi(period_frames(audio_buffer_ms, int(rate)), 128))
+	var queue := frames * float(buffer_queue_multiplier(AudioServer.get_driver_name())) / rate
+	return latency_sec(AudioServer.get_output_latency(), audio_latency_ms, queue)
 
 
 ## 滑条这类高频改动不要每帧写盘：攒 0.4 秒写一次，退出时补写。
