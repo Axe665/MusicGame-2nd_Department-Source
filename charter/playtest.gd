@@ -63,9 +63,9 @@ const BELL_CHAIN_GAP_MS := 45.0
 const BELL_CHAIN_STEP_DEG := 10.0
 
 const RED_LIMIT_SEC := 0.2
-const PATH_TAIL_RADIUS := 160.0
+const PATH_TAIL_RADIUS := 192.0
 ## 尾判半径最多占“头到尾直线距离”的多少（短滑条要跟着缩）。
-const PATH_TAIL_RADIUS_RATIO := 0.34
+const PATH_TAIL_RADIUS_RATIO := 0.42
 const PathTracker = preload("res://core/path_progress.gd")
 const PATH_INPUT_CAPACITY := 2048
 const PATH_LOG_LIMIT_BYTES := 4 * 1024 * 1024

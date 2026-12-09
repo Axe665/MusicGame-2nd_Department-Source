@@ -2582,7 +2582,7 @@ func test_style_presets() -> bool:
 	near(Preview3D.cursor_main_diameter(1.0), 30.6, 0.0001, "Path belt fits the white cursor ring")
 	near(Preview3D.cursor_main_diameter(1.5), 45.9, 0.0001, "Path belt follows a live cursor scale change")
 	cursor.free()
-	eq(Playtest.PATH_TAIL_RADIUS, 160.0, "path tail judgement is forgiving")
+	ok(Playtest.PATH_TAIL_RADIUS >= 180.0, "path tail judgement is forgiving")
 	eq(Playtest.BELL_WINDOW_MS, 110.0, "a gold note keeps a forgiving drag window")
 	eq(Preview3D.BELL_RADIAL_TOLERANCE, 55.0, "gold note presence keeps a 55px band")
 	eq(Playtest.PERFECT_MS, 50.0, "perfect window tightened")
