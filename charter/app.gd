@@ -2285,7 +2285,9 @@ func clear_selection() -> void:
 
 func get_selected_notes() -> Array[Note]:
 	var result: Array[Note] = []
-	if chart == null:
+	# 没选中时直接返回：这个函数被 Preview3D 每帧调用，空选也扫一遍全谱
+	# 在 10k 音符谱上就是每帧一次的 O(n) 扫描。
+	if chart == null or selected_notes.is_empty():
 		return result
 	for note in chart.notes:
 		if selected_notes.has(note.id):

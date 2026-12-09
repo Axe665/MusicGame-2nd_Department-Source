@@ -4494,6 +4494,11 @@ func _settle_pending_notes() -> void:
 				_settle(note, "MISS", INF, 1, "", -1.0, false, 0.0, true, "MISS", false)
 			if not bool(state.get("tail_judged", false)):
 				var tail_state := _path_tail_state(state, tracker)
+				# 结账这一刻光标可能刚离开尾区：身体走完且进过尾区就算 FULL，
+				# 不能因为我们提前结算把它降成 FRAY。
+				if tail_state != "FULL" and tracker.body_ready() \
+						and bool(state.get("path_tail_touched", false)):
+					tail_state = "FULL"
 				state["path_tail_state"] = tail_state
 				match tail_state:
 					"FULL": _path_full += 1

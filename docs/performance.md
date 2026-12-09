@@ -466,3 +466,26 @@ renderer/rendering_method.web="gl_compatibility"
 ### 判定与渲染帧解耦
 
 详见 [playtest.md#时钟](playtest.md#时钟)：判定几何改用音频拍号，判定按 ≤4.17ms 子步补算，按键区间来自音频时钟（上限 200ms）；画面时钟在落后超过 200ms 时直接落回音频。
+
+## 2026-12-09：选中查询的每帧 O(n) 扫描
+
+`f7ba06a` 给 `Preview3D._process` 加了「选中单段 Path 时循环预览球」，每帧调一次
+`_selected_path_note()` → `App.get_selected_note()` → `get_selected_notes()`。后者原来的
+循环是 `for note in chart.notes: if selected_notes.has(note.id)`：**空选也照样扫全谱**。
+
+10k 音符谱上，`ring_playback` / `ring_all_zoom` 每帧还会各触发一次场景层重画，
+`draw_layer("preview")` 又调两次同一个查询，等于每帧 3 次 O(n)。表现是 p50 不动、
+p95 抬高——基线 0.1/0.2ms 的场景被顶到 2–3ms，CI `perf` 一直红。
+
+修法：`get_selected_notes()` 在 `selected_notes.is_empty()` 时直接返回（没选中就没有
+结果，不需要看 chart）。同机对照：
+
+| 场景（10k 音符，headless） | main p95 | 修前 p95 | 修后 p95 |
+|---|---|---|---|
+| `ring_playback` | 0.03–0.09ms | 1.95–3.28ms | 0.06–0.07ms |
+| `ring_all_zoom` | 0.04–0.07ms | 0.20–0.79ms | 0.02–0.03ms |
+
+修后 `perf_harness --scenario=all` 第一次 `PERF_TOTAL ok=1 scenarios=9 failed=0`。
+
+**不要**在每帧路径上调 `App.get_selected_note(s)` 这类「扫全谱找选中」的接口；
+需要每帧读选中状态时，先看空选是不是 O(1)。

@@ -100,6 +100,7 @@ func _initialize() -> void:
 		"test_expected_sample_projection",
 		"test_per_note_accuracy_shares",
 		"test_accuracy_closes_on_finish",
+		"test_pending_settle_matches_expected",
 		"test_miss_notes_and_breaks",
 		"test_seek_window_tier",
 		"test_accuracy_display_modes",
@@ -2874,6 +2875,55 @@ func test_accuracy_closes_on_finish() -> bool:
 	eq(int(run._tier_counts["MISS"]), 0, "the forced tail adds no second bar entry")
 	eq(run._path_lost, 1, "the forced tail lands in the Path counters")
 	eq(bool(run._states[1]["done"]), true, "the note is closed")
+	run.free()
+	# 身体走完且进过尾区：补账按 FULL，不能因为我们提前结算降成 FRAY。
+	var full_run := Playtest.new()
+	full_run._ordered_notes.append(path)
+	var done_tracker := PathProgress.new()
+	done_tracker.group_count = 1
+	done_tracker.next_gate = 1
+	full_run._states[1] = {"done": false, "head_judged": true, "head_tier": "CRITICAL",
+		"tail_judged": false, "path_tail_touched": true, "path_tracker": done_tracker}
+	full_run._accuracy_sum = 0.51
+	full_run._settle_pending_notes()
+	near(full_run._accuracy(), 102.0, 0.001, "a finished body that touched the tail closes as FULL")
+	full_run.free()
+	return true
+
+
+## 结算补账后分母必须闭合：每一颗会被计分的音符都恰好落一次账。
+func test_pending_settle_matches_expected() -> bool:
+	var chart := DemoChart.make_empty({"title": "pending", "bpm": 120.0})
+	chart.notes.clear()
+	var tap := Note.new("tap", 1.0, 0.0, 60.0)
+	tap.id = 1
+	var hold := Note.new("hold", 2.0, 30.0, 62.0)
+	hold.id = 2
+	hold.end_beat = 3.0
+	var path := Note.new("path", 4.0, 0.0, 60.0)
+	path.id = 3
+	path.end_beat = 5.0
+	path.show_trail = true
+	var anchor_a := Note.new("anchor", 6.0, 0.0, 0.0)
+	anchor_a.id = 4
+	anchor_a.pair_id = "P"
+	var anchor_b := Note.new("anchor", 6.0, 180.0, 0.0)
+	anchor_b.id = 5
+	anchor_b.pair_id = "P"
+	var bell := Note.new("bell", 7.0, 90.0, 0.0)
+	bell.id = 6
+	var seek := Note.new("seek", 8.0, 0.0, 360.0)
+	seek.id = 7
+	chart.notes = [tap, hold, path, anchor_a, anchor_b, bell, seek]
+	var run := Playtest.new()
+	run.chart = chart
+	run._init_states()
+	var expected := run._base_expected
+	eq(expected, 6, "tap, hold, path, anchor pair, bell and seek each count one note")
+	run._settle_pending_notes()
+	eq(run._judged_total, expected, "every judged note lands exactly once before the results")
+	eq(run._missed_notes(), expected, "an untouched note is one missed note")
+	near(run._accuracy(), 0.0, 0.001, "an all-missed chart is 0, never negative")
 	run.free()
 	return true
 
