@@ -2581,14 +2581,14 @@ func test_style_presets() -> bool:
 	near(Preview3D.cursor_main_diameter(1.0), 30.6, 0.0001, "Path belt fits the white cursor ring")
 	near(Preview3D.cursor_main_diameter(1.5), 45.9, 0.0001, "Path belt follows a live cursor scale change")
 	cursor.free()
-	ok(Playtest.PATH_TAIL_RADIUS >= 180.0, "path tail judgement is forgiving")
+	eq(Playtest.PATH_TAIL_RADIUS, 160.0, "path tail judgement is forgiving")
 	eq(Playtest.BELL_WINDOW_MS, 110.0, "a gold note keeps a forgiving drag window")
 	eq(Preview3D.BELL_RADIAL_TOLERANCE, 55.0, "gold note presence keeps a 55px band")
 	eq(Playtest.PERFECT_MS, 50.0, "perfect window tightened")
-	eq(Playtest.GREAT_MS, 100.0, "great window tightened")
-	eq(Playtest.GOOD_MS, 130.0, "good window tightened")
+	eq(Playtest.GREAT_MS, 85.0, "great window tightened")
+	eq(Playtest.GOOD_MS, 110.0, "good window tightened")
 	eq(Playtest.POSITION_TOLERANCE_PX, 120.0, "one head tolerance for every note type")
-	eq(Playtest.EARLY_MS, 100.0, "early presses stop at the GREAT boundary")
+	eq(Playtest.EARLY_MS, 85.0, "early presses stop at the GREAT boundary")
 	ok(Playtest.PRESS_KEEP_MS < 100.0, "a press only lives for about one frame")
 	eq(Playtest.KEY_DEBOUNCE_MS, 50.0, "the same key is debounced for 50ms")
 	ok(Playtest.EARLY_MS < Playtest.HIT_WINDOW_MS, "early presses are stricter than late ones")
@@ -2600,7 +2600,7 @@ func test_style_presets() -> bool:
 	ok(not Playtest.hold_release_grace_alive(1000.0, 1000.0 + Playtest.HOLD_RELEASE_GRACE_MS),
 		"a release past the grace ends the hold")
 	near(Preview3D.end_fade_beats(120.0), 0.2, 0.0001, "0.1s of exit fade is 0.2 beats at 120 BPM")
-	eq(Playtest.BAD_MS, 150.0, "bad tier extends to 150ms")
+	eq(Playtest.BAD_MS, 130.0, "bad tier extends to 130ms")
 	return true
 
 
@@ -2614,9 +2614,9 @@ func test_timing_stats() -> bool:
 	var tiers := Playtest.new()
 	eq(tiers._tier_for(25.0), "CRITICAL", "critical ends at 25ms")
 	eq(tiers._tier_for(26.0), "PERFECT", "just past 25ms is perfect")
-	eq(tiers._tier_for(130.0), "GOOD", "good tier ends at 130ms")
-	eq(tiers._tier_for(150.0), "BAD", "150ms late lands in the bad tier")
-	eq(tiers._tier_for(151.0), "MISS", "beyond 150ms is a miss")
+	eq(tiers._tier_for(110.0), "GOOD", "good tier ends at 110ms")
+	eq(tiers._tier_for(130.0), "BAD", "130ms late lands in the bad tier")
+	eq(tiers._tier_for(131.0), "MISS", "beyond 130ms is a miss")
 	tiers.free()
 	eq(Playtest.CRITICAL_MS, 25.0, "critical window matches taiko/arcaea shiny")
 	eq(Playtest.CRITICAL_WEIGHT, 1.02, "critical adds a small accuracy bonus")
@@ -2633,7 +2633,7 @@ func test_timing_stats() -> bool:
 ## 视频导出和试玩必须读同一张档位表：边界两侧都不能各算各的。
 func test_tier_source_of_truth() -> bool:
 	var run := Playtest.new()
-	for error in [-160.0, -150.0, -130.0, -100.0, -50.0, -25.0, 0.0, 25.0, 50.0, 100.0, 130.0, 150.0, 151.0, 160.0]:
+	for error in [-140.0, -130.0, -110.0, -85.0, -50.0, -25.0, 0.0, 25.0, 50.0, 85.0, 110.0, 130.0, 131.0, 140.0]:
 		var tier := JudgeMath.tier_for(error)
 		eq(run._tier_for(error), tier, "playtest delegates tier for %+.0fms" % error)
 		var expected := 3
@@ -2648,10 +2648,10 @@ func test_tier_source_of_truth() -> bool:
 	eq(JudgeMath.tier_for(-25.0), "CRITICAL", "25ms boundary is CRITICAL")
 	eq(JudgeMath.tier_for(25.0), "CRITICAL", "the early/late boundary is symmetric")
 	eq(JudgeMath.tier_for(-50.0), "PERFECT", "50ms is PERFECT")
-	eq(JudgeMath.tier_for(-100.0), "GREAT", "100ms is GREAT")
-	eq(JudgeMath.tier_for(-130.0), "GOOD", "130ms is GOOD")
-	eq(JudgeMath.tier_for(-150.0), "BAD", "150ms is BAD")
-	eq(JudgeMath.tier_for(-151.0), "MISS", "past 150ms is MISS")
+	eq(JudgeMath.tier_for(-85.0), "GREAT", "85ms is GREAT")
+	eq(JudgeMath.tier_for(-110.0), "GOOD", "110ms is GOOD")
+	eq(JudgeMath.tier_for(-130.0), "BAD", "130ms is BAD")
+	eq(JudgeMath.tier_for(-131.0), "MISS", "past 130ms is MISS")
 	return true
 
 
@@ -2691,7 +2691,7 @@ func test_overlay_layer_order() -> bool:
 	return true
 
 
-## 权重 1.02 / 1.0 / 0.7 / 0.3 / 0；Limit 每次断连多记一个 MISS 并扣固定罚分。
+## 权重 1.02 / 1.0 / 0.7 / 0.5 / 0；Limit 每次断连多记一个 MISS 并扣固定罚分。
 func test_accuracy_weights_and_limit_penalty() -> bool:
 	var crit := Playtest.new()
 	for i in 10:
@@ -2926,7 +2926,7 @@ func test_hold_head_and_timing_samples() -> bool:
 	note.end_beat = 6.0
 	chart.notes.append(note)
 	# [起手偏差, 期望最终档]
-	for case in [[0.0, "CRITICAL"], [80.0, "GREAT"], [140.0, "BAD"]]:
+	for case in [[0.0, "CRITICAL"], [80.0, "GREAT"], [120.0, "BAD"]]:
 		var head_offset: float = case[0]
 		var expected: String = case[1]
 		var run := Playtest.new()
@@ -3039,12 +3039,12 @@ func test_hold_head_and_timing_samples() -> bool:
 	seek_run._init_states()
 	var seek_target: float = seek_run._states[1]["target_ms"]
 	for i in 2:
-		seek_run._seek_presses.append({"time": seek_target - 120.0, "lo": seek_target - 120.0,
-			"hi": seek_target - 120.0, "orien": 0, "mouse": Vector2(450, 300)})
-	seek_run._judge_seek(seek, seek_target - 120.0, 4.0)
+		seek_run._seek_presses.append({"time": seek_target - 100.0, "lo": seek_target - 100.0,
+			"hi": seek_target - 100.0, "orien": 0, "mouse": Vector2(450, 300)})
+	seek_run._judge_seek(seek, seek_target - 100.0, 4.0)
 	eq(int(seek_run._tier_counts["GOOD"]), 1, "an early seek flick is graded GOOD")
 	eq(seek_run._errors.size(), 1, "a seek feeds one timing sample")
-	near(seek_run._errors[0], -120.0, 0.001, "the seek sample is the completing notch time")
+	near(seek_run._errors[0], -100.0, 0.001, "the seek sample is the completing notch time")
 	seek_run._preview.free()
 	seek_run.free()
 	return true
@@ -3057,7 +3057,7 @@ func test_seek_tiering() -> bool:
 	var seek := Note.new("seek", 4.0, 0.0, 360.0)
 	seek.id = 1
 	chart.notes.append(seek)
-	for case in [[0.0, "CRITICAL"], [40.0, "PERFECT"], [80.0, "GREAT"], [130.0, "GOOD"]]:
+	for case in [[0.0, "CRITICAL"], [40.0, "PERFECT"], [80.0, "GREAT"], [100.0, "GOOD"]]:
 		var offset: float = case[0]
 		var expected: String = case[1]
 		var run := Playtest.new()
@@ -3193,7 +3193,7 @@ func test_position_judgement() -> bool:
 	eq(Playtest.LATE_PENALTY_MS, 40.0, "a late match pays 40ms so the next note wins ties")
 	eq(run._tier_for(-40.0), "PERFECT", "a 40ms early press is PERFECT")
 	eq(run._tier_for(-60.0), "GREAT", "a 60ms early press is already GREAT")
-	eq(run._tier_for(-100.0), "GREAT", "the earliest accepted press is GREAT")
+	eq(run._tier_for(-85.0), "GREAT", "the earliest accepted press is GREAT")
 	eq(run._tier_for(-260.0), "MISS", "a 260ms early press is outside the window")
 	run.free()
 	return true
@@ -8758,7 +8758,7 @@ func test_auto_play() -> bool:
 
 
 ## Path 尾判：短滑条的尾判半径必须跟着缩，而且要求真的滑到后段。
-## 45° 的滑条头尾直线只有 0.765R，固定 192px 半径会让“刚摸到头”就被判成尾巴（BAD）。
+## 45° 的滑条头尾直线只有 0.765R，固定 160px 半径会让“刚摸到头”就被判成尾巴（BAD）。
 func test_path_tail_judge() -> bool:
 	ok(Playtest.PATH_TAIL_RADIUS_RATIO > 0.15 and Playtest.PATH_TAIL_RADIUS_RATIO < 0.75,
 		"tail radius shrinks with the slide length")
@@ -8769,7 +8769,7 @@ func test_path_tail_judge() -> bool:
 	var radius := clampf(minf(Playtest.PATH_TAIL_RADIUS, chord * Playtest.PATH_TAIL_RADIUS_RATIO), 56.0, Playtest.PATH_TAIL_RADIUS)
 	ok(radius < chord * 0.5, "short slide tail radius stays under half the chord")
 	ok(radius >= 56.0 - 0.01, "tail radius never collapses to nothing")
-	# 长滑条（1.5R）仍然保留完整的 192px 容错。
+	# 长滑条（1.5R）仍然保留完整的 160px 容错。
 	var long_chord := 1.5 * ring
 	var long_radius := clampf(minf(Playtest.PATH_TAIL_RADIUS, long_chord * Playtest.PATH_TAIL_RADIUS_RATIO), 56.0, Playtest.PATH_TAIL_RADIUS)
 	near(long_radius, Playtest.PATH_TAIL_RADIUS, 0.01, "long slides keep the full tail radius")

@@ -6,7 +6,7 @@ extends RefCounted
 ## physical sensor layout, so any plane curve or deformed ring works.
 const SAMPLE_SPACING := 0.06
 const GATE_SPACING := 0.85
-const CONTACT_RADIUS := 0.25
+const CONTACT_RADIUS := 0.18
 const CORNER_RADIUS := 0.34
 ## How many groups a single movement may skip. AstroDX uses one by default.
 const SKIP_TOLERANCE := 1

@@ -9,9 +9,9 @@ const EPS := 0.000001
 ## 判定窗口是唯一来源：试玩、视频导出和测试都读这里。
 const CRITICAL_MS := 25.0
 const PERFECT_MS := 50.0
-const GREAT_MS := 100.0
-const GOOD_MS := 130.0
-const BAD_MS := 150.0
+const GREAT_MS := 85.0
+const GOOD_MS := 110.0
+const BAD_MS := 130.0
 
 
 ## 按键误差 → 判定档位。误差按绝对值算，早/晚同档。

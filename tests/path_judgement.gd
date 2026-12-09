@@ -273,11 +273,11 @@ func _test_scan_model() -> void:
 func _test_forgiving_corridor() -> void:
 	var wide := _tracker([Vector2.ZERO, Vector2(2, 0)])
 	for i in 21:
-		_wide_feed(wide, Vector2(float(i) / 10.0, 0.18), float(i * 50))
+		_wide_feed(wide, Vector2(float(i) / 10.0, 0.13), float(i * 50))
 	check(wide.body_ready() and wide.coverage > 0.9, "a naturally offset stroke inside the wide corridor completes")
 	var outside := _tracker([Vector2.ZERO, Vector2(2, 0)])
 	for i in 21:
-		_wide_feed(outside, Vector2(float(i) / 10.0, 0.5), float(i * 50))
+		_wide_feed(outside, Vector2(float(i) / 10.0, 0.22), float(i * 50))
 	check(outside.coverage == 0.0, "unrelated parallel movement outside the corridor gets no credit")
 	var rounded := _tracker([Vector2.ZERO, Vector2(0, 1), Vector2.ONE, Vector2.RIGHT])
 	var stroke := [Vector2.ZERO, Vector2(0, 0.6), Vector2(0.15, 0.85), Vector2(0.85, 0.85), Vector2(1, 0.6), Vector2.RIGHT]

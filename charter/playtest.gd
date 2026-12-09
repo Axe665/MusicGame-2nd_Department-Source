@@ -21,7 +21,7 @@ const GOOD_MS := JudgeMath.GOOD_MS
 ## 判定档从好到差：Hold 的头判和尾判取较差的一档。
 const TIER_ORDER := ["CRITICAL", "PERFECT", "GREAT", "GOOD", "BAD", "MISS"]
 ## BAD 档：超出 GOOD 但在这一档内算 BAD（不断连、不计命中）。
-## 150ms 与下一颗的窗口重叠更少，前一颗不容易把按键吃掉。
+## 130ms 与下一颗的窗口重叠更少，前一颗不容易把按键吃掉。
 const BAD_MS := JudgeMath.BAD_MS
 const HIT_WINDOW_MS := BAD_MS
 ## 早按只认这么多：更早的按键不消耗音符，可以再按一次。
@@ -63,9 +63,9 @@ const BELL_CHAIN_GAP_MS := 45.0
 const BELL_CHAIN_STEP_DEG := 10.0
 
 const RED_LIMIT_SEC := 0.2
-const PATH_TAIL_RADIUS := 192.0
+const PATH_TAIL_RADIUS := 160.0
 ## 尾判半径最多占“头到尾直线距离”的多少（短滑条要跟着缩）。
-const PATH_TAIL_RADIUS_RATIO := 0.42
+const PATH_TAIL_RADIUS_RATIO := 0.34
 const PathTracker = preload("res://core/path_progress.gd")
 const PATH_INPUT_CAPACITY := 2048
 const PATH_LOG_LIMIT_BYTES := 4 * 1024 * 1024
@@ -2588,7 +2588,7 @@ func _auto_body_point(note: Note, ms: float, beat: float, end_ms: float) -> Vect
 	return _auto_path_point(note, ms, beat, end_ms)
 
 
-## Path 的尾巴是「光标靠近就算」，半径 192px 很大：离判定时间还远时，
+## Path 的尾巴是「光标靠近就算」，半径 160px 很大：离判定时间还远时，
 ## 光标要沿着轨迹往回退一点，否则尾巴会被提前判成 BAD。
 func _auto_path_point(note: Note, ms: float, beat: float, end_ms: float) -> Vector2:
 	if not note.show_trail:
@@ -4184,7 +4184,7 @@ func _tier_color(tier: String) -> Color:
 
 func _add_judgement(tier: String, weight_override: float = -1.0) -> void:
 	var weight := weight_override if weight_override >= 0.0 else (CRITICAL_WEIGHT if tier == "CRITICAL" \
-		else (1.0 if tier == "PERFECT" else (0.7 if tier == "GREAT" else (0.3 if tier == "GOOD" else 0.0))))
+		else (1.0 if tier == "PERFECT" else (0.7 if tier == "GREAT" else (0.5 if tier == "GOOD" else 0.0))))
 	_accuracy_sum += weight
 	_judged_total += 1
 	_tier_counts[tier] = int(_tier_counts.get(tier, 0)) + 1
