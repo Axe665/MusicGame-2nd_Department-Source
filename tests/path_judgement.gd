@@ -412,6 +412,10 @@ func _test_playtest() -> void:
 	_at(run, 3300.0, tail + Vector2(400, 300))
 	check(bool(run._states[1]["tail_hit"]), "input batch preserves a full fast slide between frames")
 	check(int(run._tier_counts["PERFECT"]) == 1, "fast slide scores its actual contact time")
+	var tail_labels: Array[String] = []
+	for pulse in run._preview._pulses:
+		tail_labels.append(String(pulse["label"]))
+	check(tail_labels == ["FULL"], "tail emits only the status label, not a stacked tier label")
 	check(float(run._states[1]["path_finish_ms"]) <= 3000.0, "a delayed frame still accepts contact recorded before the deadline")
 	check(run._preview.path_erased(note, 2.0), "confirmed movement erases the actual middle")
 	var hits := run._hit_count
@@ -687,15 +691,14 @@ func _test_bell_judgement() -> void:
 		"a single frame sweeping across the gold note arms it")
 	run._judge_bell(band, target, beat, point)
 	check(bool(run._states[1]["done"]), "the gold note resolves on the judgement line")
-	check(int(run._tier_counts.get("GOOD", 0)) == 1,
-		"sweeping across the gold note 105ms early scores GOOD")
+	check(int(run._tier_counts.get("PERFECT", 0)) == 1,
+		"sweeping across the gold note 105ms early still scores PERFECT")
 	check(run._combo == 1, "a gold note adds combo")
-	check(run._errors.size() == 1 and is_equal_approx(run._errors[0], -105.0),
-		"a gold note feeds one timing sample at the closest approach")
+	check(run._errors.size() == 0, "a gold note feeds no timing sample")
 	run.queue_free()
 	await process_frame
 
-	# 停在键上：每帧距离都相等，取离判定线最近的那一帧，结算为 PERFECT。
+	# 停在键上也只是“在场”，到线统一 PERFECT，不再按最近接触时刻分档。
 	var parked := Playtest.new()
 	parked.path_input_logging = false
 	root.add_child(parked)
@@ -708,9 +711,8 @@ func _test_bell_judgement() -> void:
 	parked._judge_bell(band, target, beat, point)
 	check(bool(parked._states[1]["done"]), "a parked cursor still resolves on the line")
 	check(int(parked._tier_counts.get("PERFECT", 0)) == 1,
-		"a parked cursor scores PERFECT from the closest approach")
-	check(parked._errors.size() == 1 and is_equal_approx(parked._errors[0], -40.0),
-		"tied distances pick the frame nearest the judgement line")
+		"a parked cursor scores PERFECT")
+	check(parked._errors.size() == 0, "a parked cursor feeds no timing sample")
 	parked.queue_free()
 	await process_frame
 

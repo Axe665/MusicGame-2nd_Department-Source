@@ -879,14 +879,15 @@ func plan_hits(chart: Chart, events: Array) -> Array:
 	return hits
 
 
-## 0=PERFECT 1=GREAT 2=GOOD 3=MISS/BAD，和试玩窗口一致。
+## 0=PERFECT 1=GREAT 2=GOOD 3=MISS/BAD，档位窗口统一读 JudgeMath。
 static func _tier_for(error: float) -> int:
-	if error <= 65.0:
-		return 0
-	if error <= 115.0:
-		return 1
-	if error <= 170.0:
-		return 2
+	match JudgeMath.tier_for(error):
+		"CRITICAL", "PERFECT":
+			return 0
+		"GREAT":
+			return 1
+		"GOOD":
+			return 2
 	return 3
 
 

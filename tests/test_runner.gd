@@ -93,6 +93,9 @@ func _initialize() -> void:
 		"test_press_assignment",
 		"test_press_space_priority",
 		"test_timing_stats",
+		"test_tier_source_of_truth",
+		"test_early_late_counters",
+		"test_overlay_layer_order",
 		"test_accuracy_weights_and_limit_penalty",
 		"test_expected_sample_projection",
 		"test_accuracy_display_modes",
@@ -2583,7 +2586,7 @@ func test_style_presets() -> bool:
 	eq(Preview3D.BELL_RADIAL_TOLERANCE, 55.0, "gold note presence keeps a 55px band")
 	eq(Playtest.PERFECT_MS, 50.0, "perfect window tightened")
 	eq(Playtest.GREAT_MS, 100.0, "great window tightened")
-	eq(Playtest.GOOD_MS, 150.0, "good window tightened")
+	eq(Playtest.GOOD_MS, 130.0, "good window tightened")
 	eq(Playtest.POSITION_TOLERANCE_PX, 120.0, "one head tolerance for every note type")
 	eq(Playtest.EARLY_MS, 100.0, "early presses stop at the GREAT boundary")
 	ok(Playtest.PRESS_KEEP_MS < 100.0, "a press only lives for about one frame")
@@ -2597,7 +2600,7 @@ func test_style_presets() -> bool:
 	ok(not Playtest.hold_release_grace_alive(1000.0, 1000.0 + Playtest.HOLD_RELEASE_GRACE_MS),
 		"a release past the grace ends the hold")
 	near(Preview3D.end_fade_beats(120.0), 0.2, 0.0001, "0.1s of exit fade is 0.2 beats at 120 BPM")
-	eq(Playtest.BAD_MS, 200.0, "bad tier extends to 200ms")
+	eq(Playtest.BAD_MS, 150.0, "bad tier extends to 150ms")
 	return true
 
 
@@ -2611,9 +2614,9 @@ func test_timing_stats() -> bool:
 	var tiers := Playtest.new()
 	eq(tiers._tier_for(25.0), "CRITICAL", "critical ends at 25ms")
 	eq(tiers._tier_for(26.0), "PERFECT", "just past 25ms is perfect")
-	eq(tiers._tier_for(150.0), "GOOD", "good tier ends at 150ms")
-	eq(tiers._tier_for(200.0), "BAD", "200ms late lands in the bad tier")
-	eq(tiers._tier_for(210.0), "MISS", "beyond 200ms is a miss")
+	eq(tiers._tier_for(130.0), "GOOD", "good tier ends at 130ms")
+	eq(tiers._tier_for(150.0), "BAD", "150ms late lands in the bad tier")
+	eq(tiers._tier_for(151.0), "MISS", "beyond 150ms is a miss")
 	tiers.free()
 	eq(Playtest.CRITICAL_MS, 25.0, "critical window matches taiko/arcaea shiny")
 	eq(Playtest.CRITICAL_WEIGHT, 1.02, "critical adds a small accuracy bonus")
@@ -2624,6 +2627,67 @@ func test_timing_stats() -> bool:
 	acc.free()
 	eq(Playtest.DYNAMIC_SAMPLE_MIN, 8, "dynamic offset waits for 8 hits")
 	eq(Playtest.DYNAMIC_LIMIT_MS, 50.0, "dynamic offset is capped at 50ms")
+	return true
+
+
+## 视频导出和试玩必须读同一张档位表：边界两侧都不能各算各的。
+func test_tier_source_of_truth() -> bool:
+	var run := Playtest.new()
+	for error in [-160.0, -150.0, -130.0, -100.0, -50.0, -25.0, 0.0, 25.0, 50.0, 100.0, 130.0, 150.0, 151.0, 160.0]:
+		var tier := JudgeMath.tier_for(error)
+		eq(run._tier_for(error), tier, "playtest delegates tier for %+.0fms" % error)
+		var expected := 3
+		if tier in ["CRITICAL", "PERFECT"]:
+			expected = 0
+		elif tier == "GREAT":
+			expected = 1
+		elif tier == "GOOD":
+			expected = 2
+		eq(VideoExport._tier_for(error), expected, "video export agrees at %+.0fms" % error)
+	run.free()
+	eq(JudgeMath.tier_for(-25.0), "CRITICAL", "25ms boundary is CRITICAL")
+	eq(JudgeMath.tier_for(25.0), "CRITICAL", "the early/late boundary is symmetric")
+	eq(JudgeMath.tier_for(-50.0), "PERFECT", "50ms is PERFECT")
+	eq(JudgeMath.tier_for(-100.0), "GREAT", "100ms is GREAT")
+	eq(JudgeMath.tier_for(-130.0), "GOOD", "130ms is GOOD")
+	eq(JudgeMath.tier_for(-150.0), "BAD", "150ms is BAD")
+	eq(JudgeMath.tier_for(-151.0), "MISS", "past 150ms is MISS")
+	return true
+
+
+## 早/晚计数只收达到 CRITICAL 边界的样本，并在每局开始时清零。
+func test_early_late_counters() -> bool:
+	var run := Playtest.new()
+	run._record_error(-40.0, "early")
+	run._record_error(-24.0, "inside")
+	run._record_error(-25.0, "early edge")
+	run._record_error(25.0, "late edge")
+	run._record_error(40.0, "late")
+	eq(run._early_count, 2, "errors at or beyond -25ms count as early")
+	eq(run._late_count, 2, "errors at or beyond +25ms count as late")
+	run._init_states()
+	eq(run._early_count, 0, "a new run resets early")
+	eq(run._late_count, 0, "a new run resets late")
+	run.free()
+	return true
+
+
+## Limit 墙要盖住音符本体，但必须压在判定字/命中特效之下。
+func test_overlay_layer_order() -> bool:
+	for layers in [Preview3D.OVERLAY_LAYERS, Preview3D.OVERLAY_SCENE_LAYERS]:
+		var notes: int = layers.find("notes")
+		var limit: int = layers.find("limit")
+		var fx: int = layers.find("fx")
+		ok(notes >= 0 and limit >= 0 and fx >= 0, "notes, limit and fx all exist")
+		ok(notes < limit and limit < fx, "limit sits between notes and fx")
+		var seen := {}
+		for layer in layers:
+			ok(not seen.has(layer), "layer %s appears once" % layer)
+			seen[layer] = true
+	for layer in ["stage", "track", "combo", "seek", "path", "hold", "bars", "notes", "limit", "fx", "preview"]:
+		ok(Preview3D.OVERLAY_SCENE_LAYERS.has(layer), "scene layer %s still exists" % layer)
+	if Preview3D.OVERLAY_SCENE_LAYERS.size() != 11:
+		eq(Preview3D.OVERLAY_SCENE_LAYERS.size(), 11, "scene layer count is unchanged")
 	return true
 
 
@@ -2743,7 +2807,8 @@ func test_accuracy_display_modes() -> bool:
 	return true
 
 
-## Anchor 命中/失误都算 2 个样本；Bell 命中 PERFECT、漏掉 MISS，各 1 个样本。
+## Anchor 命中/失误都算 2 个样本；Bell 在场即 PERFECT（准确率按 CRITICAL 权重），
+## 漏掉 MISS，各 1 个样本；Bell 不进 timing 样本。
 func test_anchor_and_bell_samples() -> bool:
 	var anchor_chart := DemoChart.make_empty({"title": "anchor-samples", "bpm": 120.0})
 	anchor_chart.notes.clear()
@@ -2824,12 +2889,16 @@ func test_anchor_and_bell_samples() -> bool:
 	bell_run.chart = bell_chart
 	bell_run._init_states()
 	bell_run._states[1]["armed"] = true
+	bell_run._judge_bell(bell, float(bell_run._states[1]["target_ms"]) - 90.0, 2.0, Vector2.ZERO)
+	eq(bool(bell_run._states[1]["done"]), false, "an armed Bell does not settle before the line")
 	bell_run._judge_bell(bell, float(bell_run._states[1]["target_ms"]), 2.0, Vector2.ZERO)
-	eq(int(bell_run._tier_counts["CRITICAL"]), 1, "a Bell on the line is CRITICAL")
+	eq(int(bell_run._tier_counts["PERFECT"]), 1, "a Bell on the line is PERFECT")
+	eq(bell_run._combo, 1, "a Bell hit adds one combo")
 	eq(bell_run._judged_total, 1, "a Bell hit is one accuracy sample")
-	near(bell_run._accuracy(), 102.0, 0.001, "a critical Bell gives 102%")
-	eq(bell_run._errors.size(), 1, "a Bell hit feeds one timing sample")
-	near(bell_run._errors[0], 0.0, 0.001, "the Bell sample is the closest contact time")
+	eq(int(bell_run._tier_counts["CRITICAL"]) + int(bell_run._tier_counts["PERFECT"]),
+		bell_run._judged_total, "a Bell hit stays AP-clean")
+	near(bell_run._accuracy(), 102.0, 0.001, "a Bell hit uses the CRITICAL accuracy weight")
+	eq(bell_run._errors.size(), 0, "a Bell hit feeds no timing sample")
 	bell_run.free()
 	var missed_run := Playtest.new()
 	missed_run._preview = preview
@@ -2857,7 +2926,7 @@ func test_hold_head_and_timing_samples() -> bool:
 	note.end_beat = 6.0
 	chart.notes.append(note)
 	# [起手偏差, 期望最终档]
-	for case in [[0.0, "CRITICAL"], [80.0, "GREAT"], [190.0, "BAD"]]:
+	for case in [[0.0, "CRITICAL"], [80.0, "GREAT"], [140.0, "BAD"]]:
 		var head_offset: float = case[0]
 		var expected: String = case[1]
 		var run := Playtest.new()
@@ -2970,12 +3039,12 @@ func test_hold_head_and_timing_samples() -> bool:
 	seek_run._init_states()
 	var seek_target: float = seek_run._states[1]["target_ms"]
 	for i in 2:
-		seek_run._seek_presses.append({"time": seek_target - 140.0, "lo": seek_target - 140.0,
-			"hi": seek_target - 140.0, "orien": 0, "mouse": Vector2(450, 300)})
-	seek_run._judge_seek(seek, seek_target - 140.0, 4.0)
+		seek_run._seek_presses.append({"time": seek_target - 120.0, "lo": seek_target - 120.0,
+			"hi": seek_target - 120.0, "orien": 0, "mouse": Vector2(450, 300)})
+	seek_run._judge_seek(seek, seek_target - 120.0, 4.0)
 	eq(int(seek_run._tier_counts["GOOD"]), 1, "an early seek flick is graded GOOD")
 	eq(seek_run._errors.size(), 1, "a seek feeds one timing sample")
-	near(seek_run._errors[0], -140.0, 0.001, "the seek sample is the completing notch time")
+	near(seek_run._errors[0], -120.0, 0.001, "the seek sample is the completing notch time")
 	seek_run._preview.free()
 	seek_run.free()
 	return true
@@ -3182,6 +3251,52 @@ func test_press_assignment() -> bool:
 	live._assign_presses(ms, 4.0)
 	ok(live._press_assignments.size() == 1, "one press cannot be spent twice in a frame")
 	live.free()
+	# 提前乱按：落在判定带上、离判定线 ≤300ms 的按键吃掉音符（MISS）；
+	# 更早的按键或空按仍然忽略。
+	var mash_chart := DemoChart.make_empty({"bpm": 120.0})
+	mash_chart.notes.clear()
+	var mash_note := Note.new("tap", 4.0, 0.0, 60.0)
+	mash_note.id = 1
+	mash_chart.notes = [mash_note]
+	preview.chart_override = mash_chart
+	preview.prepare_playtest_frame(4.0, 0.0)
+	var mash := Playtest.new()
+	mash._preview = preview
+	mash.chart = mash_chart
+	mash._init_states()
+	var mash_target := float(mash._states[1]["target_ms"])
+	var mash_point := preview.note_head_screen(mash_note, 4.0)
+	mash._combo = 7
+	mash._key_presses = [{"time": mash_target - 200.0, "lo": mash_target - 200.0,
+		"hi": mash_target - 200.0, "mouse": mash_point, "angle": 0.0, "valid": true, "key": 65}]
+	mash._assign_presses(mash_target - 200.0, 4.0)
+	eq(bool(mash._states[1]["done"]), true, "an aimed press 200ms early consumes the note")
+	eq(mash._miss_count, 1, "the early press settles as MISS")
+	eq(mash._combo, 0, "the early MISS resets the combo")
+	eq(mash._key_presses.size(), 0, "a consumed early press cannot be reused")
+	mash._init_states()
+	mash._combo = 7
+	mash._key_presses = [{"time": mash_target - 500.0, "lo": mash_target - 500.0,
+		"hi": mash_target - 500.0, "mouse": mash_point, "angle": 0.0, "valid": true, "key": 65}]
+	mash._assign_presses(mash_target - 500.0, 4.0)
+	eq(bool(mash._states[1]["done"]), false, "a press 500ms early is ignored")
+	eq(mash._key_presses.size(), 1, "an ignored early press stays queued")
+	mash._init_states()
+	mash._key_presses = [{"time": mash_target - 200.0, "lo": mash_target - 200.0,
+		"hi": mash_target - 200.0, "mouse": mash_point + Vector2(5000, 5000), "angle": 180.0, "valid": false, "key": 65}]
+	mash._assign_presses(mash_target - 200.0, 4.0)
+	eq(bool(mash._states[1]["done"]), false, "an early press on empty space is ignored")
+	eq(mash._key_presses.size(), 1, "an empty-space press stays queued")
+	mash._init_states()
+	mash._key_presses = [{"time": mash_target - 50.0, "lo": mash_target - 50.0,
+		"hi": mash_target - 50.0, "mouse": mash_point, "angle": 0.0, "valid": true, "key": 65}]
+	mash._assign_presses(mash_target - 50.0, 4.0)
+	ok(mash._press_assignments.has(1), "a press inside the normal early window is still assigned")
+	eq(bool(mash._states[1]["done"]), false, "a press inside the window does not consume the note")
+	mash._judge_tap(mash_note, mash_target - 50.0, 4.0)
+	eq(int(mash._tier_counts["PERFECT"]), 1, "the normal early window still grades a hit")
+	eq(mash._combo, 1, "the normal early hit adds combo")
+	mash.free()
 	# 双押 Anchor：命中连击 +2、两个准确率样本；失败整对也记 2 个 MISS 样本（连击只断一次）。
 	var anchor_chart := DemoChart.make_empty({"bpm": 120.0})
 	anchor_chart.notes.clear()
@@ -8086,7 +8201,7 @@ func test_ring_sector_and_tail_tier() -> bool:
 	eq(Preview3D.ring_sector(90.0), 2, "sector 2 centred on right")
 	eq(Preview3D.ring_sector(337.6), 0, "wrap-around closes back into sector 0")
 	# 星尾独立档位：CRITICAL 晚到 ≤25ms（早到 ≤25ms 也算）/ PERFECT ±120 /
-	# GREAT ±180 / GOOD ±300 / BAD 300–350ms，早到不 Miss。
+	# GREAT ±180 / GOOD ±300 / BAD 300–320ms，早到不 Miss。
 	eq(Playtest.tail_tier(-10.0), "CRITICAL", "a tail within 25ms early is critical")
 	eq(Playtest.tail_tier(10.0), "CRITICAL", "a tail within 25ms late is critical")
 	eq(Playtest.tail_tier(-119.0), "PERFECT", "tail within 120ms is perfect")
@@ -11599,6 +11714,7 @@ func test_results_view_data() -> bool:
 		"title": "T", "artist": "A", "difficulty": "Insane", "level": 9.7, "creator": "C",
 		"max_combo": 1204, "judged": 1428, "ur": 62.4, "bias": 3.2,
 		"limit_breaks": 3, "path_full": 42, "path_fray": 5, "path_lost": 1,
+		"early": 12, "late": 9,
 		"tiers": {"PERFECT": 1383, "GREAT": 33, "GOOD": 8, "BAD": 2, "MISS": 2},
 		"errors": [1.0, -2.0], "hits": [], "span_ms": 30000.0,
 		"actions": {"apply_bias": {"text": "写回", "enabled": false}},
@@ -11608,6 +11724,7 @@ func test_results_view_data() -> bool:
 	eq(view._accuracy.text, "97.34", "the hero number is the accuracy")
 	eq(view._meta.text, "Insane  9.7★  C", "the meta line carries the chart level")
 	eq(view._path_line.text, "Path  FULL 42    FRAY 5    LOST 1", "path results are summarised")
+	eq(view._early_line.text, "EARLY 12 / LATE 9", "early/late counts are summarised")
 	eq(view._buttons["apply_bias"].disabled, true, "actions honour their enabled flag")
 	var column: VBoxContainer = view._action_row.get_parent()
 	var column_bottom := ResultsView.RIGHT_RECT.position.y + column.get_combined_minimum_size().y

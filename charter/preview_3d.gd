@@ -54,7 +54,7 @@ const SEEK_PREVIEW_FLASH_BEATS := 2.0
 const SEEK_PREVIEW_DIM := 0.35
 ## 预告最多往前找这么多拍：拍号分子最大 16 拍，再留出长下落所用的拍数。
 const SEEK_PREVIEW_SCAN_BEATS := 24.0
-## 就位环的显示窗口：和试玩的 Seek 判定窗口（HIT_WINDOW_MS = 200）对齐。
+## 就位环的显示窗口：和试玩的 Seek 判定窗口（HIT_WINDOW_MS = 150）对齐。
 const SEEK_ARM_MS := 200.0
 const LIMIT_INNER_SCALE := 0.68
 ## 命中退场：尾判后尾巴停在判定环上再淡出的真实时长（秒）。
@@ -291,9 +291,9 @@ var _overlay: Control
 var _cursor_layer: Control
 ## 分层 overlay：每层一个 CanvasItem，只有内容变化的层才 queue_redraw。
 ## 顺序就是绘制顺序（下 → 上），和 draw_overlay() 的历史顺序一致。
-const OVERLAY_LAYERS: Array[String] = ["stage", "track", "combo", "limit", "seek", "path", "hold", "bars", "notes", "fx", "preview", "hud_live", "hud_static"]
+const OVERLAY_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "path", "hold", "bars", "notes", "limit", "fx", "preview", "hud_live", "hud_static"]
 ## 时间/镜头/几何变化时，这些层都要重画（含 FX 与 HUD：游戏内元素同帧）。
-const OVERLAY_SCENE_LAYERS: Array[String] = ["stage", "track", "combo", "limit", "seek", "path", "hold", "bars", "notes", "fx", "preview"]
+const OVERLAY_SCENE_LAYERS: Array[String] = ["stage", "track", "combo", "seek", "path", "hold", "bars", "notes", "limit", "fx", "preview"]
 
 ## HUD 拆两层只为绘制顺序（连击要压在轨迹下面），和场景层同帧重画。
 ## 早先按 16.7ms/50ms 门限限频：60Hz 屏上 16.7ms 门限会隔帧通过，HUD 实际只有 30Hz；
@@ -8689,14 +8689,6 @@ func _segment_near_band(band: Array[Vector2], from: Vector2, to: Vector2, tolera
 		if pair.size() >= 2 and pair[0].distance_to(pair[1]) <= tolerance:
 			return true
 	return false
-
-
-## 判定用的金键中心：只投一个点。bell_screen 会采样整条弧（10–96 个点），
-## 每帧给每个已预备的铃都调一次太贵；这里和弧带中点同角同半径。
-func bell_center_screen(note: Note, beat: float) -> Vector2:
-	if get_chart() == null:
-		return Vector2.INF
-	return _arc_point_scaled(note.center_u * 360.0, beat, _note_visual_radius(note, beat))
 
 
 ## 金键的屏幕形态：外圈取弧带中点，圆心取圆心金点。

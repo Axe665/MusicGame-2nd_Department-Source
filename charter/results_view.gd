@@ -207,7 +207,17 @@ func _build_right_column() -> void:
 	_limit = _stat(stats, "Limit 断连")
 	_path_line = Label.new()
 	UITheme.style_mono(_path_line, 13, UITheme.MUTED)
-	column.add_child(_path_line)
+	var summary := HBoxContainer.new()
+	summary.add_theme_constant_override("separation", 16)
+	summary.add_child(_path_line)
+	var summary_push := Control.new()
+	summary_push.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	summary.add_child(summary_push)
+	_early_line = Label.new()
+	_early_line.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	UITheme.style_mono(_early_line, 13, UITheme.MUTED)
+	summary.add_child(_early_line)
+	column.add_child(summary)
 
 	# 六档明细
 	var tiers := VBoxContainer.new()
@@ -494,6 +504,9 @@ func show_data(data: Dictionary) -> void:
 	_path_line.text = "Path  FULL %d    FRAY %d    LOST %d" % [
 		int(data.get("path_full", 0)), int(data.get("path_fray", 0)), int(data.get("path_lost", 0)),
 	]
+	_early_line.text = "EARLY %d / LATE %d" % [
+		int(data.get("early", 0)), int(data.get("late", 0)),
+	]
 
 	var tiers: Dictionary = data.get("tiers", {})
 	var peak := 1
@@ -635,6 +648,7 @@ func _apply_intro(t: float) -> void:
 		var start := 1.9 + float(i) * 0.2
 		(_stat_boxes[i] as Control).modulate.a = _quint_out(clampf((t - start) / 0.25, 0.0, 1.0))
 	_path_line.modulate.a = _quint_out(clampf((t - 2.1) / 0.3, 0.0, 1.0))
+	_early_line.modulate.a = _path_line.modulate.a
 	for tier in TIER_ORDER:
 		(_tier_rows[tier] as Control).modulate.a = _quint_out(clampf((t - 2.2) / 0.3, 0.0, 1.0))
 	_footer.modulate.a = _quint_out(clampf((t - 2.5) / 0.35, 0.0, 1.0))
@@ -865,6 +879,7 @@ var _ur: Label
 var _bias: Label
 var _limit: Label
 var _path_line: Label
+var _early_line: Label
 var _tier_bars: Dictionary = {}
 var _tier_counts: Dictionary = {}
 var _chips: Dictionary = {}

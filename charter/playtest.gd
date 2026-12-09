@@ -7,26 +7,29 @@ signal settings_requested
 signal replay_requested(data: Replay)
 signal playtest_settings_requested
 
-const PERFECT_MS := 50.0
+const PERFECT_MS := JudgeMath.PERFECT_MS
 ## PERFECT 的子档：±25ms 记 CRITICAL，准确率权重 1.02。
 ## 参考太鼓「良」±25ms、Arcaea shiny PURE ±25ms；AP 仍按 PERFECT 统计。
-const CRITICAL_MS := 25.0
+const CRITICAL_MS := JudgeMath.CRITICAL_MS
 const CRITICAL_WEIGHT := 1.02
 ## 暂停恢复：先在冻结画面上倒计时这么久再继续，给玩家重新就位的时间。
 const RESUME_BUFFER_SEC := 3.0
 ## 最后一拍之后先停这么久再出结算（lazer 的 RESULTS_DISPLAY_DELAY）。
 const RESULTS_HOLD_SEC := 1.0
-const GREAT_MS := 100.0
-const GOOD_MS := 150.0
+const GREAT_MS := JudgeMath.GREAT_MS
+const GOOD_MS := JudgeMath.GOOD_MS
 ## 判定档从好到差：Hold 的头判和尾判取较差的一档。
 const TIER_ORDER := ["CRITICAL", "PERFECT", "GREAT", "GOOD", "BAD", "MISS"]
 ## BAD 档：超出 GOOD 但在这一档内算 BAD（不断连、不计命中）。
-## 200ms 与下一颗的窗口重叠更少，前一颗不容易把按键吃掉。
-const BAD_MS := 200.0
+## 150ms 与下一颗的窗口重叠更少，前一颗不容易把按键吃掉。
+const BAD_MS := JudgeMath.BAD_MS
 const HIT_WINDOW_MS := BAD_MS
 ## 早按只认这么多：更早的按键不消耗音符，可以再按一次。
 ## 和 GREAT 同界：误按早一点点不会把音符判成 GOOD。
 const EARLY_MS := GREAT_MS
+## 提前乱按也要吃音符：落在音符判定带上、且离判定线不超过这么久时，
+## 这次按键直接把该音符判成 MISS（空按仍忽略）。
+const MASH_CONSUME_MS := 300.0
 ## 按键只在按下这一帧参与判定：误按不会隔半秒被后面的音符捡走。
 const PRESS_KEEP_MS := 34.0
 ## 同一个键 50ms 内的重复按下只算一次（手抖双击）。
@@ -76,7 +79,7 @@ const PATH_TAIL_SWEEP_EARLY_MS := 300.0
 const TAIL_PERFECT_MS := 120.0
 const TAIL_GREAT_MS := 180.0
 const TAIL_GOOD_MS := 300.0
-## 尾判的 BAD 带和 Tap 的 BAD 档同宽（GOOD 之后 50ms），再晚才 MISS。
+## 尾判的 BAD 带和 Tap 的 BAD 档同宽（GOOD 之后 20ms），再晚才 MISS。
 const TAIL_BAD_MS := TAIL_GOOD_MS + (BAD_MS - GOOD_MS)
 ## 尾区停留最多把 Perfect/Great 的早到窗口扩到 GOOD 窗口（300ms）。
 const TAIL_EXT_MAX_MS := 300.0
@@ -335,6 +338,9 @@ var _results_hold := 0.0
 var _path_full: int = 0
 var _path_fray: int = 0
 var _path_lost: int = 0
+## 结算页的早/晚计数：误差达到 CRITICAL 边界才算，避免把微小偏差也统计进去。
+var _early_count: int = 0
+var _late_count: int = 0
 ## 截帧按当前窗口分辨率来，
 ## 成品统一缩到 720p：缩小等于超采样，比直接低分辨率渲染更清楚。
 const EXPORT_VIDEO_SIZE := Vector2i(1280, 720)
@@ -1189,6 +1195,8 @@ func _init_states() -> void:
 	_path_full = 0
 	_path_fray = 0
 	_path_lost = 0
+	_early_count = 0
+	_late_count = 0
 	_errors.clear()
 	_scatter.clear()
 	_error_sum = 0.0
@@ -2723,10 +2731,7 @@ func _judge_all(ms: float, beat: float) -> void:
 		if live_end_ms < ms - JUDGE_LOOKBEHIND_MS:
 			# 主线程停顿/时钟跳变会把整段音符甩到身后。这里绝不能静默跳过，
 			# 否则玩家看到的就是“这段 Tap 完全没反应”。
-			_miss_count += 1
-			_add_judgement("MISS")
-			_combo = 0
-			note_state["done"] = true
+			_settle(note, "MISS", INF)
 			if i == _judge_from:
 				_judge_from += 1
 			continue
@@ -2774,9 +2779,9 @@ func _judge_seek(note: Note, ms: float, beat: float) -> void:
 		var press_time := float(judge.get("time", target))
 		var error := press_error(judge, target)
 		var tier := _tier_for(error)
-		state["done"] = true
 		_preview.set_note_state(note.id, "hit", beat)
-		_register_hit(tier)
+		_settle(note, tier, press_time - target, 1,
+			"Seek #%d %s" % [note.id, tier], press_time)
 		var color := _tier_color(tier)
 		var hit_point: Vector2 = _preview.seek_screen(note, beat) if narrow else _preview.project_design(Vector2.ZERO)
 		# 整圈 Seek 的爆点留在环心；窄弧补一段轨道光，颜色跟档位一致。
@@ -2785,16 +2790,11 @@ func _judge_seek(note: Note, ms: float, beat: float) -> void:
 		_pulse_at(note.angle if narrow else 0.0, beat, color, tier,
 			note.seek_width() if narrow else 360.0, "seek", _timing_detail(error, tier), hit_point)
 		_play_hit("bell", randf_range(0.98, 1.02))
-		# 完成 flick 的那一格进 bias / UR / 动态 offset：滚轮也有按键时刻。
-		_record_error(press_time - target, "Seek #%d %s" % [note.id, tier], tier, press_time)
 		_add_log("Seek #%d %s" % [note.id, tier])
 		return
 	if ms > target + window.y:
-		state["done"] = true
 		_preview.set_note_state(note.id, "miss", beat)
-		_miss_count += 1
-		_add_judgement("MISS")
-		_combo = 0
+		_settle(note, "MISS", INF)
 		var miss_point: Vector2 = _preview.seek_screen(note, beat) if narrow else _preview.project_design(Vector2.ZERO)
 		_pulse_at(note.angle if narrow else 0.0, beat, UITheme.RED, "MISS",
 			note.seek_width() if narrow else 360.0, "seek", "", miss_point)
@@ -2821,21 +2821,16 @@ func _judge_tap(note: Note, ms: float, beat: float) -> void:
 	if not press.is_empty():
 		var error := press_error(press, target)
 		var tier := _tier_for(error)
-		state["done"] = true
 		_preview.set_note_state(note.id, "hit")
 		_preview.add_note_pop("tap", note, beat)
 		_preview.add_track_hit(note.angle, _tier_color(tier), note.arc_width())
-		_register_hit(tier)
+		_settle(note, tier, error, 1, "Tap #%d %s" % [note.id, tier], float(press["time"]))
 		_pulse_at(note.angle, beat, _tier_color(tier), tier, note.arc_width(), "tap", _timing_detail(error, tier))
 		_play_hit("don", randf_range(0.98, 1.02))
-		_record_error(float(press["time"]) - target, "Tap #%d %s" % [note.id, tier], tier, float(press["time"]))
 		return
 	if ms > target + HIT_WINDOW_MS:
-		state["done"] = true
 		_preview.set_note_state(note.id, "miss")
-		_miss_count += 1
-		_add_judgement("MISS")
-		_combo = 0
+		_settle(note, "MISS", INF)
 		_pulse_at(note.angle, beat, UITheme.RED, "MISS", note.arc_width())
 		_add_log("MISS Tap #%d @ %.0fms" % [note.id, target])
 
@@ -2863,11 +2858,8 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 			_record_error(head_error, "HOLD #%d HEAD %s" % [note.id, head_tier], head_tier, float(press["time"]))
 			return
 		if ms > target + HIT_WINDOW_MS:
-			state["done"] = true
 			_preview.set_note_state(note.id, "miss", beat)
-			_miss_count += 1
-			_add_judgement("MISS")
-			_combo = 0
+			_settle(note, "MISS", INF)
 			_pulse_at(note.angle, beat, UITheme.RED, "MISS", note.arc_width())
 			_add_log("MISS Hold #%d (head)" % note.id)
 		return
@@ -2897,18 +2889,15 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 		# 尾判 PERFECT（含最后半拍松手）不压头判：头 Critical 仍然是 Critical。
 		if tier == "PERFECT" and head_tier == "CRITICAL" and held_tier == "PERFECT":
 			tier = "CRITICAL"
-		state["done"] = true
 		if tier == "MISS":
 			# 尾判 MISS 让整颗 Hold MISS：只记一次 MISS、断连，不登记命中。
 			_preview.set_note_state(note.id, "miss", beat)
-			_miss_count += 1
-			_add_judgement("MISS")
-			_combo = 0
+			_settle(note, "MISS", INF)
 			_pulse_at(note.angle, beat, UITheme.RED, "MISS", note.arc_width())
 			_add_log("HOLD #%d EARLY RELEASE MISS (head %s)" % [note.id, head_tier])
 			return
 		_preview.set_note_state(note.id, "hit", beat)
-		_register_hit(tier)
+		_settle(note, tier, INF)
 		_preview.add_track_hit(note.angle, _tier_color(tier), note.arc_width())
 		# 尾判 >= PERFECT（CRITICAL / PERFECT）不出爆点/本体闪光；只有更差才补。
 		if Preview3D.judge_tier_rank(held_tier) > Preview3D.judge_tier_rank("PERFECT"):
@@ -2922,9 +2911,8 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 		_preview.set_note_state(note.id, "holding")
 	if ms >= end_ms:
 		var tier := String(state.get("head_tier", "PERFECT"))
-		state["done"] = true
 		_preview.set_note_state(note.id, "hit", beat)
-		_register_hit(tier)
+		_settle(note, tier, INF)
 		_preview.add_track_hit(note.angle, _tier_color(tier), note.arc_width())
 		# 按住到结尾，尾判恒为 PERFECT：只留轨道光，不补爆点/本体闪光。
 		# 头判的反馈在按下那一刻已经给过，这里再爆一次会糊。
@@ -2946,13 +2934,10 @@ func _judge_tap_path(note: Note, ms: float, beat: float) -> void:
 	if ms < head_ms - EARLY_MS:
 		return
 	if ms > head_ms + HIT_WINDOW_MS:
-		state["done"] = true
 		state["head_judged"] = true
 		state["tail_judged"] = true
 		state["head_hit"] = false
-		_miss_count += 1
-		_add_judgement("MISS")
-		_combo = 0
+		_settle(note, "MISS", INF)
 		_pulse_at(note.path_head_angle(), beat, UITheme.RED, "MISS", note.arc_width(),
 			"tap", "", Vector2.INF, {}, Preview3D.PATH_BURST_SEC)
 		_add_log("PATH #%d HEAD MISS (tap-like)" % note.id)
@@ -2968,14 +2953,13 @@ func _judge_tap_path(note: Note, ms: float, beat: float) -> void:
 	state["head_judged"] = true
 	state["tail_judged"] = true
 	state["tail_hit"] = true
-	state["done"] = true
-	_register_hit(tier)
+	_settle(note, tier, head_error, 1,
+		"PATH #%d HEAD %s (tap-like)" % [note.id, tier], float(press["time"]))
 	_preview.add_track_hit(note.path_head_angle(), _tier_color(tier), 0.0, Preview3D.PATH_TRACK_SEC)
 	_play_hit("don", randf_range(0.98, 1.02))
 	_pulse_at(note.path_head_angle(), beat, _tier_color(tier), tier, note.arc_width(), "path",
 		_timing_detail(head_error, tier), head_point,
 		{"follow": "path", "local": note.path_local_at(0.0)}, Preview3D.PATH_BURST_SEC)
-	_record_error(head_error, "PATH #%d HEAD %s (tap-like)" % [note.id, tier], tier, float(press["time"]))
 	_preview.set_path_head_state(note.id, true, beat)
 	_preview.add_note_pop("path", note, beat)
 	_add_log("PATH #%d TAP-LIKE %s" % [note.id, tier])
@@ -3010,7 +2994,8 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 				tracker.confirm_head(press.get("mouse", mouse) as Vector2)
 				_write_path_input_log({"kind": "head", "note": note.id, "time_ms": ms,
 					"error_ms": head_error, "mouse": _path_log_point(press.get("mouse", Vector2.INF))})
-				_register_hit(tier)
+				_settle(note, tier, head_error, 1,
+					"PATH #%d HEAD %s" % [note.id, tier], float(press["time"]), false)
 				_play_hit("don", randf_range(0.98, 1.02))
 				# 星头用实际的星头屏幕位置，平面星星（V / 折线）也能炸在正确的位置。
 				_pulse_at(note.path_head_angle(), beat, _tier_color(tier), tier, note.arc_width(),
@@ -3018,16 +3003,13 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 					{"follow": "path", "local": note.path_local_at(0.0)}, Preview3D.PATH_BURST_SEC)
 				# 星头是按键时机，和 Tap 同源，可以喂给动态校准与散布图。
 				# 星尾不算：tail_error 量的是“进尾区”相对星星的时刻，早到是设计内行为。
-				_record_error(head_error, "PATH #%d HEAD %s" % [note.id, tier], tier, float(press["time"]))
 				_preview.set_path_head_state(note.id, true, beat)
 				_preview.add_note_pop("path", note, beat)
 				_preview.add_track_hit(note.path_head_angle(), _tier_color(tier), 0.0, Preview3D.PATH_TRACK_SEC)
 				state["head_judged"] = true
 			elif ms > head_ms + HIT_WINDOW_MS:
 				state["head_hit"] = false
-				_miss_count += 1
-				_add_judgement("MISS")
-				_combo = 0
+				_settle(note, "MISS", INF, 1, "", -1.0, false)
 				_pulse_at(note.path_head_angle(), beat, UITheme.RED, "MISS", note.arc_width(),
 					"tap", "", Vector2.INF, {}, Preview3D.PATH_BURST_SEC)
 				_add_log("PATH #%d HEAD MISS" % note.id)
@@ -3050,10 +3032,9 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 			var tail_error := finish_ms - entry_chart
 			var tier := tail_tier(tail_error, dwell)
 			state["tail_hit"] = true
-			_register_hit(tier)
+			_settle(note, tier, INF, 1, "", -1.0, false)
 			_preview.add_track_hit(note.tail_angle, _tier_color(tier), 0.0, Preview3D.PATH_TRACK_SEC)
-			_pulse_at(note.tail_angle, beat, _tier_color(tier), tier, note.tail_width, "path",
-				_timing_detail(tail_error, tier), Vector2.INF, {}, Preview3D.PATH_BURST_SEC)
+			# 尾判只落一个状态字（FULL/FRAY/LOST），不再叠一档 CRITICAL/PERFECT/…。
 			_play_hit("tail", randf_range(0.98, 1.02))
 			_add_log("PATH #%d TAIL %s" % [note.id, tier])
 			state["tail_judged"] = true
@@ -3065,9 +3046,7 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 			# 尾区没走完就是普通 MISS：不再给“只剩最后一组”的免费 GOOD。
 			var remaining := tracker.remaining_groups()
 			state["tail_hit"] = false
-			_miss_count += 1
-			_add_judgement("MISS")
-			_combo = 0
+			_settle(note, "MISS", INF, 1, "", -1.0, false)
 			_pulse_at(note.tail_angle, beat, UITheme.RED, "MISS", note.tail_width,
 				"tap", "", Vector2.INF, {}, Preview3D.PATH_BURST_SEC)
 			_add_log("PATH #%d TAIL MISS (remaining %d)" % [note.id, remaining])
@@ -3372,47 +3351,26 @@ func _judge_bell(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 			var lock: Dictionary = _preview.bell_screen(note, beat)
 			if not lock.is_empty():
 				_preview.add_hit_pulse(lock["center"], UITheme.KEY_YELLOW, "", "lock")
-	# 扫过即收：判定线之前逐帧记下光标离金键中心最近的一帧，用它的时刻定档。
-	# 距离相同取离判定线最近的那一帧，所以停在键上的光标按 PERFECT 档结算。
+	# 金键只判“到线时是否在场”：锁上就 PERFECT，不再按最近接触时刻分档。
 	if bool(state.get("armed", false)) and ms < target:
-		var ring_center := _preview.bell_center_screen(note, beat)
-		if ring_center.is_finite():
-			var distance := mouse.distance_to(ring_center)
-			var best_distance := float(state.get("bell_arm_dist", INF))
-			var best_ms := float(state.get("bell_arm_ms", INF))
-			var closer := distance < best_distance - 0.001
-			var tie_closer := absf(distance - best_distance) <= 0.001 \
-				and absf(ms - target) < absf(best_ms - target)
-			if not is_finite(best_ms) or closer or tie_closer:
-				state["bell_arm_ms"] = ms
-				state["bell_arm_dist"] = distance
 		return
 	if bool(state.get("armed", false)):
-		# 到线才第一次贴住：锁定时刻就是到达时刻，按到达时间定档。
-		if not state.has("bell_arm_ms"):
-			state["bell_arm_ms"] = ms
-		var arm_ms := float(state["bell_arm_ms"])
-		var error := arm_ms - target
-		var tier := _tier_for(error)
-		state["done"] = true
+		var tier := "PERFECT"
 		_preview.set_note_state(note.id, "hit")
 		_preview.add_note_pop("bell", note, beat)
 		_preview.add_track_hit(note.angle, _tier_color(tier), note.bell_width())
-		_register_hit(tier)
+		# 标签是 PERFECT，但准确率按 CRITICAL 权重记，纯 Bell 谱仍能到 102%。
+		_settle(note, tier, INF, 1, "", -1.0, true, CRITICAL_WEIGHT)
 		var bell: Dictionary = _preview.bell_screen(note, beat)
 		if not bell.is_empty():
 			_preview.add_hit_pulse(bell["center"], _tier_color(tier), tier, "bell")
 		# 结算发生在判定线上，声音天然和音乐对齐。
 		_play_hit("bell", randf_range(0.99, 1.01))
-		_record_error(error, "BELL #%d %s" % [note.id, tier], tier, arm_ms)
 		_add_log("BELL #%d %s" % [note.id, tier])
 		return
 	if ms > target + BELL_WINDOW_MS:
-		state["done"] = true
 		_preview.set_note_state(note.id, "miss")
-		_miss_count += 1
-		_add_judgement("MISS")
-		_combo = 0
+		_settle(note, "MISS", INF)
 		var missed: Dictionary = _preview.bell_screen(note, beat)
 		if not missed.is_empty():
 			_pulse_at(note.center_u * 360.0, beat, UITheme.RED, "MISS", note.bell_width(), "tap", "", missed["center"])
@@ -3466,7 +3424,6 @@ func _judge_anchor_pairs(ms: float, beat: float) -> void:
 		if not picked.is_empty():
 			var worse := float(picked["error"])
 			var tier := _tier_for(worse)
-			state["done"] = true
 			partner_state["done"] = true
 			state["anchor_pending"] = []
 			_preview.set_note_state(owner_id, "hit")
@@ -3476,25 +3433,19 @@ func _judge_anchor_pairs(ms: float, beat: float) -> void:
 			_preview.add_track_hit(owner_note.angle, _tier_color(tier), owner_note.anchor_width())
 			_preview.add_track_hit(partner_note.angle, _tier_color(tier), partner_note.anchor_width())
 			# 两颗都算完整命中：连击 +2、准确率两个样本、档位计数 +2。
-			_register_hit(tier)
-			_register_hit(tier)
+			_settle(owner_note, tier, worse, 2,
+				"ANCHOR PAIR #%d/#%d %s" % [owner_id, partner_id, tier], float(picked["time"]))
 			# 只给主音符一个爆点，副音符只放大。
 			_pulse_at(owner_note.angle, beat, _tier_color(tier), tier, owner_note.anchor_width(),
 				"tap", _timing_detail(worse, tier))
 			_play_hit("anchor")
-			_record_error(worse, "ANCHOR PAIR #%d/#%d %s" % [owner_id, partner_id, tier], tier,
-				float(picked["time"]))
 			continue
 		if ms > target + HIT_WINDOW_MS:
-			state["done"] = true
 			partner_state["done"] = true
 			state["anchor_pending"] = []
 			_preview.set_note_state(owner_id, "miss")
 			_preview.set_note_state(partner_id, "miss")
-			_miss_count += 2
-			_add_judgement("MISS")
-			_add_judgement("MISS")
-			_combo = 0
+			_settle(owner_note, "MISS", INF, 2)
 			_pulse_at(owner_note.angle, beat, UITheme.RED, "MISS", owner_note.anchor_width())
 			_add_log("MISS Anchor PAIR #%d/#%d" % [owner_id, partner_id])
 
@@ -3550,24 +3501,19 @@ func _judge_anchor(note: Note, ms: float, beat: float) -> void:
 	if not press.is_empty():
 		var error := press_error(press, target)
 		var tier := _tier_for(error)
-		state["done"] = true
 		_preview.set_note_state(note.id, "hit")
 		_preview.add_note_pop("anchor", note, beat)
 		_preview.add_track_hit(note.angle, _tier_color(tier), note.anchor_width())
-		_register_hit(tier)
+		_settle(note, tier, error, 1,
+			"ANCHOR #%d %s (unpaired)" % [note.id, tier], float(press["time"]))
 		_pulse_at(note.angle, beat, _tier_color(tier), tier, note.anchor_width(),
 			"tap", _timing_detail(error, tier))
 		_play_hit("anchor")
-		_record_error(error, "ANCHOR #%d %s (unpaired)" % [note.id, tier], tier,
-			float(press["time"]))
 		_add_log("ANCHOR #%d %s (unpaired)" % [note.id, tier])
 		return
 	if ms > target + HIT_WINDOW_MS:
-		state["done"] = true
 		_preview.set_note_state(note.id, "miss")
-		_miss_count += 1
-		_add_judgement("MISS")
-		_combo = 0
+		_settle(note, "MISS", INF)
 		_pulse_at(note.angle, beat, UITheme.RED, "MISS", note.anchor_width())
 		_add_log("MISS Anchor #%d (unpaired)" % note.id)
 
@@ -3664,6 +3610,7 @@ func _assign_presses(ms: float, beat: float) -> void:
 	if targets.is_empty():
 		return
 	var pairs: Array[Dictionary] = []
+	var early_pairs: Array[Dictionary] = []
 	for press_index in _key_presses.size():
 		var press: Dictionary = _key_presses[press_index]
 		var stamp := float(press.get("time", -INF))
@@ -3677,7 +3624,18 @@ func _assign_presses(ms: float, beat: float) -> void:
 				continue
 			var distance := float(match["distance"])
 			var note_target := float(target["target"])
-			var error := absf(press_error(press, note_target))
+			var raw_error := press_error(press, note_target)
+			# 落在音符判定带上、但早于正常提前窗口：提前乱按也要吃音符。
+			# 这些候选排在正常匹配之后，只有没被别的音符用掉的按键才会触发。
+			if raw_error < -EARLY_MS:
+				early_pairs.append({
+					"press": press_index,
+					"note": int(target["id"]),
+					"error": absf(raw_error),
+					"distance": distance,
+				})
+				continue
+			var error := absf(raw_error)
 			# 刚命中一颗后 50ms 内的额外按键：不许提前吃下一颗，避免手指蹭键把下一颗判成 GREAT。
 			if press_is_stray(stamp, note_target, _last_hit_press_ms):
 				continue
@@ -3695,9 +3653,10 @@ func _assign_presses(ms: float, beat: float) -> void:
 				"distance": distance,
 				"on_shape": on_shape,
 			})
-	if pairs.is_empty():
+	if pairs.is_empty() and early_pairs.is_empty():
 		return
 	pairs.sort_custom(prefer_press_pair)
+	early_pairs.sort_custom(prefer_press_pair)
 	var used: Dictionary = {}
 	for pair in pairs:
 		var press_index := int(pair["press"])
@@ -3707,6 +3666,14 @@ func _assign_presses(ms: float, beat: float) -> void:
 		used[press_index] = true
 		_press_assignments[note_id] = _key_presses[press_index]
 		_last_hit_press_ms = float(_key_presses[press_index].get("time", _last_hit_press_ms))
+	# 提前乱按：按键被吃掉，音符直接 MISS；同一颗只吃一次，按过的键不再留给下一颗。
+	for pair in early_pairs:
+		var early_press := int(pair["press"])
+		var early_note := int(pair["note"])
+		if used.has(early_press) or _press_assignments.has(early_note) or bool(_states[early_note].get("done", false)):
+			continue
+		used[early_press] = true
+		_consume_early_miss(_note_index[early_note], beat)
 	if used.is_empty():
 		return
 	var kept: Array[Dictionary] = []
@@ -3714,6 +3681,19 @@ func _assign_presses(ms: float, beat: float) -> void:
 		if not used.has(i):
 			kept.append(_key_presses[i])
 	_key_presses = kept
+
+
+func _consume_early_miss(note: Note, beat: float) -> void:
+	match note.type:
+		"path":
+			_preview.set_path_head_state(note.id, false, beat)
+			_pulse_at(note.path_head_angle(), beat, UITheme.RED, "MISS", note.arc_width(),
+				"tap", "", Vector2.INF, {}, Preview3D.PATH_BURST_SEC)
+		_:
+			_preview.set_note_state(note.id, "miss")
+			_pulse_at(note.angle, beat, UITheme.RED, "MISS", note.arc_width())
+	_add_log("MISS %s #%d (early press)" % [note.type.capitalize(), note.id])
+	_settle(note, "MISS", INF)
 
 
 ## 刚命中后紧跟着的额外按键，不允许提前吃下一颗（防手指蹭键）。
@@ -3809,35 +3789,32 @@ func _press_target(note: Note, ms: float, beat: float) -> Dictionary:
 	if bool(state.get("done", false)):
 		return {}
 	var target := float(state["target_ms"])
-	# A press is only assigned once the note is actually judgeable; otherwise an
-	# early press would be consumed while the note is still outside its window.
-	if ms < target - EARLY_MS:
-		return {}
-	# Skip notes far outside the current press pool before projecting anything.
-	if target + HIT_WINDOW_MS < ms - 60.0 or target - EARLY_MS > ms + 60.0:
+	# 300ms 内的提前按都有可能被判定带吃掉（见 _assign_presses 的 MISS 分支）；
+	# 更远的音符不参与这一帧的按键分配。
+	if target + HIT_WINDOW_MS < ms - 60.0 or target - MASH_CONSUME_MS > ms + 60.0:
 		return {}
 	match note.type:
 		"tap":
-			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
+			return _shape_target(note, target - MASH_CONSUME_MS, target + HIT_WINDOW_MS, target,
 				_preview.note_judge_band(note, beat, 0.0),
 				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius(note.type)), 0.0)
 		"hold":
 			if bool(state.get("started", false)):
 				return {}
-			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
+			return _shape_target(note, target - MASH_CONSUME_MS, target + HIT_WINDOW_MS, target,
 				_preview.note_judge_band(note, beat, HOLD_ARC_PAD),
 				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius(note.type)), HOLD_ARC_PAD)
 		"path":
-			if bool(state.get("head_judged", false)) or ms < target - EARLY_MS:
+			if bool(state.get("head_judged", false)):
 				return {}
-			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
+			return _shape_target(note, target - MASH_CONSUME_MS, target + HIT_WINDOW_MS, target,
 				_preview.path_head_arc(note, beat),
 				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius("path")), 0.0)
 		"anchor":
 			# 成对 Anchor 由 _judge_anchor_pairs 整对收键；单颗旧锚点按 Tap 收。
 			if not bool(state.get("anchor_unpaired", false)):
 				return {}
-			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
+			return _shape_target(note, target - MASH_CONSUME_MS, target + HIT_WINDOW_MS, target,
 				_preview.note_judge_band(note, beat, 0.0),
 				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius(note.type)), 0.0)
 	return {}
@@ -3914,6 +3891,10 @@ static func _distance_to_polyline(point: Vector2, points: PackedVector2Array) ->
 
 func _record_error(error_ms: float, label: String, tier: String = "", time_ms: float = -1.0) -> void:
 	_errors.append(error_ms)
+	if error_ms <= -CRITICAL_MS:
+		_early_count += 1
+	elif error_ms >= CRITICAL_MS:
+		_late_count += 1
 	if not tier.is_empty():
 		_scatter.append({
 			"offset": error_ms,
@@ -4159,18 +4140,7 @@ static func hold_tail_tier(held: float) -> String:
 
 
 func _tier_for(error_ms: float) -> String:
-	var error := absf(error_ms)
-	if error <= CRITICAL_MS:
-		return "CRITICAL"
-	if error <= PERFECT_MS:
-		return "PERFECT"
-	if error <= GREAT_MS:
-		return "GREAT"
-	if error <= GOOD_MS:
-		return "GOOD"
-	if error <= BAD_MS:
-		return "BAD"
-	return "MISS"
+	return JudgeMath.tier_for(error_ms)
 
 
 ## 星尾档位：连续滑动有鼠标延迟，窗口比 Tap 宽一档。
@@ -4217,14 +4187,25 @@ func _timing_detail(error_ms: float, tier: String) -> String:
 	return "FAST" if error_ms < 0.0 else "LATE"
 
 
-func _register_hit(tier: String) -> void:
-	if tier == "BAD":
-		_add_judgement("BAD")
-		return
-	_hit_count += 1
-	_combo += 1
-	_max_combo = maxi(_max_combo, _combo)
-	_add_judgement(tier)
+## 判定结算的唯一入口：结束标记、连击、命中/失误数、准确率样本和 timing 样本都从这里走。
+## `error` 传 INF 表示这次不喂 timing 样本；`finished=false` 给 Path 头/尾这种
+## 分段落账用（音符要到状态块才真正结束）。`weight` < 0 用档位默认权重。
+func _settle(note: Note, tier: String, error: float, samples: int = 1,
+		label: String = "", time_ms: float = -1.0, finished: bool = true,
+		weight: float = -1.0) -> void:
+	if finished:
+		_states[note.id]["done"] = true
+	if tier == "MISS":
+		_miss_count += samples
+		_combo = 0
+	elif tier != "BAD":
+		_hit_count += samples
+		_combo += samples
+		_max_combo = maxi(_max_combo, _combo)
+	for _i in samples:
+		_add_judgement(tier, weight)
+	if is_finite(error):
+		_record_error(error, label, tier, time_ms)
 
 
 func _tier_color(tier: String) -> Color:
@@ -4238,9 +4219,9 @@ func _tier_color(tier: String) -> Color:
 	return UITheme.INK
 
 
-func _add_judgement(tier: String) -> void:
-	var weight := CRITICAL_WEIGHT if tier == "CRITICAL" \
-		else (1.0 if tier == "PERFECT" else (0.7 if tier == "GREAT" else (0.3 if tier == "GOOD" else 0.0)))
+func _add_judgement(tier: String, weight_override: float = -1.0) -> void:
+	var weight := weight_override if weight_override >= 0.0 else (CRITICAL_WEIGHT if tier == "CRITICAL" \
+		else (1.0 if tier == "PERFECT" else (0.7 if tier == "GREAT" else (0.3 if tier == "GOOD" else 0.0))))
 	_accuracy_sum += weight
 	_judged_total += 1
 	_tier_counts[tier] = int(_tier_counts.get(tier, 0)) + 1
@@ -4582,6 +4563,8 @@ func _finish(hold: bool = true) -> void:
 		"path_full": _path_full,
 		"path_fray": _path_fray,
 		"path_lost": _path_lost,
+		"early": _early_count,
+		"late": _late_count,
 		"tiers": _tier_counts.duplicate(),
 		"cover": cover,
 		"backdrop": _backdrop_texture(cover, String(chart.metadata.get("background", "")) if chart != null else ""),
