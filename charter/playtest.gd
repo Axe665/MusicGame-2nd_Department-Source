@@ -27,9 +27,6 @@ const HIT_WINDOW_MS := BAD_MS
 ## 早按只认这么多：更早的按键不消耗音符，可以再按一次。
 ## 和 GREAT 同界：误按早一点点不会把音符判成 GOOD。
 const EARLY_MS := GREAT_MS
-## 提前乱按也要吃音符：落在音符判定带上、且离判定线不超过这么久时，
-## 这次按键直接把该音符判成 MISS（空按仍忽略）。
-const MASH_CONSUME_MS := 300.0
 ## 按键只在按下这一帧参与判定：误按不会隔半秒被后面的音符捡走。
 const PRESS_KEEP_MS := 34.0
 ## 同一个键 50ms 内的重复按下只算一次（手抖双击）。
@@ -3610,7 +3607,6 @@ func _assign_presses(ms: float, beat: float) -> void:
 	if targets.is_empty():
 		return
 	var pairs: Array[Dictionary] = []
-	var early_pairs: Array[Dictionary] = []
 	for press_index in _key_presses.size():
 		var press: Dictionary = _key_presses[press_index]
 		var stamp := float(press.get("time", -INF))
@@ -3624,18 +3620,7 @@ func _assign_presses(ms: float, beat: float) -> void:
 				continue
 			var distance := float(match["distance"])
 			var note_target := float(target["target"])
-			var raw_error := press_error(press, note_target)
-			# 落在音符判定带上、但早于正常提前窗口：提前乱按也要吃音符。
-			# 这些候选排在正常匹配之后，只有没被别的音符用掉的按键才会触发。
-			if raw_error < -EARLY_MS:
-				early_pairs.append({
-					"press": press_index,
-					"note": int(target["id"]),
-					"error": absf(raw_error),
-					"distance": distance,
-				})
-				continue
-			var error := absf(raw_error)
+			var error := absf(press_error(press, note_target))
 			# 刚命中一颗后 50ms 内的额外按键：不许提前吃下一颗，避免手指蹭键把下一颗判成 GREAT。
 			if press_is_stray(stamp, note_target, _last_hit_press_ms):
 				continue
@@ -3653,10 +3638,9 @@ func _assign_presses(ms: float, beat: float) -> void:
 				"distance": distance,
 				"on_shape": on_shape,
 			})
-	if pairs.is_empty() and early_pairs.is_empty():
+	if pairs.is_empty():
 		return
 	pairs.sort_custom(prefer_press_pair)
-	early_pairs.sort_custom(prefer_press_pair)
 	var used: Dictionary = {}
 	for pair in pairs:
 		var press_index := int(pair["press"])
@@ -3666,14 +3650,6 @@ func _assign_presses(ms: float, beat: float) -> void:
 		used[press_index] = true
 		_press_assignments[note_id] = _key_presses[press_index]
 		_last_hit_press_ms = float(_key_presses[press_index].get("time", _last_hit_press_ms))
-	# 提前乱按：按键被吃掉，音符直接 MISS；同一颗只吃一次，按过的键不再留给下一颗。
-	for pair in early_pairs:
-		var early_press := int(pair["press"])
-		var early_note := int(pair["note"])
-		if used.has(early_press) or _press_assignments.has(early_note) or bool(_states[early_note].get("done", false)):
-			continue
-		used[early_press] = true
-		_consume_early_miss(_note_index[early_note], beat)
 	if used.is_empty():
 		return
 	var kept: Array[Dictionary] = []
@@ -3681,19 +3657,6 @@ func _assign_presses(ms: float, beat: float) -> void:
 		if not used.has(i):
 			kept.append(_key_presses[i])
 	_key_presses = kept
-
-
-func _consume_early_miss(note: Note, beat: float) -> void:
-	match note.type:
-		"path":
-			_preview.set_path_head_state(note.id, false, beat)
-			_pulse_at(note.path_head_angle(), beat, UITheme.RED, "MISS", note.arc_width(),
-				"tap", "", Vector2.INF, {}, Preview3D.PATH_BURST_SEC)
-		_:
-			_preview.set_note_state(note.id, "miss")
-			_pulse_at(note.angle, beat, UITheme.RED, "MISS", note.arc_width())
-	_add_log("MISS %s #%d (early press)" % [note.type.capitalize(), note.id])
-	_settle(note, "MISS", INF)
 
 
 ## 刚命中后紧跟着的额外按键，不允许提前吃下一颗（防手指蹭键）。
@@ -3791,30 +3754,30 @@ func _press_target(note: Note, ms: float, beat: float) -> Dictionary:
 	var target := float(state["target_ms"])
 	# 300ms 内的提前按都有可能被判定带吃掉（见 _assign_presses 的 MISS 分支）；
 	# 更远的音符不参与这一帧的按键分配。
-	if target + HIT_WINDOW_MS < ms - 60.0 or target - MASH_CONSUME_MS > ms + 60.0:
+	if target + HIT_WINDOW_MS < ms - 60.0 or target - EARLY_MS > ms + 60.0:
 		return {}
 	match note.type:
 		"tap":
-			return _shape_target(note, target - MASH_CONSUME_MS, target + HIT_WINDOW_MS, target,
+			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
 				_preview.note_judge_band(note, beat, 0.0),
 				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius(note.type)), 0.0)
 		"hold":
 			if bool(state.get("started", false)):
 				return {}
-			return _shape_target(note, target - MASH_CONSUME_MS, target + HIT_WINDOW_MS, target,
+			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
 				_preview.note_judge_band(note, beat, HOLD_ARC_PAD),
 				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius(note.type)), HOLD_ARC_PAD)
 		"path":
 			if bool(state.get("head_judged", false)):
 				return {}
-			return _shape_target(note, target - MASH_CONSUME_MS, target + HIT_WINDOW_MS, target,
+			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
 				_preview.path_head_arc(note, beat),
 				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius("path")), 0.0)
 		"anchor":
 			# 成对 Anchor 由 _judge_anchor_pairs 整对收键；单颗旧锚点按 Tap 收。
 			if not bool(state.get("anchor_unpaired", false)):
 				return {}
-			return _shape_target(note, target - MASH_CONSUME_MS, target + HIT_WINDOW_MS, target,
+			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
 				_preview.note_judge_band(note, beat, 0.0),
 				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius(note.type)), 0.0)
 	return {}

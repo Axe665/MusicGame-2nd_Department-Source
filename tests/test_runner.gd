@@ -3251,52 +3251,6 @@ func test_press_assignment() -> bool:
 	live._assign_presses(ms, 4.0)
 	ok(live._press_assignments.size() == 1, "one press cannot be spent twice in a frame")
 	live.free()
-	# 提前乱按：落在判定带上、离判定线 ≤300ms 的按键吃掉音符（MISS）；
-	# 更早的按键或空按仍然忽略。
-	var mash_chart := DemoChart.make_empty({"bpm": 120.0})
-	mash_chart.notes.clear()
-	var mash_note := Note.new("tap", 4.0, 0.0, 60.0)
-	mash_note.id = 1
-	mash_chart.notes = [mash_note]
-	preview.chart_override = mash_chart
-	preview.prepare_playtest_frame(4.0, 0.0)
-	var mash := Playtest.new()
-	mash._preview = preview
-	mash.chart = mash_chart
-	mash._init_states()
-	var mash_target := float(mash._states[1]["target_ms"])
-	var mash_point := preview.note_head_screen(mash_note, 4.0)
-	mash._combo = 7
-	mash._key_presses = [{"time": mash_target - 200.0, "lo": mash_target - 200.0,
-		"hi": mash_target - 200.0, "mouse": mash_point, "angle": 0.0, "valid": true, "key": 65}]
-	mash._assign_presses(mash_target - 200.0, 4.0)
-	eq(bool(mash._states[1]["done"]), true, "an aimed press 200ms early consumes the note")
-	eq(mash._miss_count, 1, "the early press settles as MISS")
-	eq(mash._combo, 0, "the early MISS resets the combo")
-	eq(mash._key_presses.size(), 0, "a consumed early press cannot be reused")
-	mash._init_states()
-	mash._combo = 7
-	mash._key_presses = [{"time": mash_target - 500.0, "lo": mash_target - 500.0,
-		"hi": mash_target - 500.0, "mouse": mash_point, "angle": 0.0, "valid": true, "key": 65}]
-	mash._assign_presses(mash_target - 500.0, 4.0)
-	eq(bool(mash._states[1]["done"]), false, "a press 500ms early is ignored")
-	eq(mash._key_presses.size(), 1, "an ignored early press stays queued")
-	mash._init_states()
-	mash._key_presses = [{"time": mash_target - 200.0, "lo": mash_target - 200.0,
-		"hi": mash_target - 200.0, "mouse": mash_point + Vector2(5000, 5000), "angle": 180.0, "valid": false, "key": 65}]
-	mash._assign_presses(mash_target - 200.0, 4.0)
-	eq(bool(mash._states[1]["done"]), false, "an early press on empty space is ignored")
-	eq(mash._key_presses.size(), 1, "an empty-space press stays queued")
-	mash._init_states()
-	mash._key_presses = [{"time": mash_target - 50.0, "lo": mash_target - 50.0,
-		"hi": mash_target - 50.0, "mouse": mash_point, "angle": 0.0, "valid": true, "key": 65}]
-	mash._assign_presses(mash_target - 50.0, 4.0)
-	ok(mash._press_assignments.has(1), "a press inside the normal early window is still assigned")
-	eq(bool(mash._states[1]["done"]), false, "a press inside the window does not consume the note")
-	mash._judge_tap(mash_note, mash_target - 50.0, 4.0)
-	eq(int(mash._tier_counts["PERFECT"]), 1, "the normal early window still grades a hit")
-	eq(mash._combo, 1, "the normal early hit adds combo")
-	mash.free()
 	# 双押 Anchor：命中连击 +2、两个准确率样本；失败整对也记 2 个 MISS 样本（连击只断一次）。
 	var anchor_chart := DemoChart.make_empty({"bpm": 120.0})
 	anchor_chart.notes.clear()
