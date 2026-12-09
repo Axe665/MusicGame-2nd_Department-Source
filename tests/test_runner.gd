@@ -10160,14 +10160,9 @@ func test_audio_buffer_frames() -> bool:
 ## ALSA 驱动报 0 时用请求缓冲兜底；手动覆盖优先；驱动正数直接信。
 func test_audio_latency_fallback() -> bool:
 	var app_script := load("res://charter/app.gd")
-	near(app_script.latency_sec(0.0, 0.0, 0.0107), 0.0107, 0.0001,
-		"a driver reporting zero falls back to the real queue")
-	near(app_script.latency_sec(0.000011, 0.0, 0.0107), 0.0107, 0.0001,
-		"an implausibly low report falls back to the queue")
-	near(app_script.latency_sec(0.0125, 0.0, 0.0107), 0.0125, 0.0001,
-		"a plausible driver report wins")
-	near(app_script.latency_sec(0.0125, 25.0, 0.0107), 0.025, 0.0001,
-		"the manual override wins over everything")
+	near(app_script.latency_sec(0.0, 0.0, 10), 0.01, 0.0001, "a driver reporting zero falls back to the buffer")
+	near(app_script.latency_sec(0.0142, 0.0, 10), 0.0142, 0.0001, "a reported driver latency wins")
+	near(app_script.latency_sec(0.0142, 25.0, 10), 0.025, 0.0001, "the manual override wins over the driver")
 	return true
 
 
