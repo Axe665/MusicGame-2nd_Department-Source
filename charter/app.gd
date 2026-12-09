@@ -1109,20 +1109,25 @@ func _apply_saved_audio_device() -> void:
 	AudioServer.set_output_device(pick_audio_device(audio_device, AudioServer.get_output_device_list()))
 
 
-## 时钟用的输出延迟。手动值优先；驱动报 0（ALSA）时用请求缓冲兜底，
-## 否则时钟完全不扣延迟，音符会比声音早到。
-## 2026-12-09：曾改成“按 period × 队列倍数兜底”，在 PipeWire 上实测导致整体偏早
-## ~10ms（last_bias -18.9），说明队列倍数不是真实端到端延迟，已退回驱动值。
-static func latency_sec(driver_sec: float, override_ms: float, buffer_ms: int) -> float:
+## 时钟用的输出延迟。手动值优先；只有驱动完全没报（ALSA 报 0）时才波浪底。
+## 非 0 的驱动值一律信：Windows/WASAPI 报的是可信的几十 ms，PulseAudio 在
+## PipeWire 上会报 ~0.01ms（虽小但比按队列推算的 10.67ms 更接近真实）。
+## 2026-12-09：曾按「低于队列 3/4 就用 period × 队列倍数」，结果 PipeWire 上
+## 整体偏早 ~10ms（last_bias -18.9），已改成只在零报告时兜底。
+static func latency_sec(driver_sec: float, override_ms: float, fallback_sec: float) -> float:
 	if override_ms > 0.0:
 		return clampf(override_ms / 1000.0, 0.0, 0.25)
 	if driver_sec > 0.0:
 		return clampf(driver_sec, 0.0, 0.25)
-	return clampf(float(buffer_ms) / 1000.0, 0.0, 0.25)
+	return clampf(fallback_sec, 0.0, 0.25)
 
 
 func effective_latency_sec() -> float:
-	return latency_sec(AudioServer.get_output_latency(), audio_latency_ms, audio_buffer_ms)
+	var rate := maxf(1.0, AudioServer.get_mix_rate())
+	# period 有 128 帧下限；ALSA 队列 2 份，Windows/其它 1 份。
+	var frames := float(maxi(period_frames(audio_buffer_ms, int(rate)), 128))
+	var fallback := frames * float(buffer_queue_multiplier(AudioServer.get_driver_name())) / rate
+	return latency_sec(AudioServer.get_output_latency(), audio_latency_ms, fallback)
 
 
 ## 滑条这类高频改动不要每帧写盘：攒 0.4 秒写一次，退出时补写。
