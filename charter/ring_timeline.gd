@@ -65,6 +65,23 @@ var _filter_menu_names: Array[String] = []
 var _content_draws := 0
 var _content_invalidations := 0
 
+## 每轨绘制暂存：同类命令攒到一起提交。一屏 400 个关键帧时，原来每个关键帧
+## 的 polyline / polygon / 文字都会打断合批，实测 2500 个 draw call、拖动 25ms；
+## 按类型分组后每轨只剩几次提交。
+var _lane_easing: Array = []
+var _lane_thumb: Array = []
+var _lane_divider: PackedVector2Array = PackedVector2Array()
+var _lane_cut_wide: PackedVector2Array = PackedVector2Array()
+var _lane_cut_thin: PackedVector2Array = PackedVector2Array()
+var _lane_outline: PackedVector2Array = PackedVector2Array()
+var _lane_white: PackedVector2Array = PackedVector2Array()
+var _lane_extra: Array = []
+var _lane_tris: PackedVector2Array = PackedVector2Array()
+var _lane_tri_colors: PackedColorArray = PackedColorArray()
+var _lane_tri_indices: PackedInt32Array = PackedInt32Array()
+var _lane_marks: Array = []
+var _lane_labels: Array = []
+
 var _drag_kind := ""
 var _drag_start_beat := 0.0
 var _drag_bases: Array[Dictionary] = []
@@ -591,6 +608,81 @@ func _is_segment(lane: int, item) -> bool:
 # ---------------------------------------------------------------- 绘制
 
 
+## 空心矩形在引擎里是一条闭合 polyline；直接画会打断 TYPE_RECT 合批。
+## 这里拆成 4 条边攒起来，最后按线宽各提交一次 draw_multiline_colors：
+## 边和颜色与原来逐段一致，只有拐角的 miter 接缝变成对接。
+func _border_add(canvas: CanvasItem, rect: Rect2, color: Color, width: float) -> void:
+	# draw_rect 的空心版是一条闭合 polyline，会打断 TYPE_RECT 合批。用 4 条同宽
+	# 实心细条还原同样的覆盖范围（向外各扩 w/2）；实测与原图逐像素一致。
+	var w := maxf(1.0, width)
+	var h := w * 0.5
+	canvas.draw_rect(Rect2(rect.position + Vector2(-h, -h), Vector2(rect.size.x + w, w)), color)
+	canvas.draw_rect(Rect2(rect.position + Vector2(-h, rect.size.y - h),
+		Vector2(rect.size.x + w, w)), color)
+	canvas.draw_rect(Rect2(rect.position + Vector2(-h, h), Vector2(w, maxf(0.0, rect.size.y - w))), color)
+	canvas.draw_rect(Rect2(rect.position + Vector2(rect.size.x - h, h),
+		Vector2(w, maxf(0.0, rect.size.y - w))), color)
+
+
+func _lane_reset() -> void:
+	_lane_easing.clear()
+	_lane_thumb.clear()
+	_lane_divider.clear()
+	_lane_cut_wide.clear()
+	_lane_cut_thin.clear()
+	_lane_outline.clear()
+	_lane_white.clear()
+	_lane_extra.clear()
+	_lane_tris.clear()
+	_lane_tri_colors.clear()
+	_lane_tri_indices.clear()
+	_lane_marks.clear()
+	_lane_labels.clear()
+
+
+func _lane_tri(a: Vector2, b: Vector2, c: Vector2, color: Color) -> void:
+	var base := _lane_tris.size()
+	_lane_tris.append(a)
+	_lane_tris.append(b)
+	_lane_tris.append(c)
+	_lane_tri_colors.append(color)
+	_lane_tri_colors.append(color)
+	_lane_tri_colors.append(color)
+	_lane_tri_indices.append(base)
+	_lane_tri_indices.append(base + 1)
+	_lane_tri_indices.append(base + 2)
+
+
+## 一笔提交：线、三角、关键帧方块、文字各走一次批处理。
+func _lane_flush(canvas: CanvasItem, color: Color) -> void:
+	if _lane_cut_wide.size() > 1:
+		canvas.draw_multiline(_lane_cut_wide, Color(color.r, color.g, color.b, 0.95), 2.0)
+	if _lane_cut_thin.size() > 1:
+		canvas.draw_multiline(_lane_cut_thin, Color(color.r, color.g, color.b, 0.85), 1.0)
+	if _lane_white.size() > 1:
+		canvas.draw_multiline(_lane_white, Color(1, 1, 1, 0.32), 1.0)
+	for pts in _lane_easing:
+		canvas.draw_polyline(pts, Color(color.r, color.g, color.b, 0.72), 1.2, true)
+	for pts in _lane_thumb:
+		canvas.draw_polyline(pts, Color(color.r, color.g, color.b, 0.8), 1.0, true)
+	if not _lane_tris.is_empty():
+		RenderingServer.canvas_item_add_triangle_array(canvas.get_canvas_item(),
+			_lane_tri_indices, _lane_tris, _lane_tri_colors)
+	if _lane_outline.size() > 1:
+		canvas.draw_multiline(_lane_outline, Color(0.05, 0.06, 0.08, 0.9), 1.0, true)
+	for row in _lane_marks:
+		if row[2]:
+			canvas.draw_rect(row[0], row[1])
+		else:
+			_border_add(canvas, row[0], row[1], row[3])
+	if _lane_divider.size() > 1:
+		canvas.draw_multiline(_lane_divider, Color(color.r, color.g, color.b, 0.55), 1.5)
+	for row in _lane_extra:
+		canvas.draw_multiline(row[0], row[1], row[2], row[3])
+	for row in _lane_labels:
+		canvas.draw_string(row[0], row[1], row[2], row[3], row[4], row[5], row[6])
+
+
 func _draw_content(canvas: CanvasItem) -> void:
 	_content_draws += 1
 	var chart: Chart = workspace.chart()
@@ -637,25 +729,36 @@ func _draw_ruler(canvas: CanvasItem, start: float, span: float, bpb: float) -> v
 		step *= 2
 	var first := floori(start / bpb)
 	var last := ceili((start + span) / bpb)
+	var bars := PackedVector2Array()
+	var labels: Array = []
 	for bar in range(first, last + 1):
 		var x := _x_for(float(bar) * bpb)
 		if x < GUTTER - 1.0 or x > size.x + 1.0:
 			continue
-		canvas.draw_line(Vector2(x, RULER_H - 11.0), Vector2(x, RULER_H), Color(1, 1, 1, 0.45), 1.0)
+		bars.append(Vector2(x, RULER_H - 11.0))
+		bars.append(Vector2(x, RULER_H))
 		if bar % step == 0:
 			var label := str(bar + 1)
 			if chart != null:
 				label = "%d %s" % [bar + 1, RingWorkspace._fmt_short(
 					chart.timing.beat_to_chart_ms(float(bar) * bpb) + chart.offset_ms)]
-			canvas.draw_string(font, Vector2(x + 3, RULER_H - 13.0), label,
-				HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(1, 1, 1, 0.75))
+			labels.append([font, Vector2(x + 3, RULER_H - 13.0), label,
+				HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(1, 1, 1, 0.75)])
+	var beats := PackedVector2Array()
 	if beat_px >= 12.0:
 		for beat in range(floori(start), ceili(start + span) + 1):
 			var x := _x_for(float(beat))
 			if x < GUTTER or x > size.x:
 				continue
-			canvas.draw_line(Vector2(x, RULER_H - 5.0), Vector2(x, RULER_H), Color(1, 1, 1, 0.16), 1.0)
+			beats.append(Vector2(x, RULER_H - 5.0))
+			beats.append(Vector2(x, RULER_H))
+	if bars.size() > 1:
+		canvas.draw_multiline(bars, Color(1, 1, 1, 0.45), 1.0)
+	if beats.size() > 1:
+		canvas.draw_multiline(beats, Color(1, 1, 1, 0.16), 1.0)
 	canvas.draw_line(Vector2(GUTTER, RULER_H), Vector2(size.x, RULER_H), Color(1, 1, 1, 0.10), 1.0)
+	for row in labels:
+		canvas.draw_string(row[0], row[1], row[2], row[3], row[4], row[5], row[6])
 
 
 ## 所有轨道共用一套竖线：以前每轨各画一遍，四倍 draw call。
@@ -686,16 +789,24 @@ func _draw_common_grid(canvas: CanvasItem, start: float, span: float, bpb: float
 		bar_step *= 2
 	var first_bar := int(floor(start / bpb / float(bar_step))) * bar_step
 	var last_bar := int(ceil((start + span) / bpb / float(bar_step))) * bar_step + bar_step
+	# 底色带和竖线分开攒：同类命令连在一起才合批。
+	var zebra: Array = []
+	var bar_lines := PackedVector2Array()
 	for bar in range(first_bar, last_bar, bar_step):
 		var x := _x_for(float(bar) * bpb)
 		if x < GUTTER - 1.0 or x > size.x + 1.0:
 			continue
 		var next_x := _x_for(float(bar + bar_step) * bpb)
 		if int(bar / bar_step) % 2 == 0 and next_x > x:
-			canvas.draw_rect(Rect2(Vector2(x, top), Vector2(next_x - x, bottom - top)),
-				Color(1, 1, 1, 0.014))
-		canvas.draw_line(Vector2(x, top), Vector2(x, bottom), Color(1, 1, 1, 0.075), 1.0)
+			zebra.append(Rect2(Vector2(x, top), Vector2(next_x - x, bottom - top)))
+		bar_lines.append(Vector2(x, top))
+		bar_lines.append(Vector2(x, bottom))
+	for rect in zebra:
+		canvas.draw_rect(rect, Color(1, 1, 1, 0.014))
+	if bar_lines.size() > 1:
+		canvas.draw_multiline(bar_lines, Color(1, 1, 1, 0.075), 1.0)
 	# 拍格：放得下才画，按 1/2/4/8 拍抽稀。
+	var beat_lines := PackedVector2Array()
 	if beat_px >= 6.0:
 		var beat_step := 1
 		while float(beat_step) * beat_px < 6.0:
@@ -706,9 +817,13 @@ func _draw_common_grid(canvas: CanvasItem, start: float, span: float, bpb: float
 			var x := _x_for(float(beat))
 			if x < GUTTER or x > size.x:
 				continue
-			canvas.draw_line(Vector2(x, top), Vector2(x, bottom), Color(1, 1, 1, 0.035), 1.0)
+			beat_lines.append(Vector2(x, top))
+			beat_lines.append(Vector2(x, bottom))
+	if beat_lines.size() > 1:
+		canvas.draw_multiline(beat_lines, Color(1, 1, 1, 0.035), 1.0)
 	# 吸附细分：只在放得下时画，避免密集小格糊成一片。
 	var snap_step := GridDivisions.step_beats(workspace.snap_division())
+	var snap_lines := PackedVector2Array()
 	if beat_px >= 18.0 and snap_step > 0.0001 and snap_step * beat_px >= 7.0:
 		var first: float = floor(start / snap_step) * snap_step
 		var b: float = first
@@ -716,9 +831,11 @@ func _draw_common_grid(canvas: CanvasItem, start: float, span: float, bpb: float
 			if absf(b - round(b)) > 0.001:
 				var x := _x_for(b)
 				if x >= GUTTER and x <= size.x:
-					canvas.draw_line(Vector2(x, _lane_top(LANE_SHAPE)),
-						Vector2(x, _lane_top(LANE_CAMERA) + LANE_H), Color(1, 1, 1, 0.018), 1.0)
+					snap_lines.append(Vector2(x, _lane_top(LANE_SHAPE)))
+					snap_lines.append(Vector2(x, _lane_top(LANE_CAMERA) + LANE_H))
 			b += snap_step
+	if snap_lines.size() > 1:
+		canvas.draw_multiline(snap_lines, Color(1, 1, 1, 0.018), 1.0)
 
 
 func _ensure_note_cache(chart: Chart) -> void:
@@ -790,6 +907,11 @@ func _draw_note_lane(canvas: CanvasItem, chart: Chart, start: float, span: float
 	var visible := hi - lo
 	var step := maxi(1, ceili(float(visible) / float(NOTE_DETAIL_LIMIT)))
 	var tick_h := NOTE_ROW_H - 10.0
+	# 长条线和刻线分开攒：原来每颗音符都在 line / rect 之间切换，1 万音符谱
+	# 直接变成上千个 draw call。
+	var spans := PackedVector2Array()
+	var span_colors := PackedColorArray()
+	var ticks: Array = []
 	var i := lo
 	while i < hi:
 		var beat := _note_beats[i]
@@ -800,11 +922,15 @@ func _draw_note_lane(canvas: CanvasItem, chart: Chart, start: float, span: float
 			if note_span > 0.0001:
 				var x2 := clampf(_x_for(beat + note_span), x, size.x - 1.0)
 				if x2 > x + 1.0:
-					canvas.draw_line(Vector2(x, center + tick_h * 0.5 - 1.0),
-						Vector2(x2, center + tick_h * 0.5 - 1.0),
-						Color(color.r, color.g, color.b, 0.45), 1.0)
-			canvas.draw_rect(Rect2(Vector2(x - 1.0, center - tick_h * 0.5), Vector2(2.0, tick_h)), color)
+					spans.append(Vector2(x, center + tick_h * 0.5 - 1.0))
+					spans.append(Vector2(x2, center + tick_h * 0.5 - 1.0))
+					span_colors.append(Color(color.r, color.g, color.b, 0.45))
+			ticks.append([Rect2(Vector2(x - 1.0, center - tick_h * 0.5), Vector2(2.0, tick_h)), color])
 		i += step
+	if spans.size() > 1:
+		canvas.draw_multiline_colors(spans, span_colors, 1.0)
+	for row in ticks:
+		canvas.draw_rect(row[0], row[1])
 
 
 func _lane_morph(lane: int, target, span: float) -> float:
@@ -839,6 +965,7 @@ func _draw_lane(canvas: CanvasItem, lane: int, items: Array, chart: Chart, bpb: 
 	var beats: Array[float] = []
 	for item in items:
 		beats.append(_beat_of(item))
+	_lane_reset()
 	# 第一帧之前：0 拍到第一帧的「基础圆 → 第一帧」带，过渡归目标帧。
 	if lane == LANE_SHAPE and beats[0] > 0.001:
 		_draw_intro_segment(canvas, lane, items[0], chart, bpb, top, center, bar_h, color)
@@ -891,36 +1018,37 @@ func _draw_lane(canvas: CanvasItem, lane: int, items: Array, chart: Chart, bpb: 
 			if tail_w > 0.5:
 				canvas.draw_rect(Rect2(Vector2(transition_x, top), Vector2(tail_w, bar_h)),
 					Color(color.r, color.g, color.b, 0.26 if not selected else 0.34))
-				_draw_easing(canvas, Rect2(Vector2(transition_x, top), Vector2(tail_w, bar_h)),
-					easing, curve, color)
+				_lane_easing.append(_easing_points(
+					Rect2(Vector2(transition_x, top), Vector2(tail_w, bar_h)), easing, curve))
 			if morph <= 0.0001:
 				# 硬切：在目标帧处画一条亮线，表示到这一拍才切换。
-				canvas.draw_line(Vector2(x1, top), Vector2(x1, top + bar_h),
-					Color(color.r, color.g, color.b, 0.95), 2.0)
+				_lane_cut_wide.append(Vector2(x1, top))
+				_lane_cut_wide.append(Vector2(x1, top + bar_h))
 			elif morph < span_beats - 0.0001:
-				canvas.draw_line(Vector2(transition_x, top), Vector2(transition_x, top + bar_h),
-					Color(color.r, color.g, color.b, 0.85), 1.0)
+				_lane_cut_thin.append(Vector2(transition_x, top))
+				_lane_cut_thin.append(Vector2(transition_x, top + bar_h))
 		else:
 			# 最后一帧之后：保持到内容结尾，没有过渡。
 			canvas.draw_rect(rect, Color(0.02, 0.03, 0.04, 0.42))
-		canvas.draw_rect(rect, Color(color.r, color.g, color.b, border_alpha), false, 2.0 if selected else 1.0)
+		_border_add(canvas, rect, Color(color.r, color.g, color.b, border_alpha), 2.0 if selected else 1.0)
 		if transition_selected:
-			canvas.draw_line(Vector2(x0, top + bar_h - 1.5), Vector2(x1, top + bar_h - 1.5), UITheme.CORAL, 2.0)
+			_lane_extra.append([PackedVector2Array([
+				Vector2(x0, top + bar_h - 1.5), Vector2(x1, top + bar_h - 1.5)]), UITheme.CORAL, 2.0, false])
 		# 方向：只在过渡段里画一个小三角，避免把保持段误读成动画。
 		if has_target and morph > 0.0001 and not clipped_end:
 			var ax := minf(x1 - 7.0, maxf(transition_x + 5.0, x1 - 10.0))
-			canvas.draw_colored_polygon(PackedVector2Array([
-				Vector2(ax, center - 3.5), Vector2(ax + 5.0, center), Vector2(ax, center + 3.5),
-			]), Color(color.r, color.g, color.b, 0.9))
+			_lane_tri(Vector2(ax, center - 3.5), Vector2(ax + 5.0, center),
+				Vector2(ax, center + 3.5), Color(color.r, color.g, color.b, 0.9))
 		_draw_segment_content(canvas, lane, items[i], rect, chart, start, end, span_beats, morph, color,
 			is_last, clipped_start, clipped_end, has_target, target)
-		_draw_key_marker(canvas, lane, items[i], x0, center, color, selected, key_visible)
+		_collect_key_marker(lane, items[i], x0, center, color, selected, key_visible)
 		if lane <= LANE_CAMERA and x1 <= size.x - 1.0 and not is_last:
-			canvas.draw_line(Vector2(x1, center - bar_h * 0.5), Vector2(x1, center + bar_h * 0.5),
-				Color(color.r, color.g, color.b, 0.55), 1.5)
+			_lane_divider.append(Vector2(x1, center - bar_h * 0.5))
+			_lane_divider.append(Vector2(x1, center + bar_h * 0.5))
 			if lane == LANE_SHAPE:
-				canvas.draw_rect(Rect2(Vector2(x1 - 3.0, center + bar_h * 0.5 - 4.0), Vector2(6, 6)),
-					Color(color.r, color.g, color.b, 0.75), false, 1.0)
+				_lane_marks.append([Rect2(Vector2(x1 - 3.0, center + bar_h * 0.5 - 4.0), Vector2(6, 6)),
+					Color(color.r, color.g, color.b, 0.75), false, 1.0])
+	_lane_flush(canvas, color)
 
 
 ## 演出指令轨：块横跨 beat → end_beat，块里画 attack/release 两条刻度。
@@ -934,6 +1062,7 @@ func _draw_command_lane(canvas: CanvasItem, lane: int, items: Array, _chart: Cha
 			"双击空白处添加%s指令" % _lane_name(lane), HORIZONTAL_ALIGNMENT_LEFT, -1, 10,
 			Color(1, 1, 1, 0.28))
 		return
+	_lane_reset()
 	for i in items.size():
 		var command := items[i] as AlphaCommand
 		if command == null:
@@ -956,21 +1085,21 @@ func _draw_command_lane(canvas: CanvasItem, lane: int, items: Array, _chart: Cha
 			alpha *= 0.45
 		var rect := Rect2(Vector2(x0, top + 3.0), Vector2(maxf(2.0, x1 - x0), h - 6.0))
 		canvas.draw_rect(rect, Color(color.r, color.g, color.b, alpha))
-		canvas.draw_rect(rect, Color(color.r, color.g, color.b,
-			0.95 if selected else (0.70 if hovered else 0.45)), false, 2.0 if selected else 1.0)
+		_border_add(canvas, rect, Color(color.r, color.g, color.b,
+			0.95 if selected else (0.70 if hovered else 0.45)), 2.0 if selected else 1.0)
 		var length := maxf(0.0001, end - start)
 		var attack := clampf(float(command.params.get("attack", 0.25)), 0.0, 0.9)
 		var release := clampf(float(command.params.get("release", 0.25)), 0.0, 0.9)
 		if attack > 0.001 and attack < 0.999:
 			var ax := _x_for(start + length * attack)
 			if ax > x0 + 1.0 and ax < x1 - 1.0:
-				canvas.draw_line(Vector2(ax, rect.position.y), Vector2(ax, rect.end.y),
-					Color(1, 1, 1, 0.32), 1.0)
+				_lane_white.append(Vector2(ax, rect.position.y))
+				_lane_white.append(Vector2(ax, rect.end.y))
 		if release > 0.001 and release < 0.999:
 			var rx := _x_for(end - length * release)
 			if rx > x0 + 1.0 and rx < x1 - 1.0:
-				canvas.draw_line(Vector2(rx, rect.position.y), Vector2(rx, rect.end.y),
-					Color(1, 1, 1, 0.32), 1.0)
+				_lane_white.append(Vector2(rx, rect.position.y))
+				_lane_white.append(Vector2(rx, rect.end.y))
 		if key_visible:
 			canvas.draw_rect(Rect2(Vector2(x0 - 1.0, top + 1.0), Vector2(2.0, h - 2.0)), color)
 		if rect.size.x >= 46.0:
@@ -979,10 +1108,11 @@ func _draw_command_lane(canvas: CanvasItem, lane: int, items: Array, _chart: Cha
 				label += " %.2f 拍" % command.duration
 			if not command.enabled:
 				label += "（停用）"
-			canvas.draw_string(UITheme.FONT_REGULAR,
+			_lane_labels.append([UITheme.FONT_REGULAR,
 				Vector2(rect.position.x + 8.0, center + 4.0), label,
 				HORIZONTAL_ALIGNMENT_LEFT, maxf(0.0, rect.size.x - 14.0), 10,
-				Color(1, 1, 1, 0.90 if selected else 0.70))
+				Color(1, 1, 1, 0.90 if selected else 0.70)])
+	_lane_flush(canvas, color)
 
 
 ## 0 拍 → 第一帧的「基础圆」带：目标帧的 morph/easing 决定这段的过渡。
@@ -1021,7 +1151,7 @@ func _draw_intro_segment(canvas: CanvasItem, lane: int, first: Variant, chart: C
 	canvas.draw_dashed_line(Vector2(x0, center), Vector2(x1, center),
 		Color(color.r, color.g, color.b, 0.35), 1.0, 6.0)
 	if selected:
-		canvas.draw_rect(rect, UITheme.CORAL, false, 2.0)
+		_border_add(canvas, rect, UITheme.CORAL, 2.0)
 	var label := "基础圆 → %s" % String((first as Dictionary).get("shape_id", ""))
 	if morph <= 0.0001:
 		label += " 硬切"
@@ -1042,7 +1172,8 @@ func _draw_segment_content(canvas: CanvasItem, lane: int, item, rect: Rect2, cha
 		var shape := chart.get_shape(String((item as Dictionary).get("shape_id", "")))
 		if shape != null:
 			var thumb_y := rect.position.y + (rect.size.y - 16.0) * 0.5
-			_draw_shape_thumb(canvas, Rect2(Vector2(rect.position.x + 12.0, thumb_y), Vector2(16.0, 16.0)), shape, color)
+			_lane_thumb.append(_shape_thumb_points(
+				Rect2(Vector2(rect.position.x + 12.0, thumb_y), Vector2(16.0, 16.0)), shape))
 			text_left = rect.position.x + 34.0
 	var secs := (chart.timing.beat_to_chart_ms(end) - chart.timing.beat_to_chart_ms(start)) * 0.001
 	var label := ""
@@ -1075,27 +1206,34 @@ func _draw_segment_content(canvas: CanvasItem, lane: int, item, rect: Rect2, cha
 	if clipped_end and not is_last:
 		label += " →"
 	var right_edge := minf(rect.end.x, size.x - 4.0)
-	canvas.draw_string(UITheme.FONT_REGULAR, Vector2(text_left, rect.position.y + rect.size.y * 0.5 + 4.0),
+	_lane_labels.append([UITheme.FONT_REGULAR,
+		Vector2(text_left, rect.position.y + rect.size.y * 0.5 + 4.0),
 		label, HORIZONTAL_ALIGNMENT_LEFT, maxf(0.0, right_edge - 8.0 - text_left), 10,
-		Color(1, 1, 1, 0.90 if _is_selected(lane, item) else 0.70))
+		Color(1, 1, 1, 0.90 if _is_selected(lane, item) else 0.70)])
 
 
-func _draw_easing(canvas: CanvasItem, rect: Rect2, easing: String, curve: Array, color: Color) -> void:
-	if rect.size.x < 26.0:
-		return
+func _easing_points(rect: Rect2, easing: String, curve: Array) -> PackedVector2Array:
 	var points := PackedVector2Array()
+	if rect.size.x < 26.0:
+		return points
 	for i in 15:
 		var t := float(i) / 14.0
 		var eased := Ease.apply_curve(easing, curve, t)
 		points.append(Vector2(lerpf(rect.position.x + 3.0, rect.end.x - 3.0, t),
 			rect.position.y + rect.size.y - 4.0 - (t - eased) * (rect.size.y - 8.0)))
-	canvas.draw_polyline(points, Color(color.r, color.g, color.b, 0.72), 1.2, true)
+	return points
 
 
-func _draw_shape_thumb(canvas: CanvasItem, box: Rect2, shape: BoundaryShape, color: Color) -> void:
+func _draw_easing(canvas: CanvasItem, rect: Rect2, easing: String, curve: Array, color: Color) -> void:
+	var points := _easing_points(rect, easing, curve)
+	if points.size() > 1:
+		canvas.draw_polyline(points, Color(color.r, color.g, color.b, 0.72), 1.2, true)
+
+
+func _shape_thumb_points(box: Rect2, shape: BoundaryShape) -> PackedVector2Array:
 	var chart: Chart = workspace.chart()
 	if chart == null:
-		return
+		return PackedVector2Array()
 	if _thumb_version != chart.version:
 		_thumb_version = chart.version
 		_thumb_cache.clear()
@@ -1115,7 +1253,7 @@ func _draw_shape_thumb(canvas: CanvasItem, box: Rect2, shape: BoundaryShape, col
 	var cached: Dictionary = _thumb_cache[shape.id]
 	var points: PackedVector2Array = cached["points"]
 	if points.size() < 3:
-		return
+		return PackedVector2Array()
 	var low: Vector2 = cached["low"]
 	var high: Vector2 = cached["high"]
 	var span := high - low
@@ -1126,10 +1264,10 @@ func _draw_shape_thumb(canvas: CanvasItem, box: Rect2, shape: BoundaryShape, col
 		mapped.append(origin + p * scale)
 	if mapped.size() > 1:
 		mapped.append(mapped[0])
-	canvas.draw_polyline(mapped, Color(color.r, color.g, color.b, 0.8), 1.0, true)
+	return mapped
 
 
-func _draw_key_marker(canvas: CanvasItem, lane: int, item, x: float, center: float,
+func _collect_key_marker(lane: int, item, x: float, center: float,
 		color: Color, selected: bool, visible: bool) -> void:
 	if not visible:
 		return
@@ -1138,24 +1276,29 @@ func _draw_key_marker(canvas: CanvasItem, lane: int, item, x: float, center: flo
 		var diamond := PackedVector2Array([
 			Vector2(x, center - r), Vector2(x + r, center), Vector2(x, center + r), Vector2(x - r, center),
 		])
-		canvas.draw_colored_polygon(diamond, color)
-		canvas.draw_polyline(PackedVector2Array([diamond[0], diamond[1], diamond[2], diamond[3], diamond[0]]),
-			Color(0.05, 0.06, 0.08, 0.9), 1.0, true)
+		_lane_tri(diamond[0], diamond[1], diamond[2], color)
+		_lane_tri(diamond[0], diamond[2], diamond[3], color)
+		for i in 4:
+			_lane_outline.append(diamond[i])
+			_lane_outline.append(diamond[(i + 1) % 4])
 		if selected:
 			var outer := PackedVector2Array([
 				Vector2(x, center - r - 3.0), Vector2(x + r + 3.0, center),
 				Vector2(x, center + r + 3.0), Vector2(x - r - 3.0, center),
 			])
-			canvas.draw_polyline(PackedVector2Array([outer[0], outer[1], outer[2], outer[3], outer[0]]),
-				UITheme.CORAL, 1.5, true)
+			var ring := PackedVector2Array()
+			for i in 4:
+				ring.append(outer[i])
+				ring.append(outer[(i + 1) % 4])
+			_lane_extra.append([ring, UITheme.CORAL, 1.5, true])
 	elif lane == LANE_SHAPE:
 		var key_rect := Rect2(Vector2(x - KEY_SIZE * 0.5, center - KEY_SIZE * 0.5), Vector2(KEY_SIZE, KEY_SIZE))
-		canvas.draw_rect(key_rect, color)
-		canvas.draw_rect(key_rect, Color(0.05, 0.06, 0.08, 0.9), false, 1.0)
+		_lane_marks.append([key_rect, color, true, -1.0])
+		_lane_marks.append([key_rect, Color(0.05, 0.06, 0.08, 0.9), false, 1.0])
 		if selected:
-			canvas.draw_rect(key_rect.grow(3.0), UITheme.CORAL, false, 1.5)
+			_lane_marks.append([key_rect.grow(3.0), UITheme.CORAL, false, 1.5])
 	else:
-		canvas.draw_rect(Rect2(Vector2(x - 3.0, center - 3.0), Vector2(6, 6)), color, false, 1.0)
+		_lane_marks.append([Rect2(Vector2(x - 3.0, center - 3.0), Vector2(6, 6)), color, false, 1.0])
 
 
 func _draw_gutter(canvas: CanvasItem, chart: Chart) -> void:

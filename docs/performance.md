@@ -490,3 +490,43 @@ id→音符缓存（O(选中数)），不再遍历 `chart.notes`。同机对照�
 **不要**在每帧路径上手写 `for note in chart.notes: if selected.has(note.id)`；
 需要按 id 取音符时用 `Chart.notes_by_id()`（带版本缓存）。空选必须先返回，别让
 "没有选中"也付一次全谱扫描。
+
+## 环编辑器时间轴：draw call 合批（2026-12-10）
+
+真机（RX 7600M XT、Vulkan Mobile、1600×900、vsync off）上，环工作区的性能开销
+几乎全在时间轴：一屏 200 个形状关键帧 + 200 个镜头关键帧时，拖一个关键帧
+**25.7ms / 2685 个 draw call**，3D 预览本身只有 0.5ms。
+
+根因是每帧在命令类型之间来回切换，把 `TYPE_RECT` 的合批打断：
+
+- `draw_rect(..., false)` 在引擎里是**一条闭合 polyline**，每个关键帧的边框都是一次
+  独立的 draw call；
+- `draw_polyline` / `draw_colored_polygon` 永远不参与合批（每个缓动曲线、每个方向
+  三角各一次）；
+- 文字夹在矩形之间，同样会断开批次。
+
+修法（`charter/ring_timeline.gd`）：
+
+- 每轨先攒后画：段填充/过渡/边框、缓动曲线、方向三角、关键帧方块、分隔线、文字
+  各自成组提交；
+- 空心矩形改成 4 条同宽实心细条（向外各扩 w/2），覆盖范围与原来的闭合 polyline 一致；
+- 方向三角合成一次 `RenderingServer.canvas_item_add_triangle_array`；
+- 屏幕标尺、公共网格、音符轨同样按类型分组；音符轨的长条线走
+  `draw_multiline_colors`（一条命令画完全部音符）。
+
+实测（同机、同一份 10k 音符 / 200 关键帧压力谱）：
+
+| 场景 | 改前 p50 | 改后 p50 | draw call |
+|---|---|---|---|
+| `ring_key_drag` | 25.7ms | **9.0ms** | 2677 → 440 |
+| `ring_all_zoom` | 11.4ms | **7.1ms** | 2203 → 309 |
+| `ring_scrub` | 5.4ms | **3.9ms** | 2724 → 487 |
+| `ring_playback` | 5.0ms | **3.7ms** | 2712 → 475 |
+| `ring_idle` | 3.9ms | **2.6ms** | 2692 → 455 |
+
+像素对照：同一帧拖动状态截图逐像素比较，99.3% 完全一致；剩余差异是折线端点/拐角
+1px 的抗锯齿接缝（最大通道差 122），来自 polyline 的 miter 接缝改成逐段对接，
+不是元素缺失或位移。缓动曲线本身保留 `draw_polyline`，没有改成逐段线。
+
+试玩侧的正常游玩在同一台机器上是 2.0–2.3ms（130 draw call），不需要改；`playtest_fx`
+压力场景的 14.5ms 是每帧人为塞 1 个命中特效造成的，真实命中率下不成立。
