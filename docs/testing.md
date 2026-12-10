@@ -84,13 +84,17 @@ godot --headless --path . res://tests/replay_integration.tscn      # 回放集�
 
 ## 性能基准
 
-CI 的 `perf` job 是性能回退门禁，只锁定稳定的指标：拖动的 CPU 中位数、覆盖层单次绘制时间、节点数和内存。没有 GPU 的 runner 上毫秒数有 ±50% 的抖动，所以基线容差设为 2×。这个 job 目前设为 `continue-on-error`，不阻塞合并。
+CI 的 `perf` job 是性能回退门禁，只锁定稳定的指标：帧内 CPU 的 `work_p50`/`work_p90`（一帧从 `process_frame` 恢复算起，到最后一个节点 `_process` 结束为节点阶段，再到绘制探针 `_draw` 为绘制阶段）、节点数和内存。容差 2×，再按 `calibration_ms` 随机器算力缩放。这个 job 目前设为 `continue-on-error`，不阻塞合并。
+
+早期用的是「帧间隔 − 主循环地板」：p50 尚可，但 p95 对单帧噪声没有分辨力——本机实测空场景地板 6.9ms、偶发 15.6ms（Windows 计时器粒度），零工作的场景也能被一帧卡顿推到 8ms 以上，于是 `ring_playback`/`ring_all_zoom` 的 0.2ms 基线长期红着。改成帧内计时后，压 12 个满载进程（32 核机器，CPU 占用 61%）时同一条命令仍然通过：`work_*` 上浮 25–45%，`calibration_ms` 从 35 涨到 79 自动放宽上限；而把基线调小一半再跑，门禁照常报 `PERF_FAIL` 并退出 1。
 
 ```bash
 godot --headless --path . res://tests/perf_harness.tscn -- \
   --scenario=all --notes=10000 --keys=200 --frames=40 --warmup=15 \
   --baseline=res://tests/perf_baseline.json
 ```
+
+换机器或换 runner 后，把最后一行换成 `--write-baseline=res://tests/perf_baseline.json` 重记：`work_*` 的绝对值随算力走，`calibration_ms` 只缩放容差。
 
 `--scenario=playtest_swipe` 单独测快速划动：按住 + 粒子全开、每帧约 12°，额外输出 `track` 层耗时。
 `--scenario=playtest_fx` 测特效全开：PERFECT 光扇 + 命中脉冲 + 粒子，每帧都有命中（各项预算打满）。
