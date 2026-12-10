@@ -49,7 +49,7 @@
 | 吸附 + 单点粒子 | 4.28ms | 0.44ms |
 | 连续跟随 + 跟随粒子 | 4.04ms | 0.40ms |
 
-`process_ms` 从 1.87 升到 2.60，因为按住期间每帧都在推进粒子；仍低于 16.7ms 预算。
+表里的 frame p95 是帧间隔（含引擎地板）。当时另记的 `process_ms`（`Performance.TIME_PROCESS`）在 headless 下读数不可靠，已从 harness 移除；现在看帧内计时的 `work_*`。
 
 ## PERFECT 光扇与粒子
 
@@ -68,10 +68,11 @@ headless 只能量 CPU（引擎地板约 6.9ms）：
 | 改前 | 12.50ms | 13.83ms | 14.99ms | 1.44ms | 1.46ms | 1.96ms |
 | 改后 | 10.05ms | 11.37ms | 11.87ms | 0.96ms | 1.10ms | 1.39ms |
 
-扣掉引擎地板后，每帧特效开销 p50 从 5.6ms 降到 3.2ms、p95 从 6.9ms 降到 4.5ms。
+扣掉引擎地板后，每帧特效开销 p50 从 5.6ms 降到 3.2ms、p95 从 6.9ms 降到 4.5ms（当时的算法是「帧间隔 − 地板」，已在 2026-12 换成帧内计时，见下）。
 
 ## 度量注意
 
-- `PERF playtest.sections` 在 **headless** 下没有意义：没有渲染帧就不会调用 `_draw`，只能测到 3 次左右的初始化帧。要看分层耗时必须用 `xvfb-run`。
+- `PERF playtest.sections` 在 **headless** 下测不到绘制：`Preview3D` 的 `_draw` 不进（`--scenario=playtest` 实测 `playtest.overlay_draws=0`），只剩 `_process` 分段。要看分层耗时必须用 `xvfb-run`。
 - `_perf_frames` 会被 `_process` 里每 2 秒一次的调试打印清零，`summary()` 的分母会跟着变；不要把它的绝对值当基准。
-- CI 的 `perf` job 只比 `work_p50/p95` 的帧间隔，不跑 GPU；它不阻塞合并。
+- CI 的 `perf` job 比的是帧内 CPU（`work_p50/p90`：节点 `_process` + 绘制阶段），不是帧间隔，也不跑 GPU；它不阻塞合并。
+- 换机器或换 runner 后，用 `--write-baseline=res://tests/perf_baseline.json` 重记基线：`work_*` 随机器算力变化，`calibration_ms` 只是把容差按算力缩放，不能替代重记。

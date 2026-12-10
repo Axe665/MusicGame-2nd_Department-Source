@@ -9,11 +9,16 @@ extends Control
 ## 可选：
 ##   --chart=res://charts/demo.json   用真实谱面代替合成压力谱（编辑器场景）
 ##   --baseline=res://tests/perf_baseline.json   回退判定，超容差退出码 1
+##   --write-baseline=res://tests/perf_baseline.json  换机器后重新记录基线
 ##   --budget-ms=16.7                 交互场景 frame_p95 的绝对预算
 ##
 ## 输出稳定、可 grep：`PERF <scenario>.<metric>=<number>`，末尾 `PERF_TOTAL ok=`。
 ## headless 下没有光栅化，测的是「我们要改的那部分 CPU」；draw call 计数需要
 ## 有渲染器（xvfb / 真机），此时额外打印 draw_calls_2d。
+##
+## 工作量指标是**帧内计时**（work_*）：一帧从 `process_frame` 信号恢复的那一刻算起，
+## 到最后一个节点 `_process` 结束为「节点阶段」，再到绘制探针 `_draw` 为「绘制阶段」，
+## 两段相加。不含引擎主循环的地板，也不含系统调度等待——所以不会被偶发卡顿放大。
 
 const PerfChart = preload("res://tests/perf_chart.gd")
 
@@ -35,20 +40,69 @@ class StoryboardProbe:
 		total_us += Time.get_ticks_usec() - started
 		draws += 1
 
+
+## 节点阶段结束打点：process_priority 最大，保证在本帧所有普通节点之后跑。
+class PhaseMeter:
+	extends Node
+	var stamp_us := 0
+
+	func _ready() -> void:
+		process_priority = 4096
+
+	func _process(_delta: float) -> void:
+		stamp_us = Time.get_ticks_usec()
+
+
+## 绘制阶段打点：全屏透明 Control，z_index 顶到最高、每帧强制重绘，
+## 它的 `_draw` 基本就是本帧最后一个绘制回调，时间是「绘制阶段结束」的下界。
+class DrawProbe:
+	extends Control
+	var stamp_us := 0
+	var draws := 0
+
+	func _ready() -> void:
+		process_priority = 4097
+		z_index = 4096
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+
+	func _process(_delta: float) -> void:
+		queue_redraw()
+
+	func _draw() -> void:
+		stamp_us = Time.get_ticks_usec()
+		draws += 1
+
+
 var _notes := 10000
 var _keys := 200
 var _sample_frames := 120
 var _warmup := 30
 var _chart_path := ""
 var _baseline_path := ""
+var _write_baseline_path := ""
 var _budget_ms := 0.0
 var _main: Control = null
 var _failures: Array[String] = []
 var _metrics: Dictionary = {}
-## headless 主循环本身有个固定地板（与场景无关），扣掉它才是我们代码的开销。
+## 采样过的场景顺序，`--write-baseline` 按这个顺序落盘。
+var _seen_tags: Array[String] = []
+## headless 主循环本身有个固定地板（与场景无关），只用来数「卡顿帧」。
 var _floor_ms := 0.0
 ## 本机算力标定：同一份固定工作量的耗时，用来把基线和当前机器对齐。
 var _calibration_ms := 0.0
+## 帧内计时的两个打点：节点阶段结束、绘制阶段结束。
+var _phase: PhaseMeter = null
+var _draw_probe: DrawProbe = null
+
+## 帧间隔超过「地板 + 这个值」算一次卡顿（只统计、不进门禁）。
+const STALL_MS := 8.0
+## 写基线时收录的指标后缀，以及额外的结构指标。
+const BASELINE_SUFFIXES := ["work_p50_ms", "work_p90_ms"]
+const BASELINE_EXTRA_KEYS := ["editor_idle.nodes", "ring_idle.nodes", "editor_idle.memory_mb"]
+## 不写进基线、也不进门禁的键。playtest_swipe 的帧内工作量在两次 CI run 之间就
+## 摆动了一个数量级（work_p50 0.4 vs 2.6ms，work_p90 0.42 vs 1.83ms），40 帧窗口
+## 下任何分位都不可靠；它照常打印，只是不当门禁。
+const BASELINE_SKIP := ["playtest_swipe.work_p50_ms", "playtest_swipe.work_p90_ms"]
 
 
 func _ready() -> void:
@@ -58,9 +112,16 @@ func _ready() -> void:
 		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
 	await _measure_floor()
 	_measure_calibration()
+	_phase = PhaseMeter.new()
+	add_child(_phase)
+	_draw_probe = DrawProbe.new()
+	add_child(_draw_probe)
+	_draw_probe.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_print_meta()
 	for scenario in _scenario_list():
 		await _run(scenario)
+	if not _write_baseline_path.is_empty():
+		_write_baseline()
 	if not _baseline_path.is_empty():
 		_compare_baseline()
 	var failed := _failures.size()
@@ -91,6 +152,8 @@ func _parse_args() -> void:
 				_chart_path = value
 			"baseline":
 				_baseline_path = value
+			"write-baseline":
+				_write_baseline_path = value
 			"budget-ms":
 				_budget_ms = float(value)
 
@@ -388,33 +451,58 @@ func _with_playtest_fx() -> void:
 	await _frames(4)
 
 
-## 采样：每帧先执行 step（可选），再记一次帧间隔与结构计数。
+## 采样：每帧先执行 step（可选），再用帧内打点夹出两段 CPU 时间。
+##
+## 不用帧间隔当工作量的原因：headless 主循环的帧间隔含引擎地板和系统调度等待，
+## 本机实测空场景地板 6.9ms、偶发 15.6ms（Windows 计时器粒度）。`p95(帧间隔) - 地板`
+## 在零工作的场景上也能被一帧卡顿推到 8ms 以上，测的不是我们的代码。
 func _sample(tag: String, step: Callable = Callable()) -> void:
 	# main.tscn/_apply_visual_options 会按用户设置重设帧率上限与垂直同步，采样前再钉一次。
 	Engine.max_fps = 0
 	if DisplayServer.get_name() != "headless":
 		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
-	var times: Array[float] = []
-	var prev := Time.get_ticks_usec()
+	var intervals: Array[float] = []
+	var procs: Array[float] = []
+	var draws: Array[float] = []
+	var works: Array[float] = []
+	var stalls := 0
+	var prev_resume := Time.get_ticks_usec()
 	for i in _sample_frames:
+		await get_tree().process_frame
+		# 协程恢复点 = 本帧开始（process_frame 信号在所有节点 _process 之前发出）。
+		var started := Time.get_ticks_usec()
+		var interval := float(started - prev_resume) / 1000.0
+		if interval - _floor_ms >= STALL_MS:
+			stalls += 1
 		if step.is_valid():
 			step.call(i)
+		# 本帧的节点 _process 与绘制阶段在这之后跑完，下一个信号才恢复。
 		await get_tree().process_frame
-		var now := Time.get_ticks_usec()
-		times.append(float(now - prev) / 1000.0)
-		prev = now
-	times.sort()
-	var p50: float = times[times.size() / 2]
-	var p95: float = times[mini(times.size() - 1, int(float(times.size()) * 0.95))]
-	var worst: float = times[times.size() - 1]
+		var proc_end := _phase.stamp_us
+		var draw_end := _draw_probe.stamp_us
+		var proc_ms := maxf(0.0, float(proc_end - started) / 1000.0)
+		var draw_ms := maxf(0.0, float(draw_end - proc_end) / 1000.0)
+		procs.append(proc_ms)
+		draws.append(draw_ms)
+		works.append(proc_ms + draw_ms)
+		intervals.append(interval)
+		prev_resume = Time.get_ticks_usec()
+	procs.sort()
+	draws.sort()
+	works.sort()
+	intervals.sort()
+	var frame_p95 := _quantile(intervals, 0.95)
 	var rows := {
 		"frames": float(_sample_frames),
-		"frame_p50_ms": p50,
-		"frame_p95_ms": p95,
-		"frame_max_ms": worst,
-		"work_p50_ms": maxf(0.0, p50 - _floor_ms),
-		"work_p95_ms": maxf(0.0, p95 - _floor_ms),
-		"process_ms": Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0,
+		"work_p50_ms": _quantile(works, 0.5),
+		"work_p90_ms": _quantile(works, 0.9),
+		"work_max_ms": works[works.size() - 1],
+		"proc_p50_ms": _quantile(procs, 0.5),
+		"draw_p50_ms": _quantile(draws, 0.5),
+		"stalls": float(stalls),
+		"frame_p50_ms": _quantile(intervals, 0.5),
+		"frame_p95_ms": frame_p95,
+		"frame_max_ms": intervals[intervals.size() - 1],
 		"nodes": Performance.get_monitor(Performance.OBJECT_NODE_COUNT),
 		"objects": Performance.get_monitor(Performance.OBJECT_COUNT),
 		"resources": Performance.get_monitor(Performance.OBJECT_RESOURCE_COUNT),
@@ -425,8 +513,52 @@ func _sample(tag: String, step: Callable = Callable()) -> void:
 	for key in rows:
 		_metrics["%s.%s" % [tag, key]] = rows[key]
 		print("PERF %s.%s=%s" % [tag, key, _fmt(rows[key])])
-	if _budget_ms > 0.0 and p95 > _budget_ms:
-		_failures.append("%s.frame_p95_ms=%.2f > budget %.2f" % [tag, p95, _budget_ms])
+	if not _seen_tags.has(tag):
+		_seen_tags.append(tag)
+	if _budget_ms > 0.0 and frame_p95 > _budget_ms:
+		_failures.append("%s.frame_p95_ms=%.2f > budget %.2f" % [tag, frame_p95, _budget_ms])
+
+
+## 把本次跑出来的指标写成基线（换机器 / 换 runner 后重新记录用）。
+## 只收稳定的键：帧内 CPU 的中位数与 90 分位，外加节点数和内存。
+func _write_baseline() -> void:
+	var metrics := {}
+	for tag in _seen_tags:
+		for suffix in BASELINE_SUFFIXES:
+			var key := "%s.%s" % [tag, suffix]
+			if _metrics.has(key) and not BASELINE_SKIP.has(key):
+				metrics[key] = snappedf(float(_metrics[key]), 0.01)
+	for key in BASELINE_EXTRA_KEYS:
+		if _metrics.has(key):
+			metrics[key] = snappedf(float(_metrics[key]), 0.01)
+	var data := {
+		"note": "10k 音符 / 200 关键帧，headless。work_* 是帧内计时（节点 _process + 绘制阶段），不含主循环地板与系统调度等待；容差 2× 再按 calibration_ms 缩放。换机器或换 runner 后请用 --write-baseline 重记。",
+		"scenario": {
+			"notes": _notes,
+			"keys": _keys,
+			"frames": _sample_frames,
+			"warmup": _warmup,
+		},
+		"tolerance": 2.0,
+		"metrics": metrics,
+		"calibration_ms": snappedf(_calibration_ms, 0.01),
+		"recorded_on": OS.get_name(),
+	}
+	var file := FileAccess.open(_write_baseline_path, FileAccess.WRITE)
+	if file == null:
+		print("PERF_FAIL write-baseline: 打不开 %s" % _write_baseline_path)
+		return
+	file.store_string(JSON.stringify(data, "  "))
+	file.close()
+	print("PERF_BASELINE written=%s metrics=%d" % [_write_baseline_path, metrics.size()])
+
+
+## 已排序数组的 q 分位（q=0.95 取第 95 百分位，越界夹到两端）。
+func _quantile(sorted_values: Array[float], q: float) -> float:
+	if sorted_values.is_empty():
+		return 0.0
+	var index := clampi(int(round(float(sorted_values.size() - 1) * q)), 0, sorted_values.size() - 1)
+	return sorted_values[index]
 
 
 func _canvas_draw_calls() -> int:
@@ -451,7 +583,7 @@ func _compare_baseline() -> void:
 	var rows: Dictionary = baseline.get("metrics", {})
 	var overrides: Dictionary = baseline.get("tolerances", {})
 	for key in rows:
-		if not _metrics.has(key):
+		if not _metrics.has(key) or BASELINE_SKIP.has(key):
 			continue
 		var base := float(rows[key])
 		if base <= 0.0:
@@ -460,7 +592,8 @@ func _compare_baseline() -> void:
 		var tolerance := float(overrides.get(key, baseline.get("tolerance", 1.5)))
 		var limit := base * tolerance * scale
 		if float(_metrics[key]) > limit:
-			_failures.append("%s=%.2f > baseline %.2f × %.2f" % [key, float(_metrics[key]), base, tolerance])
+			_failures.append("%s=%.2f > limit %.2f (baseline %.2f × %.2f, scale %.2f)" % [
+				key, float(_metrics[key]), limit, base, tolerance, scale])
 
 
 func _fmt(value: float) -> String:
