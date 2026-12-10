@@ -44,8 +44,8 @@ const CURSOR_MAIN_STROKE := 2.6
 ## 星头球半径 = 光标主环直径 × 这个比例。原来 1.15 太小，按用户要求放大 1.5×。
 const PATH_HEAD_BALL_RATIO := 1.725
 ## 整颗星头相对旧版的放大倍数：球、球内星星/箭头、落点引导环、等待环一起放大。
-## 光标 1.7× 时球径占环径 13.6% → 18%，和 maimai 的滑条星头观感对齐。
-const PATH_HEAD_GROW := 1.324
+## 光标 1.7× 时球径占环径 13.6% → 16%，和 maimai 的滑条星头观感对齐。
+const PATH_HEAD_GROW := 1.177
 ## 球内五角星外接半径 / 球半径：留出白环和箭头的位置。
 const PATH_HEAD_STAR_RATIO := 0.8
 ## 判定环上的 Seek 弧带厚度：和 Tap 完全一致（18，按音符缩放）。
@@ -603,6 +603,9 @@ var _red_start_mouse: Vector2 = Vector2.ZERO
 var _pulses: Array[Dictionary] = []
 var _track_hits: Array[Dictionary] = []
 var _note_pops: Array[Dictionary] = []
+## 彩虹环每帧复用同一对缓冲，避免每个爆点都新建 Packed 数组。
+var _path_rainbow_points := PackedVector2Array()
+var _path_rainbow_colors := PackedColorArray()
 # 音符外观（网页 Note & Hit Lab 里可对比选择）。
 var note_skin: String = "sticker"
 ## PERFECT 特效：只有 PERFECT 命中才在判定环外侧亮光扇 + 碎屑。
@@ -745,11 +748,13 @@ const FX_SPARKS := 32
 ## 命中爆点：所有档位统一 0.24s，白闪 0.12s；只差层数和大小。
 const FX_BURST_SEC := 0.24
 const FX_FLASH_SEC := 0.12
-## Path 头/尾的爆环、轨道光和星星退场比普通音符长，避免“一下就没了”。
-const PATH_HEAD_FX_SEC := 0.36
+## Path 尾的爆环和轨道光比普通音符长，避免“一下就没了”；星头/星尾本体跟 Tap 走 NOTE_POP_SEC。
 const PATH_BURST_SEC := 0.36
 const PATH_TRACK_SEC := 0.36
-const PATH_POP_SEC := 0.30
+## 星头爆环上的彩虹：6 段硬边色块，色相只取 5 档，每 0.08s 换一档（Majdata 的硬切色环）。
+const PATH_RAINBOW_SEGMENTS := 6
+const PATH_RAINBOW_STEPS := 5
+const PATH_RAINBOW_STEP_SEC := 0.08
 var cursor_trail_mode: String = "long"
 var fx_budget: String = "full"
 var bar_lines_visible: bool = true
@@ -5861,7 +5866,11 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 		var point := _path_screen_point(chart, note, rel, t, false)
 		if ball_dim > 0.001 and _valid_point(point):
 			var direction := _path_head_tangent(chart, note, t, rel, point)
-			if t < note.beat + wait:
+			# 命中后的 0.24s 内球里先保留星星，让爆点看得清；打空的头保持原来的箭头。
+			var pop_window := NOTE_POP_SEC * chart.timing.bpm_at(note.beat) / 60.0
+			if head_hit and _path_head_state.has(note.id) and t < note.beat + pop_window:
+				direction = Vector2.ZERO
+			elif t < note.beat + wait:
 				var inward: Vector2 = (screen_center - point).normalized()
 				if not inward.is_zero_approx():
 					var turn: float = 0.0 if direction.is_zero_approx() else inward.angle_to(direction)
@@ -7390,23 +7399,34 @@ static func tier_fx_scale(label: String) -> float:
 
 
 ## 命中后留在原地的音符本体：整体放大并淡出（osu!std 击打光）。
-func add_note_pop(kind: String, note: Note, beat: float) -> void:
+## Path 头/尾用 tier 决定彩虹档位；其它音符忽略它。
+func add_note_pop(kind: String, note: Note, beat: float, tier: String = "") -> void:
 	var chart := get_chart()
 	if chart == null or fx_budget == "off":
 		return
 	var ns := _note_scale()
 	var pop := {"kind": kind, "age": 0.0}
-	if kind == "path":
-		# 星头球也走 Tap 的放大淡出；位置每帧按当前环重新投影。
-		var local := note.path_local_at(0.0)
+	if kind == "path" or kind == "path_tail":
+		# 星头球/尾环也走 Tap 的 0.24s 放大淡出；位置每帧按当前环重新投影。
+		var tail := kind == "path_tail"
+		var local := note.path_tail_local() if tail else note.path_local_at(0.0)
 		var point := _path_local_screen(chart, local, beat)
 		if not _valid_point(point):
 			return
 		pop["point"] = point
 		pop["follow"] = {"follow": "path", "local": local}
-		pop["sec"] = PATH_POP_SEC
-		pop["color"] = note.resolved_color(chart, Note.DEFAULT_PATH_COLOR)
-		pop["width"] = path_head_ball_width()
+		pop["sec"] = NOTE_POP_SEC
+		pop["layers"] = fx_tier_layers(fx_rank(tier))
+		# 彩虹只给 CRITICAL/PERFECT（FULL 同 PERFECT）；「PERFECT 特效」关时退回白环。
+		var rank := judge_tier_rank(tier)
+		pop["rainbow"] = show_perfect_fx and fx_budget == "full" and rank >= 0 and rank <= 1
+		pop["reduce"] = _app != null and bool(_app.reduce_motion)
+		if tail:
+			pop["color"] = note.resolved_trail_color(chart, Note.DEFAULT_PATH_COLOR)
+			pop["scale"] = ns * PATH_SIZE_SCALE
+		else:
+			pop["color"] = note.resolved_color(chart, Note.DEFAULT_PATH_COLOR)
+			pop["width"] = path_head_ball_width()
 	else:
 		# Tap / Hold / Bell / Anchor 共用同一条胶囊放大淡出，中心标识按类型保留。
 		var points: PackedVector2Array
@@ -7566,6 +7586,60 @@ static func note_pop_scale(age: float, sec: float = NOTE_POP_SEC) -> float:
 	return 1.0 + (NOTE_POP_SCALE - 1.0) * (1.0 - pow(1.0 - t, 2.0))
 
 
+## Path 头/尾命中：白闪 + 从球外扩出去的一圈环，命中档 CRITICAL/PERFECT 时环上叠硬边彩虹。
+## 环永远从球外起步，不会盖住星头；reduce_motion 时只留一圈静止白环。
+func _draw_path_pop_fx(canvas: Control, pop: Dictionary, point: Vector2, age: float,
+		pop_scale: float) -> void:
+	var tail := String(pop.get("kind", "")) == "path_tail"
+	var base_radius: float
+	if tail:
+		base_radius = 13.0 * clampf(float(pop.get("scale", 1.0)) * pop_scale, 0.2, 2.0) \
+			* float(_skin()["scale"]) * PATH_SIZE_SCALE * 0.5
+	else:
+		base_radius = float(pop.get("width", 0.0)) * PATH_HEAD_BALL_RATIO * 0.5
+	if base_radius <= 0.0:
+		return
+	var layers := int(pop.get("layers", 0))
+	var reduce := bool(pop.get("reduce", false))
+	var t := clampf(age / float(pop.get("sec", NOTE_POP_SEC)), 0.0, 1.0)
+	var fade := 1.0 - t
+	if not reduce and (layers & FX_FLASH) != 0:
+		var flash := clampf(1.0 - age / 0.10, 0.0, 1.0)
+		if flash > 0.0:
+			canvas.draw_circle(point, 14.0 + 26.0 * flash, Color(1, 1, 1, 0.55 * flash))
+			canvas.draw_circle(point, 8.0 + 8.0 * flash, Color(1, 1, 1, 0.95 * flash))
+	var ring_radius := base_radius * 1.15
+	if not reduce:
+		ring_radius += (base_radius + 96.0) * (1.0 - pow(1.0 - t, 2.0))
+	if (layers & FX_CORE_RING) == 0:
+		return
+	var ring_width := 2.0 + 5.0 * fade
+	var ring_alpha := 0.85 * fade
+	if bool(pop.get("rainbow", false)):
+		_draw_path_rainbow_ring(canvas, point, ring_radius, ring_width, age, ring_alpha)
+	else:
+		canvas.draw_arc(point, ring_radius, 0.0, TAU, 48, Color(1, 1, 1, ring_alpha),
+			ring_width, false)
+
+
+## 6 段硬边色环：色相只取 5 档，age 每过 0.08s 整环换一档；每段内颜色恒定，没有渐变。
+func _draw_path_rainbow_ring(canvas: Control, point: Vector2, radius: float, width: float,
+		age: float, alpha: float) -> void:
+	_path_rainbow_points.clear()
+	_path_rainbow_colors.clear()
+	var base := int(age / PATH_RAINBOW_STEP_SEC)
+	for i in PATH_RAINBOW_SEGMENTS:
+		var hue := float((base + i) % PATH_RAINBOW_STEPS) / float(PATH_RAINBOW_STEPS)
+		var color := Color.from_hsv(hue, 0.85, 1.0, alpha * 0.95)
+		# 段内 4 小段只是让圆看起来圆；首尾同色，段与段之间是硬切。
+		for k in 5:
+			var angle := TAU * (float(i) + float(k) / 4.0) / float(PATH_RAINBOW_SEGMENTS) - PI * 0.5
+			_path_rainbow_points.append(point + Vector2(cos(angle), sin(angle)) * radius)
+			_path_rainbow_colors.append(color)
+	if _path_rainbow_points.size() >= 2:
+		canvas.draw_polyline_colors(_path_rainbow_points, _path_rainbow_colors, width, true)
+
+
 func _draw_note_pops(canvas: Control) -> void:
 	var beat_now := get_time_beat()
 	# 每个爆点的小圆攒成一批交给原生层，一次 triangle_array 提交代替逐圆 draw_circle。
@@ -7583,11 +7657,19 @@ func _draw_note_pops(canvas: Control) -> void:
 		var color: Color = pop["color"]
 		var flash := clampf(1.0 - age / 0.08, 0.0, 1.0)
 		if String(pop.get("kind", "")) == "path":
-			# 圆球外壳原地淡出，只有里面的星星放大扩散。
+			# 白闪/扩散环先画，星头球压在最上面；星星按 Tap 的 0.24s 放大淡出。
 			var point := _follow_point(pop, beat_now)
 			var width := float(pop.get("width", 0.0))
 			if _valid_point(point) and width > 0.0:
+				_draw_path_pop_fx(canvas, pop, point, age, pop_scale)
 				_draw_path_head_ball(canvas, point, Vector2.ZERO, width, color, alpha, pop_scale)
+			continue
+		if String(pop.get("kind", "")) == "path_tail":
+			var point := _follow_point(pop, beat_now)
+			if _valid_point(point):
+				_draw_path_pop_fx(canvas, pop, point, age, pop_scale)
+				_draw_path_tail(canvas, point, true, float(pop.get("scale", 1.0)) * pop_scale,
+					color, alpha)
 			continue
 		# Tap / Hold / Bell / Anchor：把整条音符（带体 + 两端圆头 + 中心标识）一起放大淡出。
 		var points: PackedVector2Array = pop["points"]
@@ -7747,7 +7829,8 @@ func _draw_pulses(canvas: Control) -> void:
 				canvas.draw_set_transform(point, 0.0, Vector2(fx_scale, fx_scale))
 			var fx_point := Vector2.ZERO if scaled else point
 			if kind == "path":
-				_draw_fx_path_head(canvas, fx_point, point, fx_scale, color, age)
+				# 星头/星尾的爆环由 note pop 自己画（先闪环、后球，球压在上面）。
+				pass
 			elif kind == "lock":
 				_draw_fx_lock(canvas, fx_point, point, fx_scale, age)
 			elif label == "MISS":
@@ -7887,21 +7970,6 @@ static func path_label_pos(point: Vector2, center: Vector2, bounds: Vector2, blo
 static func _label_fits(pos: Vector2, bounds: Vector2, block: Vector2, ascent: float, margin: float) -> bool:
 	return pos.x >= margin and pos.x + block.x <= bounds.x - margin \
 		and pos.y - ascent >= margin and pos.y + block.y <= bounds.y - margin
-
-
-func _draw_fx_path_head(canvas: Control, point: Vector2, center: Vector2, scale: float,
-		_color: Color, age: float) -> void:
-	# Path 头只留白闪 + 一圈扩散环；星头本体由 note pop 放大。
-	if age >= PATH_HEAD_FX_SEC:
-		return
-	var t := clampf(age / PATH_HEAD_FX_SEC, 0.0, 1.0)
-	var fade := 1.0 - t
-	var flash := clampf(1.0 - age / 0.10, 0.0, 1.0)
-	if flash > 0.0:
-		_queue_fx_dot(canvas, point, 14.0 + 26.0 * flash, center, scale, Color(1, 1, 1, 0.55 * flash))
-		_queue_fx_dot(canvas, point, 8.0 + 8.0 * flash, center, scale, Color(1, 1, 1, 0.95 * flash))
-	var main_radius := 12.0 + 104.0 * (1.0 - pow(1.0 - t, 2.4))
-	canvas.draw_arc(point, main_radius, 0.0, TAU, 48, Color(1, 1, 1, 0.85 * fade), 2.0 + 5.0 * fade, false)
 
 
 func _draw_fx_lock(canvas: Control, point: Vector2, center: Vector2, scale: float, age: float) -> void:

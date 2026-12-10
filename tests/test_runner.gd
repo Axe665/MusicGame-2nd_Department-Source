@@ -2345,9 +2345,8 @@ func test_unified_hit_fx_timing() -> bool:
 	near(Preview3D.note_pop_scale(0.12), 1.3, 0.0001, "halfway pop is already 1.3x")
 	near(Preview3D.PATH_BURST_SEC, 0.36, 0.0001, "path bursts last 0.36s")
 	near(Preview3D.PATH_TRACK_SEC, 0.36, 0.0001, "path track lights last 0.36s")
-	near(Preview3D.PATH_POP_SEC, 0.30, 0.0001, "path star pop lasts 0.30s")
-	near(Preview3D.note_pop_scale(0.15, Preview3D.PATH_POP_SEC), 1.3, 0.0001,
-		"path star is halfway at 0.15s")
+	near(Preview3D.note_pop_scale(0.12, Preview3D.NOTE_POP_SEC), 1.3, 0.0001,
+		"path star uses the same Tap pop curve")
 	return true
 
 
@@ -2377,7 +2376,7 @@ func test_path_hit_fx_follows_ring() -> bool:
 	var pop: Dictionary = p2._note_pops[0]
 	var follow: Dictionary = pop.get("follow", {})
 	eq(String(follow.get("follow", "")), "path", "path pop follows the ring instead of a frozen pixel")
-	near(float(pop.get("sec", 0.0)), Preview3D.PATH_POP_SEC, 0.0001, "path pop lasts 0.30s")
+	near(float(pop.get("sec", 0.0)), Preview3D.NOTE_POP_SEC, 0.0001, "path pop uses the Tap 0.24s")
 	p2.queue_free()
 	return true
 
@@ -11036,13 +11035,13 @@ func test_track_hit_pulse_width() -> bool:
 	return true
 
 
-## Path 星头跟环的屏幕半径走；16:9 基准 40.5px，环放大 1.5 倍时同步到 60.8px。
+## Path 星头跟环的屏幕半径走；16:9 基准 36.0px，环放大 1.5 倍时同步到 54.0px。
 func test_path_head_ball_scale() -> bool:
 	var preview := Preview3D.new()
 	preview._avg_radius_cache = 330.0
-	near(preview.path_head_ball_width(), 40.5144, 0.001, "the 16:9 reference keeps the enlarged path head width")
+	near(preview.path_head_ball_width(), 36.0162, 0.001, "the 16:9 reference keeps the 16% path head width")
 	preview._avg_radius_cache = 495.0
-	near(preview.path_head_ball_width(), 60.7716, 0.001, "a larger ring grows the path head width with it")
+	near(preview.path_head_ball_width(), 54.0243, 0.001, "a larger ring grows the path head width with it")
 	preview.free()
 	return true
 
@@ -11067,6 +11066,15 @@ func test_path_head_pop_uses_ball() -> bool:
 		"path pop scales the whole head ball")
 	ok(not pop.has("base") and not pop.has("arc_base"),
 		"path pop no longer draws the flat landing ring")
+	preview.add_note_pop("path", note, 2.0, "GREAT")
+	eq(bool(preview._note_pops[1].get("rainbow", true)), false, "GREAT path hit gets no rainbow")
+	preview.add_note_pop("path", note, 2.0, "CRITICAL")
+	eq(bool(preview._note_pops[2].get("rainbow", false)), true, "CRITICAL path hit gets the rainbow ring")
+	preview.add_note_pop("path_tail", note, 3.0, "FULL")
+	var tail: Dictionary = preview._note_pops[3]
+	near(float(tail.get("sec", 0.0)), Preview3D.NOTE_POP_SEC, 0.0001, "path tail pop uses Tap timing")
+	eq(String((tail.get("follow", {}) as Dictionary).get("follow", "")), "path",
+		"path tail pop follows the ring too")
 	var star := Preview3D._star_polygon(Vector2.ZERO, 10.0)
 	eq(star.size(), 10, "star head is a 10-point polygon")
 	near(star[0].length(), 10.0, 0.001, "star tip reaches its radius")
