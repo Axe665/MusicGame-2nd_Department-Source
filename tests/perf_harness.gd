@@ -99,9 +99,10 @@ const STALL_MS := 8.0
 ## 写基线时收录的指标后缀，以及额外的结构指标。
 const BASELINE_SUFFIXES := ["work_p50_ms", "work_p90_ms"]
 const BASELINE_EXTRA_KEYS := ["editor_idle.nodes", "ring_idle.nodes", "editor_idle.memory_mb"]
-## 不写进基线、也不进门禁的键。playtest_swipe 的帧内工作量在平台/采样长度之间分叉：
-## Linux runner 实测 p50 0.4ms / p90 1.8ms，Windows 是 2.6/3.1——p50 不可移植，只留 p90。
-const BASELINE_SKIP := ["playtest_swipe.work_p50_ms"]
+## 不写进基线、也不进门禁的键。playtest_swipe 的帧内工作量在两次 CI run 之间就
+## 摆动了一个数量级（work_p50 0.4 vs 2.6ms，work_p90 0.42 vs 1.83ms），40 帧窗口
+## 下任何分位都不可靠；它照常打印，只是不当门禁。
+const BASELINE_SKIP := ["playtest_swipe.work_p50_ms", "playtest_swipe.work_p90_ms"]
 
 
 func _ready() -> void:

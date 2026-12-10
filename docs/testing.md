@@ -86,7 +86,7 @@ godot --headless --path . res://tests/replay_integration.tscn      # 回放集�
 
 CI 的 `perf` job 是性能回退门禁，只锁定稳定的指标：帧内 CPU 的 `work_p50`/`work_p90`（一帧从 `process_frame` 恢复算起，到最后一个节点 `_process` 结束为节点阶段，再到绘制探针 `_draw` 为绘制阶段）、节点数和内存。容差 2×，再按 `calibration_ms` 随机器算力缩放。基线记录在 CI 的 `ubuntu-24.04` runner 上（`recorded_on: Linux`），所以 CI 上就是「实测值的 2 倍」；本地算力不同时按 `calibration_ms` 自动放宽，Windows 开发机实测约 1.7×。这个 job 目前设为 `continue-on-error`，不阻塞合并。
 
-`playtest_swipe.work_p50_ms` 不写进基线、也不进门禁（`BASELINE_SKIP`）：该场景的每帧工作量在平台之间分叉（Linux runner 实测 p50 0.4ms / p90 1.8ms，Windows 2.6/3.1ms），p50 不可移植，只留 p90。
+`playtest_swipe` 的 `work_p50`/`work_p90` 不写进基线、也不进门禁（`BASELINE_SKIP`）：两次 CI run 之间该场景的帧内工作量就摆动了一个数量级（p50 0.4 vs 2.6ms，p90 0.42 vs 1.83ms），40 帧窗口下任何分位都不可靠；它照常打印，只是不当门禁。
 
 早期用的是「帧间隔 − 主循环地板」：p50 尚可，但 p95 对单帧噪声没有分辨力——本机实测空场景地板 6.9ms、偶发 15.6ms（Windows 计时器粒度），零工作的场景也能被一帧卡顿推到 8ms 以上，于是 `ring_playback`/`ring_all_zoom` 的 0.2ms 基线在本机长期红着（CI 上因为算力缩放到 1.07×、上限 0.43ms 而侥幸通过，掩盖了这个问题）。改成帧内计时后，压 12 个满载进程（32 核机器，CPU 占用 61%）时同一条命令仍然通过：`work_*` 上浮 25–45%，`calibration_ms` 从 35 涨到 79 自动放宽上限；而把基线调小一半再跑，门禁照常报 `PERF_FAIL` 并退出 1。
 

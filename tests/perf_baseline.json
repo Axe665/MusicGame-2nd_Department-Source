@@ -9,7 +9,6 @@
     "playtest.work_p90_ms": 2.05,
     "playtest_fx.work_p50_ms": 8.3,
     "playtest_fx.work_p90_ms": 8.57,
-    "playtest_swipe.work_p90_ms": 1.83,
     "ring_all_zoom.work_p50_ms": 5.15,
     "ring_all_zoom.work_p90_ms": 5.25,
     "ring_idle.nodes": 2100.0,
