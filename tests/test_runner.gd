@@ -245,6 +245,7 @@ func _initialize() -> void:
 		"test_video_export_even_size",
 		"test_video_export_disk_estimate",
 		"test_video_export_ffmpeg_args",
+		"test_video_export_ffmpeg_binaries",
 		"test_video_export_faststart",
 		"test_ring_tilt_keeps_center",
 		"test_note_color_palette",
@@ -5900,6 +5901,20 @@ func test_video_export_ffmpeg_args() -> bool:
 		"args": ["-vf", "format=nv12,hwupload", "-c:v", "h264_qsv"]}, "")
 	eq(qsv.count("-vf"), 1, "encoder-specific -vf is not duplicated")
 	exporter.free()
+	return true
+
+
+## 探测按「二进制 × 编码器」缓存，候选列表必须真实存在且去重，否则同一条 PATH
+## 会被探测两遍（内置那份崩溃时每次多等一个超时）。
+func test_video_export_ffmpeg_binaries() -> bool:
+	var bins := VideoExport._ffmpeg_binaries()
+	if MediaIO.has_ffmpeg():
+		ok(not bins.is_empty(), "a resolved ffmpeg is in the candidate list")
+	for path in bins:
+		ok(FileAccess.file_exists(String(path)), "ffmpeg candidate exists: %s" % path)
+	for i in bins.size():
+		for j in range(i + 1, bins.size()):
+			ok(bins[i] != bins[j], "ffmpeg candidates are deduped")
 	return true
 
 

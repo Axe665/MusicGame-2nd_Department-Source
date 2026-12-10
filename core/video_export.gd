@@ -30,7 +30,10 @@ var _cancel := false
 var restore_frame_cap: Callable
 ## 编码器探测要真编码一帧（~2s）。缓存跨实例复用：同一台机器反复导出不必重探。
 static var _chosen: Dictionary = {}
-static var _listed: Dictionary = {}
+## 探测结果按「二进制 × 编码器」缓存：内置 ffmpeg 崩掉时不必每次导出都再崩一遍。
+static var _smoked: Dictionary = {}
+## 探测一帧的最长等待：驱动卡死时 kill 掉，别把编辑器一起冻住。
+const PROBE_TIMEOUT_MS := 3000
 
 ## 写线程独占 stdin（FileAccess 不是线程安全的），主线程只往有界队列里放帧。
 ## 队列满时渲染停下等编码，编码变慢不会再让每帧都卡在管道写里。
@@ -51,22 +54,42 @@ var _written := 0
 func pick_encoder() -> Dictionary:
 	if not _chosen.is_empty():
 		return _chosen
-	var ffmpeg := _ffmpeg()
-	if ffmpeg.is_empty():
-		return {}
-	var listed := _list_encoders(ffmpeg)
+	_chosen = _pick()
+	if not _chosen.is_empty():
+		print("[ve] 使用编码器 %s（%s）" % [
+			String(_chosen["name"]), String(_chosen["ffmpeg"])])
+	return _chosen
+
+
+## 每个二进制都用整份 _candidates() 顺序试：先内置 ffmpeg 的硬件编码，
+## 再系统 ffmpeg 的硬件编码，最后才轮到 libx264。
+## 同一个编码器在内置那份崩了、换系统那份能跑，也必须换二进制重试。
+func _pick() -> Dictionary:
+	var binaries := _ffmpeg_binaries()
 	var wanted := _pref_name()
+	# 显式指定优先，但仍然逐二进制试：跑不了就按下面的兜底顺序回退。
 	if not wanted.is_empty():
+		for ffmpeg in binaries:
+			for cand in _candidates():
+				if String(cand["name"]) != wanted:
+					continue
+				var forced := _try(ffmpeg, cand)
+				if not forced.is_empty():
+					return forced
+	for ffmpeg in binaries:
 		for cand in _candidates():
-			if String(cand["name"]) == wanted and listed.has(wanted) and _smoke(ffmpeg, cand):
-				_chosen = cand
-				return _chosen
-	for cand in _candidates():
-		if not listed.has(String(cand["name"])):
-			continue
-		if _smoke(ffmpeg, cand):
-			_chosen = cand
-			return _chosen
+			if String(cand["name"]) == "libx264":
+				continue
+			var hit := _try(ffmpeg, cand)
+			if not hit.is_empty():
+				return hit
+	for ffmpeg in binaries:
+		for cand in _candidates():
+			if String(cand["name"]) != "libx264":
+				continue
+			var sw := _try(ffmpeg, cand)
+			if not sw.is_empty():
+				return sw
 	return {}
 
 
@@ -105,20 +128,42 @@ func _ffmpeg() -> String:
 	# 必须走 exe()：ffmpeg_exe 只是「用户手动指定」的设置值，默认是哨兵 "ffmpeg"。
 	# 直接返回它的话，装了内置 ffmpeg 但 PATH 里没有 ffmpeg 的机器会拿到一个执行不起来的字符串，
 	# 打击音轨会静默丢掉。
-	return MediaIO.exe() if MediaIO.has_ffmpeg() else ""
+	if MediaIO.has_ffmpeg():
+		return MediaIO.exe()
+	# 内置那份跑不起来（例如 libva 版本对不上会 SIGABRT）时，封装/转码仍可交给系统那份额外的。
+	return _path_ffmpeg()
 
 
-func _list_encoders(ffmpeg: String) -> Dictionary:
-	if not _listed.is_empty():
-		return _listed
-	var out: Array = []
-	OS.execute(ffmpeg, ["-hide_banner", "-encoders"], out, true, false)
-	var text := "\n".join(out)
-	var names := {}
-	for cand in _candidates():
-		names[String(cand["name"])] = text.contains(String(cand["name"]))
-	_listed = names
-	return _listed
+## 编码候选二进制：内置（或用户指定）那份优先，再 PATH 里的系统 ffmpeg。
+## 内置 ffmpeg 在部分驱动上会直接崩，所以两者都要独立探测。
+static func _ffmpeg_binaries() -> Array:
+	var list: Array = []
+	var primary := MediaIO.exe().strip_edges()
+	# 哨兵 "ffmpeg" 表示没有内置/手动指定的路径，交给下面的 PATH 搜索，避免重复探测。
+	if not primary.is_empty() and primary != "ffmpeg" and FileAccess.file_exists(primary):
+		list.append(primary)
+	var system := _path_ffmpeg()
+	if not system.is_empty() and not list.has(system):
+		list.append(system)
+	return list
+
+
+## PATH 里第一个 ffmpeg（Windows 是 ffmpeg.exe）。找不到返回空串。
+static func _path_ffmpeg() -> String:
+	var exe_name := "ffmpeg.exe" if OS.get_name() == "Windows" else "ffmpeg"
+	var sep := ";" if OS.get_name() == "Windows" else ":"
+	for dir in OS.get_environment("PATH").split(sep, false):
+		var path := dir.path_join(exe_name)
+		if FileAccess.file_exists(path):
+			return path
+	return ""
+
+
+## 提示里要能看出用的是哪份 ffmpeg：内置那份路径很长，只写「内置」。
+func _bin_label(ffmpeg: String) -> String:
+	if ffmpeg == MediaIO.exe():
+		return "内置 ffmpeg"
+	return "系统 ffmpeg（%s）" % ffmpeg
 
 
 ## VAAPI 的设备名各机器不同，逐个 renderD* 试一遍。
@@ -147,18 +192,43 @@ func _probe_args(cand: Dictionary, device: String) -> Array:
 	return args
 
 
-## 真编码一帧到 null（不落盘、能拿退出码）。只写文件再看大小会把
+## 用某个二进制真编码一帧到 null（不落盘、能拿退出码）。只写文件再看大小会把
 ## 「ffmpeg 装坏了」和「这台机器没这个硬件」混在一起。
-func _smoke(ffmpeg: String, cand: Dictionary) -> bool:
-	var devices := _vaapi_devices() if String(cand["name"]) == "h264_vaapi" else [""]
-	for device in devices:
-		var args: Array = ["-hide_banner", "-loglevel", "error",
-			"-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1:r=10",
-			"-frames:v", "1"] + _probe_args(cand, String(device)) + ["-f", "null", "-"]
-		var code := OS.execute(ffmpeg, args, [], true, false)
-		if code == 0:
-			return true
-	return false
+## 结果按 (二进制, 编码器) 缓存；命中缓存时连进程都不起。
+func _try(ffmpeg: String, cand: Dictionary) -> Dictionary:
+	var name := String(cand["name"])
+	var key := ffmpeg + "\n" + name
+	if not _smoked.has(key):
+		var devices := _vaapi_devices() if name == "h264_vaapi" else [""]
+		var hit := {}
+		for device in devices:
+			var args: Array = ["-hide_banner", "-loglevel", "error",
+				"-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1:r=10",
+				"-frames:v", "1"] + _probe_args(cand, String(device)) + ["-f", "null", "-"]
+			var code := _run_probe(ffmpeg, args)
+			if code == 0:
+				hit = cand.duplicate()
+				hit["ffmpeg"] = ffmpeg
+				hit["device"] = String(device)
+				break
+			print("[ve] 编码器 %s 在 %s 上不可用（退出码 %d）" % [name, ffmpeg, code])
+		_smoked[key] = hit
+	return _smoked[key]
+
+
+## 探测子进程。OS.execute 没有超时，驱动卡住时会把编辑器一起冻住；
+## 自己轮询退出码，超时就 kill（kill 会顺带收尸，之后不要再 is_process_running）。
+func _run_probe(ffmpeg: String, args: Array) -> int:
+	var pid := OS.create_process(ffmpeg, args)
+	if pid <= 0:
+		return -1
+	var deadline := Time.get_ticks_msec() + PROBE_TIMEOUT_MS
+	while OS.is_process_running(pid):
+		if Time.get_ticks_msec() >= deadline:
+			OS.kill(pid)
+			return -2
+		OS.delay_msec(10)
+	return OS.get_process_exit_code(pid)
 
 
 ## 输入用 Viewport 回读的 rgb24：Forward+ 的 get_image() 本来就是 RGB8，
@@ -205,9 +275,7 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 		_running = false
 		finished.emit("", "找不到可用的 H.264 编码器（需要外部 ffmpeg）")
 		return
-	var device := ""
-	if String(encoder["name"]) == "h264_vaapi":
-		device = String(_smoke_device(String(encoder["name"])))
+	var device := String(encoder.get("device", ""))
 	# yuv420p 要求宽高都是偶数：自定义尺寸向下取偶，最多各丢 1px。
 	var out_size := _even_size(size)
 	var span := maxf(1.0, end_ms - start_ms)
@@ -224,7 +292,7 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 	# -frames:v：少写帧时让 ffmpeg 自己按下限收尾，和下面 written != total 一起兜底。
 	var args: Array = _input_args(out_size) + _probe_args(encoder, device) + [
 		"-an", "-frames:v", str(total), "-y", temp]
-	var pipe := OS.execute_with_pipe(_ffmpeg(), args, false)
+	var pipe := OS.execute_with_pipe(String(encoder["ffmpeg"]), args, false)
 	if pipe.is_empty():
 		_running = false
 		finished.emit("", "启动 ffmpeg 失败")
@@ -316,7 +384,9 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 	var written := _written
 	_restore_frames(previous_frames)
 	AudioServer.set_bus_mute(AudioServer.get_bus_index("Master"), previous_mute)
-	print("[ve] %dx%d@%d total=%d written=%d device=%s" % [out_size.x, out_size.y, fps, total, written, device])
+	print("[ve] %dx%d@%d total=%d written=%d device=%s encoder=%s(%s)" % [
+		out_size.x, out_size.y, fps, total, written, device,
+		String(encoder["name"]), String(encoder["ffmpeg"])])
 
 	var deadline := Time.get_ticks_msec() + 120000
 	while pid > 0 and OS.is_process_running(pid) and Time.get_ticks_msec() < deadline:
@@ -427,8 +497,9 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 			mismatch = " ⚠ 判定与录制不一致（命中 %d/%d，失误 %d/%d，最大连击 %d/%d）" % [
 				int(judged["hit"]), want_hit, int(judged["miss"]), want_miss,
 				int(judged["combo"]), want_combo]
-	finished.emit(out_path, "已导出 %s（%s %dx%d@%d %.2fs%s%s）" % [
-		out_path.get_file(), String(encoder["name"]), out_size.x, out_size.y, fps, expected, audio_note, mismatch])
+	finished.emit(out_path, "已导出 %s（%s · %s %dx%d@%d %.2fs%s%s）" % [
+		out_path.get_file(), String(encoder["name"]), _bin_label(String(encoder["ffmpeg"])),
+		out_size.x, out_size.y, fps, expected, audio_note, mismatch])
 
 
 ## 等一帧画完。窗口被遮挡/最小化时引擎可能不再发 frame_post_draw，
@@ -629,18 +700,6 @@ func _sfx_pcm(path: String) -> PackedFloat32Array:
 ## 成片时长（秒）。ffprobe 不在就退回 ffmpeg 的 -i 输出，都拿不到就返回 0（跳过校验）。
 func _probe_duration(path: String) -> float:
 	return MediaIO.probe_video_duration(ProjectSettings.globalize_path(path))
-
-
-func _smoke_device(encoder_name: String) -> String:
-	var ffmpeg := _ffmpeg()
-	for device in _vaapi_devices():
-		var args: Array = ["-hide_banner", "-loglevel", "error",
-			"-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1:r=10", "-frames:v", "1",
-			"-vaapi_device", device, "-vf", "format=nv12,hwupload", "-c:v", encoder_name,
-			"-qp", "23", "-f", "null", "-"]
-		if OS.execute(ffmpeg, args, [], true, false) == 0:
-			return device
-	return ""
 
 
 func _remove_quietly(path: String) -> void:
