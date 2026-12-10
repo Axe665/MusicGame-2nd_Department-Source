@@ -43,6 +43,9 @@ const CURSOR_MAIN_RADIUS := 14.0
 const CURSOR_MAIN_STROKE := 2.6
 ## 星头球半径 = 光标主环直径 × 这个比例。原来 1.15 太小，按用户要求放大 1.5×。
 const PATH_HEAD_BALL_RATIO := 1.725
+## 整颗星头相对旧版的放大倍数：球、球内星星/箭头、落点引导环、等待环一起放大。
+## 光标 1.7× 时球径占环径 13.6% → 18%，和 maimai 的滑条星头观感对齐。
+const PATH_HEAD_GROW := 1.324
 ## 球内五角星外接半径 / 球半径：留出白环和箭头的位置。
 const PATH_HEAD_STAR_RATIO := 0.8
 ## 判定环上的 Seek 弧带厚度：和 Tap 完全一致（18，按音符缩放）。
@@ -5827,14 +5830,14 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 	if head_fade > 0.01 and _valid_point(ring_head):
 		_draw_path_circle(canvas, ring_head, hs * PATH_SIZE_SCALE * PATH_HEAD_SCALE, accent, head_fade, ring_mul)
 		# 重叠 Path 用不同明度的外环区分星头。
-		canvas.draw_arc(ring_head, 28.0 * hs * PATH_SIZE_SCALE * PATH_HEAD_SCALE * ring_mul, 0.0, TAU, 30, Color(accent.r, accent.g, accent.b, 0.95 * head_fade), 2.4, false)
+		canvas.draw_arc(ring_head, 28.0 * hs * PATH_SIZE_SCALE * PATH_HEAD_SCALE * ring_mul * PATH_HEAD_GROW, 0.0, TAU, 30, Color(accent.r, accent.g, accent.b, 0.95 * head_fade), 2.4, false)
 		# 音符编号只在编辑器和调试叠层里显示，试玩时不添乱。
 		if not playtest_mode or show_debug:
 			canvas.draw_string(UITheme.mono_font(), ring_head + Vector2(14, -13), "#%d" % note.id, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(accent.r, accent.g, accent.b, 0.9 * head_fade))
 		# 头部的白色箭头指向轨迹内侧，进一步区分头和尾；没有轨迹时不画。
 		var ahead := _path_screen_point(chart, note, minf(total, maxf(0.05, total * 0.08)), t, true, 1.0)
 		if trail_on and _valid_point(ahead):
-			_draw_arrowhead(canvas, ring_head + (ahead - ring_head).normalized() * 29.0 * hs * PATH_SIZE_SCALE, ahead - ring_head, Color(1, 1, 1, 0.95 * head_fade))
+			_draw_arrowhead(canvas, ring_head + (ahead - ring_head).normalized() * 29.0 * hs * PATH_SIZE_SCALE * PATH_HEAD_GROW, ahead - ring_head, Color(1, 1, 1, 0.95 * head_fade))
 		if show_debug:
 			canvas.draw_string(UITheme.bold_font(), ring_head + Vector2(-12, -22), "PATH", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(UITheme.CORAL.r, UITheme.CORAL.g, UITheme.CORAL.b, 0.85))
 	# 星头球：判定前从圆心飞到落点，判定后沿轨迹前进。
@@ -5867,8 +5870,8 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 	if wait_mode != "off" and wait_state.y > 0.0 and _valid_point(ring_head):
 		# Shrinking mode lands exactly on the original blue head ring; the progress
 		# arc retains its larger radius so it remains readable outside the guide ball.
-		var head_radius := 28.0 * hs * PATH_SIZE_SCALE * PATH_HEAD_SCALE * ring_mul
-		var wait_radius := head_radius if wait_mode == "shrink" else maxf(head_radius, 24.0 * hs * PATH_SIZE_SCALE)
+		var head_radius := 28.0 * hs * PATH_SIZE_SCALE * PATH_HEAD_SCALE * ring_mul * PATH_HEAD_GROW
+		var wait_radius := head_radius if wait_mode == "shrink" else maxf(head_radius, 24.0 * hs * PATH_SIZE_SCALE * PATH_HEAD_GROW)
 		_draw_path_wait_indicator(canvas, ring_head, wait_radius,
 			wait_state.x, wait_state.y * dim * trail_fade, wait_mode, accent)
 
@@ -5889,7 +5892,7 @@ func path_head_scale() -> float:
 
 ## Path 星头按环的屏幕半径缩放：同一份谱在任何分辨率/比例下都占环的同一比例。
 func path_head_ball_width() -> float:
-	return cursor_main_diameter(cursor_scale) * path_head_scale()
+	return cursor_main_diameter(cursor_scale) * path_head_scale() * PATH_HEAD_GROW
 
 
 func _path_head_tangent(chart: Chart, note: Note, beat: float, relative: float, point: Vector2) -> Vector2:
@@ -6341,7 +6344,7 @@ func _stroke_band(canvas: Control, points: PackedVector2Array, color: Color, wid
 func _draw_path_circle(canvas: Control, point: Vector2, scale: float, color: Color, alpha: float, ring_mul: float = 1.0) -> void:
 	if not _valid_point(point):
 		return
-	var s := clampf(scale, 0.2, 2.0) * float(_skin()["scale"]) * PATH_SIZE_SCALE * PATH_HEAD_SCALE
+	var s := clampf(scale, 0.2, 2.0) * PATH_HEAD_GROW * float(_skin()["scale"]) * PATH_SIZE_SCALE * PATH_HEAD_SCALE
 	_blit_sized(canvas, NoteSkin.soft_dot(), point, 62.0 * s * ring_mul, Color(color.r, color.g, color.b, 0.16 * alpha))
 	_blit_sized(canvas, NoteSkin.dot_core(), point, 48.0 * s * ring_mul, Color(0, 0, 0, 0.30 * alpha))
 	_blit_sized(canvas, NoteSkin.ring_line(), point, 48.0 * s * ring_mul, Color(1, 1, 1, 0.30 * alpha))

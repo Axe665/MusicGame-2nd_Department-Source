@@ -11021,13 +11021,13 @@ func test_track_hit_pulse_width() -> bool:
 	return true
 
 
-## Path 星头跟环的屏幕半径走；16:9 保持 30.6px，环放大 1.5 倍时同步到 45.9px。
+## Path 星头跟环的屏幕半径走；16:9 基准 40.5px，环放大 1.5 倍时同步到 60.8px。
 func test_path_head_ball_scale() -> bool:
 	var preview := Preview3D.new()
 	preview._avg_radius_cache = 330.0
-	near(preview.path_head_ball_width(), 30.6, 0.001, "the 16:9 reference keeps the old path head width")
+	near(preview.path_head_ball_width(), 40.5144, 0.001, "the 16:9 reference keeps the enlarged path head width")
 	preview._avg_radius_cache = 495.0
-	near(preview.path_head_ball_width(), 45.9, 0.001, "a larger ring grows the path head width with it")
+	near(preview.path_head_ball_width(), 60.7716, 0.001, "a larger ring grows the path head width with it")
 	preview.free()
 	return true
 
