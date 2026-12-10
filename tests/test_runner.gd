@@ -2347,7 +2347,7 @@ func test_unified_hit_fx_timing() -> bool:
 	near(Preview3D.FX_BURST_SEC, 0.24, 0.0001, "every tier burst lasts 0.24s")
 	near(Preview3D.FX_FLASH_SEC, 0.12, 0.0001, "flash is 0.12s")
 	near(Preview3D.note_pop_scale(0.12), 1.3, 0.0001, "halfway pop is already 1.3x")
-	near(Preview3D.PATH_BURST_SEC, 0.36, 0.0001, "path bursts last 0.36s")
+	near(Preview3D.PATH_BURST_SEC, 0.46, 0.0001, "path bursts last 0.46s")
 	near(Preview3D.PATH_TRACK_SEC, 0.36, 0.0001, "path track lights last 0.36s")
 	near(Preview3D.note_pop_scale(0.12, Preview3D.NOTE_POP_SEC), 1.3, 0.0001,
 		"path star uses the same Tap pop curve")
@@ -2361,7 +2361,7 @@ func test_path_hit_fx_follows_ring() -> bool:
 		{"follow": "path", "local": Vector2(0.5, 0.5)}, Preview3D.PATH_BURST_SEC)
 	var pulse: Dictionary = preview._pulses[0]
 	eq(String(pulse["follow"].get("follow", "")), "path", "path head keeps a live ring anchor")
-	near(float(pulse["fx_sec"]), 0.36, 0.0001, "path pulses keep their own burst length")
+	near(float(pulse["fx_sec"]), 0.46, 0.0001, "path pulses keep their own burst length")
 	preview.add_track_hit(90.0, Color.WHITE, 45.0, Preview3D.PATH_TRACK_SEC)
 	near(float(preview._track_hits[0]["sec"]), 0.36, 0.0001, "track light can outlive the default")
 	preview.free()
@@ -11442,7 +11442,10 @@ func test_path_head_pop_uses_ball() -> bool:
 		"path pop scales the whole head ball")
 	ok(not pop.has("base") and not pop.has("arc_base"),
 		"path pop no longer draws the flat landing ring")
-	near(Preview3D.PATH_STAR_FLY, 2.6, 0.0001, "path star flies out well past the ball")
+	near(Preview3D.PATH_POP_SCALE, 2.2, 0.0001, "path head scales the whole ball to 2.2x")
+	near(Preview3D.path_pop_scale(Preview3D.NOTE_POP_SEC), 2.2, 0.001,
+		"path pop reaches 2.2x at the end")
+	near(Preview3D.path_pop_scale(0.0), 1.0, 0.001, "path pop starts at 1x")
 	preview.add_note_pop("path_tail", note, 3.0)
 	var tail: Dictionary = preview._note_pops[1]
 	near(float(tail.get("sec", 0.0)), Preview3D.NOTE_POP_SEC, 0.0001, "path tail pop uses Tap timing")
