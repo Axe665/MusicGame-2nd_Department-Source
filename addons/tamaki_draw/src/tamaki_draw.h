@@ -10,6 +10,7 @@
 #include <godot_cpp/variant/packed_float64_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/packed_vector2_array.hpp>
+#include <godot_cpp/variant/packed_vector4_array.hpp>
 #include <godot_cpp/variant/projection.hpp>
 #include <godot_cpp/variant/transform3d.hpp>
 
@@ -93,6 +94,8 @@ public:
 
 	PackedVector2Array scale_points(const PackedVector2Array &p_points, const Vector2 &p_center,
 			double p_factor) const;
+
+	Dictionary rects(const PackedVector4Array &p_rects, const PackedColorArray &p_colors) const;
 
 	Dictionary sparks(const PackedVector2Array &p_ring, const PackedByteArray &p_gaps,
 			const PackedFloat64Array &p_angles, const PackedFloat64Array &p_radii,

@@ -760,6 +760,45 @@ Dictionary TamakiDraw::sparks(const PackedVector2Array &p_ring, const PackedByte
 	return out;
 }
 
+Dictionary TamakiDraw::rects(const PackedVector4Array &p_rects, const PackedColorArray &p_colors) const {
+	// 每个矩形 4 顶点 / 6 索引，顶点坐标和颜色逐位等于 CanvasItem.draw_rect 的四边形，
+	// 所以整批一次提交和逐条 draw_rect 的画面完全一致（只有提交次数变少）。
+	const int count = MIN(p_rects.size(), p_colors.size());
+	PackedVector2Array verts;
+	PackedColorArray colors;
+	PackedInt32Array indices;
+	verts.resize(count * 4);
+	colors.resize(count * 4);
+	indices.resize(count * 6);
+	int v = 0;
+	int idx = 0;
+	for (int i = 0; i < count; ++i) {
+		const Vector4 r = p_rects[i];
+		const Vector2 high = Vector2(r.x + r.z, r.y + r.w);
+		const Color color = p_colors[i];
+		verts[v] = Vector2(r.x, r.y);
+		verts[v + 1] = Vector2(high.x, r.y);
+		verts[v + 2] = high;
+		verts[v + 3] = Vector2(r.x, high.y);
+		colors[v] = color;
+		colors[v + 1] = color;
+		colors[v + 2] = color;
+		colors[v + 3] = color;
+		indices[idx++] = v;
+		indices[idx++] = v + 1;
+		indices[idx++] = v + 2;
+		indices[idx++] = v;
+		indices[idx++] = v + 2;
+		indices[idx++] = v + 3;
+		v += 4;
+	}
+	Dictionary out;
+	out["points"] = verts;
+	out["colors"] = colors;
+	out["indices"] = indices;
+	return out;
+}
+
 void TamakiDraw::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("available"), &TamakiDraw::available);
 	ClassDB::bind_method(D_METHOD("ribbon", "ring", "normals", "gaps", "width", "z", "with_uvs"), &TamakiDraw::ribbon,
@@ -798,6 +837,7 @@ void TamakiDraw::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("path_metrics", "points", "erased"), &TamakiDraw::path_metrics);
 	ClassDB::bind_method(D_METHOD("scale_points", "points", "center", "factor"),
 			&TamakiDraw::scale_points);
+	ClassDB::bind_method(D_METHOD("rects", "rects", "colors"), &TamakiDraw::rects);
 	ClassDB::bind_method(D_METHOD("sparks", "ring", "gaps", "angles", "radii", "sizes", "ages", "lives",
 			"colors", "octagon", "ring_transform", "camera_transform", "projection", "viewport_size"),
 			&TamakiDraw::sparks);

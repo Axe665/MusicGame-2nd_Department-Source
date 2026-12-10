@@ -163,6 +163,14 @@ static func chevron_quads(points: PackedVector2Array, directions: PackedVector2A
 	return _backend.chevron_quads(points, directions, size)
 
 
+## 实心矩形整批三角化：{points, colors, indices}（每矩形 4 顶点 / 6 索引）。
+## 顶点坐标与颜色和逐条 draw_rect 的四边形逐位相同。不可用时返回空字典。
+static func rects(rects: PackedVector4Array, colors: PackedColorArray) -> Dictionary:
+	if not available() or not _backend.has_method("rects"):
+		return {}
+	return _backend.rects(rects, colors)
+
+
 ## 轨迹采样：累计弧长 + 按擦除/无效点切 run。返回 {distances, runs, starts}。
 static func path_metrics(points: PackedVector2Array, erased: Array) -> Dictionary:
 	if not available() or not _backend.has_method("path_metrics"):

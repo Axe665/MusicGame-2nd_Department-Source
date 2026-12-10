@@ -74,6 +74,7 @@ func _initialize() -> void:
 		"test_native_path_geometry_diff",
 		"test_native_fx_geometry_diff",
 		"test_native_render_geometry_diff",
+		"test_native_rects",
 		"test_audio_duck_sources",
 		"test_prewarm_visuals",
 		"test_hitch_snapshot",
@@ -2032,6 +2033,28 @@ func test_native_fx_geometry_diff() -> bool:
 
 
 ## 新增原生几何（弧采样/Path 本地点/成对条带/星形/箭头/轨迹分段）与 GDScript 逐元素一致。
+func test_native_rects() -> bool:
+	ok(NativeDraw.available(), "native draw extension is loaded for rect batching")
+	# 4 顶点 / 6 索引的实心四边形，顺序与 CanvasItem.draw_rect 的四边形一致。
+	var rects := PackedVector4Array([Vector4(10, 20, 30, 40), Vector4(-5, 0, 2, 3)])
+	var colors := PackedColorArray([Color(1, 0, 0, 0.5), Color(0, 1, 0, 1)])
+	var batch := NativeDraw.rects(rects, colors)
+	var points: PackedVector2Array = batch.get("points", PackedVector2Array())
+	var batch_colors: PackedColorArray = batch.get("colors", PackedColorArray())
+	var indices: PackedInt32Array = batch.get("indices", PackedInt32Array())
+	ok(points.size() == 8, "rects: 4 vertices per rect")
+	ok(batch_colors.size() == 8 and indices.size() == 12, "rects: colors and indices sized per rect")
+	ok(points[0] == Vector2(10, 20) and points[1] == Vector2(40, 20)
+		and points[2] == Vector2(40, 60) and points[3] == Vector2(10, 60),
+		"rects: quad corners match the rect")
+	ok(batch_colors[0] == Color(1, 0, 0, 0.5) and batch_colors[4] == Color(0, 1, 0, 1),
+		"rects: per-rect color")
+	ok(indices[0] == 0 and indices[1] == 1 and indices[2] == 2
+		and indices[3] == 0 and indices[4] == 2 and indices[5] == 3,
+		"rects: two triangles with the top-left/bottom-right diagonal")
+	return true
+
+
 func test_native_render_geometry_diff() -> bool:
 	ok(NativeDraw.available(), "native draw extension is loaded for render geometry")
 	var chart := DemoChart.make_demo()

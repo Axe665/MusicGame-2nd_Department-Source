@@ -543,3 +543,34 @@ id→音符缓存（O(选中数)），不再遍历 `chart.notes`。同机对照�
 
 剩余 4.7ms 是大面积半透明填充本身的带宽成本（多条光带互相重叠），不是提交次数；
 要继续降只能减少重叠面积，属于可见改动，没有做。
+
+## 2026-12-10：时间轴矩形改走原生整批 —— 实测更慢，没有启用
+
+想法：把 `charter/ring_timeline.gd` 每帧的数千条 `draw_rect` 攒成
+`PackedVector4Array` + 颜色，交给 `TamakiDraw.rects()` 一次生成
+`{points, colors, indices}`（每矩形 4 顶点 / 6 索引，坐标与颜色逐位等于
+`CanvasItem.draw_rect` 的四边形），每轨提交一次 `canvas_item_add_triangle_array`。
+
+实测（10k 音符 / 200 关键帧，1600×900，DISPLAY=:1，同一台机、同一份截图状态）：
+
+| 场景（`perf_harness`，40 帧） | 改前 p50 | 改后 p50 | draw_calls_2d |
+|---|---|---|---|
+| `ring_key_drag` | 4.8ms | 6.1ms | 458 → 460 |
+| `ring_all_zoom` | 7.0ms | 7.9ms | 325 → 327 |
+| `ring_scrub` | 3.9ms | 3.9ms | 501 → 505 |
+
+固定状态截图（idle / 拖动中 / 全部适配）逐像素对比：0 差异（627200 像素 × 3）。
+
+慢在哪（拖动循环里的分项计时，每帧约 7000 个矩形）：原生构造顶点/索引 386µs，
+`canvas_item_add_triangle_array` 581µs，GDScript 攒数组 ~640µs；而引擎的
+`TYPE_RECT` 本来就会把连续矩形合成一个批次，7000 条 `draw_rect` 约 1.4ms。
+也就是说瓶颈不是「提交次数」，而是每帧重建几何本身；任何在 GDScript 侧逐矩形
+攒数据的方案都要付和 `draw_rect` 同一量级的开销。要再降只能把整条轨的布局
+（分段、边框、关键帧方块）搬进原生层，属于重写，没有做。
+
+`TamakiDraw.rects()` 仍然保留（`tests/test_runner.gd` 的 `test_native_rects`
+守着坐标/索引），留给真正的整批场景；时间轴继续用 `draw_rect`。
+
+顺带记录：拖动时 `draw_calls_2d` 是 458 ≈ 全量重画（`ring_all_zoom` 的 325）
++ 拖动层约 130，说明整个静态内容层仍在每帧重画，并没有像 `invalidate()`
+注释里说的那样只放行一条轨。这比矩形提交大得多，和本次改动无关。

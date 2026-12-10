@@ -37,6 +37,7 @@ Godot 4.7 GDExtension：把编辑器/试玩每帧重建的绘制几何和故事�
 | `arc_grid(ring, gaps, bases, half_span, steps, scales, ring_xform, camera_xform, projection, viewport)` | `PackedVector2Array`（lights × bands × steps+1） | `Preview3D._draw_glow_bands` 的网格投影 |
 | `glow_lines(projected, steps, light_alpha, light_colors, band_lighten, band_alpha)` | `[{band, points, colors}]` | 轨道光带的逐点余弦包络 |
 | `wedges(ring, gaps, base_deg, span_deg, samples, scale, inner, color, alpha, ring_xform, camera_xform, projection, viewport)` | `[{points, colors}]` 外缘 + 内缘多边形 | `Preview3D._track_fill_soft_wedge` |
+| `rects(rects, colors)` | `{points, colors, indices}` 实心矩形整批三角化（每矩形 4 顶点 / 6 索引） | 时间轴逐条 `draw_rect`；实测比引擎的 rect 合批慢，时间轴没有启用 |
 
 输出与 GDScript 版**逐元素完全相等**（float32 运算顺序一致，double 中间量也照搬），
 `tests/test_runner.gd` 的 `test_native_ribbon_diff` / `test_native_path_geometry_diff` /
