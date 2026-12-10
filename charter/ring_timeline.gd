@@ -57,7 +57,10 @@ var _segment := ""
 var _selected_command: AlphaCommand = null
 
 var _content: Control
+var _drag_layer: Control
 var _overlay: Control
+## 拖动期间只有被拖的那条轨在变：静态层跳过它，由独立的 CanvasItem 每帧重画。
+var _drag_lanes: Array[int] = []
 var _menu: MenuButton
 var _filter_menu: PopupMenu
 var _filter_menu_beat := 0.0
@@ -130,6 +133,15 @@ class OverlayLayer:
 			tl._draw_overlay(self)
 
 
+class DragLayer:
+	extends Control
+
+	func _draw() -> void:
+		var tl := get_parent()
+		if tl != null and tl.has_method("_draw_drag_lane"):
+			tl._draw_drag_lane(self)
+
+
 func _init(p_workspace) -> void:
 	workspace = p_workspace
 	custom_minimum_size = Vector2(0, _timeline_height())
@@ -140,6 +152,10 @@ func _init(p_workspace) -> void:
 	_content.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_content.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	add_child(_content)
+	_drag_layer = DragLayer.new()
+	_drag_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_drag_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	add_child(_drag_layer)
 	_overlay = OverlayLayer.new()
 	_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -203,10 +219,37 @@ func _on_menu(id: int) -> void:
 
 func invalidate() -> void:
 	_content_invalidations += 1
-	if _content != null:
+	var lanes := _active_drag_lanes()
+	var lane_changed := lanes != _drag_lanes
+	_drag_lanes = lanes
+	# 拖动期间静态层只让出被拖的轨一次，之后每帧只重画动态层。
+	if _content != null and (lane_changed or _drag_lanes.is_empty()):
 		_content.queue_redraw()
+	if _drag_layer != null:
+		_drag_layer.queue_redraw()
 	if _overlay != null:
 		_overlay.queue_redraw()
+
+
+## 拖动中每帧只重画变化的那条轨；没有拖动时返回空数组。
+func _active_drag_lanes() -> Array[int]:
+	var lanes: Array[int] = []
+	if workspace == null:
+		return lanes
+	if workspace._drag_kind == "key":
+		lanes.append(LANE_SHAPE)
+	elif workspace._drag_kind == "view":
+		lanes.append(LANE_CAMERA)
+	elif _drag_kind == "command" and _drag_command != null:
+		var at := COMMAND_CATEGORIES.find(_drag_command.category())
+		if at >= 0:
+			lanes.append(LANE_COMMAND_JLINE + at)
+	elif _drag_kind == "keys":
+		for base in _drag_bases:
+			var lane := LANE_SHAPE if String(base["kind"]) == "shape" else LANE_CAMERA
+			if not lanes.has(lane):
+				lanes.append(lane)
+	return lanes
 
 
 func invalidate_overlay() -> void:
@@ -704,7 +747,7 @@ func _draw_content(canvas: CanvasItem) -> void:
 	if not hidden_lanes.has(LANE_NOTES):
 		_draw_note_lane(canvas, chart, start, span)
 	for lane in [LANE_SHAPE, LANE_CAMERA]:
-		if hidden_lanes.has(lane):
+		if hidden_lanes.has(lane) or _drag_lanes.has(lane):
 			continue
 		_draw_lane(canvas, lane, _lane_items(lane), chart, bpb, workspace.content_end_beat())
 	if aux_open and not hidden_lanes.has(LANE_EVENTS):
@@ -712,9 +755,28 @@ func _draw_content(canvas: CanvasItem) -> void:
 	if aux_open and not hidden_lanes.has(LANE_BPM):
 		_draw_lane(canvas, LANE_BPM, _lane_items(LANE_BPM), chart, bpb, workspace.content_end_beat())
 	for lane in COMMAND_LANES:
-		if hidden_lanes.has(lane):
+		if hidden_lanes.has(lane) or _drag_lanes.has(lane):
 			continue
 		_draw_command_lane(canvas, lane, _lane_items(lane), chart)
+	# 拖动期间图层头/页脚跟着被拖的轨走：它要盖在色带上，不能留在静态层。
+	if _drag_lanes.is_empty():
+		_draw_gutter(canvas, chart)
+		_draw_footer(canvas, chart)
+
+
+## 拖动期间只画变化的那条轨：色带、关键帧、图层头和页脚，顺序与整帧绘制一致。
+func _draw_drag_lane(canvas: CanvasItem) -> void:
+	var chart: Chart = workspace.chart()
+	if chart == null or _drag_lanes.is_empty():
+		return
+	var bpb := maxf(1.0, chart.timing.bar_length_at(workspace.window_start()))
+	for lane in _drag_lanes:
+		if hidden_lanes.has(lane):
+			continue
+		if _is_command_lane(lane):
+			_draw_command_lane(canvas, lane, _lane_items(lane), chart)
+		else:
+			_draw_lane(canvas, lane, _lane_items(lane), chart, bpb, workspace.content_end_beat())
 	_draw_gutter(canvas, chart)
 	_draw_footer(canvas, chart)
 
