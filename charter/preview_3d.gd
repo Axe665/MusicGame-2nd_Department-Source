@@ -7565,6 +7565,10 @@ static func note_pop_scale(age: float, sec: float = NOTE_POP_SEC) -> float:
 
 func _draw_note_pops(canvas: Control) -> void:
 	var beat_now := get_time_beat()
+	# 每个爆点的小圆攒成一批交给原生层，一次 triangle_array 提交代替逐圆 draw_circle。
+	# 批次在原来第一个圆的位置提交，和带体/菱形/闪光的叠放顺序不变。
+	# 没有原生库（或旧库没有 circles）时逐圆照画，同一顺序。
+	var native := NativeDraw.circles_available()
 	for pop in _note_pops:
 		var sec := float(pop.get("sec", NOTE_POP_SEC))
 		var age := float(pop.get("age", 0.0))
@@ -7594,22 +7598,55 @@ func _draw_note_pops(canvas: Control) -> void:
 			continue
 		var width := float(pop["width"]) * pop_scale
 		var cap := float(pop["cap"]) * pop_scale
+		var centers := PackedVector2Array()
+		var radii := PackedFloat64Array()
+		var colors := PackedColorArray()
 		canvas.draw_polyline(scaled, Color(0, 0, 0, 0.55 * alpha), width + 5.0 * pop_scale, true)
 		canvas.draw_polyline(scaled, Color(1, 1, 1, 0.92 * alpha), width, true)
 		canvas.draw_polyline(scaled, Color(color.r, color.g, color.b, 0.94 * alpha), maxf(3.0, width * 0.62), true)
 		for endpoint in [scaled[0], scaled[-1]]:
-			canvas.draw_circle(endpoint, cap * 2.0, Color(0, 0, 0, 0.66 * alpha))
-			canvas.draw_circle(endpoint, cap * 1.58, Color(1, 1, 1, 0.94 * alpha))
-			canvas.draw_circle(endpoint, cap, Color(color.r, color.g, color.b, 0.95 * alpha))
+			_pop_circle(canvas, native, centers, radii, colors, endpoint, cap * 2.0, Color(0, 0, 0, 0.66 * alpha))
+			_pop_circle(canvas, native, centers, radii, colors, endpoint, cap * 1.58, Color(1, 1, 1, 0.94 * alpha))
+			_pop_circle(canvas, native, centers, radii, colors, endpoint, cap, Color(color.r, color.g, color.b, 0.95 * alpha))
 		var middle := scaled[scaled.size() / 2]
 		if String(pop.get("kind", "")) in ["anchor", "bell"]:
+			_flush_circles(canvas, centers, radii, colors)
 			_draw_anchor_diamond(canvas, middle, float(pop["marker"]) * pop_scale, color, alpha)
 		else:
-			canvas.draw_circle(middle, cap * 1.33, Color(0, 0, 0, 0.55 * alpha))
-			canvas.draw_circle(middle, cap, Color(1, 1, 1, 0.96 * alpha))
-			canvas.draw_circle(middle, cap * 0.5, Color(color.r, color.g, color.b, alpha))
+			_pop_circle(canvas, native, centers, radii, colors, middle, cap * 1.33, Color(0, 0, 0, 0.55 * alpha))
+			_pop_circle(canvas, native, centers, radii, colors, middle, cap, Color(1, 1, 1, 0.96 * alpha))
+			_pop_circle(canvas, native, centers, radii, colors, middle, cap * 0.5, Color(color.r, color.g, color.b, alpha))
+			_flush_circles(canvas, centers, radii, colors)
 		if flash > 0.0:
 			canvas.draw_polyline(scaled, Color(1, 1, 1, 0.50 * flash), maxf(2.0, width * 0.30), true)
+
+
+## 爆点的单个小圆：原生层可用时攒进本批，否则立刻画。
+func _pop_circle(canvas: Control, native: bool, centers: PackedVector2Array,
+		radii: PackedFloat64Array, colors: PackedColorArray, center: Vector2,
+		radius: float, color: Color) -> void:
+	if not native:
+		canvas.draw_circle(center, radius, color)
+		return
+	centers.append(center)
+	radii.append(radius)
+	colors.append(color)
+
+
+## 一批小圆一次提交。原生层不可用或返回空时逐圆 draw_circle（画面不变）。
+func _flush_circles(canvas: Control, centers: PackedVector2Array,
+		radii: PackedFloat64Array, colors: PackedColorArray) -> void:
+	if centers.is_empty():
+		return
+	var fan := NativeDraw.circles(centers, radii, colors)
+	if fan.is_empty():
+		for i in centers.size():
+			canvas.draw_circle(centers[i], radii[i], colors[i])
+		return
+	# 带索引直接提交：draw_polygon 会把每个圆的扇形当成一个多边形重新三角化，
+	# 多个圆自交时三角化失败、画面会坏。
+	RenderingServer.canvas_item_add_triangle_array(canvas.get_canvas_item(), fan["indices"],
+		fan["points"], fan["colors"])
 
 
 ## 判定字档位：CRITICAL 最高，PERFECT/FULL 次之；未知标签保持显示。

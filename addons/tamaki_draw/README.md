@@ -38,6 +38,7 @@ Godot 4.7 GDExtension：把编辑器/试玩每帧重建的绘制几何和故事�
 | `glow_lines(projected, steps, light_alpha, light_colors, band_lighten, band_alpha)` | `[{band, points, colors}]` | 轨道光带的逐点余弦包络 |
 | `wedges(ring, gaps, base_deg, span_deg, samples, scale, inner, color, alpha, ring_xform, camera_xform, projection, viewport)` | `[{points, colors}]` 外缘 + 内缘多边形 | `Preview3D._track_fill_soft_wedge` |
 | `rects(rects, colors)` | `{points, colors, indices}` 实心矩形整批三角化（每矩形 4 顶点 / 6 索引） | 时间轴逐条 `draw_rect`；实测比引擎的 rect 合批慢，时间轴没有启用 |
+| `circles(centers, radii, colors)` | `{points, colors, indices}` 一批实心圆：每圆 65 个边点（第 65 个是接缝重复点）+ 圆心存最后，索引 `(圆心, i, i+1)` | `Preview3D._draw_note_pops` 里逐圆 `draw_circle`（命中爆点的圆头/中心） |
 
 输出与 GDScript 版**逐元素完全相等**（float32 运算顺序一致，double 中间量也照搬），
 `tests/test_runner.gd` 的 `test_native_ribbon_diff` / `test_native_path_geometry_diff` /
@@ -54,6 +55,10 @@ GDScript 侧统一走 `core/native_draw.gd`（`NativeDraw`）：
 if NativeDraw.available():
     var native := NativeDraw.ribbon(ring, normals, gaps, width)   # 空数组 = 不可用
 ```
+
+爆点的小圆用 `NativeDraw.circles()` 攒成一批、用 `RenderingServer.canvas_item_add_triangle_array`
+提交。不要改用 `draw_polygon`：它会把每个圆的扇形当成一个多边形重新三角化，多个圆互相重叠时
+三角化失败、画面会坏。
 
 `available()` 用 `Engine.has_singleton("TamakiDraw")` + `has_method` 探测。库没加载、
 符号缺失、或平台没有预编译库时返回 false，调用点回退到原来的 GDScript 实现，游戏不崩。

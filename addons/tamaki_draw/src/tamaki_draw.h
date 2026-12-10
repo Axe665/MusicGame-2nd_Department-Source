@@ -97,6 +97,9 @@ public:
 
 	Dictionary rects(const PackedVector4Array &p_rects, const PackedColorArray &p_colors) const;
 
+	Dictionary circles(const PackedVector2Array &p_centers, const PackedFloat64Array &p_radii,
+			const PackedColorArray &p_colors) const;
+
 	Dictionary sparks(const PackedVector2Array &p_ring, const PackedByteArray &p_gaps,
 			const PackedFloat64Array &p_angles, const PackedFloat64Array &p_radii,
 			const PackedFloat64Array &p_sizes, const PackedFloat64Array &p_ages,

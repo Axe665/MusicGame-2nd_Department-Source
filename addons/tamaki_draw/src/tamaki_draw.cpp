@@ -799,6 +799,50 @@ Dictionary TamakiDraw::rects(const PackedVector4Array &p_rects, const PackedColo
 	return out;
 }
 
+Dictionary TamakiDraw::circles(const PackedVector2Array &p_centers,
+		const PackedFloat64Array &p_radii, const PackedColorArray &p_colors) const {
+	// 一批实心圆，顶点和索引与引擎 draw_circle（canvas_item_add_ellipse）逐位相同：
+	// 每圆 65 个边点（i*TAU/64，第 65 个是接缝重复点）+ 圆心存最后，
+	// 三角形 (圆心, i, i+1)。一个圆一个扇形，直接喂 canvas_item_add_triangle_array。
+	const int count = MIN(p_centers.size(), MIN(p_radii.size(), p_colors.size()));
+	PackedVector2Array verts;
+	PackedColorArray colors;
+	PackedInt32Array indices;
+	if (count > 0) {
+		verts.resize(count * 66);
+		colors.resize(count * 66);
+		indices.resize(count * 64 * 3);
+		int v = 0;
+		int idx = 0;
+		for (int c = 0; c < count; ++c) {
+			const Vector2 center = p_centers[c];
+			const real_t radius = (real_t)p_radii[c];
+			const Color color = p_colors[c];
+			const int base = v;
+			for (int i = 0; i <= 64; ++i) {
+				const double angle = (double)i * Math::TAU / 64.0;
+				verts[v] = center + Vector2((real_t)Math::cos(angle), (real_t)Math::sin(angle)) * radius;
+				colors[v] = color;
+				++v;
+			}
+			verts[v] = center;
+			colors[v] = color;
+			++v;
+			const int center_index = base + 65;
+			for (int i = 0; i < 64; ++i) {
+				indices[idx++] = center_index;
+				indices[idx++] = base + i;
+				indices[idx++] = base + i + 1;
+			}
+		}
+	}
+	Dictionary out;
+	out["points"] = verts;
+	out["colors"] = colors;
+	out["indices"] = indices;
+	return out;
+}
+
 void TamakiDraw::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("available"), &TamakiDraw::available);
 	ClassDB::bind_method(D_METHOD("ribbon", "ring", "normals", "gaps", "width", "z", "with_uvs"), &TamakiDraw::ribbon,
@@ -838,6 +882,7 @@ void TamakiDraw::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("scale_points", "points", "center", "factor"),
 			&TamakiDraw::scale_points);
 	ClassDB::bind_method(D_METHOD("rects", "rects", "colors"), &TamakiDraw::rects);
+	ClassDB::bind_method(D_METHOD("circles", "centers", "radii", "colors"), &TamakiDraw::circles);
 	ClassDB::bind_method(D_METHOD("sparks", "ring", "gaps", "angles", "radii", "sizes", "ages", "lives",
 			"colors", "octagon", "ring_transform", "camera_transform", "projection", "viewport_size"),
 			&TamakiDraw::sparks);

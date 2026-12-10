@@ -171,6 +171,21 @@ static func rects(rects: PackedVector4Array, colors: PackedColorArray) -> Dictio
 	return _backend.rects(rects, colors)
 
 
+## 一批实心圆：{points, colors, indices}，每圆 65 个边点（第 65 个是接缝重复点）+ 圆心存最后，
+## 三角形 (圆心, i, i+1)，和 draw_circle 的 canvas_item_add_ellipse 逐位相同。
+## 画法：RenderingServer.canvas_item_add_triangle_array（draw_polygon 会重新三角化自交多边形）。
+## 旧库没有 circles 或后端不可用时返回空字典，调用方退回逐圆 draw_circle。
+static func circles_available() -> bool:
+	return available() and _backend.has_method("circles")
+
+
+static func circles(centers: PackedVector2Array, radii: PackedFloat64Array,
+		colors: PackedColorArray) -> Dictionary:
+	if not circles_available():
+		return {}
+	return _backend.circles(centers, radii, colors)
+
+
 ## 轨迹采样：累计弧长 + 按擦除/无效点切 run。返回 {distances, runs, starts}。
 static func path_metrics(points: PackedVector2Array, erased: Array) -> Dictionary:
 	if not available() or not _backend.has_method("path_metrics"):
