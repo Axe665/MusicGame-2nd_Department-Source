@@ -112,6 +112,7 @@ func _initialize() -> void:
 		"test_hold_tail_bands",
 		"test_unknown_note_not_counted",
 		"test_primed_decoder_kept",
+		"test_music_prefill_gate",
 		"test_preview_fit_ignores_unused_shapes",
 		"test_nearest_u",
 		"test_pre_read",
@@ -412,6 +413,9 @@ func _initialize() -> void:
 		"test_replay_match_project_entry",
 		"test_replay_dispatch",
 		"test_replay_scrub",
+		"test_replay_seek_matches_continuous_play",
+		"test_replay_judging_uses_recorded_scale",
+		"test_judge_px_scale",
 		"test_replay_file_name",
 		"test_playtest_ui_builds",
 		"test_retry_clears_playtest_visuals",
@@ -3366,6 +3370,25 @@ func test_primed_decoder_kept() -> bool:
 	ok(Playtest.keep_primed_decoder(1.5, 1.505), "a matching prefill reuses the live decoder")
 	ok(not Playtest.keep_primed_decoder(1.5, 2.0), "a different start restarts the decoder")
 	ok(not Playtest.keep_primed_decoder(NAN, 0.0), "no prefill restarts the decoder")
+	return true
+
+
+## 预读超时必须报告失败，_prime_music_prefill 才不会留下“已预热”的假标记。
+func test_music_prefill_gate() -> bool:
+	var run := Playtest.new()
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.stereo = true
+	wav.mix_rate = 44100
+	wav.data = PackedByteArray()
+	wav.data.resize(44100 * 4)
+	run._loaded_audio = wav
+	run._music_decoder.pushed_frames = 0
+	ok(not run._wait_music_prefill(0.0), "a timed-out prefill reports failure")
+	run._music_decoder.pushed_frames = roundi(Playtest.UNIFIED_PREFILL_SEC * AudioServer.get_mix_rate()) + 64
+	ok(run._wait_music_prefill(0.0), "a full ring reports success")
+	ok(run._wait_music_prefill(10.0), "starting past the source end needs no prefill")
+	run.free()
 	return true
 
 
@@ -10769,6 +10792,359 @@ func test_replay_scrub() -> bool:
 	near(run._replay_fraction(), 0.0, 0.001, "empty span does not divide by zero")
 	run.free()
 	return true
+
+
+## 测试用平面判定环：不建相机/图层，按预览高度等比投影；判定仍走真实 Playtest 代码。
+class FlatPreview extends Preview3D:
+	const DESIGN_RADIUS := 330.0
+
+	func _project(point: Vector2) -> Vector2:
+		var radius := size.y * (DESIGN_RADIUS / 900.0)
+		return size * 0.5 + Vector2(point.x, -point.y) * radius
+
+	func _ring_point(angle_deg: float) -> Vector2:
+		var angle := deg_to_rad(angle_deg)
+		return _project(Vector2(cos(angle), sin(angle)))
+
+	func _arc(angle_deg: float, width_deg: float) -> PackedVector2Array:
+		var half := maxf(1.0, width_deg) * 0.5
+		var count := clampi(int(width_deg / 5.0) + 2, 4, 32)
+		var out := PackedVector2Array()
+		for i in count:
+			out.append(_ring_point(angle_deg - half + 2.0 * half * float(i) / float(count - 1)))
+		return out
+
+	func prepare_playtest_frame(beat: float, _delta: float) -> void:
+		time_beat = beat
+
+	func project_design(point: Vector2) -> Vector2:
+		return _project(point)
+
+	func project_u(u: float, _beat: float) -> Vector2:
+		return _ring_point(u * 360.0)
+
+	func note_head_screen(note: Note, _beat: float) -> Vector2:
+		if note.type == "path":
+			return _project(note.path_local_at(0.0))
+		return _ring_point(note.angle)
+
+	func note_judge_band(note: Note, _beat: float, pad: float = 0.0) -> PackedVector2Array:
+		return _arc(note.angle, note.arc_width() + pad)
+
+	func path_head_arc(note: Note, _beat: float, pad: float = 0.0) -> PackedVector2Array:
+		return _arc(note.path_head_angle(), note.width + pad)
+
+	func path_point(note: Note, relative_beat: float, _beat: float) -> Vector2:
+		return _project(note.path_local_at(relative_beat))
+
+	func path_judgement_points(points: PackedVector2Array, _beat: float) -> PackedVector2Array:
+		var out := PackedVector2Array()
+		for point in points:
+			out.append(_project(point))
+		return out
+
+	func path_judgement_scale() -> float:
+		return maxf(1.0, size.y * (DESIGN_RADIUS / 900.0))
+
+	func note_graphic_radius(kind: String) -> float:
+		return (16.0 if kind == "anchor" else 9.0) * size.y / 900.0
+
+	func _update_cursor() -> void:
+		_avg_radius_cache = path_judgement_scale()
+		cursor_valid = true
+
+	func reset_path_cuts() -> void:
+		pass
+
+	func add_hit_pulse(_point: Vector2, _color: Color, _label: String = "HIT", _kind: String = "tap",
+			_detail: String = "", _follow: Dictionary = {}, _fx_sec: float = 0.0) -> void:
+		pass
+
+	func add_note_pop(_kind: String, _note: Note, _beat: float, _tier: String = "") -> void:
+		pass
+
+	func add_track_hit(_angle: float, _color: Color, _width: float = 0.0,
+			_sec: float = Preview3D.TRACK_HIT_SEC) -> void:
+		pass
+
+	func set_path_head_state(_note_id: int, _hit: bool, _beat: float) -> void:
+		pass
+
+	func set_note_state(_note_id: int, _state: String, _beat: float = 0.0) -> void:
+		pass
+
+	func set_path_erased_to(_note: Note, _fraction: float) -> void:
+		pass
+
+	func pulse_track_press(_angle_deg: float) -> void:
+		pass
+
+
+## 记录 seek 重算实际调用的判定时刻：用来证明重算走的是 4.17ms 子步。
+class SeekStepProbe extends Playtest:
+	var calls: Array[float] = []
+
+	func _judge_all(ms: float, beat: float) -> void:
+		calls.append(ms)
+		super._judge_all(ms, beat)
+
+
+## 回放拖动必须和连续播放走同一条判定路径（_judge_span）；16ms 直接 _judge_all
+## 会让 Path 尾判/状态机结果随帧步长变化，拖动前后准确率对不上。
+func test_replay_seek_matches_continuous_play() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	chart.metadata["title"] = "seek"
+	chart.metadata["version"] = "1"
+	var tap := Note.new("tap", 1.0, 0.0, 60.0)
+	tap.id = 1
+	var hold := Note.new("hold", 2.0, 90.0, 60.0)
+	hold.id = 2
+	hold.end_beat = 3.0
+	var path := Note.new("path", 4.0, 180.0, 60.0)
+	path.id = 3
+	path.end_beat = 6.0
+	path.show_trail = true
+	var end_tap := Note.new("tap", 7.0, 270.0, 60.0)
+	end_tap.id = 4
+	chart.notes = [tap, hold, path, end_tap]
+	chart.refresh_ids()
+	var preview := FlatPreview.new()
+	preview.size = Vector2(1600, 900)
+	preview.chart_override = chart
+	preview.playtest_mode = true
+	preview.prepare_playtest_frame(0.0, 0.0)
+	# 直接证明重算走 4.17ms 子步：旧代码 16ms 一步会超过 JUDGE_STEP_MS。
+	var probe_preview := FlatPreview.new()
+	probe_preview.size = Vector2(1600, 900)
+	probe_preview.chart_override = chart
+	var probe := SeekStepProbe.new()
+	probe.chart = chart
+	probe._preview = probe_preview
+	probe.replay_mode = true
+	probe._replay_start_ms = 0.0
+	probe._replay_total_ms = 2000.0
+	probe._replay_start_offset = 0.0
+	probe._offset_override = 0.0
+	probe._running = true
+	probe._finished = false
+	probe._init_states()
+	probe._last_judge_ms = 9000.0
+	probe._seek_replay(0.5)
+	var widest := 0.0
+	for i in range(2, probe.calls.size()):
+		widest = maxf(widest, probe.calls[i] - probe.calls[i - 1])
+	ok(probe.calls.size() > 10, "seek re-simulates with many judge ticks")
+	ok(widest <= Playtest.JUDGE_STEP_MS + 0.001,
+		"no seek judge step is wider than the live substep (%.2fms)" % widest)
+	probe.free()
+	probe_preview.free()
+	var replay := _seek_replay_fixture(chart, preview)
+	var total := chart.timing.beat_to_chart_ms(chart.duration_beats())
+	var continuous := _replay_sim_run(chart, preview, replay, total)
+	_sim_replay_frames(continuous, 0.0, total + 1000.0)
+	continuous._settle_pending_notes()
+	# 已经播到后面再往回拖：_last_judge_ms 必须由 _seek_replay 自己重置。
+	var seeked := _replay_sim_run(chart, preview, replay, total)
+	seeked._last_judge_ms = total + 5000.0
+	seeked._seek_replay(0.9)
+	_sim_replay_frames(seeked, seeked._replay_ms, total + 1000.0)
+	seeked._settle_pending_notes()
+	eq(seeked._hit_count, continuous._hit_count, "seek keeps the continuous hit count")
+	eq(seeked._miss_count, continuous._miss_count, "seek keeps the continuous miss count")
+	eq(seeked._max_combo, continuous._max_combo, "seek keeps the continuous max combo")
+	eq(seeked._tier_counts, continuous._tier_counts, "seek keeps every tier count")
+	eq(seeked._path_full, continuous._path_full, "seek keeps the full Path tails")
+	eq(seeked._path_fray, continuous._path_fray, "seek keeps the frayed Path tails")
+	eq(seeked._path_lost, continuous._path_lost, "seek keeps the lost Path tails")
+	near(seeked._accuracy(), continuous._accuracy(), 0.0001,
+		"seek accuracy matches the continuous run (%.2f vs %.2f)" % [
+			seeked._accuracy(), continuous._accuracy()])
+	continuous.free()
+	seeked.free()
+	preview.free()
+	return true
+
+
+## 离线导出/回放按录制窗口的像素尺子判定：同一份回放在两种预览尺寸下结果一致。
+func test_replay_judging_uses_recorded_scale() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	chart.metadata["title"] = "scale"
+	chart.metadata["version"] = "1"
+	for i in 4:
+		var note := Note.new("tap", 1.0 + float(i) * 2.0, float(i) * 90.0, 60.0)
+		note.id = i + 1
+		chart.notes.append(note)
+	chart.refresh_ids()
+	var recorded := Vector2(1600, 900)
+	var replay := _offset_replay_fixture(chart, recorded)
+	var small := _offline_replay_stats(chart, replay, recorded)
+	var large := _offline_replay_stats(chart, replay, Vector2(2560, 1440))
+	ok(int(small["hit"]) > 0, "the recorded-size run actually hits the offset taps")
+	eq(int(large["hit"]), int(small["hit"]), "hits do not change with the export resolution")
+	eq(int(large["miss"]), int(small["miss"]), "misses do not change with the export resolution")
+	eq(int(large["combo"]), int(small["combo"]), "max combo does not change with the export resolution")
+	eq(large["tiers"], small["tiers"], "tier counts do not change with the export resolution")
+	near(float(large["accuracy"]), float(small["accuracy"]), 0.0001,
+		"accuracy does not change with the export resolution")
+	return true
+
+
+## 回放/导出判定容差按录制窗口高度缩放；实时试玩保持绝对像素。
+func test_judge_px_scale() -> bool:
+	var run := Playtest.new()
+	var preview := Preview3D.new()
+	preview.size = Vector2(2560, 1440)
+	run._preview = preview
+	run.replay_mode = true
+	run._replay_recorded_size = Vector2(1600, 900)
+	near(run._judge_px_scale(), 1.6, 0.0001, "replay judging scales with the recorded window height")
+	run.replay_mode = false
+	near(run._judge_px_scale(), 1.0, 0.0001, "live play keeps absolute pixels")
+	run.replay_mode = true
+	run._replay_recorded_size = Vector2.ZERO
+	near(run._judge_px_scale(), 1.0, 0.0001, "a replay without a recorded size uses 1.0")
+	run._replay_recorded_size = Vector2(1600, 100)
+	preview.size = Vector2(1600, 1440)
+	near(run._judge_px_scale(), 4.0, 0.0001, "the scale is clamped at 4x")
+	preview.size = Vector2(1600, 10)
+	near(run._judge_px_scale(), 0.25, 0.0001, "the scale is clamped at 0.25x")
+	preview.free()
+	run.free()
+	return true
+
+
+## 1600×900 下径向偏 120px 的按键：1600 窗口在容差内，换大窗口原始像素距离会变远。
+func _offset_replay_fixture(chart: Chart, recorded: Vector2) -> Replay:
+	var preview := FlatPreview.new()
+	preview.size = recorded
+	preview.chart_override = chart
+	preview.playtest_mode = true
+	var replay := Replay.new()
+	replay.coords = Replay.COORDS_UNIT
+	replay.chart_path = "user://scale_replay_chart.json"
+	replay.chart_hash = Replay.hash_chart(chart)
+	replay.start_beat = 0.0
+	replay.settings = {"title": "scale", "version": "1", "offset_ms": 0.0,
+		"mirror": "off", "rate": 1.0, "cursor_size": [recorded.x, recorded.y]}
+	for note in chart.notes:
+		preview.prepare_playtest_frame(note.beat, 0.0)
+		var head := preview.note_head_screen(note, note.beat)
+		var center := preview.project_design(Vector2.ZERO)
+		var outward := (head - center).normalized()
+		var press := head + outward * 120.0
+		var unit := Vector2(press.x / recorded.x, press.y / recorded.y)
+		var hit_ms := chart.timing.beat_to_chart_ms(note.beat)
+		replay.add_move(hit_ms - 60.0, unit)
+		replay.add_press(hit_ms, hit_ms - 8.0, hit_ms + 8.0, 65, unit, 0.0, 0.0, false)
+		replay.add_release(hit_ms + 80.0, 65)
+	preview.free()
+	return replay
+
+
+## 离线导出同一套输入：只换预览尺寸，跑完整张谱后返回结算数据。
+func _offline_replay_stats(chart: Chart, replay: Replay, size: Vector2) -> Dictionary:
+	var run := Playtest.new()
+	run._build_ready_layer()
+	run._preview = FlatPreview.new()
+	run._preview.size = size
+	run._preview.chart_override = chart
+	run._preview.playtest_mode = true
+	run.add_child(run._preview)
+	run.offline_mode = true
+	run.replay_source = replay
+	run.setup(chart, 0.0, "")
+	run._preview.size = size
+	run._preview.prepare_playtest_frame(0.0, 0.0)
+	var total := run._replay_total_ms
+	var step := 1000.0 / 60.0
+	var ms := 0.0
+	while ms <= total + 2000.0:
+		run.offline_ms = ms
+		run._process(step / 1000.0)
+		ms += step
+	run._settle_pending_notes()
+	var stats := {
+		"hit": run._hit_count,
+		"miss": run._miss_count,
+		"combo": run._max_combo,
+		"accuracy": run._accuracy(),
+		"tiers": run._tier_counts.duplicate(),
+	}
+	run.free()
+	return stats
+
+
+## 回放模拟器：和 _seek_replay 的重算循环用同一套输入/判定顺序。
+func _replay_sim_run(chart: Chart, preview: Preview3D, replay: Replay, total_ms: float) -> Playtest:
+	var run := Playtest.new()
+	run.chart = chart
+	run._preview = preview
+	run.replay_mode = true
+	run._replay_events = replay.events
+	run._replay_coords = replay.coords
+	run._replay_start_ms = 0.0
+	run._replay_total_ms = total_ms
+	run._replay_start_offset = 0.0
+	run._offset_override = 0.0
+	run._replay_ms = 0.0
+	run._replay_index = 0
+	run._replay_cursor = Vector2.INF
+	run._running = true
+	run._finished = false
+	run._init_states()
+	run._last_judge_ms = -1.0
+	return run
+
+
+func _sim_replay_frames(run: Playtest, from_ms: float, to_ms: float) -> void:
+	var ms := from_ms
+	var guard := 0
+	while ms < to_ms and guard < 400000:
+		guard += 1
+		ms = minf(ms + Playtest.SEEK_STEP_MS, to_ms)
+		run._replay_ms = ms
+		var judge_ms := ms + run._active_offset()
+		run._apply_replay_input(judge_ms)
+		run._judge_span(judge_ms, run.chart.timing.chart_ms_to_beat(ms))
+		run._path_motion_samples.clear()
+		run._live_motion_pending = false
+		run._prune_input_queues(judge_ms)
+
+
+## 连续播放用的合成输入：头判按键 + 按住/沿 Path 移动 + 尾巴后松手。
+func _seek_replay_fixture(chart: Chart, preview: Preview3D) -> Replay:
+	var size := Vector2(1600, 900)
+	var replay := Replay.new()
+	replay.coords = Replay.COORDS_UNIT
+	replay.chart_path = "user://seek_replay_chart.json"
+	replay.chart_hash = Replay.hash_chart(chart)
+	replay.start_beat = 0.0
+	replay.settings = {"title": "seek", "version": "1", "offset_ms": 0.0,
+		"mirror": "off", "rate": 1.0, "cursor_size": [size.x, size.y]}
+	for note in chart.notes:
+		var head_ms := chart.timing.beat_to_chart_ms(note.beat)
+		preview.prepare_playtest_frame(note.beat, 0.0)
+		var head := preview.note_head_screen(note, note.beat)
+		var unit := Vector2(head.x / size.x, head.y / size.y)
+		replay.add_move(head_ms - 80.0, unit)
+		replay.add_press(head_ms, head_ms - 8.0, head_ms + 8.0, 65, unit, 0.0, 0.0, true)
+		if note.type == "path":
+			var steps := 24
+			for k in range(1, steps + 1):
+				var rel := note.duration() * float(k) / float(steps)
+				var ms := chart.timing.beat_to_chart_ms(note.beat + rel)
+				var beat := chart.timing.chart_ms_to_beat(ms)
+				preview.prepare_playtest_frame(beat, 0.0)
+				var point := preview.path_point(note, rel, beat)
+				replay.add_move(ms, Vector2(point.x / size.x, point.y / size.y))
+			replay.add_release(chart.timing.beat_to_chart_ms(note.end_beat) + 200.0, 65)
+		elif note.type == "hold":
+			replay.add_release(chart.timing.beat_to_chart_ms(note.end_beat) + 200.0, 65)
+		else:
+			replay.add_release(head_ms + 120.0, 65)
+	return replay
 
 
 ## 回放文件名：Windows 非法字符要替换，空名字要有兜底。

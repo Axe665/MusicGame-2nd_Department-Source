@@ -1584,8 +1584,9 @@ func _prime_music_prefill() -> void:
 		return
 	if not _restart_music_stream(lead_sec):
 		return
-	_wait_music_prefill(lead_sec)
-	_music_primed_sec = lead_sec
+	# 只有真的垫满才留标记；超时后交给起播时重新等，不能让 play() 打在空环上。
+	if _wait_music_prefill(lead_sec):
+		_music_primed_sec = lead_sec
 
 
 ## 起播位置换算成源秒（和 `_start_unified_audio` 里的 lead_sec 同一个口径）。
@@ -1714,6 +1715,9 @@ func _start_unified_audio() -> bool:
 		if not reuse:
 			if _restart_music_stream(lead_sec, rate):
 				_wait_music_prefill(lead_sec)
+		else:
+			# 复用解码线程也要确认环里还有预读；标记只在真正垫满时写入，这里再兜底等一次。
+			_wait_music_prefill(lead_sec)
 		# 上一局/上一段回放留在原生 sched 环里的未来事件会把新预排堵在队列后面
 		# （回放开头整段没打击音，拖一下进度才恢复）。和双播放器路径、seek 一样先清环。
 		_sfx.reset_native(lead_sec)
@@ -1724,6 +1728,8 @@ func _start_unified_audio() -> bool:
 		if not reuse:
 			if _restart_music_stream(0.0, rate):
 				_wait_music_prefill(0.0)
+		else:
+			_wait_music_prefill(0.0)
 		_sfx.reset_native(0.0)
 		_set_sfx_anchor(chart.offset_ms, 0.0)
 	_music_primed_sec = NAN
@@ -1745,13 +1751,14 @@ func _restart_music_stream(from_sec: float, rate: int = 0) -> bool:
 
 ## 起播前先让解码线程把环读够。ffmpeg 启动/管道首包要几十毫秒，这段时间混音器
 ## 已经按播放头输出静音；不垫满，音乐就整首晚于谱面，倍速下偏差还会按倍率放大。
-func _wait_music_prefill(from_sec: float = 0.0) -> void:
+## 返回是否真的垫够了。超时只记日志，调用方必须继续 play（否则整首静音）。
+func _wait_music_prefill(from_sec: float = 0.0) -> bool:
 	var need_sec := UNIFIED_PREFILL_SEC
 	var source_sec := _loaded_audio.get_length() if _loaded_audio != null else 0.0
 	if source_sec > 0.0:
 		need_sec = minf(need_sec, maxf(0.0, source_sec - maxf(0.0, from_sec)))
 	if need_sec <= 0.0:
-		return
+		return true
 	var need := maxi(1, roundi(need_sec * float(AudioServer.get_mix_rate())))
 	var deadline := Time.get_ticks_msec() + UNIFIED_PREFILL_TIMEOUT_MS
 	while _music_decoder.pushed_frames < need and Time.get_ticks_msec() < deadline:
@@ -1759,6 +1766,8 @@ func _wait_music_prefill(from_sec: float = 0.0) -> void:
 	if _music_decoder.pushed_frames < need:
 		_add_log("统一混音起播前预读不足 %d/%d 帧；开头可能偏晚。" % [
 			_music_decoder.pushed_frames, need])
+		return false
+	return true
 
 
 ## 总线滑杆在统一模式下不再经过 AudioServer 的 Music/SFX 总线，换算成引擎增益。
@@ -2119,6 +2128,8 @@ func _seek_replay(fraction: float) -> void:
 	_replay_cursor = Vector2.INF
 	_offset_override = _replay_start_offset
 	_init_states()
+	# 重算也必须从“没有上一次判定”开始，否则第一帧会拿旧时刻做一次巨大跨度结算。
+	_last_judge_ms = -1.0
 	# 后退必须把画面上的判定痕迹也清掉：前进时已经标成 hit/miss 的音符会被
 	# Preview3D 直接跳过绘制，只重置判定状态的话它们就永远消失了。
 	_preview.reset_path_cuts()
@@ -2129,7 +2140,8 @@ func _seek_replay(fraction: float) -> void:
 		_replay_ms = minf(_replay_ms + SEEK_STEP_MS, target)
 		var judge_ms := _replay_ms + _active_offset()
 		_apply_replay_input(judge_ms)
-		_judge_all(judge_ms, chart.timing.chart_ms_to_beat(_replay_ms))
+		# 和实时播放同一条路径：4.17ms 子步结算，帧步长/平台不再改变 Path 尾判。
+		_judge_span(judge_ms, chart.timing.chart_ms_to_beat(_replay_ms))
 		_path_motion_samples.clear()
 		_live_motion_pending = false
 		_prune_input_queues(judge_ms)
@@ -2169,7 +2181,9 @@ func _seek_audio_to(ms: float) -> void:
 		_sfx.reset_native(from_sec)
 		_set_sfx_anchor(ms, from_sec)
 	if _unified:
-		_restart_music_stream(from_sec)
+		if _restart_music_stream(from_sec):
+			# 解码器刚重开：等环垫满再 play，否则 seek 后第一段是静音。
+			_wait_music_prefill(from_sec)
 	if _paused:
 		# 暂停中快进：不要在暂停时重新 play，只把流位置挪过去，恢复时从新位置继续。
 		_audio.seek(from_sec)
@@ -3026,11 +3040,13 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 				state["head_judged"] = true
 	if not state["tail_judged"]:
 		var tail_point: Vector2 = _preview.path_point(note, note.duration(), beat)
-		var chord := PATH_TAIL_RADIUS
+		var px := _judge_px_scale()
+		var tail_cap := PATH_TAIL_RADIUS * px
+		var chord := tail_cap
 		var start_point: Vector2 = _preview.path_point(note, 0.0, beat)
 		if start_point.is_finite() and tail_point.is_finite():
 			chord = start_point.distance_to(tail_point)
-		var tail_radius := clampf(minf(PATH_TAIL_RADIUS, chord * PATH_TAIL_RADIUS_RATIO), 56.0, PATH_TAIL_RADIUS)
+		var tail_radius := clampf(minf(tail_cap, chord * PATH_TAIL_RADIUS_RATIO), 56.0 * px, tail_cap)
 		state["path_tail_radius"] = tail_radius
 		_update_path_progress(note, state, tracker, ms, beat, mouse, tail_radius)
 		var entry_chart := float(state.get("path_tail_ref_chart_ms", tail_ms))
@@ -3359,7 +3375,8 @@ func _judge_bell(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 	# 一串 Bell，快速扫过时只要按点采样会整帧跨过金键、把整条路线判成漏。
 	var previous: Vector2 = state.get("last_mouse", mouse)
 	state["last_mouse"] = mouse
-	var tolerance := Preview3D.BELL_CHAIN_TOLERANCE if bool(state.get("sweep_chain", false)) else Preview3D.BELL_RADIAL_TOLERANCE
+	var tolerance := (Preview3D.BELL_CHAIN_TOLERANCE if bool(state.get("sweep_chain", false)) \
+		else Preview3D.BELL_RADIAL_TOLERANCE) * _judge_px_scale()
 	if not bool(state.get("armed", false)) and ms <= target + BELL_WINDOW_MS:
 		if _preview.bell_swept_contains(note, beat, previous, mouse, tolerance):
 			state["armed"] = true
@@ -3412,7 +3429,8 @@ func _judge_anchor_pairs(ms: float, beat: float) -> void:
 		# 判定区跟着胶囊当前的位置：整段胶囊都接按键。
 		var band_a := _preview.note_judge_band(owner_note, beat)
 		var band_b := _preview.note_judge_band(partner_note, beat)
-		var tolerance := POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius("anchor"))
+		var tolerance := POSITION_TOLERANCE_PX * _judge_px_scale() \
+			+ float(_preview.note_graphic_radius("anchor"))
 		var pending: Array = state.get("anchor_pending", [])
 		# 第一键只留 40ms 等第二键；超时就不算同一组多押。
 		var fresh_pending: Array = []
@@ -3617,10 +3635,11 @@ func _assign_presses(ms: float, beat: float) -> void:
 			if press_is_stray(stamp, note_target, _last_hit_press_ms):
 				continue
 			# 光标已经压在图形上的那颗优先：按住时长再近，也不能把玩家指着的音符抢走。
-			var on_shape := distance <= ON_SHAPE_PX
+			var on_shape_px := ON_SHAPE_PX * _judge_px_scale()
+			var on_shape := distance <= on_shape_px
 			if bool(target.get("dense", false)):
 				var ring := maxf(1.0, float(target.get("ring_radius", 330.0)))
-				on_shape = distance <= rad_to_deg(ON_SHAPE_PX / ring)
+				on_shape = distance <= rad_to_deg(on_shape_px / ring)
 			var late := stamp > note_target
 			pairs.append({
 				"press": press_index,
@@ -3752,19 +3771,22 @@ func _press_target(note: Note, ms: float, beat: float) -> Dictionary:
 		"tap":
 			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
 				_preview.note_judge_band(note, beat, 0.0),
-				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius(note.type)), 0.0)
+				POSITION_TOLERANCE_PX * _judge_px_scale() \
+					+ float(_preview.note_graphic_radius(note.type)), 0.0)
 		"hold":
 			if bool(state.get("started", false)):
 				return {}
 			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
 				_preview.note_judge_band(note, beat, HOLD_ARC_PAD),
-				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius(note.type)), HOLD_ARC_PAD)
+				POSITION_TOLERANCE_PX * _judge_px_scale() \
+					+ float(_preview.note_graphic_radius(note.type)), HOLD_ARC_PAD)
 		"path":
 			if bool(state.get("head_judged", false)):
 				return {}
 			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
 				_preview.path_head_arc(note, beat),
-				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius("path")), 0.0)
+				POSITION_TOLERANCE_PX * _judge_px_scale() \
+					+ float(_preview.note_graphic_radius("path")), 0.0)
 	return {}
 
 
@@ -4261,6 +4283,14 @@ func _replay_point(x: float, y: float) -> Vector2:
 		return Vector2(x / _replay_recorded_size.x * _preview.size.x,
 			y / _replay_recorded_size.y * _preview.size.y)
 	return Vector2(x, y)
+
+
+## 回放/导出按录制窗口的像素尺子判定：预览高度变了，绝对像素容差要等比缩放。
+## 本相机的取景按高度铺满判定环；aspect < 1 时宽度会成为限制，属于已接受的偏差。
+func _judge_px_scale() -> float:
+	if not replay_mode or _preview == null or _replay_recorded_size.y <= 1.0:
+		return 1.0
+	return clampf(_preview.size.y / _replay_recorded_size.y, 0.25, 4.0)
 
 
 ## 鼠标按钮 → 合成键位；不是左右键返回 0。
