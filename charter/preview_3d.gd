@@ -5715,6 +5715,7 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 	if not trail_on:
 		trail_fade = 0.0
 	var ns := _note_scale()
+	var hs := path_head_scale()
 	var wait := stroke.setup_wait
 	var q := clampf((t - note.beat - wait) / maxf(0.001, total - wait), 0.0, 1.0)
 	var progress := 1.0 - pow(1.0 - q, maxf(0.05, note.path_speed))
@@ -5824,16 +5825,16 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 		# The landing circle becomes the countdown and survives the head-hit fade.
 		head_fade = 0.0
 	if head_fade > 0.01 and _valid_point(ring_head):
-		_draw_path_circle(canvas, ring_head, ns * PATH_SIZE_SCALE * PATH_HEAD_SCALE, accent, head_fade, ring_mul)
+		_draw_path_circle(canvas, ring_head, hs * PATH_SIZE_SCALE * PATH_HEAD_SCALE, accent, head_fade, ring_mul)
 		# 重叠 Path 用不同明度的外环区分星头。
-		canvas.draw_arc(ring_head, 28.0 * ns * PATH_SIZE_SCALE * PATH_HEAD_SCALE * ring_mul, 0.0, TAU, 30, Color(accent.r, accent.g, accent.b, 0.95 * head_fade), 2.4, false)
+		canvas.draw_arc(ring_head, 28.0 * hs * PATH_SIZE_SCALE * PATH_HEAD_SCALE * ring_mul, 0.0, TAU, 30, Color(accent.r, accent.g, accent.b, 0.95 * head_fade), 2.4, false)
 		# 音符编号只在编辑器和调试叠层里显示，试玩时不添乱。
 		if not playtest_mode or show_debug:
 			canvas.draw_string(UITheme.mono_font(), ring_head + Vector2(14, -13), "#%d" % note.id, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(accent.r, accent.g, accent.b, 0.9 * head_fade))
 		# 头部的白色箭头指向轨迹内侧，进一步区分头和尾；没有轨迹时不画。
 		var ahead := _path_screen_point(chart, note, minf(total, maxf(0.05, total * 0.08)), t, true, 1.0)
 		if trail_on and _valid_point(ahead):
-			_draw_arrowhead(canvas, ring_head + (ahead - ring_head).normalized() * 29.0 * ns * PATH_SIZE_SCALE, ahead - ring_head, Color(1, 1, 1, 0.95 * head_fade))
+			_draw_arrowhead(canvas, ring_head + (ahead - ring_head).normalized() * 29.0 * hs * PATH_SIZE_SCALE, ahead - ring_head, Color(1, 1, 1, 0.95 * head_fade))
 		if show_debug:
 			canvas.draw_string(UITheme.bold_font(), ring_head + Vector2(-12, -22), "PATH", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(UITheme.CORAL.r, UITheme.CORAL.g, UITheme.CORAL.b, 0.85))
 	# 星头球：判定前从圆心飞到落点，判定后沿轨迹前进。
@@ -5866,8 +5867,8 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 	if wait_mode != "off" and wait_state.y > 0.0 and _valid_point(ring_head):
 		# Shrinking mode lands exactly on the original blue head ring; the progress
 		# arc retains its larger radius so it remains readable outside the guide ball.
-		var head_radius := 28.0 * ns * PATH_SIZE_SCALE * PATH_HEAD_SCALE * ring_mul
-		var wait_radius := head_radius if wait_mode == "shrink" else maxf(head_radius, 24.0 * ns * PATH_SIZE_SCALE)
+		var head_radius := 28.0 * hs * PATH_SIZE_SCALE * PATH_HEAD_SCALE * ring_mul
+		var wait_radius := head_radius if wait_mode == "shrink" else maxf(head_radius, 24.0 * hs * PATH_SIZE_SCALE)
 		_draw_path_wait_indicator(canvas, ring_head, wait_radius,
 			wait_state.x, wait_state.y * dim * trail_fade, wait_mode, accent)
 
@@ -5877,9 +5878,18 @@ static func cursor_main_diameter(scale: float) -> float:
 	return (2.0 * CURSOR_MAIN_RADIUS + CURSOR_MAIN_STROKE) * clampf(scale, 0.5, 2.0)
 
 
-## Path 星头按环的屏幕半径缩放：16:9 保持原来大小，16:10 等比例跟上判定环。
+## Path 星头只跟投影后的环半径等比，不套音符那套 0.55–1.7 的夹取：
+## 夹取在 1440p/4K 上会把星头压小、在小窗口里又放大，跨机器看起来不一致。
+func path_head_scale() -> float:
+	var base := _avg_radius_cache
+	if base < 1.0:
+		return 1.0
+	return base / 330.0
+
+
+## Path 星头按环的屏幕半径缩放：同一份谱在任何分辨率/比例下都占环的同一比例。
 func path_head_ball_width() -> float:
-	return cursor_main_diameter(cursor_scale) * _note_scale()
+	return cursor_main_diameter(cursor_scale) * path_head_scale()
 
 
 func _path_head_tangent(chart: Chart, note: Note, beat: float, relative: float, point: Vector2) -> Vector2:
