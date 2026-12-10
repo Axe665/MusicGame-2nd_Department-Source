@@ -99,6 +99,9 @@ const STALL_MS := 8.0
 ## 写基线时收录的指标后缀，以及额外的结构指标。
 const BASELINE_SUFFIXES := ["work_p50_ms", "work_p90_ms"]
 const BASELINE_EXTRA_KEYS := ["editor_idle.nodes", "ring_idle.nodes", "editor_idle.memory_mb"]
+## 不写进基线、也不进门禁的键。playtest_swipe 的帧内工作量在平台/采样长度之间分叉：
+## Linux runner 实测 p50 0.4ms / p90 1.8ms，Windows 是 2.6/3.1——p50 不可移植，只留 p90。
+const BASELINE_SKIP := ["playtest_swipe.work_p50_ms"]
 
 
 func _ready() -> void:
@@ -522,13 +525,13 @@ func _write_baseline() -> void:
 	for tag in _seen_tags:
 		for suffix in BASELINE_SUFFIXES:
 			var key := "%s.%s" % [tag, suffix]
-			if _metrics.has(key):
+			if _metrics.has(key) and not BASELINE_SKIP.has(key):
 				metrics[key] = snappedf(float(_metrics[key]), 0.01)
 	for key in BASELINE_EXTRA_KEYS:
 		if _metrics.has(key):
 			metrics[key] = snappedf(float(_metrics[key]), 0.01)
 	var data := {
-		"note": "10k 音符 / 200 关键帧，headless，Windows 开发机记录。work_* 是帧内计时（节点 _process + 绘制阶段），不含主循环地板与系统调度等待；容差 2× 再按 calibration_ms 缩放。换机器或换 runner 后请用 --write-baseline 重记。",
+		"note": "10k 音符 / 200 关键帧，headless。work_* 是帧内计时（节点 _process + 绘制阶段），不含主循环地板与系统调度等待；容差 2× 再按 calibration_ms 缩放。换机器或换 runner 后请用 --write-baseline 重记。",
 		"scenario": {
 			"notes": _notes,
 			"keys": _keys,
@@ -538,6 +541,7 @@ func _write_baseline() -> void:
 		"tolerance": 2.0,
 		"metrics": metrics,
 		"calibration_ms": snappedf(_calibration_ms, 0.01),
+		"recorded_on": OS.get_name(),
 	}
 	var file := FileAccess.open(_write_baseline_path, FileAccess.WRITE)
 	if file == null:
@@ -578,7 +582,7 @@ func _compare_baseline() -> void:
 	var rows: Dictionary = baseline.get("metrics", {})
 	var overrides: Dictionary = baseline.get("tolerances", {})
 	for key in rows:
-		if not _metrics.has(key):
+		if not _metrics.has(key) or BASELINE_SKIP.has(key):
 			continue
 		var base := float(rows[key])
 		if base <= 0.0:
