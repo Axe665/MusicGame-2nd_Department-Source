@@ -2967,7 +2967,7 @@ func _judge_tap_path(note: Note, ms: float, beat: float) -> void:
 		_timing_detail(head_error, tier), head_point,
 		{"follow": "path", "local": note.path_local_at(0.0)}, Preview3D.PATH_BURST_SEC)
 	_preview.set_path_head_state(note.id, true, beat)
-	_preview.add_note_pop("path", note, beat, tier)
+	_preview.add_note_pop("path", note, beat)
 	_add_log("PATH #%d TAP-LIKE %s" % [note.id, tier])
 
 
@@ -3023,7 +3023,7 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 				# 星头是按键时机，和 Tap 同源，可以喂给动态校准与散布图。
 				# 星尾不算：tail_error 量的是“进尾区”相对星星的时刻，早到是设计内行为。
 				_preview.set_path_head_state(note.id, true, beat)
-				_preview.add_note_pop("path", note, beat, tier)
+				_preview.add_note_pop("path", note, beat)
 				_preview.add_track_hit(note.path_head_angle(), _tier_color(tier), 0.0, Preview3D.PATH_TRACK_SEC)
 				state["head_judged"] = true
 			elif ms > head_ms + HIT_WINDOW_MS:
@@ -3062,7 +3062,7 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 			_settle(note, "PERFECT", INF, 1, "", -1.0, false,
 				path_tail_half("FULL", String(state.get("head_tier", ""))), true, "", true, false)
 			_preview.add_track_hit(note.tail_angle, UITheme.MINT, 0.0, Preview3D.PATH_TRACK_SEC)
-			_preview.add_note_pop("path_tail", note, beat, "FULL")
+			_preview.add_note_pop("path_tail", note, beat)
 			_play_hit("tail", randf_range(0.98, 1.02))
 			_add_log("PATH #%d TAIL FULL" % note.id)
 			state["tail_judged"] = true

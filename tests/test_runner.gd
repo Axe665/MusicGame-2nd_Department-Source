@@ -11442,12 +11442,9 @@ func test_path_head_pop_uses_ball() -> bool:
 		"path pop scales the whole head ball")
 	ok(not pop.has("base") and not pop.has("arc_base"),
 		"path pop no longer draws the flat landing ring")
-	preview.add_note_pop("path", note, 2.0, "GREAT")
-	eq(bool(preview._note_pops[1].get("rainbow", true)), false, "GREAT path hit gets no rainbow")
-	preview.add_note_pop("path", note, 2.0, "CRITICAL")
-	eq(bool(preview._note_pops[2].get("rainbow", false)), true, "CRITICAL path hit gets the rainbow ring")
-	preview.add_note_pop("path_tail", note, 3.0, "FULL")
-	var tail: Dictionary = preview._note_pops[3]
+	near(Preview3D.PATH_STAR_FLY, 2.6, 0.0001, "path star flies out well past the ball")
+	preview.add_note_pop("path_tail", note, 3.0)
+	var tail: Dictionary = preview._note_pops[1]
 	near(float(tail.get("sec", 0.0)), Preview3D.NOTE_POP_SEC, 0.0001, "path tail pop uses Tap timing")
 	eq(String((tail.get("follow", {}) as Dictionary).get("follow", "")), "path",
 		"path tail pop follows the ring too")
