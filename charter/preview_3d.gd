@@ -726,6 +726,11 @@ var _track_hover_fade: float = 0.0
 var _track_last_angle: float = NAN
 ## 粒子层的火花：pos 用环平面 (angle, radius)，每帧再投影。
 var _track_sparks: Array[TrackSpark] = []
+## 一帧内的全部轨道柔光楔形攒成一个三角数组提交：原来每条光带一次
+## draw_polygon（还要现场耳切三角化），命中密集时一帧几十次 draw call。
+var _wedge_pts := PackedVector2Array()
+var _wedge_cols := PackedColorArray()
+var _wedge_idx := PackedInt32Array()
 var _track_spark_carry: float = 0.0
 var _track_rng := RandomNumberGenerator.new()
 ## 爆点分层：按判定档位逐层减（借 Estella 的 full/mid/dynamic 结构，形状仍是舞萌式）。
@@ -4583,6 +4588,9 @@ func _draw_flat_ring_run(canvas: Control, run: PackedVector2Array, glow_color: C
 ## 轨道光效：悬停弱光、按住强光都连续跟随光标；每次新输入只在按下的角度闪一下。
 ## 没有径向线，也没有贴环描边。
 func _draw_track_hover(canvas: Control, chart: Chart, t: float) -> void:
+	_wedge_pts.clear()
+	_wedge_cols.clear()
+	_wedge_idx.clear()
 	var affine := _screen_affine()
 	var center: Vector2 = affine[0]
 	if not _valid_point(center):
@@ -4615,6 +4623,9 @@ func _draw_track_hover(canvas: Control, chart: Chart, t: float) -> void:
 			color, pulse_alpha)
 	if track_particles:
 		_draw_track_sparks(canvas, chart, t)
+	if not _wedge_pts.is_empty():
+		RenderingServer.canvas_item_add_triangle_array(canvas.get_canvas_item(),
+			_wedge_idx, _wedge_pts, _wedge_cols)
 
 
 ## 命中脉冲：30ms attack，之后 ease-out 到 0。
@@ -4648,7 +4659,7 @@ func _track_fill_soft_wedge(canvas: Control, chart: Chart, t: float, center: Vec
 				_camera.get_viewport().get_visible_rect().size)
 			if not polys.is_empty():
 				for poly in polys:
-					canvas.draw_polygon(poly["points"], poly["colors"])
+					_queue_track_poly(poly["points"], poly["colors"])
 				return
 	var projected := PackedVector2Array()
 	if _camera != null and _camera.is_inside_tree():
@@ -4688,7 +4699,7 @@ func _track_fill_soft_wedge(canvas: Control, chart: Chart, t: float, center: Vec
 ## 注意：内缘会追加到入参，调用方 flush 后要 clear 才能复用。
 
 
-func _flush_track_polygon(canvas: Control, center: Vector2,
+func _flush_track_polygon(_canvas: Control, center: Vector2,
 		points: PackedVector2Array, colors: PackedColorArray) -> void:
 	var count := points.size()
 	if count < 2:
@@ -4698,7 +4709,30 @@ func _flush_track_polygon(canvas: Control, center: Vector2,
 		var c := colors[i]
 		points.append(center + (points[i] - center) * TRACK_GLOW_INNER)
 		colors.append(Color(c.r, c.g, c.b, 0.0))
-	canvas.draw_polygon(points, colors)
+	_queue_track_poly(points, colors)
+
+
+## 外缘正向 + 内缘反向的多边形，按条带直接生成三角形：省掉 draw_polygon 的
+## 每次耳切三角化，并把整帧所有光带合成一次提交。
+func _queue_track_poly(points: PackedVector2Array, colors: PackedColorArray) -> void:
+	var count := points.size()
+	if count < 4 or count % 2 != 0:
+		return
+	var half := count / 2
+	var base := _wedge_pts.size()
+	_wedge_pts.append_array(points)
+	_wedge_cols.append_array(colors)
+	for i in half - 1:
+		var outer0 := base + i
+		var outer1 := base + i + 1
+		var inner1 := base + count - 2 - i
+		var inner0 := base + count - 1 - i
+		_wedge_idx.append(outer0)
+		_wedge_idx.append(outer1)
+		_wedge_idx.append(inner1)
+		_wedge_idx.append(outer0)
+		_wedge_idx.append(inner1)
+		_wedge_idx.append(inner0)
 
 
 ## 光标角度：只在光标可见时有效；同时记住最后一个有效角度，供绘制使用。

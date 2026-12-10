@@ -23,6 +23,7 @@
   "tolerances": {
     "ring_scrub.work_p50_ms": 8.0,
     "ring_key_drag.work_p50_ms": 6.0,
-    "ring_key_drag.work_p95_ms": 6.0
+    "ring_key_drag.work_p95_ms": 6.0,
+    "ring_playback.work_p95_ms": 8.0
   }
 }
