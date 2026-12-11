@@ -158,6 +158,8 @@ var _countdown_beats: int = 4
 var _countdown_bpm: float = 120.0
 var _ready_layer: Control = null
 var _ready_phase: String = "idle"     # load / fill / countdown / done
+## GO 后让 READY 层多盖两帧，把首帧的 3D/canvas 提交藏在它后面。
+var _reveal_hold_frames: int = 0
 ## 着色器预热帧计数（0 开始，画满 4 帧后恢复真实谱面）。
 var _shader_warmup_done: bool = false
 ## READY 后面只做一次字形/贴图预热。
@@ -626,8 +628,11 @@ static func pauses_on_focus_loss(running: bool, paused: bool, finished: bool, of
 
 func _start_play() -> void:
 	LoadTrace.end("开始播放")
+	var hold_reveal := _ready_layer != null and _ready_layer.visible \
+		and _ready_phase == "countdown" and not offline_mode and not replay_mode
 	_ready_phase = "done"
-	_ready_layer.visible = false
+	_ready_layer.visible = hold_reveal
+	_reveal_hold_frames = 2 if hold_reveal else 0
 	_running = true
 	_last_judge_ms = -1.0
 	# 鼠标键关掉时只靠键盘，很多人会以为“试玩完全没响应”。开局就说清楚一次。
@@ -1837,6 +1842,15 @@ func _process(delta: float) -> void:
 		# 轨道光效的「按下」只认判定输入：键盘或左右键按住期间亮，暂停/结算/倒计时回落。
 		_preview.track_pressed = _running and not _paused and not _finished and not _keys_held.is_empty()
 	if _ready_layer != null and _ready_layer.visible:
+		if _reveal_hold_frames > 0:
+			# READY 还盖着：先把下一帧的 3D/Canvas 真正画一遍，再收层。
+			_reveal_hold_frames -= 1
+			if _preview != null:
+				_preview.set_process(true)
+				_preview.prepare_playtest_frame(_timeline_start_beat, delta)
+			if _reveal_hold_frames == 0:
+				_ready_layer.visible = false
+			return
 		_process_ready(delta)
 		return
 	if not _pending_results.is_empty():
