@@ -1846,7 +1846,10 @@ func _process(delta: float) -> void:
 			# READY 还盖着：先把下一帧的 3D/Canvas 真正画一遍，再收层。
 			_reveal_hold_frames -= 1
 			if _preview != null:
-				_preview.set_process(true)
+				# Playtest 已经每帧驱动 prepare_playtest_frame；这里再开 set_process
+				# 会让 Preview3D._process 跑第二次，所有按 delta 老化的效果变成 2×。
+				assert(not _preview.is_processing(),
+					"Playtest drives Preview3D; do not enable its _process")
 				_preview.prepare_playtest_frame(_timeline_start_beat, delta)
 			if _reveal_hold_frames == 0:
 				_ready_layer.visible = false
