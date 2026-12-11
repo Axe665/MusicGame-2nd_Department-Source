@@ -3676,8 +3676,10 @@ static func press_is_stray(stamp: float, target: float, last_hit: float) -> bool
 
 
 ## 从滚轮队列里找一组同向、连续、间隔 ≤120ms 的 FLICK 手势。
-## 返回 {"indices": 整组索引, "judge": 第二格（完成 flick 的那格）}；没有合法两格返回 {}。
+## 返回 {"indices": 这次用掉的两格索引, "judge": 第二格（完成 flick 的那格）}。
 ## window = (early, late)：基础 ±150ms，相邻 Seek 会在中点进一步切。
+## 只要求完成格在窗口内（WACCA 按第二格触发），第一格只要在 120ms 间隔内；
+## 命中后只消费这两格，后面的滚轮留给下一颗 Seek。
 ## position_ok 可选：窄 Seek 用来要求两格光标都在弧上且方向正确。
 static func seek_burst_pick(presses: Array, target: float, position_ok := Callable(),
 		window := Vector2(SEEK_WINDOW_MS, SEEK_WINDOW_MS)) -> Dictionary:
@@ -3701,7 +3703,9 @@ static func seek_burst_pick(presses: Array, target: float, position_ok := Callab
 		for k in range(run.size() - 1):
 			var a: Dictionary = presses[run[k]]
 			var b: Dictionary = presses[run[k + 1]]
-			if not _seek_tick_in_window(a, target, window) or not _seek_tick_in_window(b, target, window):
+			# 只认完成格在窗口内：第一格允许落在早窗之前，否则跨中点切窗的
+			# 自然 flick 会两颗都不算。动作间隔由上面的 run 保证 ≤120ms。
+			if not _seek_tick_in_window(b, target, window):
 				continue
 			if position_ok.is_valid() \
 					and (not bool(position_ok.call(a)) or not bool(position_ok.call(b))):
@@ -3711,7 +3715,7 @@ static func seek_burst_pick(presses: Array, target: float, position_ok := Callab
 				+ absf(float(a.get("time", target)) - target) * 0.001
 			if cost < best_cost:
 				best_cost = cost
-				best = {"indices": run.duplicate(), "judge": b}
+				best = {"indices": [run[k], run[k + 1]], "judge": b}
 		i = j if j > i else i + 1
 	return best
 

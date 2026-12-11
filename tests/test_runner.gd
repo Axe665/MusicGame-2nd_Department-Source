@@ -194,6 +194,7 @@ func _initialize() -> void:
 		"test_seek_wysiwyg_direction",
 		"test_seek_burst_pick",
 		"test_seek_window_cut",
+		"test_dense_seek_not_stolen",
 		"test_seek_miss_clears_presses",
 		"test_timing_detail_toggle",
 		"test_seek_preview_breath",
@@ -9705,12 +9706,41 @@ func test_seek_burst_pick() -> bool:
 	var three := Playtest.seek_burst_pick([
 		{"time": 960.0, "orien": 0}, {"time": 990.0, "orien": 0}, {"time": 1020.0, "orien": 0},
 	], target)
-	eq((three["indices"] as Array).size(), 3, "the whole same-direction run is consumed")
+	eq((three["indices"] as Array).size(), 2, "only the two notches that completed the flick are consumed")
 	eq(float(three["judge"]["time"]), 990.0, "three notches still judge on the completing notch")
+	var straddle := Playtest.seek_burst_pick([
+		{"time": 920.0, "orien": 0}, {"time": 980.0, "orien": 0},
+	], target, Callable(), Vector2(50.0, 50.0))
+	eq(float(straddle.get("judge", {}).get("time", 0.0)), 980.0,
+		"the first notch may sit before the cut early window, the completing notch decides")
 	ok(Playtest.seek_burst_pick([
 		{"time": 965.0, "orien": 0}, {"time": 1005.0, "orien": 0},
 	], target, func(tick: Dictionary) -> bool: return float(tick["time"]) < 1000.0).is_empty(),
 		"a narrow seek rejects a flick whose notch is off the arc")
+	return true
+
+
+## 密集 Seek：命中只消费两格，后面的滚轮留给下一颗；第二颗仍按完成格判。
+func test_dense_seek_not_stolen() -> bool:
+	var a := 1000.0
+	var b := 1150.0
+	var presses: Array = []
+	for at in [950.0, 1000.0, 1050.0, 1100.0, 1150.0, 1200.0]:
+		presses.append({"time": at, "orien": 0})
+	var first := Playtest.seek_burst_pick(presses, a, Callable(),
+		Playtest.seek_window_cut(a, [b]))
+	ok(not first.is_empty(), "the first dense seek finds a flick")
+	near(absf(float(first["judge"]["time"]) - a), 0.0, 0.001,
+		"the first seek judges on target")
+	var indices: Array = first["indices"]
+	eq(indices.size(), 2, "the first hit consumes exactly two notches")
+	for k in range(indices.size() - 1, -1, -1):
+		presses.remove_at(int(indices[k]))
+	var second := Playtest.seek_burst_pick(presses, b, Callable(),
+		Playtest.seek_window_cut(b, [a]))
+	ok(not second.is_empty(), "the next seek still has wheel notches after the first hit")
+	near(absf(float(second["judge"]["time"]) - b), 0.0, 0.001,
+		"the next seek still judges on target")
 	return true
 
 
