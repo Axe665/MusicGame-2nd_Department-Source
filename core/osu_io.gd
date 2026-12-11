@@ -471,7 +471,10 @@ static func _convert_std_continuous(objects_raw: Array, chart: Chart, timing_raw
 				counts["invalid"] += 1
 				continue
 			end_pos = raw[-1] if repeats % 2 == 1 else pos
-			lazy = _std_is_lazy(raw, pos, circle_radius)
+			var scoring_distance := 100.0 * slider_multiplier * _slider_velocity_at(float(object["time"]), timing_raw)
+			var tick_distance := scoring_distance / maxf(0.01, float(difficulty.get("SliderTickRate", "1")))
+			var progress := _std_lazy_event_progress(float(fields[7]), tick_distance, repeats)
+			lazy = _std_is_lazy(raw, pos, circle_radius, progress)
 		play.append({
 			"pos": pos, "end_pos": end_pos, "beat": beat, "time": float(object["time"]),
 			"is_slider": is_slider, "duration": duration, "repeats": repeats,
@@ -509,24 +512,27 @@ static func _convert_std_continuous(objects_raw: Array, chart: Chart, timing_raw
 						break
 			if can_slide:
 				var velocity := slider_multiplier * _slider_velocity_at(float(current["time"]), timing_raw)
-				var parts := SentakkiSlide.choose_parts(duration_ms - slide_wait * beat_length, velocity, rng, true, SentakkiSlide.MAX_PARTS)
+				var move_ms := duration_ms - slide_wait * beat_length
+				var parts := SentakkiSlide.choose_parts(move_ms, velocity, rng, true, SentakkiSlide.MAX_PARTS)
 				if not parts.is_empty():
 					for part in parts:
 						relative_end_lane += int(part["lanes"])
 					tail_u = fposmod(u - float(relative_end_lane) * 45.0, 360.0)
-					end_beat = beat + duration_beats
-					wait_beats = slide_wait
-					note = Note.new("path", beat, u, 60.0)
-					note.end_beat = end_beat
-					note.wait_beat = wait_beats
-					note.tail_angle = tail_u
-					note.tail_width = 52.0
-					note.tolerance = 0.24
-					note.samples_per_beat = 4.0
-					note.space = "plane"
-					note.trace_pts = SentakkiSlide.trace_from_parts(u, parts, duration_beats, wait_beats)
-					counts["path"] += 1
-					is_path = true
+					var trace := SentakkiSlide.trace_from_parts(u, parts, duration_beats, wait_beats)
+					if _std_slide_valid(trace, tail_u, parts, move_ms, velocity):
+						end_beat = beat + duration_beats
+						wait_beats = slide_wait
+						note = Note.new("path", beat, u, 60.0)
+						note.end_beat = end_beat
+						note.wait_beat = wait_beats
+						note.tail_angle = tail_u
+						note.tail_width = 52.0
+						note.tolerance = 0.24
+						note.samples_per_beat = 4.0
+						note.space = "plane"
+						note.trace_pts = trace
+						counts["path"] += 1
+						is_path = true
 			if not is_path:
 				# Sentakki 的 Hold 用滑条完整时长，不夹到下一颗音符。
 				end_beat = beat + duration_beats
@@ -659,13 +665,87 @@ static func _std_jump_offset(current: Dictionary, previous: Dictionary, next: Di
 	return _std_closest_lane(angle2) - _std_closest_lane(angle1)
 
 
-static func _std_is_lazy(raw: Array[Vector2], start: Vector2, circle_radius: float) -> bool:
-	var limit := circle_radius * 2.4
-	var limit_squared := limit * limit
-	for point in raw:
-		if point.distance_squared_to(start) > limit_squared:
+## Sentakki isLazySlider 的事件规则：只有 tick / repeat / 尾判这些事件点需要
+## 移动光标，事件之间的弧线鼓出 cutoff 不算。事件进度见 _std_lazy_event_progress。
+static func _std_is_lazy(raw: Array[Vector2], start: Vector2, circle_radius: float, event_progress: Array[float]) -> bool:
+	if raw.size() < 2 or event_progress.is_empty():
+		return false
+	var cumulative: Array[float] = [0.0]
+	var total := 0.0
+	for i in range(1, raw.size()):
+		total += raw[i].distance_to(raw[i - 1])
+		cumulative.append(total)
+	if total <= 0.0:
+		return false
+	var limit_squared := pow(circle_radius * 2.4, 2.0)
+	for progress in event_progress:
+		if _std_point_at_progress(raw, cumulative, total, progress).distance_squared_to(start) > limit_squared:
 			return false
 	return true
+
+
+## Sentakki 的 SliderEventGenerator：tick 距离是 k×tickDistance（不算整段长度），
+## 每段末端的 repeat 和最后的尾判都落在路径终点（进度 1.0）。
+## pathDistance 是 .osu 里声明的像素长度；<=0 视为非 lazy。
+static func _std_lazy_event_progress(path_distance: float, tick_distance: float, span_count: int) -> Array[float]:
+	var result: Array[float] = []
+	if path_distance <= 0.0 or tick_distance <= 0.0 or span_count < 1:
+		return result
+	var k := 1
+	# shortcut: 事件数封顶 4096（恶意 tickrate / 路径长度），真实谱面远达不到。
+	while result.size() < 4096 and float(k) * tick_distance < path_distance - 0.001:
+		result.append(float(k) * tick_distance / path_distance)
+		k += 1
+	result.append(1.0)
+	return result
+
+
+## 按弧长比例取采样曲线上的点（进度 0..1）。
+static func _std_point_at_progress(raw: Array[Vector2], cumulative: Array[float], total: float, progress: float) -> Vector2:
+	var target := clampf(progress, 0.0, 1.0) * total
+	var low := 0
+	var high := cumulative.size() - 1
+	while low + 1 < high:
+		var mid := (low + high) / 2
+		if cumulative[mid] <= target:
+			low = mid
+		else:
+			high = mid
+	var span := cumulative[high] - cumulative[low]
+	var t := 0.0 if span <= 0.000001 else (target - cumulative[low]) / span
+	return raw[low].lerp(raw[high], t)
+
+
+## 段链生成后的后置校验。trace_pts 用单位圆坐标（环半径 = 1），
+## 尾点容差 = 2% 轨迹弧长 + 0.002；分段时长按 choose_parts 的口径
+## （min_ms × (1 + 1/velocity)）累加，不得超过可用滑动时长。失败就退回 Hold。
+static func _std_slide_valid(trace: Array[Dictionary], tail_u: float, parts: Array, move_ms: float, velocity: float) -> bool:
+	if trace.size() < 2:
+		return false
+	var first := Vector2(float(trace[0]["x"]), float(trace[0]["y"]))
+	var last := first
+	if not is_finite(first.x) or not is_finite(first.y):
+		return false
+	var total := 0.0
+	for i in range(1, trace.size()):
+		var point := Vector2(float(trace[i]["x"]), float(trace[i]["y"]))
+		if not is_finite(point.x) or not is_finite(point.y):
+			return false
+		total += point.distance_to(last)
+		last = point
+	if total <= 0.001:
+		return false
+	var intended := Vector2(cos(deg_to_rad(tail_u)), sin(deg_to_rad(tail_u)))
+	if last.distance_to(intended) > total * 0.02 + 0.002:
+		return false
+	var factor := 1.0 + 1.0 / maxf(0.25, velocity)
+	var sum_ms := 0.0
+	for part in parts:
+		var part_ms := float(part["min_ms"]) * factor
+		if part_ms <= 0.0:
+			return false
+		sum_ms += part_ms
+	return sum_ms <= move_ms
 
 
 static func _std_slider_curve(object: Dictionary) -> Array[Vector2]:

@@ -10,6 +10,7 @@ class ShapeSampler:
 	var segments: Array[BoundarySegment]
 	var monotonic: bool = true
 	var _samples: Dictionary = {}
+	var _rings: Dictionary = {}
 
 	func _init(source: BoundaryShape) -> void:
 		shape = source
@@ -49,6 +50,11 @@ class ShapeSampler:
 			_samples[count] = shape.sample_points(count)
 		return _samples[count]
 
+	func sample_ring(count: int) -> Array:
+		if not _rings.has(count):
+			_rings[count] = shape.sample_ring(count)
+		return _rings[count]
+
 
 var chart: Chart
 var beat: float
@@ -57,6 +63,7 @@ var _from: ShapeSampler = null
 var _to: ShapeSampler = null
 var _p: float = 0.0
 var _points: Dictionary = {}
+var _rings: Dictionary = {}
 var _samplers: Dictionary = {}
 
 
@@ -100,24 +107,46 @@ func _evaluate(u: float) -> Dictionary:
 
 
 func sample_points(count: int) -> Array[Dictionary]:
+	var ring := sample_ring(count)
+	var points: PackedVector2Array = ring[0]
+	var gaps: PackedByteArray = ring[1]
+	var result: Array[Dictionary] = []
+	for i in points.size():
+		result.append({"point": points[i], "gap": gaps[i] != 0, "segment": null})
+	return result
+
+
+## 采样点/缺口分开返回（[PackedVector2Array, PackedByteArray]）。
+## 形变时每帧都要算 192 个点，字典版本每次 192 个 Dictionary 分配，所以热路径用它。
+func sample_ring(count: int) -> Array:
 	var safe_count := maxi(count, 8)
+	if _rings.has(safe_count):
+		return _rings[safe_count]
+	var result: Array
 	if _from == null or _to == null:
 		if _base == null:
-			var empty: Array[Dictionary] = []
-			for i in safe_count:
-				empty.append(point_at(float(i) / float(safe_count)))
-			return empty
-		return _base.sample_points(safe_count)
-	var from_points := _from.sample_points(safe_count)
-	var to_points := _to.sample_points(safe_count)
-	var result: Array[Dictionary] = []
-	for i in safe_count:
-		var a: Dictionary = from_points[i]
-		var b: Dictionary = to_points[i]
-		result.append({
-			"point": (a.point as Vector2).lerp(b.point, _p),
-			"gap": a.gap if _p < 0.5 else b.gap,
-			"segment": null,
-		})
-		_points[float(i) / float(safe_count)] = result[i]
+			var empty_points := PackedVector2Array()
+			var empty_gaps := PackedByteArray()
+			empty_points.resize(safe_count)
+			empty_gaps.resize(safe_count)
+			empty_gaps.fill(1)
+			result = [empty_points, empty_gaps]
+		else:
+			result = _base.sample_ring(safe_count)
+	else:
+		var from_ring := _from.sample_ring(safe_count)
+		var to_ring := _to.sample_ring(safe_count)
+		var from_points: PackedVector2Array = from_ring[0]
+		var to_points: PackedVector2Array = to_ring[0]
+		var from_gaps: PackedByteArray = from_ring[1]
+		var to_gaps: PackedByteArray = to_ring[1]
+		var points := PackedVector2Array()
+		var gaps := PackedByteArray()
+		points.resize(safe_count)
+		gaps.resize(safe_count)
+		for i in safe_count:
+			points[i] = from_points[i].lerp(to_points[i], _p)
+			gaps[i] = from_gaps[i] if _p < 0.5 else to_gaps[i]
+		result = [points, gaps]
+	_rings[safe_count] = result
 	return result

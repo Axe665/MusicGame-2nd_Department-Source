@@ -10,8 +10,11 @@ extends Control
 ##   --chart=res://charts/demo.json   用真实谱面代替合成压力谱（编辑器场景）
 ##   --baseline=res://tests/perf_baseline.json   回退判定，超容差退出码 1
 ##   --budget-ms=16.7                 交互场景 frame_p95 的绝对预算
+##   --probe-clock                    按固定毫秒推进时间，而不是每帧固定 1/60 拍
+##   --probe-step-ms=16.7             --probe-clock 的步长（默认 1000/60）
 ##
 ## 输出稳定、可 grep：`PERF <scenario>.<metric>=<number>`，末尾 `PERF_TOTAL ok=`。
+## 每个场景额外输出 pipeline_compilations / vram_mb / tex_mb 的增量（warmup 前 → 采样后）。
 ## headless 下没有光栅化，测的是「我们要改的那部分 CPU」；draw call 计数需要
 ## 有渲染器（xvfb / 真机），此时额外打印 draw_calls_2d。
 
@@ -42,6 +45,12 @@ var _warmup := 30
 var _chart_path := ""
 var _baseline_path := ""
 var _budget_ms := 0.0
+## 探针时钟：关闭时时间仍按每帧 1/60 拍推进（旧行为）。
+var _probe_clock := false
+var _probe_step_ms := 1000.0 / 60.0
+## --preset=high|mid|low|ultra 和重复的 --set=key=value，用来模拟用户画质选择。
+var _preset := ""
+var _overrides: Dictionary = {}
 var _main: Control = null
 var _failures: Array[String] = []
 var _metrics: Dictionary = {}
@@ -93,6 +102,16 @@ func _parse_args() -> void:
 				_baseline_path = value
 			"budget-ms":
 				_budget_ms = float(value)
+			"probe-clock":
+				_probe_clock = true
+			"probe-step-ms":
+				_probe_step_ms = float(value)
+			"preset":
+				_preset = value
+			"set":
+				var kv := value.split("=", true, 1)
+				if kv.size() == 2:
+					_overrides[kv[0]] = kv[1]
 
 
 func _scenario_list() -> Array[String]:
@@ -110,11 +129,12 @@ func _scenario_list() -> Array[String]:
 
 
 func _print_meta() -> void:
-	print("PERF_META godot=%s renderer=%s display=%s max_fps=%d floor_ms=%.2f calibration_ms=%.2f chart=%s notes=%d keys=%d" % [
+	print("PERF_META preset=%s overrides=%s" % [_preset, JSON.stringify(_overrides)])
+	print("PERF_META godot=%s renderer=%s display=%s max_fps=%d floor_ms=%.2f calibration_ms=%.2f chart=%s notes=%d keys=%d probe_clock=%s probe_step_ms=%.3f" % [
 		Engine.get_version_info()["string"], RenderingServer.get_video_adapter_name(),
 		DisplayServer.get_name(), Engine.max_fps, _floor_ms, _calibration_ms,
 		_chart_path if not _chart_path.is_empty() else "synthetic",
-		_notes, _keys])
+		_notes, _keys, "fixed" if _probe_clock else "off", _probe_step_ms])
 
 
 ## 固定工作量的耗时（2000 音符谱面序列化）：用来校正不同机器的算力差异，
@@ -150,6 +170,8 @@ func _measure_floor() -> void:
 
 
 func _run(scenario: String) -> void:
+	# 计数器跨场景累加，所以每个场景量的是自己的增量（warmup 也在内）。
+	var before := _render_counters()
 	match scenario:
 		"editor_idle":
 			await _with_editor(func() -> String: return "editor_idle")
@@ -171,6 +193,42 @@ func _run(scenario: String) -> void:
 			await _with_playtest_fx()
 		_:
 			print("PERF_SKIP unknown scenario %s" % scenario)
+	_print_render_delta(scenario, before)
+
+
+## 渲染侧只读计数：5 类管线编译 + 显存/纹理内存。
+## headless 没有光栅化，全部返回 0，但照常输出，解析端不必区分。
+func _render_counters() -> Dictionary:
+	return {
+		"canvas": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_PIPELINE_COMPILATIONS_CANVAS),
+		"mesh": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_PIPELINE_COMPILATIONS_MESH),
+		"surface": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_PIPELINE_COMPILATIONS_SURFACE),
+		"draw": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_PIPELINE_COMPILATIONS_DRAW),
+		"specialization": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_PIPELINE_COMPILATIONS_SPECIALIZATION),
+		"vram": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_VIDEO_MEM_USED),
+		"tex": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TEXTURE_MEM_USED),
+	}
+
+
+func _print_render_delta(scenario: String, before: Dictionary) -> void:
+	var after := _render_counters()
+	var parts: Array[String] = []
+	for key in ["canvas", "mesh", "surface", "draw", "specialization"]:
+		parts.append(str(int(after[key]) - int(before[key])))
+	print("PERF %s.pipeline_compilations=%s" % [scenario, ",".join(parts)])
+	print("PERF %s.vram_mb=%.2f" % [scenario, float(int(after["vram"]) - int(before["vram"])) / 1048576.0])
+	print("PERF %s.tex_mb=%.2f" % [scenario, float(int(after["tex"]) - int(before["tex"])) / 1048576.0])
+
+
+## 第 count 帧应处的拍偏移。默认沿用每帧 1/60 拍；--probe-clock 时按固定
+## 毫秒步长换算，使同一组 --notes/--keys/--frames 逐帧可复现。
+func _beat_offset(count: int, chart: Chart) -> float:
+	if not _probe_clock:
+		return float(count) / 60.0
+	var bpm := chart.timing.bpm_at(400.0)
+	if bpm <= 0.0:
+		bpm = 120.0
+	return float(count) * _probe_step_ms / 1000.0 * bpm / 60.0
 
 
 func _chart() -> Chart:
@@ -222,10 +280,8 @@ func _with_ring(mode: String) -> void:
 			workspace._timeline._drag_kind = ""
 			workspace.finish_scrub()
 		"playback":
-			var beat := 0.0
-			await _sample("ring_playback", func(_index: int) -> void:
-				beat += 1.0 / 60.0
-				workspace.seek(beat))
+			await _sample("ring_playback", func(index: int) -> void:
+				workspace.seek(_beat_offset(index + 1, chart)))
 		"all_zoom":
 			workspace.fit_all_timeline()
 			await _frames(2)
@@ -251,8 +307,24 @@ func _with_ring(mode: String) -> void:
 	await _frames(4)
 
 
+## 给 playtest 压力谱加演出指令：filter/jline 是每帧扫描的大头，不能没有覆盖。
+func _with_alpha_commands(chart: Chart) -> void:
+	for i in 200:
+		var flash := AlphaCommand.new("FLASH", 390.0 + float(i) * 0.5)
+		flash.id = "perf_flash_%d" % i
+		flash.duration = 2.0
+		chart.commands.append(flash)
+	for i in 20:
+		var line := AlphaCommand.new("JLINE", 395.0 + float(i) * 5.0)
+		line.id = "perf_jline_%d" % i
+		line.duration = 8.0
+		chart.commands.append(line)
+	chart.version += 1
+
+
 func _with_playtest() -> void:
 	var chart := _chart()
+	_with_alpha_commands(chart)
 	var sb_dir := ""
 	for arg in OS.get_cmdline_user_args():
 		var text := String(arg)
@@ -273,17 +345,17 @@ func _with_playtest() -> void:
 	preview.show_storyboard_background = true
 	# 落在密集段：0 拍附近只有一两颗音符，测不出每帧成本。
 	preview.time_beat = 400.0
+	_apply_preview_settings(preview)
 	await _frames(_warmup)
-	var beat := 400.0
 	var probe: StoryboardProbe = null
 	if not sb_dir.is_empty():
 		probe = StoryboardProbe.new()
 		probe.preview = preview
 		probe.size = Vector2(1280, 720)
 		add_child(probe)
-	await _sample("playtest", func(_index: int) -> void:
-		beat += 1.0 / 60.0
-		preview.time_beat = beat
+	preview.reset_bench()
+	await _sample("playtest", func(index: int) -> void:
+		preview.time_beat = 400.0 + _beat_offset(index + 1, chart)
 		if probe != null:
 			probe.queue_redraw())
 	if probe != null:
@@ -293,13 +365,7 @@ func _with_playtest() -> void:
 		print("PERF playtest.storyboard_ms=%.2f" % sb_ms)
 		print("PERF playtest.storyboard_draws=%d" % probe.draws)
 		probe.queue_free()
-	# 覆盖层每帧重建的纯 CPU 成本（和帧间隔分开：帧间隔有引擎地板）。
-	var draws := maxi(1, int(preview.draw_count))
-	var overlay_ms := float(preview.total_us) / float(draws) / 1000.0
-	_metrics["playtest.overlay_ms"] = overlay_ms
-	_metrics["playtest.overlay_draws"] = float(preview.draw_count)
-	print("PERF playtest.overlay_ms=%.2f" % overlay_ms)
-	print("PERF playtest.overlay_draws=%d" % int(preview.draw_count))
+	# 分层画布后 draw_overlay 不再被调用，overlay_ms/draws 永远是 0；只看 sections。
 	print("PERF playtest.sections %s" % preview.summary())
 	preview.queue_free()
 	await _frames(4)
@@ -324,19 +390,15 @@ func _with_playtest_swipe() -> void:
 	preview.mouse_screen = Vector2(640, 360)
 	preview.track_pressed = true
 	preview.time_beat = 400.0
+	_apply_preview_settings(preview)
 	await _frames(_warmup)
-	var beat := 400.0
 	var center := Vector2(640, 360)
+	preview.reset_bench()
 	await _sample("playtest_swipe", func(index: int) -> void:
-		beat += 1.0 / 60.0
-		preview.time_beat = beat
+		preview.time_beat = 400.0 + _beat_offset(index + 1, chart)
 		var angle := deg_to_rad(float(index) * 12.0)
 		preview.mouse_screen = center + Vector2(cos(angle), sin(angle) * 0.82) * 300.0)
-	var draws := maxi(1, int(preview.draw_count))
-	var overlay_ms := float(preview.total_us) / float(draws) / 1000.0
-	_metrics["playtest_swipe.overlay_ms"] = overlay_ms
-	print("PERF playtest_swipe.overlay_ms=%.2f" % overlay_ms)
-	print("PERF playtest_swipe.overlay_draws=%d" % int(preview.draw_count))
+	# 分层画布后 draw_overlay 不再被调用，overlay_ms/draws 永远是 0；只看 sections。
 	print("PERF playtest_swipe.sections %s" % preview.summary())
 	preview.queue_free()
 	await _frames(4)
@@ -363,29 +425,103 @@ func _with_playtest_fx() -> void:
 	preview.mouse_screen = Vector2(640, 360)
 	preview.track_pressed = true
 	preview.time_beat = 400.0
+	_apply_preview_settings(preview)
 	await _frames(_warmup)
-	var beat := 400.0
 	var center := Vector2(640, 360)
+	preview.reset_bench()
 	await _sample("playtest_fx", func(index: int) -> void:
-		beat += 1.0 / 60.0
+		var beat := 400.0 + _beat_offset(index + 1, chart)
 		preview.time_beat = beat
 		var angle := fposmod(float(index) * 7.0, 360.0)
 		preview.mouse_screen = center + Vector2(cos(deg_to_rad(angle)), sin(deg_to_rad(angle)) * 0.82) * 300.0
 		var note := Note.new("tap", beat, angle, 60.0)
 		note.id = 900000
 		preview.add_note_pop("tap", note, beat)
-		preview.add_ring_light(note, true)
 		preview.add_track_hit(angle, Color(1, 0.8, 0.9), 30.0)
 		preview.add_hit_pulse(center + Vector2(cos(deg_to_rad(angle)), sin(deg_to_rad(angle))) * 210.0,
 			Color(1, 0.8, 0.9), "PERFECT", "tap", ""))
-	var draws := maxi(1, int(preview.draw_count))
-	var overlay_ms := float(preview.total_us) / float(draws) / 1000.0
-	_metrics["playtest_fx.overlay_ms"] = overlay_ms
-	print("PERF playtest_fx.overlay_ms=%.2f" % overlay_ms)
-	print("PERF playtest_fx.overlay_draws=%d" % int(preview.draw_count))
+	# 分层画布后 draw_overlay 不再被调用，overlay_ms/draws 永远是 0；只看 sections。
 	print("PERF playtest_fx.sections %s" % preview.summary())
 	preview.queue_free()
 	await _frames(4)
+
+
+## 用户画质预设只影响表现层，不改判定。值取自 charter/app.gd 的 apply_quality_preset。
+func _apply_preview_settings(preview: Preview3D) -> void:
+	match _preset:
+		"ultra":
+			preview.note_detail_fine = true
+			preview.note_glow = true
+			preview.cursor_trail_mode = "long"
+			preview.fx_budget = "full"
+			preview.ring_3d_scale = "high"
+			preview.msaa_3d_level = 2
+			_apply_2d_msaa(8)
+		"high":
+			preview.note_detail_fine = true
+			preview.note_glow = true
+			preview.cursor_trail_mode = "long"
+			preview.fx_budget = "full"
+			preview.ring_3d_scale = "high"
+			preview.msaa_3d_level = 1
+			_apply_2d_msaa(2)
+		"mid":
+			preview.note_detail_fine = true
+			preview.note_glow = true
+			preview.cursor_trail_mode = "short"
+			preview.fx_budget = "light"
+			preview.ring_3d_scale = "mid"
+			preview.msaa_3d_level = 1
+			_apply_2d_msaa(2)
+		"low":
+			preview.note_detail_fine = false
+			preview.note_glow = false
+			preview.cursor_trail_mode = "off"
+			preview.fx_budget = "light"
+			preview.ring_3d_scale = "low"
+			preview.msaa_3d_level = 0
+			_apply_2d_msaa(0)
+	for key in _overrides:
+		var value := String(_overrides[key])
+		match key:
+			"fx_budget":
+				preview.fx_budget = value
+			"track_glow":
+				preview.track_glow = value != "off" and value != "false" and value != "0"
+			"track_particles":
+				preview.track_particles = value != "off" and value != "false" and value != "0"
+			"note_glow":
+				preview.note_glow = value != "off" and value != "false" and value != "0"
+			"note_detail_fine":
+				preview.note_detail_fine = value != "off" and value != "false" and value != "0"
+			"cursor_trail":
+				preview.cursor_trail_mode = value
+			"path_style":
+				preview.path_style = value
+			"show_hud":
+				preview.show_hud = value != "off" and value != "false" and value != "0"
+			"show_perfect_fx":
+				preview.show_perfect_fx = value != "off" and value != "false" and value != "0"
+			"bar_lines":
+				preview.bar_lines_visible = value != "off" and value != "false" and value != "0"
+			"ring_3d_scale":
+				preview.ring_3d_scale = value
+			"msaa_3d":
+				preview.msaa_3d_level = int(value)
+			"use_3d_ring":
+				preview.use_3d_ring = value != "off" and value != "false" and value != "0"
+			"aa_2d":
+				_apply_2d_msaa(int(value))
+	preview.apply_ring_quality()
+
+
+func _apply_2d_msaa(level: int) -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	var viewport := get_viewport()
+	if viewport == null:
+		return
+	viewport.msaa_2d = clampi(level / 2, 0, 3) if level > 0 else Viewport.MSAA_DISABLED
 
 
 ## 采样：每帧先执行 step（可选），再记一次帧间隔与结构计数。

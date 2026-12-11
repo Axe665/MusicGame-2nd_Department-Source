@@ -12,6 +12,15 @@ const LAYERS := ["Video", "Background", "Fail", "Pass", "Foreground", "Overlay"]
 const FIELD_WIDTH := 640.0
 const FIELD_HEIGHT := 480.0
 const FIELD_WIDTH_WIDE := 854.0
+## osu! 宽屏场以 320,240 为中心，左右各多 107；640 场从 0 开始。
+const FIELD_ORIGIN_WIDE := -107.0
+
+
+## 故事板设计坐标里的安全框；编辑器和试玩/导出共用这一份。
+static func field_rect(wide: bool) -> Rect2:
+	if wide:
+		return Rect2(FIELD_ORIGIN_WIDE, 0.0, FIELD_WIDTH_WIDE, FIELD_HEIGHT)
+	return Rect2(0.0, 0.0, FIELD_WIDTH, FIELD_HEIGHT)
 const MAX_SEGMENTS_PER_KIND := 2048
 ## 热路径的命令种类下标：和 timeline 的字符串键一一对应。
 const MOVE := 0
@@ -733,6 +742,14 @@ var _flat_ms := -INF
 var _flat_frame := Frame.new()
 var _flat_states: Array = []
 var _flat_sprites: Array = []
+## 原生求值器：可用时每帧只算一次 C++，GDScript 只把结果写回 State。
+## 测试或扩展缺失时设为 false，退回下面的 GDScript 采样。
+var use_native := true
+var _sampler: Object = null
+var _sampler_ready := false
+## 每个 sprite 的贴图编号；同一条 path 共用一个编号，贴图按编号打包传给原生层。
+var _texture_paths := PackedStringArray()
+var _texture_index := PackedInt32Array()
 
 
 func build_index() -> void:
@@ -764,6 +781,82 @@ func invalidate() -> void:
 	_cache_ms = -INF
 	_cache_result = []
 	_flat_ms = -INF
+	_sampler = null
+	_sampler_ready = false
+	_texture_paths = PackedStringArray()
+	_texture_index = PackedInt32Array()
+
+
+## 同 path 的 sprite 共用一个贴图槽。路径顺序就是返回数组的顺序。
+func _ensure_texture_index() -> void:
+	if _texture_index.size() == sprites.size():
+		return
+	var seen: Dictionary = {}
+	_texture_paths = PackedStringArray()
+	_texture_index = PackedInt32Array()
+	_texture_index.resize(sprites.size())
+	for i in sprites.size():
+		var path: String = (sprites[i] as Sprite).path
+		var slot := int(seen.get(path, -1))
+		if slot < 0:
+			slot = _texture_paths.size()
+			seen[path] = slot
+			_texture_paths.append(path)
+		_texture_index[i] = slot
+
+
+## 去重后的 storyboard 素材路径；预览按这个顺序解析并传贴图。
+func texture_paths() -> PackedStringArray:
+	_ensure_texture_index()
+	return _texture_paths
+
+
+## 当前库是否支持直接提交一层故事板（比 GDScript 逐 sprite draw_* 快）。
+func has_native_draw() -> bool:
+	if not _ensure_sampler():
+		return false
+	return _sampler.has_method("draw_layer")
+
+
+## 贴图只在缓存代次变化时交给原生层一次；之后 draw_layer 不再逐 sprite 查 Resource。
+func set_textures(textures: Array, sizes: PackedVector2Array, boost: PackedFloat64Array,
+		version: int) -> bool:
+	if not _ensure_sampler() or not _sampler.has_method("set_textures"):
+		return false
+	_sampler.call("set_textures", textures, sizes, boost, version)
+	return true
+
+
+## 原生层直接画一层；成功返回绘制数量，失败返回 -1（调用方走 GDScript 回退）。
+func draw_layer(canvas_rid: RID, indices: PackedInt32Array, ms: float,
+		field_scale: float, field_offset: Vector2, additive_only: bool,
+		view_size: Vector2) -> int:
+	if not has_native_draw():
+		return -1
+	return int(_sampler.call("draw_layer", canvas_rid, indices, ms, field_scale, field_offset,
+		additive_only, view_size))
+
+
+## 换谱/准备阶段预热原生求值器：大谱面 setup 要几十毫秒，别留到第一帧游玩。
+func warm_native() -> void:
+	_ensure_sampler()
+
+
+## 懒建原生求值器：解析完成后第一次采样时 setup 一次，之后每帧 sample。
+func _ensure_sampler() -> bool:
+	if _sampler_ready:
+		return _sampler != null
+	_sampler_ready = true
+	if not use_native:
+		return false
+	var sampler := NativeDraw.storyboard_sampler()
+	if sampler == null:
+		return false
+	_ensure_texture_index()
+	if not bool(sampler.setup(sprites, _texture_index)):
+		return false
+	_sampler = sampler
+	return true
 
 
 func index_stats() -> Dictionary:
@@ -1232,12 +1325,46 @@ func add_command(sprite: Sprite, kind: String, easing: int, start: float, end: f
 
 ## 热路径采样：按图层顺序排好，返回可复用的 State 对象列表。
 ## 返回的 Frame 会被复用，调用方要当场用完；预览/试玩走这条，编辑器画布走 sample()。
-func sample_flat(ms: float) -> Frame:
+func sample_flat(ms: float, use_sampler: bool = true) -> Frame:
 	if ms == _flat_ms:
 		return _flat_frame
+	_flat_ms = ms
+	if use_sampler and _ensure_sampler():
+		var native: Dictionary = _sampler.sample(ms)
+		if not native.is_empty():
+			var count := int(native.get("count", 0))
+			var indices: PackedInt32Array = native.get("indices", PackedInt32Array())
+			var positions: PackedVector2Array = native.get("pos", PackedVector2Array())
+			var scales: PackedVector2Array = native.get("scale", PackedVector2Array())
+			var rotations: PackedFloat64Array = native.get("rotation", PackedFloat64Array())
+			var alphas: PackedFloat64Array = native.get("alpha", PackedFloat64Array())
+			var colours: PackedColorArray = native.get("colour", PackedColorArray())
+			var frames: PackedInt32Array = native.get("frame", PackedInt32Array())
+			var additive: PackedByteArray = native.get("additive", PackedByteArray())
+			if indices.size() >= count and positions.size() >= count \
+					and scales.size() >= count and rotations.size() >= count \
+					and alphas.size() >= count and colours.size() >= count \
+					and frames.size() >= count and additive.size() >= count:
+				_flat_states.clear()
+				_flat_sprites.clear()
+				for i in count:
+					var sprite := sprites[indices[i]] as Sprite
+					var state := sprite._state
+					state.pos = positions[i]
+					state.scale = scales[i]
+					state.rotation = rotations[i]
+					state.alpha = alphas[i]
+					state.colour = colours[i]
+					state.frame = frames[i]
+					state.additive = additive[i] != 0
+					_flat_states.append(state)
+					_flat_sprites.append(sprite)
+				_flat_frame.states = _flat_states
+				_flat_frame.sprites = _flat_sprites
+				_flat_frame.count = count
+				return _flat_frame
 	if not _index_ready:
 		build_index()
-	_flat_ms = ms
 	var bucket: Array = _buckets.get(int(floor(ms / BUCKET_MS)), [])
 	_flat_states.clear()
 	_flat_sprites.clear()
@@ -1270,7 +1397,8 @@ func sample_flat(ms: float) -> Frame:
 func sample(ms: float) -> Array[Dictionary]:
 	if ms == _cache_ms:
 		return _cache_result
-	var frame := sample_flat(ms)
+	# 编辑器画布每次编辑都会 invalidate()；不能每帧重建原生求值器。
+	var frame := sample_flat(ms, false)
 	_cache_ms = ms
 	var result: Array[Dictionary] = []
 	for k in frame.count:

@@ -564,8 +564,9 @@ func _build_ui() -> void:
 	props.add_child(ease_row)
 	ease_row.add_child(_label("缓动"))
 	_easing_option = OptionButton.new()
+	# 36 项带着进树要 600ms 左右；等控件进树后再加项。
 	for id in 36:
-		_easing_option.add_item("%d %s" % [id, Storyboard.Easing.name_of(id)])
+		UITheme.defer_item(_easing_option, "%d %s" % [id, Storyboard.Easing.name_of(id)])
 	_easing_option.item_selected.connect(func(_i: int) -> void: _easing_curve.queue_redraw())
 	ease_row.add_child(_easing_option)
 	_easing_curve = Control.new()
@@ -720,6 +721,8 @@ func _build_ui() -> void:
 	_add_dialog.title = "添加故事板图片"
 	_add_dialog.file_selected.connect(_add_image_file)
 	add_child(_add_dialog)
+	# 整套 UI 在 _init 里建好、随后才进树；带文本进树会把排版拖到秒级。
+	UITheme.defer_tree_text(self)
 
 
 func _button(text: String, target: Callable, width: int = 0) -> Button:
@@ -794,6 +797,7 @@ func open_for(chart: Chart, can_open: Callable = Callable()) -> void:
 	_timeline.set_chart(chart)
 	_timeline.set_board(_board)
 	_timeline.set_zoom(0.0, 0.0)
+	_canvas.set_chart(chart)
 	_canvas.set_board(_board, _canvas_dir())
 	_inspector.visible = false
 	_undo.clear()
@@ -807,7 +811,8 @@ func open_for(chart: Chart, can_open: Callable = Callable()) -> void:
 		osb_ms = chart.beat_to_ms(float(app.playhead_beat)) - chart.offset_ms
 	_timeline.set_playhead(osb_ms)
 	_canvas.set_playhead(osb_ms)
-	_canvas.fit_content()
+	# 默认严格按实际游玩画面（320,240 居中、宽屏 -107..747），不再默认缩到内容包围盒。
+	_canvas.fit_field()
 	_reset_command_fields()
 	# 打开时不要打断正在播放的音频；只有暂停时才让主预览跟过来。
 	if not _main_is_playing():
@@ -858,6 +863,7 @@ func _refresh_objects(rebuild_timeline: bool = true) -> void:
 			_timeline.set_board(_board)
 			_timeline.set_selected(-1)
 		if _canvas != null:
+			_canvas.set_chart(_chart)
 			_canvas.set_board(_board, _canvas_dir())
 			_canvas.set_selected(-1)
 	_selected = -1

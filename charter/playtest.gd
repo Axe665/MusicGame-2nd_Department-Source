@@ -7,16 +7,22 @@ signal settings_requested
 signal replay_requested(data: Replay)
 signal playtest_settings_requested
 
-const PERFECT_MS := 50.0
+const PERFECT_MS := JudgeMath.PERFECT_MS
+## PERFECT 的子档：±25ms 记 CRITICAL，准确率权重 1.02。
+## 参考太鼓「良」±25ms、Arcaea shiny PURE ±25ms；AP 仍按 PERFECT 统计。
+const CRITICAL_MS := JudgeMath.CRITICAL_MS
+const CRITICAL_WEIGHT := 1.02
 ## 暂停恢复：先在冻结画面上倒计时这么久再继续，给玩家重新就位的时间。
 const RESUME_BUFFER_SEC := 3.0
 ## 最后一拍之后先停这么久再出结算（lazer 的 RESULTS_DISPLAY_DELAY）。
 const RESULTS_HOLD_SEC := 1.0
-const GREAT_MS := 100.0
-const GOOD_MS := 150.0
+const GREAT_MS := JudgeMath.GREAT_MS
+const GOOD_MS := JudgeMath.GOOD_MS
+## 判定档从好到差：Hold 的头判和尾判取较差的一档。
+const TIER_ORDER := ["CRITICAL", "PERFECT", "GREAT", "GOOD", "BAD", "MISS"]
 ## BAD 档：超出 GOOD 但在这一档内算 BAD（不断连、不计命中）。
-## 200ms 与下一颗的窗口重叠更少，前一颗不容易把按键吃掉。
-const BAD_MS := 200.0
+## 130ms 与下一颗的窗口重叠更少，前一颗不容易把按键吃掉。
+const BAD_MS := JudgeMath.BAD_MS
 const HIT_WINDOW_MS := BAD_MS
 ## 早按只认这么多：更早的按键不消耗音符，可以再按一次。
 ## 和 GREAT 同界：误按早一点点不会把音符判成 GOOD。
@@ -40,9 +46,16 @@ const ANCHOR_SYNC_MS := 40.0
 ## 鼠标左右键当成两个独立“按键”（和键盘两键一样），用负数避开 Key 枚举。
 const MOUSE_KEY_LEFT := -2
 const MOUSE_KEY_RIGHT := -3
-## Godot 4 的 InputEvent 不带时间戳：按键只可能在“上次输入刷新 → 现在”之间按下。
-## 这段时间就是判定时的不确定度，区间长度上限取这一值（≈17fps，更慢就不再加长）。
-const INPUT_SPAN_MAX_MS := 60.0
+## Godot 4 的 InputEvent 不带时间戳：按键只可能在“上一次判定 → 现在”之间按下。
+## 区间长度上限取这一值（≈5fps，更慢就不再加长）：卡顿帧也要能覆盖到按下的键。
+const INPUT_SPAN_MAX_MS := 200.0
+## 判定的时间子步：渲染帧再长，过期/MISS/完成也按这个粒度补算，60fps 下 4 步。
+const JUDGE_STEP_MS := 1000.0 / 240.0
+## 超过这么长的跨度直接一次结算，避免 seek/长停顿把子步循环撑爆。
+const JUDGE_SUBSTEP_MAX_MS := 250.0
+## 画面上时钟落后音频超过这个量就直落回音频：长卡顿后不再慢悠悠追，
+## 否则画出来的位置和判定的位置会差快一秒。
+const VISUAL_SNAP_MS := 200.0
 ## 金键（黄键式）：判定线前后各 110ms 内光标在场就算，到线才结算。
 const BELL_WINDOW_MS := 110.0
 ## 扫键串：相邻 Bell 间隔在这个范围内、角度还在动，就算同一条链，共享提前量。
@@ -58,11 +71,12 @@ const PATH_INPUT_CAPACITY := 2048
 const PATH_LOG_LIMIT_BYTES := 4 * 1024 * 1024
 ## 尾区早到 GOOD 的基础窗口；实际早到窗口取 max(这个, Perfect 扩展值)。
 const PATH_TAIL_SWEEP_EARLY_MS := 300.0
-## 星尾自己的档位窗口（连续滑动有鼠标延迟，比 Tap 宽）。
-## 120/180/300 是 maimai ±233/366/600 的收紧版，并跟着 Tap 的 50/100/150 一起收紧。
+## 星尾完成窗口（连续滑动有鼠标延迟，比 Tap 宽）。
+## 120/300 是 maimai ±233/600 的收紧版；尾判不再分计时档，只留 FULL/FRAY/LOST。
 const TAIL_PERFECT_MS := 120.0
-const TAIL_GREAT_MS := 180.0
 const TAIL_GOOD_MS := 300.0
+## 尾判的 BAD 带和 Tap 的 BAD 档同宽（GOOD 之后 20ms），再晚才 LOST。
+const TAIL_BAD_MS := TAIL_GOOD_MS + (BAD_MS - GOOD_MS)
 ## 尾区停留最多把 Perfect/Great 的早到窗口扩到 GOOD 窗口（300ms）。
 const TAIL_EXT_MAX_MS := 300.0
 ## 位置判定：鼠标到音符图形边缘外还有这么多像素也算命中。
@@ -104,11 +118,23 @@ var start_beat: float = 0.0
 
 var _preview: Preview3D
 var _audio: AudioStreamPlayer
+var _hit_player: AudioStreamPlayer
+## 统一混音（audio/engine=unified）：一个播放器同时混 BGM 和打击音。
+var _unified := false
+## 实际交给解码器的音频路径（统一混音要自己解 PCM）。
+var _loaded_audio_path := ""
+## 统一模式没有总线信号可接：每 250ms 对一次 Music/SFX 滑杆，拖音量能实时听到。
+var _gain_check_ms := 0
 var _running: bool = false
 var _finished: bool = false
 var _audio_available: bool = false
 var _start_chart_ms: float = 0.0
 var _last_chart_ms: float = -INF
+## 谱面自身音频从这一时刻开始出声（普通模式是 offset）。
+var _audio_start_chart_ms: float = 0.0
+## 画面时间：喂预览/HUD 和判定几何（投影用哪一拍），判定时刻仍用 _chart_ms()。
+## 长卡顿后逐帧追赶，避免整段谱面瞬移。
+var _visual_ms: float = 0.0
 var _clock := AudioClock.new()
 ## 本局倍速（setup 时从 next_playback_rate 取，跑起来后不再变）。
 var playback_rate: float = 1.0
@@ -132,8 +158,12 @@ var _countdown_beats: int = 4
 var _countdown_bpm: float = 120.0
 var _ready_layer: Control = null
 var _ready_phase: String = "idle"     # load / fill / countdown / done
+## GO 后让 READY 层多盖两帧，把首帧的 3D/canvas 提交藏在它后面。
+var _reveal_hold_frames: int = 0
 ## 着色器预热帧计数（0 开始，画满 4 帧后恢复真实谱面）。
 var _shader_warmup_done: bool = false
+## READY 后面只做一次字形/贴图预热。
+var _visual_prewarm_done: bool = false
 var _ready_progress: float = 0.0
 var _ready_delay: float = 0.0
 var _countdown_left: float = 0.0
@@ -171,8 +201,14 @@ var _red_states: Dictionary = {}
 var _hit_count: int = 0
 var _miss_count: int = 0
 var _accuracy_sum: float = 0.0
+## 已判音符数（准确率分母）；Anchor 对、带轨迹 Path 各算 1 颗，不是部件数。
 var _judged_total: int = 0
-var _tier_counts: Dictionary = {"PERFECT": 0, "GREAT": 0, "GOOD": 0, "BAD": 0, "MISS": 0}
+## 本局从起点开始预期判定的音符数（Anchor 对、Path 都算 1）。
+## HUD 的累加/递减投影用它，不用当前已判数量。
+var _base_expected: int = 0
+## 谱面里的 Limit 区数量：每次断连扣 2% / 这个数，合计最多 2%。
+var _limit_zones: int = 0
+var _tier_counts: Dictionary = {"CRITICAL": 0, "PERFECT": 0, "GREAT": 0, "GOOD": 0, "BAD": 0, "MISS": 0}
 var _red_breaks: int = 0
 var _errors: Array[float] = []
 var _error_sum: float = 0.0
@@ -193,16 +229,36 @@ var _auto_key_phase: int = 0
 ## One bounded batch is shared by all active paths; consuming one never steals
 ## a real movement from another path that overlaps it.
 var _path_motion_samples: Array[Dictionary] = []
+## 本帧是否已经有实时 motion；录制仍然只记帧内最后一点。
+var _live_motion_pending := false
+## 一帧内最多保留 16 个实时 motion；1000Hz 鼠标在 60Hz 下约 16 个。
+const LIVE_MOTION_PER_FRAME := 16
+var _live_motion_count: int = 0
 ## Diagnostic capture for the current input investigation; F9 toggles capture.
 var path_input_logging := false
 var _path_input_log: FileAccess
 var _path_input_log_path := ""
+## --hitch-log：只在命令行开关下记录明显掉帧的游玩帧，定位偶发卡顿。
+## 默认阈值跟帧预算走（1.8×，至少 10ms）：120/240Hz 下 40ms 的门槛会漏掉所有看得见的顿一下。
+var _hitch_log: FileAccess = null
+var _hitch_log_path := ""
+## 0 = 自动：跟帧预算和最近 2 秒中位帧走，见 `_hitch_limit_ms()`。
+var _hitch_threshold_ms := 0.0
+## 目标帧时；0 = 没设上限（unlimited），只能按相对中位帧判。
+var _hitch_budget_ms := 0.0
+var _hitch_median_ms := 0.0
+## 见过的最高刷新率（VRR 下瞬时值会低报，不能直接当帧预算）。
+var _hz_peak := 0.0
+var _hitch_last_usec: int = 0
+var _hitch_last_write_ms: int = 0
 ## 回放：录制本局输入；播放时把录制的事件按时间喂回同一套判定。
 var _record: Replay = null
 var _recording: bool = false
 var replay_source: Replay = null
 var replay_mode: bool = false
 var _replay_events: Array = []
+## 回放自带的命中音效表（老回放为空 → 沿用命中时即时排队）。
+var _replay_hits: Array = []
 var _replay_index: int = 0
 var _replay_ms: float = 0.0
 var _replay_cursor: Vector2 = Vector2.INF
@@ -236,6 +292,20 @@ const AUTO_RELEASE_MS := 60.0          # Hold 尾判之后再松手，避免被�
 const AUTO_PREVIEW_MS := 900.0         # 光标提前多久开始预判下一个要点
 const AUTO_KEY_A := 65                 # 'A'
 const AUTO_KEY_B := 66                 # 'B'
+## AUTO 预排窗口：只排 1 秒内的事件，seek/暂停时清掉重来。
+const SFX_PREROLL_MS := 1000.0
+const SFX_PREROLL_MAX := 600
+## 统一混音起播前先读进环的源秒数。ffmpeg 启动/管道首包要几十毫秒，
+## 这期间混音器只能输出静音；不先垫满，音乐就会整体晚于谱面。
+const UNIFIED_PREFILL_SEC := 0.25
+const UNIFIED_PREFILL_TIMEOUT_MS := 1000
+const SFX_PRE_KINDS := ["don", "bell", "slide", "tail"]
+var _sfx_events: Array[Dictionary] = []
+var _sfx_event_cursor: int = 0
+var _sfx_pre_scheduled: bool = false
+var _sfx_anchor_ms: float = 0.0
+var _sfx_anchor_sec: float = 0.0
+var _sfx_pump_cooldown: int = 0
 var _judge_from: int = 0
 ## One frame-wide press assignment: a press belongs to the note it fits best,
 ## not to whichever note happens to be judged first.
@@ -257,6 +327,10 @@ var _results: ResultsView
 var _scatter: Array[Dictionary] = []
 ## 当前帧的判定时刻（_record_error 没显式给时间时用它）。
 var _judge_ms_now: float = 0.0
+## 上一次判定用的音频时刻；子步补算和按键区间都以它为准，不看渲染帧长。
+var _last_judge_ms: float = -1.0
+## 本帧判定几何用的拍号：必须等于 _preview 画出来的那一拍（追赶期自测用）。
+var _judge_beat_now: float = 0.0
 ## 当前难度星级：复用难度组里的 stars，-1 = 未设置。
 var level: float = -1.0
 ## 结算页数据与出场倒计时：先冻结画面停 1 秒，再显示结算。
@@ -266,6 +340,9 @@ var _results_hold := 0.0
 var _path_full: int = 0
 var _path_fray: int = 0
 var _path_lost: int = 0
+## 结算页的早/晚计数：误差达到 CRITICAL 边界才算，避免把微小偏差也统计进去。
+var _early_count: int = 0
+var _late_count: int = 0
 ## 截帧按当前窗口分辨率来，
 ## 成品统一缩到 720p：缩小等于超采样，比直接低分辨率渲染更清楚。
 const EXPORT_VIDEO_SIZE := Vector2i(1280, 720)
@@ -291,21 +368,35 @@ var _pause_tiers: Label
 var _path_judgement_toggle: CheckButton
 var _mouse_keys_toggle: CheckButton
 var _paused: bool = false
+## 压低 BGM 的来源：暂停菜单 / 设置弹窗各自独立，任一打开都压低，全部关闭才恢复。
+var _duck_sources: Dictionary = {"pause": false, "dialog": false}
 var _resume_buffer_left: float = 0.0
 ## 「鼠标左右键算 Tap」关掉时，第一次点击提示一次，避免看起来像试玩没响应。
 var _mouse_keys_hint_shown: bool = false
+## --audio-debug：把 BGM/打击音两个播放头的采样帧差写进 user://audio_debug.csv。
+var _audio_debug: bool = false
+var _audio_debug_file: FileAccess = null
+var _audio_debug_last_ms: int = 0
+var _audio_debug_start_ms: int = 0
+## 统一混音的流式 BGM 解码线程（ffmpeg → 原生 ring）。
+var _music_decoder := AudioMix.StreamDecoder.new()
+## 准备层里已经预读过的起播位置（源秒）；NAN = 没预热过。
+var _music_primed_sec: float = NAN
 
 
 func _ready() -> void:
 	_app = get_node_or_null("/root/App")
+	_audio_debug = "--audio-debug" in OS.get_cmdline_user_args()
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_sfx = HitSfx.new()
 	_sfx.name = "PlaytestHitSfx"
 	add_child(_sfx)
+	_sfx.set_native_enabled(DisplayServer.get_name() != "headless" and not ("--no-native-hitmix" in OS.get_cmdline_user_args()))
 	_sync_sfx_settings()
 	if _app != null:
 		_app.appearance_changed.connect(_sync_sfx_settings)
+		_app.audio_device_changed.connect(_on_audio_device_changed)
 	_build_ui()
 	_build_ready_layer()
 	_build_pause_overlay()
@@ -315,6 +406,35 @@ func _sync_sfx_settings() -> void:
 	_sfx.set_muted(_app != null and bool(_app.mute_hit_sfx))
 	_sfx.set_custom_head(String(_app.hit_sfx_custom_head) if _app != null else "")
 	_sfx.set_custom_slide(String(_app.path_sfx_custom) if _app != null else "")
+	_apply_unified_gains()
+
+
+## 设备切换后驱动延迟会变；下次 update 重新采样，不重置播放位置。
+func _on_audio_device_changed(_device: String) -> void:
+	if _clock == null or not _running or _audio == null:
+		return
+	_clock.reset_latency()
+	# 统一流只有一个播放头，但设备重启可能把播放器整个停掉：按最后听到的位置重锚，
+	# 不相信旧播放头。legacy 两个播放器不做隐式重排（原行为）。
+	if _unified and not _paused and not _finished:
+		call_deferred("_reanchor_unified")
+
+
+func _reanchor_unified() -> void:
+	if not _unified or _audio == null or _clock == null or _paused or _finished:
+		return
+	# 重锚会换播放位置，准备层那份预读不再对应当前位置。
+	_music_primed_sec = NAN
+	var at_ms := maxf(_start_chart_ms, _clock.clock_ms) if is_finite(_clock.clock_ms) else _start_chart_ms
+	var from_sec := maxf(0.0, (at_ms - float(chart.offset_ms)) / 1000.0 \
+		/ maxf(0.01, _audio_stream_rate))
+	_sfx.reset_native(from_sec)
+	if _restart_music_stream(from_sec):
+		_wait_music_prefill(from_sec)
+	_audio.play(from_sec)
+	_set_sfx_anchor(at_ms, from_sec)
+	_audio_delay_ms = 0.0
+	_apply_unified_gains()
 
 
 ## 回放倍速：优先用录制时记下的；老回放没有 rate 字段就按 1×。
@@ -327,6 +447,7 @@ static func replay_playback_rate(data: Replay, fallback: float) -> float:
 func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String, p_level: float = -1.0) -> void:
 	level = p_level
 	_close_path_input_log()
+	_init_hitch_log()
 	_source_chart = p_chart
 	# 回放自带录制时的镜像：不能沿用「当前设置」，否则镜像局回放/导出的音符和输入全对不上。
 	mirror_mode = replay_mirror(replay_source, mirror_mode, p_chart)
@@ -346,6 +467,8 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String, p_level: f
 	# 重开时旧的音轨不能继续响过加载/倒计时这一段。
 	if _audio != null:
 		_audio.stop()
+	if _hit_player != null:
+		_hit_player.stop()
 	_setup_token += 1
 	var token := _setup_token
 	_pending_results = {}
@@ -357,12 +480,14 @@ func setup(p_chart: Chart, p_start_beat: float, p_chart_path: String, p_level: f
 	var flow := float(_app.flow_scale if _app != null else 1.0)
 	var pre_ms := chart.note_fall_ms() / maxf(0.05, flow)
 	# 从读头起手时也先退一个预读 + 0.5s；倒计时结束后第一颗音符不会贴脸。
-	_timeline_start_beat = timeline_start_beat(chart, start_beat, pre_ms)
+	var timeline := timeline_start_beat(chart, start_beat, pre_ms)
+	_timeline_start_beat = timeline
 	_timeline_start_ms = chart.timing.beat_to_chart_ms(_timeline_start_beat)
 	_init_states()
 	print("[playtest] start beat=%.2f timeline=%.2f auto=%s notes=%d from=%d" % [
 		start_beat, _timeline_start_beat, str(auto_play), _ordered_notes.size(), _judge_from])
 	_last_chart_ms = -INF
+	_visual_ms = _timeline_start_ms
 	_preview.chart_override = chart
 	_preview.reset_path_cuts()
 	_preview.follow_app = false
@@ -506,9 +631,13 @@ static func pauses_on_focus_loss(running: bool, paused: bool, finished: bool, of
 
 func _start_play() -> void:
 	LoadTrace.end("开始播放")
+	var hold_reveal := _ready_layer != null and _ready_layer.visible \
+		and _ready_phase == "countdown" and not offline_mode and not replay_mode
 	_ready_phase = "done"
-	_ready_layer.visible = false
+	_ready_layer.visible = hold_reveal
+	_reveal_hold_frames = 2 if hold_reveal else 0
 	_running = true
+	_last_judge_ms = -1.0
 	# 鼠标键关掉时只靠键盘，很多人会以为“试玩完全没响应”。开局就说清楚一次。
 	if not replay_mode and not auto_play and _app != null and not bool(_app.mouse_keys) \
 			and not _mouse_keys_hint_shown:
@@ -523,7 +652,7 @@ func _start_play() -> void:
 
 func _start_countdown() -> void:
 	# 用开始拍所在小节的拍号与 BPM：4/4 就是 4 拍，滴答和歌曲同一拍速。
-	_countdown_beats = maxi(2, chart.timing.beats_per_bar_at(start_beat))
+	_countdown_beats = maxi(2, int(ceilf(chart.timing.bar_length_at(start_beat))))
 	_countdown_bpm = maxf(20.0, chart.timing.bpm_at(start_beat))
 	# 最后一拍就是开始提示音：GO 本身算第 N 拍，所以只数 N-1 个间隔；画面从 N-1 开始。
 	_countdown_sec = float(_countdown_beats - 1) * 60.0 / _countdown_bpm
@@ -539,6 +668,9 @@ func _start_countdown() -> void:
 func _process_ready(delta: float) -> void:
 	if _ready_layer == null:
 		return
+	if not _visual_prewarm_done and _preview != null and chart != null:
+		_preview.prewarm_visuals(chart)
+		_visual_prewarm_done = true
 	if _ready_phase == "resume":
 		# 和开局倒计时同一套滴答：每减一秒响一声，归零那声是 GO 的高音。
 		var before := resume_tick_number(_resume_buffer_left)
@@ -778,10 +910,10 @@ func _refresh_pause_status() -> void:
 	var skin_label := String(Preview3D.skin_presets().get(_preview.note_skin, {}).get("label", _preview.note_skin))
 	var mirror_suffix := "" if mirror_mode == "off" else "，镜像 %s" % _mirror_label()
 	_pause_style.text = "皮肤 %s%s%s" % [skin_label, "，AUTO" if auto_play else "", mirror_suffix]
-	_pause_tiers.text = "PERFECT %d   GREAT %d   GOOD %d   BAD %d   MISS %d" % [
-		int(_tier_counts.get("PERFECT", 0)), int(_tier_counts.get("GREAT", 0)),
-		int(_tier_counts.get("GOOD", 0)), int(_tier_counts.get("BAD", 0)),
-		int(_tier_counts.get("MISS", 0))]
+	_pause_tiers.text = "CRITICAL %d   PERFECT %d   GREAT %d   GOOD %d   BAD %d   MISS %d" % [
+		int(_tier_counts.get("CRITICAL", 0)), int(_tier_counts.get("PERFECT", 0)),
+		int(_tier_counts.get("GREAT", 0)), int(_tier_counts.get("GOOD", 0)),
+		int(_tier_counts.get("BAD", 0)), int(_tier_counts.get("MISS", 0))]
 
 
 func _add_pause_button(parent: VBoxContainer, text: String, callback: Callable) -> void:
@@ -893,10 +1025,42 @@ func _set_path_judgement_visible(value: bool) -> void:
 	_write_path_input_log({"kind": "judgement_overlay", "enabled": value})
 
 
+## 暂停菜单/设置弹窗打开时压低 BGM：音量 0.25 + 300Hz 低通，离开时 500ms 恢复
+## （对齐 lazer MusicController.Duck 的默认值）。只有统一混音有这条效果链。
+## source 区分两个独立来源：暂停菜单和设置弹窗分别开关，不会互相覆盖。
+func set_audio_ducked(value: bool, source: String = "dialog") -> void:
+	_duck_sources[source] = value
+	_apply_audio_duck()
+
+
+func is_audio_ducked() -> bool:
+	for value in _duck_sources.values():
+		if bool(value):
+			return true
+	return false
+
+
+func _apply_audio_duck() -> void:
+	var duck := is_audio_ducked()
+	if _app != null and not bool(_app.audio_duck):
+		duck = false
+	if not _unified or _audio == null:
+		return
+	if duck:
+		AudioMix.duck_playback(_audio)
+	else:
+		AudioMix.unduck_playback(_audio)
+
+
 func _set_paused(value: bool) -> void:
 	if _finished:
 		return
 	_paused = value
+	# 暂停/恢复不带着追赶差距走：画面直接停在音频当前时刻。
+	_hitch_last_usec = 0
+	_last_judge_ms = -1.0
+	if value and is_finite(_last_chart_ms):
+		_visual_ms = _last_chart_ms
 	if not replay_mode:
 		# 回放里清空队列会丢掉「已分派、还没被判定消费」的按键，判定就漂了。
 		_key_presses.clear()
@@ -913,8 +1077,11 @@ func _set_paused(value: bool) -> void:
 		_pause_overlay.visible = value
 	if value:
 		_cancel_resume_buffer()
+		set_audio_ducked(true, "pause")
 		if _audio_available and _audio != null:
 			_audio.stream_paused = true
+		if _hit_player != null and _hit_player != _audio:
+			_hit_player.stream_paused = true
 		_preview.set_video_paused(true)
 		# 暂停时 3D 子视口以前还停在 UPDATE_ALWAYS：整场景每帧照渲，GPU 白烧。
 		_preview.freeze_ring_3d(true)
@@ -923,6 +1090,8 @@ func _set_paused(value: bool) -> void:
 		if _path_judgement_toggle != null:
 			_path_judgement_toggle.set_pressed_no_signal(bool(_preview.show_path_judgement) if _preview != null else false)
 		_refresh_pause_status()
+		# 暂停时 HUD 若还露在遮罩后面，也要回到最终准确率，而不是继续投影。
+		_update_hud_state()
 		Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 	elif replay_mode or offline_mode or not _running:
 		# 回放、离线导出和还没开打（加载/开局倒计时）不插缓冲。
@@ -952,11 +1121,17 @@ func _cancel_resume_buffer() -> void:
 ## 倒计时结束：恢复音频、BGA、3D 和鼠标，时钟从这里继续。
 func _finish_resume() -> void:
 	_cancel_resume_buffer()
+	# 先撤暂停来源的 duck 再放声：恢复后的第一块不再带 duck 目标。
+	# 设置弹窗如果还开着，它会保留自己的 duck，不会被这里误恢复。
+	set_audio_ducked(false, "pause")
 	if _audio_available and _audio != null:
 		_audio.stream_paused = false
+	if _hit_player != null and _hit_player != _audio:
+		_hit_player.stream_paused = false
 	_preview.set_video_paused(false)
 	_preview.freeze_ring_3d(false)
 	_clock.resume(Time.get_ticks_usec())
+	_hitch_last_usec = 0
 	Input.set_mouse_mode(run_mouse_mode(replay_mode))
 
 
@@ -996,9 +1171,8 @@ func _build_ui() -> void:
 			_sfx.play_tick(pitch))
 	_results.badge_landed.connect(func() -> void:
 		if _sfx != null:
-			_sfx.play("bell", 1.18, -12.0))
-
-
+			# 结算时音乐已经结束，打击音的原生流不再混音，必须走播放器池。
+			_sfx.play_ui("bell", 1.18, -12.0))
 
 
 func _init_states() -> void:
@@ -1019,11 +1193,15 @@ func _init_states() -> void:
 	_miss_count = 0
 	_accuracy_sum = 0.0
 	_judged_total = 0
-	_tier_counts = {"PERFECT": 0, "GREAT": 0, "GOOD": 0, "BAD": 0, "MISS": 0}
+	_base_expected = 0
+	_limit_zones = 0
+	_tier_counts = {"CRITICAL": 0, "PERFECT": 0, "GREAT": 0, "GOOD": 0, "BAD": 0, "MISS": 0}
 	_red_breaks = 0
 	_path_full = 0
 	_path_fray = 0
 	_path_lost = 0
+	_early_count = 0
+	_late_count = 0
 	_errors.clear()
 	_scatter.clear()
 	_error_sum = 0.0
@@ -1102,8 +1280,10 @@ func _init_states() -> void:
 		if note.type != "anchor" or paired.has(note.id):
 			continue
 		var partner := chart.anchor_partner(note)
-		if partner == null:
-			_states[note.id]["anchor_unpaired"] = true
+		# Anchor 只认成对的：伙伴不存在/被禁用/不在本局判定列表里时，整颗跳过——
+		# 不判、不计连击、不占准确率份额，也不进分母。
+		if partner == null or not _note_index.has(partner.id):
+			_states[note.id]["done"] = true
 			continue
 		var owner := note if note.id < partner.id else partner
 		var other := partner if owner == note else note
@@ -1129,12 +1309,18 @@ func _init_states() -> void:
 	_judge_from = 0
 	while _judge_from < _ordered_notes.size() and bool(_states[_ordered_notes[_judge_from].id]["done"]):
 		_judge_from += 1
+	# 预期音符数只在开局（或回放 seek 重算）时确定一次；Limit 断连不改分母。
+	_limit_zones = 0
+	for region in chart.regions:
+		if String(region.kind) == "limit":
+			_limit_zones += 1
+	_base_expected = _count_expected_samples()
 	# 从播放头开始 + AUTO：0 会让 _auto_step 同一帧把之前所有音符都补按一遍，
 	# 长谱直接卡住。从第一颗还没结束的音符起。
 	_auto_index = _judge_from
 	_auto_cursor = Vector2.ZERO
 	_auto_hold_keys.clear()
-	_path_motion_samples.clear()
+	_clear_path_motion_samples()
 	# 扫键串：连续 Bell（≤45ms、角度在动）共用整条链的提前量。一次扫过去时
 	# 先经过的铃能提前锁上，到各自判定线再结算，不会因为“扫得太快”漏掉后半段。
 	var previous_bell: Note = null
@@ -1154,6 +1340,98 @@ func _init_states() -> void:
 		previous_bell = note
 	for region in chart.regions:
 		_red_states[region.id] = {"time": 0.0, "broken": false, "last_ms": -INF}
+	if auto_play and not replay_mode and not offline_mode:
+		_build_sfx_events()
+	elif _replay_hits.is_empty():
+		# 回放自带命中表时不在这里清：那张表与判定状态无关，seek 只重排游标。
+		_sfx_events.clear()
+		_sfx_event_cursor = 0
+
+
+## AUTO 预排表：只放“时间已知”的打击音，anchor 仍由判定即时播。
+## 必须按 ms 升序，原生 sched 环遇到第一个未来事件就会停住。
+func _build_sfx_events() -> void:
+	_sfx_events.clear()
+	for note in _ordered_notes:
+		var state: Dictionary = _states.get(note.id, {})
+		if state.is_empty() or bool(state.get("done", false)):
+			continue
+		var target := float(state["target_ms"])
+		match note.type:
+			"tap", "hold":
+				_sfx_events.append({"ms": target, "kind": "don", "pitch": 1.0})
+			"path":
+				_sfx_events.append({"ms": target, "kind": "don", "pitch": 1.0})
+				if note.show_trail:
+					_sfx_events.append({"ms": slide_start_ms(chart, note, _active_offset()),
+						"kind": "slide", "pitch": 1.0})
+					_sfx_events.append({"ms": float(state["end_ms"]), "kind": "tail", "pitch": 1.0})
+			"bell", "seek":
+				_sfx_events.append({"ms": target, "kind": "bell", "pitch": 1.0})
+	_sfx_events.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		return float(a["ms"]) < float(b["ms"]))
+	_rebase_sfx_events(_timeline_start_ms)
+
+
+## 回放预排表：录制时已经知道每一颗命中，整张表按谱面时间升序提前交给原生层。
+## 没有命中表的老回放保持空表，命中发生时仍走 _queue_replay_sfx。
+func _build_replay_sfx_events() -> void:
+	_sfx_events.clear()
+	for hit in _replay_hits:
+		var kind := String(hit.get("k", ""))
+		# 未知 kind 会让 play_at 一直返回 false，卡住整条预排队列。
+		if not HitSfx.PATHS.has(kind):
+			continue
+		_sfx_events.append({"ms": float(hit.get("t", 0.0)), "kind": kind,
+			"pitch": float(hit.get("p", 1.0))})
+	_sfx_events.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		return float(a["ms"]) < float(b["ms"]))
+	_rebase_sfx_events(_timeline_start_ms)
+
+
+func _rebase_sfx_events(from_ms: float) -> void:
+	_sfx_event_cursor = 0
+	while _sfx_event_cursor < _sfx_events.size() \
+			and float(_sfx_events[_sfx_event_cursor]["ms"]) < from_ms - 1.0:
+		_sfx_event_cursor += 1
+
+
+## 预排时刻：`at_sec` 是混音播放头的输出时间（帧 / mix_rate），不是谱面秒。
+## 播放头每个输出帧前进一帧，谱面则按 playback_rate 前进，所以除数是 playback_rate。
+## 预先拉伸过音频的旧路径里 _audio_stream_rate 恰好等于 playback_rate；不要再用它。
+static func sfx_sec_for(anchor_ms: float, anchor_sec: float, chart_ms: float, rate: float) -> float:
+	return maxf(0.0, anchor_sec + (chart_ms - anchor_ms) / 1000.0 / maxf(0.01, rate))
+
+
+func _set_sfx_anchor(chart_ms: float, stream_sec: float, settle_frames: int = 2) -> void:
+	_sfx_anchor_ms = chart_ms
+	_sfx_anchor_sec = stream_sec
+	_rebase_sfx_events(chart_ms)
+	_sfx_pump_cooldown = settle_frames
+
+
+## 每帧只把 1 秒内的事件按升序送进原生层；at_sec 必须单调递增。
+func _pump_sfx(chart_ms: float) -> void:
+	if not _sfx_pre_scheduled or _hit_player == null or not _hit_player.playing:
+		return
+	if _sfx_pump_cooldown > 0:
+		_sfx_pump_cooldown -= 1
+		return
+	var now_sec := sfx_sec_for(_sfx_anchor_ms, _sfx_anchor_sec, chart_ms, playback_rate)
+	var horizon := now_sec + SFX_PREROLL_MS / 1000.0
+	var pushed := 0
+	while _sfx_event_cursor < _sfx_events.size() and pushed < SFX_PREROLL_MAX:
+		var event: Dictionary = _sfx_events[_sfx_event_cursor]
+		var at := sfx_sec_for(_sfx_anchor_ms, _sfx_anchor_sec,
+			float(event["ms"]), playback_rate)
+		if at > horizon:
+			break
+		_sfx_event_cursor += 1
+		if at < now_sec - 0.02:
+			continue
+		if not _sfx.play_at(String(event["kind"]), at, float(event["pitch"])):
+			return
+		pushed += 1
 
 
 ## Chains are drawn as one Path (one head, one guide ball, one tail), so they
@@ -1166,6 +1444,9 @@ func _judgement_notes() -> Array[Note]:
 	var result: Array[Note] = []
 	for note in chart.sorted_notes():
 		if not chart.note_enabled(note):
+			continue
+		# 未知类型不参与判定，也不进准确率分母（校验器会报错）。
+		if not Note.TYPES.has(note.type):
 			continue
 		if note.type == "path" and note.path_part > 0:
 			continue
@@ -1182,6 +1463,30 @@ func _judgement_notes() -> Array[Note]:
 		result.append(Preview3D.build_path_chain_note(note, chain) if chain.size() > 1 else note)
 	result.sort_custom(func(a: Note, b: Note) -> bool: return a.beat < b.beat)
 	return result
+
+
+## 从当前起点往后有多少颗会被准确率计数的音符（一颗 Note 一个样本，不是部件数）。
+## Path（有/无轨迹）、Anchor 对都算 1；单颗 Anchor 直接跳过，未知类型和 Limit 不进分母。
+func _count_expected_samples() -> int:
+	var total := 0
+	for i in range(_judge_from, _ordered_notes.size()):
+		var note := _ordered_notes[i]
+		var state: Dictionary = _states[note.id]
+		if bool(state.get("done", false)):
+			continue
+		match note.type:
+			"anchor":
+				# 成对的只有 owner 计数；伙伴不重复进分母，单颗 Anchor 已在开局跳过。
+				if bool(state.get("anchor_owner", false)):
+					total += 1
+			"tap", "hold", "path", "bell", "seek":
+				total += 1
+	return total
+
+
+## 准确率分母 = 音符数；Limit 断连不再补样本，只扣固定罚分。
+func _expected_total() -> int:
+	return _base_expected
 
 
 func _load_playtest_stream(path: String) -> AudioStream:
@@ -1203,10 +1508,20 @@ func _load_playtest_stream(path: String) -> AudioStream:
 ## 音频解码放在准备层后面；_start_audio() 到 GO 时才真正起播。
 func _prepare_audio(token: int) -> void:
 	_loaded_audio = null
+	_loaded_audio_path = ""
 	_audio_available = false
 	_audio_stream_rate = 1.0
+	_unified = AudioMix.engine_setting() == "unified" and AudioMix.has_native()
 	var bench_audio := bench_mode and "--bench-audio" in OS.get_cmdline_user_args()
 	if bench_mode and not bench_audio:
+		return
+	# 原生打击音层在后台解 PCM；和音乐加载并行，GO 之前基本已经就绪。
+	if _sfx != null:
+		var native_ready: bool = await _sfx.ensure_native_ready()
+		if not native_ready:
+			# 超时/扩展不可用：本局彻底走回退，避免后台稍后完成后切到未同步的独立播放器。
+			_sfx.set_native_enabled(false)
+	if token != _setup_token or not is_inside_tree():
 		return
 	var path := chart.audio_path
 	if not path.begins_with("res://") and not path.begins_with("user://") and not path.is_absolute_path() and not chart_path.is_empty():
@@ -1216,10 +1531,12 @@ func _prepare_audio(token: int) -> void:
 		return
 	if base_path.is_empty():
 		base_path = path
+	_loaded_audio_path = base_path
 	var base: AudioStream = await _load_playtest_stream(base_path)
 	if token != _setup_token or not is_inside_tree():
 		return
-	if absf(playback_rate - 1.0) >= 0.001:
+	# 统一混音自己按 p_rate_scale 变速不变调（WSOLA），不再需要预先拉伸的文件（也省一次转码）。
+	if absf(playback_rate - 1.0) >= 0.001 and not _unified:
 		if not MediaIO.has_ffmpeg():
 			_add_log("变速不变调需要 ffmpeg；回退变调。")
 		else:
@@ -1256,21 +1573,70 @@ func _prepare_audio(token: int) -> void:
 		var music_bus := AudioServer.get_bus_index("Music")
 		if music_bus >= 0:
 			AudioServer.set_bus_volume_db(music_bus, -60.0)
+	_prime_music_prefill()
+
+
+## 起播前的同步预读（0.25s 源帧）实测 55–90ms 的阻塞。它原本落在 `_start_play()`
+## 那一帧，就是每局开头都会看到的一次画面卡顿。准备层还盖着屏幕时先付掉。
+func _prime_music_prefill() -> void:
+	_music_primed_sec = NAN
+	if not _unified or _sfx == null or _loaded_audio == null or _loaded_audio_path.is_empty():
+		return
+	if not MediaIO.has_ffmpeg() or chart == null:
+		return
+	var lead_sec := _start_lead_sec()
+	if lead_sec < 0.0:
+		return
+	if not _sfx.start_music_stream(_loaded_audio.get_length()):
+		return
+	if not _restart_music_stream(lead_sec):
+		return
+	# 只有真的垫满才留标记；超时后交给起播时重新等，不能让 play() 打在空环上。
+	if _wait_music_prefill(lead_sec):
+		_music_primed_sec = lead_sec
+
+
+## 起播位置换算成源秒（和 `_start_unified_audio` 里的 lead_sec 同一个口径）。
+func _start_lead_sec() -> float:
+	var start_ms := _replay_start_ms if replay_mode else chart.timing.beat_to_chart_ms(_timeline_start_beat)
+	return (start_ms - chart.offset_ms) / 1000.0 / maxf(0.01, _audio_stream_rate)
+
+
+## 准备层预读过的位置和本次起播位置一致时，解码线程和环里的数据可以直接复用；
+## 起播时别把它停掉，否则只剩预读的一小段，之后 BGM 静音。
+static func keep_primed_decoder(primed_sec: float, lead_sec: float) -> bool:
+	return not is_nan(primed_sec) and absf(primed_sec - lead_sec) <= 0.01
 
 
 func _start_audio() -> void:
+	_sfx_pre_scheduled = false
 	_last_chart_ms = -INF
 	_clock = AudioClock.new()
 	_audio_delay_ms = 0.0
 	var bench_audio := bench_mode and "--bench-audio" in OS.get_cmdline_user_args()
 	# 回放从录制起点开始，不加预读：否则音频会比判定早一大截。
 	_start_chart_ms = _replay_start_ms if replay_mode else chart.timing.beat_to_chart_ms(_timeline_start_beat)
-	# 重开/重进时先停掉旧播放器，避免音频叠加。
+	_visual_ms = _start_chart_ms
+	_audio_start_chart_ms = chart.offset_ms
+	# 重开/重进时先停掉旧播放器，避免音频叠加。统一模式下两个变量指向同一个节点。
+	# 但准备层刚预读过同一个起播位置时，解码线程必须留着继续喂环：停掉就只剩预读的
+	# 一小段，之后 BGM 静音，拖一下进度（重新起解码）才恢复。
+	var start_lead := (_start_chart_ms - chart.offset_ms) / 1000.0 / maxf(0.01, _audio_stream_rate)
+	if not keep_primed_decoder(_music_primed_sec, start_lead):
+		_music_decoder.stop()
+	var previous_player := _audio
 	if _audio != null:
 		_audio.stop()
 		remove_child(_audio)
 		_audio.queue_free()
 		_audio = null
+	if _hit_player != null and _hit_player != previous_player:
+		_hit_player.stop()
+		remove_child(_hit_player)
+		_hit_player.queue_free()
+	_hit_player = null
+	if _sfx != null:
+		_sfx.set_external_playback(false)
 	if bench_mode and not bench_audio:
 		_audio_available = false
 		_clock.start(_start_chart_ms, Time.get_ticks_usec())
@@ -1281,6 +1647,12 @@ func _start_audio() -> void:
 		_add_log("音频不可用，使用系统时钟继续试玩。")
 		return
 	_audio_available = true
+	if _unified and _start_unified_audio():
+		_clock.start(_start_chart_ms, Time.get_ticks_usec())
+		return
+	# 回退：上一局可能把 BGM 交给了打击音层，先摘掉。
+	if _sfx != null:
+		_sfx.clear_music()
 	_audio = AudioStreamPlayer.new()
 	_audio.name = "PlaytestAudio"
 	_audio.bus = "Music"
@@ -1293,20 +1665,197 @@ func _start_audio() -> void:
 	var lead_sec := (_start_chart_ms - chart.offset_ms) / 1000.0 / maxf(0.01, _audio_stream_rate)
 	if lead_sec >= 0.0:
 		_audio.play(lead_sec)
+		_start_hit_player(lead_sec)
+		_set_sfx_anchor(_start_chart_ms, lead_sec)
 	else:
 		# 时间轴比音频更长：先跑前奏静音，等时间轴走到音频 0 秒再起播。
 		_audio_delay_ms = audio_delay_ms(_start_chart_ms, chart.offset_ms)
+		_start_hit_player(0.0, false)
+		_set_sfx_anchor(chart.offset_ms, 0.0)
 	# 起播时刻交给 AudioClock：等音频真的出声后，用它自己的播放位置锚定，
 	# 不再预测「下一次 mix + 驱动延迟」（那个值一次采样就能偏 40ms）。
 	_clock.start(_start_chart_ms, Time.get_ticks_usec())
 
 
+## 统一混音：一个播放器、一次 _mix()、一个 mix_frames。BGM 由同一个原生层解码后的
+## PCM 混出，打击音仍按原速；时钟读的是同一个播放头。失败返回 false 交给旧路径。
+func _start_unified_audio() -> bool:
+	if _sfx == null or _loaded_audio_path.is_empty() or _loaded_audio == null:
+		_unified = false
+		return false
+	if not MediaIO.has_ffmpeg():
+		_unified = false
+		_add_log("统一混音需要 ffmpeg 解码音频；本局回退到两播放器。")
+		return false
+	var rate := int(AudioServer.get_mix_rate())
+	# 准备层里已经开好环并垫满同一个起播位置：别再重建（会丢数据）也别再阻塞。
+	var reuse := keep_primed_decoder(_music_primed_sec, _start_lead_sec())
+	# 流式解码：常驻 PCM 只有环大小（≤2s），曲长 10 分钟也不涨。
+	if not reuse:
+		_music_decoder.stop()
+		if not _sfx.start_music_stream(_loaded_audio.get_length()):
+			_unified = false
+			_add_log("统一混音需要原生扩展；本局回退到两播放器。")
+			return false
+	var native := _sfx.get_native_stream(_loaded_audio.get_length())
+	if native == null:
+		_unified = false
+		return false
+	_sfx.set_external_playback(true)
+	_audio = AudioStreamPlayer.new()
+	_audio.name = "PlaytestAudio"
+	# 交替总线：音乐/打击音增益由混音器换算，Master 仍保留全局效果。
+	_audio.bus = "Master"
+	add_child(_audio)
+	_audio.stream = native
+	_audio.pitch_scale = playback_rate / maxf(0.01, _audio_stream_rate)
+	_audio.finished.connect(_finish)
+	# 统一流里 BGM 与打击音同一个播放头；非 1× 只是 BGM 按 p_rate_scale 变速不变调，
+	# 预排的 at_sec 仍然落在同一个播放头上，所以倍速不再关闭预排。
+	_sfx_pre_scheduled = (auto_play or replay_mode) and not offline_mode
+	if _sfx_pre_scheduled and not replay_mode and _sfx_events.is_empty():
+		_build_sfx_events()
+	# 同一个节点同时是音乐与打击音播放器：只有一个播放头，不可能互相对不上。
+	_hit_player = _audio
+	var lead_sec := (_start_chart_ms - chart.offset_ms) / 1000.0 / maxf(0.01, _audio_stream_rate)
+	if lead_sec >= 0.0:
+		if not reuse:
+			if _restart_music_stream(lead_sec, rate):
+				_wait_music_prefill(lead_sec)
+		else:
+			# 复用解码线程也要确认环里还有预读；标记只在真正垫满时写入，这里再兜底等一次。
+			_wait_music_prefill(lead_sec)
+		# 上一局/上一段回放留在原生 sched 环里的未来事件会把新预排堵在队列后面
+		# （回放开头整段没打击音，拖一下进度才恢复）。和双播放器路径、seek 一样先清环。
+		_sfx.reset_native(lead_sec)
+		_audio.play(lead_sec)
+		_set_sfx_anchor(_start_chart_ms, lead_sec)
+	else:
+		_audio_delay_ms = audio_delay_ms(_start_chart_ms, chart.offset_ms)
+		if not reuse:
+			if _restart_music_stream(0.0, rate):
+				_wait_music_prefill(0.0)
+		else:
+			_wait_music_prefill(0.0)
+		_sfx.reset_native(0.0)
+		_set_sfx_anchor(chart.offset_ms, 0.0)
+	_music_primed_sec = NAN
+	_apply_unified_gains()
+	return true
+
+
+## 解码器从 from_sec 重开；先让原生层丢掉旧位置的数据（generation 自增使旧线程的推送失效）。
+func _restart_music_stream(from_sec: float, rate: int = 0) -> bool:
+	if not _unified or _sfx == null or _loaded_audio_path.is_empty():
+		return false
+	_sfx.reset_music_stream()
+	var mix_rate := rate if rate > 0 else int(AudioServer.get_mix_rate())
+	if not _music_decoder.start(_sfx.get_native_stream(), _loaded_audio_path, mix_rate, maxf(0.0, from_sec)):
+		_add_log("流式解码启动失败；BGM 将静音，打击音仍按同一播放头。")
+		return false
+	return true
+
+
+## 起播前先让解码线程把环读够。ffmpeg 启动/管道首包要几十毫秒，这段时间混音器
+## 已经按播放头输出静音；不垫满，音乐就整首晚于谱面，倍速下偏差还会按倍率放大。
+## 返回是否真的垫够了。超时只记日志，调用方必须继续 play（否则整首静音）。
+func _wait_music_prefill(from_sec: float = 0.0) -> bool:
+	var need_sec := UNIFIED_PREFILL_SEC
+	var source_sec := _loaded_audio.get_length() if _loaded_audio != null else 0.0
+	if source_sec > 0.0:
+		need_sec = minf(need_sec, maxf(0.0, source_sec - maxf(0.0, from_sec)))
+	if need_sec <= 0.0:
+		return true
+	var need := maxi(1, roundi(need_sec * float(AudioServer.get_mix_rate())))
+	var deadline := Time.get_ticks_msec() + UNIFIED_PREFILL_TIMEOUT_MS
+	while _music_decoder.pushed_frames < need and Time.get_ticks_msec() < deadline:
+		OS.delay_msec(2)
+	if _music_decoder.pushed_frames < need:
+		_add_log("统一混音起播前预读不足 %d/%d 帧；开头可能偏晚。" % [
+			_music_decoder.pushed_frames, need])
+		return false
+	return true
+
+
+## 总线滑杆在统一模式下不再经过 AudioServer 的 Music/SFX 总线，换算成引擎增益。
+## play() 之后 playback 可能还没挂上，退一帧再试，避免音量停在默认值。
+func _apply_unified_gains(retry: int = 2) -> void:
+	if not _unified or _audio == null:
+		return
+	var playback := _audio.get_stream_playback() if _audio.playing else null
+	if playback == null or not playback.has_method("set_gains"):
+		if retry > 0:
+			call_deferred("_apply_unified_gains", retry - 1)
+		return
+	var sfx_gain := 0.0 if (_sfx == null or _sfx.muted) else AudioMix.bus_gain("SFX")
+	playback.call("set_gains", AudioMix.bus_gain("Music"), sfx_gain)
+
+
+## 原生打击音单独走 SFX 总线（AudioStreamSynchronized 没有按成员分 bus 的能力，
+## 会把音符并进 Music）。两个播放器同帧 play，共享音频服务器的块边界和 lookahead。
+func _start_hit_player(from_sec: float, autoplay: bool = true) -> void:
+	if _sfx == null:
+		return
+	var music_length := _loaded_audio.get_length() if _loaded_audio != null else 0.0
+	if chart != null:
+		music_length = maxf(music_length, chart.timing.beat_to_chart_ms(chart.duration_beats())
+			/ 1000.0 / maxf(0.01, _audio_stream_rate) + 5.0)
+	var native := _sfx.get_native_stream(maxf(1.0, music_length))
+	if native == null:
+		_sfx.set_external_playback(false)
+		return
+	_sfx.set_external_playback(true)
+	# AUTO 和新回放的整张预排表都已知；老回放（没有命中表）仍按命中即时排队。
+	# legacy 回退层按流时间走，只有预拉伸过（rate == stream_rate）时预排才对得上。
+	_sfx_pre_scheduled = (auto_play or replay_mode) and not offline_mode \
+		and is_equal_approx(playback_rate, _audio_stream_rate)
+	if _sfx_pre_scheduled and not replay_mode and _sfx_events.is_empty():
+		_build_sfx_events()
+	if _hit_player != null:
+		_hit_player.stop()
+		remove_child(_hit_player)
+		_hit_player.queue_free()
+	_hit_player = AudioStreamPlayer.new()
+	_hit_player.name = "PlaytestHitLayer"
+	_hit_player.bus = "SFX"
+	_hit_player.stream = native
+	add_child(_hit_player)
+	# 新 playback 的 _start() 只清声部、不清环；先 reset_at 把上一局残留的 sched 事件清掉。
+	native.call("reset_at", maxf(0.0, from_sec))
+	if autoplay:
+		_hit_player.play(maxf(0.0, from_sec))
+
+
 func _process(delta: float) -> void:
 	LoadTrace.frame_tick(delta)
+	var proc_start := Time.get_ticks_usec()
+	var hitch_frame_ms := delta * 1000.0
+	var hitch_gap_ms := 0.0
+	var hitch_active := false
+	var phases := {"sfx": 0, "judge": 0, "preview": 0, "hud": 0, "probe": 0}
+	if _hitch_log != null:
+		var now_us := Time.get_ticks_usec()
+		if _hitch_last_usec > 0 and _running and not _paused and not _finished and not offline_mode:
+			hitch_gap_ms = float(now_us - _hitch_last_usec) / 1000.0
+			hitch_active = hitch_gap_ms >= _hitch_limit_ms()
+		_hitch_last_usec = now_us
+	var phase_t := 0
 	if _preview != null:
 		# 轨道光效的「按下」只认判定输入：键盘或左右键按住期间亮，暂停/结算/倒计时回落。
 		_preview.track_pressed = _running and not _paused and not _finished and not _keys_held.is_empty()
 	if _ready_layer != null and _ready_layer.visible:
+		if _reveal_hold_frames > 0:
+			# READY 还盖着：先把下一帧的 3D/Canvas 真正画一遍，再收层。
+			_reveal_hold_frames -= 1
+			if _preview != null:
+				# Playtest 已经每帧驱动 prepare_playtest_frame；这里再开 set_process
+				# 会让 Preview3D._process 跑第二次，所有按 delta 老化的效果变成 2×。
+				assert(not _preview.is_processing(),
+					"Playtest drives Preview3D; do not enable its _process")
+				_preview.prepare_playtest_frame(_timeline_start_beat, delta)
+			if _reveal_hold_frames == 0:
+				_ready_layer.visible = false
+			return
 		_process_ready(delta)
 		return
 	if not _pending_results.is_empty():
@@ -1317,38 +1866,74 @@ func _process(delta: float) -> void:
 	if not _running or chart == null or _paused:
 		return
 	var chart_ms := _chart_ms()
-	if _audio_delay_ms > 0.0 and _audio != null and chart_ms >= chart.offset_ms:
+	if _audio_delay_ms > 0.0 and _audio != null and chart_ms >= _audio_start_chart_ms:
 		_audio_delay_ms = 0.0
 		_audio.play(0.0)
+		if _hit_player != null and _hit_player != _audio:
+			_hit_player.play(0.0)
+		_apply_unified_gains()
 	_last_frame_ms = clampf(delta * 1000.0, 1.0, 200.0)
+	if hitch_active:
+		phase_t = Time.get_ticks_usec()
+	if _sfx_pre_scheduled:
+		_pump_sfx(chart_ms)
+	if _unified and _audio != null and Time.get_ticks_msec() - _gain_check_ms > 250:
+		_gain_check_ms = Time.get_ticks_msec()
+		_apply_unified_gains()
+	if hitch_active:
+		phases["sfx"] = Time.get_ticks_usec() - phase_t
+	if _audio_debug and not offline_mode:
+		_debug_audio_tick()
 	var judge_ms := chart_ms + _active_offset()
 	_judge_ms_now = judge_ms
+	# 判定/输入的时刻用真实音频时钟；画面只追它，卡顿时单帧最多走一帧。
+	_visual_ms = chart_ms if offline_mode else VisualClock.advance(_visual_ms, chart_ms, _last_frame_ms)
+	if not offline_mode and absf(chart_ms - _visual_ms) > VISUAL_SNAP_MS:
+		_visual_ms = chart_ms
 	var beat := chart.timing.chart_ms_to_beat(chart_ms)
+	var visual_beat := chart.timing.chart_ms_to_beat(_visual_ms)
 	_preview.playing = true
-	_preview.prepare_playtest_frame(beat, delta)
+	if hitch_active:
+		phase_t = Time.get_ticks_usec()
+	_preview.prepare_playtest_frame(visual_beat, delta)
+	if hitch_active:
+		phases["preview"] = Time.get_ticks_usec() - phase_t
 	if replay_mode:
 		_apply_replay_input(judge_ms)
 	elif auto_play:
-		_auto_step(judge_ms, beat, delta)
+		_auto_step(judge_ms, visual_beat, delta)
 		_preview.mouse_screen = _auto_cursor
 		_preview._update_cursor()
-	_judge_all(judge_ms, beat)
-	_path_motion_samples.clear()
+	# 判定只认音频时钟：渲染帧再长也只影响「多久看一次」，不影响「判到哪一刻」。
+	if hitch_active:
+		phase_t = Time.get_ticks_usec()
+	_judge_span(judge_ms, beat)
+	if hitch_active:
+		phases["judge"] = Time.get_ticks_usec() - phase_t
+	_clear_path_motion_samples()
 	if bench_mode:
-		_bench_tick(judge_ms, beat)
+		_bench_tick(judge_ms, visual_beat)
 		_bench_mouse(beat)
 		if "--bench-tilt" in OS.get_cmdline_user_args():
 			# 模拟鼠标持续移动带来的镜头视差（get_local_mouse_position 无法在基准里伪造）。
 			_preview._tilt_target = Vector2(sin(beat * 3.0), cos(beat * 2.3)) * 7.0
 	# 离线导出时不能按墙钟降画质：两次导出会因为机器忙闲得到不同画面。
 	if not offline_mode:
+		if hitch_active:
+			phase_t = Time.get_ticks_usec()
 		_probe_frame_time()
+		if hitch_active:
+			phases["probe"] = Time.get_ticks_usec() - phase_t
 	if _frame_last_beat >= 0.0:
 		if absf(beat - _frame_last_beat) < 0.000001:
 			_beat_stalls += 1
 	_frame_last_beat = beat
+	if hitch_active:
+		phase_t = Time.get_ticks_usec()
 	_update_hud_state()
 	_update_replay_bar()
+	if hitch_active:
+		phases["hud"] = Time.get_ticks_usec() - phase_t
 	if beat > chart.duration_beats() + 2.0 and not offline_mode:
 		# osu 口径：对局和回放都在「最后一颗 +2 拍」结束，结果页立刻出来；
 		# 音乐不在这里停，继续放到尾（见 _finish），离开时淡出。
@@ -1362,6 +1947,9 @@ func _process(delta: float) -> void:
 		if absf(offset_now - _record_offset) > 0.01:
 			_record_offset = offset_now
 			_record.add_offset(judge_ms, offset_now)
+	if hitch_active:
+		_write_hitch(hitch_frame_ms, hitch_gap_ms,
+			float(Time.get_ticks_usec() - proc_start) / 1000.0, phases)
 
 
 ## 开始录制本局输入。
@@ -1369,6 +1957,7 @@ func _start_recording() -> void:
 	# AUTO 也录合成输入（_auto_step 会写进同一份 Replay）：
 	# 不录的话结算页的「回放本局 / 导出回放」对 AUTO 局完全没有反应。
 	_record = Replay.new()
+	_replay_hits.clear()
 	_record.coords = Replay.COORDS_UNIT
 	_record.chart_path = chart_path
 	# hash 按原谱算：镜像只是本局的副本，拿镜像后的音符算会让回放永远匹配不上原谱。
@@ -1414,11 +2003,12 @@ func _enter_replay(data: Replay) -> void:
 	_last_press_ms.clear()
 	_key_presses.clear()
 	_seek_presses.clear()
-	_path_motion_samples.clear()
+	_clear_path_motion_samples()
 	_seek_scroll_dir = -1
 	_seek_scroll = 0.0
 	_seek_scroll_ms = -INF
 	_replay_events = data.events
+	_replay_hits = data.hits
 	_replay_coords = data.coords
 	var recorded_size: Array = data.settings.get("cursor_size", [])
 	if recorded_size.size() >= 2:
@@ -1430,6 +2020,7 @@ func _enter_replay(data: Replay) -> void:
 	_replay_start_offset = _offset_override
 	# 回放跨度 = 谱面长度（和对局一致；片尾音乐照常放，但不占进度条）。
 	_replay_total_ms = chart.timing.beat_to_chart_ms(chart.duration_beats())
+	_build_replay_sfx_events()
 	_timeline_start_beat = start_beat
 	_replay_cursor = Vector2.INF
 	_preview.flow_scale = float(data.settings.get("flow", _preview.flow_scale))
@@ -1554,6 +2145,8 @@ func _seek_replay(fraction: float) -> void:
 	_replay_cursor = Vector2.INF
 	_offset_override = _replay_start_offset
 	_init_states()
+	# 重算也必须从“没有上一次判定”开始，否则第一帧会拿旧时刻做一次巨大跨度结算。
+	_last_judge_ms = -1.0
 	# 后退必须把画面上的判定痕迹也清掉：前进时已经标成 hit/miss 的音符会被
 	# Preview3D 直接跳过绘制，只重置判定状态的话它们就永远消失了。
 	_preview.reset_path_cuts()
@@ -1564,8 +2157,9 @@ func _seek_replay(fraction: float) -> void:
 		_replay_ms = minf(_replay_ms + SEEK_STEP_MS, target)
 		var judge_ms := _replay_ms + _active_offset()
 		_apply_replay_input(judge_ms)
-		_judge_all(judge_ms, chart.timing.chart_ms_to_beat(_replay_ms))
-		_path_motion_samples.clear()
+		# 和实时播放同一条路径：4.17ms 子步结算，帧步长/平台不再改变 Path 尾判。
+		_judge_span(judge_ms, chart.timing.chart_ms_to_beat(_replay_ms))
+		_clear_path_motion_samples()
 		_prune_input_queues(judge_ms)
 	_sim_silent = false
 	# 先重锚时钟，再刷新 HUD/画面：_update_hud_state() 会经过 _chart_ms()，
@@ -1579,6 +2173,7 @@ func _seek_replay(fraction: float) -> void:
 	_judge_ms_now = target_ms + _active_offset()
 	# 暂停中拖动时 _process 不跑，这里手动把画面刷新到目标时刻。
 	_preview.playing = true
+	_visual_ms = target_ms
 	_preview.time_beat = beat_now
 	_preview.prepare_playtest_frame(beat_now, 0.0)
 	_update_hud_state()
@@ -1586,6 +2181,7 @@ func _seek_replay(fraction: float) -> void:
 	# HUD 刷新可能经过 _chart_ms() 把时钟往前带 0.1–0.3ms；落点要以目标为准。
 	_replay_ms = target_ms
 	_last_chart_ms = target_ms
+	_visual_ms = target_ms
 	_judge_ms_now = target_ms + _active_offset()
 	_seek_audio_to(target_ms)
 	if target >= _replay_total_ms - 1.0:
@@ -1594,9 +2190,25 @@ func _seek_replay(fraction: float) -> void:
 
 ## 快进后把音频也挪到同一位置，否则画面对了、声音还在原地。
 func _seek_audio_to(ms: float) -> void:
-	if not _audio_available or _audio == null or _paused:
+	if not _audio_available or _audio == null:
 		return
-	_audio.play(maxf(0.0, (ms - float(chart.offset_ms)) / 1000.0))
+	var from_sec := maxf(0.0, (ms - float(chart.offset_ms)) / 1000.0 / maxf(0.01, _audio_stream_rate))
+	if _sfx != null:
+		_sfx.reset_native(from_sec)
+		_set_sfx_anchor(ms, from_sec)
+	if _unified:
+		if _restart_music_stream(from_sec):
+			# 解码器刚重开：等环垫满再 play，否则 seek 后第一段是静音。
+			_wait_music_prefill(from_sec)
+	if _paused:
+		# 暂停中快进：不要在暂停时重新 play，只把流位置挪过去，恢复时从新位置继续。
+		_audio.seek(from_sec)
+		if _hit_player != null and _hit_player != _audio:
+			_hit_player.seek(from_sec)
+		return
+	_audio.play(from_sec)
+	if _hit_player != null and _hit_player != _audio:
+		_hit_player.play(from_sec)
 
 
 ## 快进模拟时静音：seek 会重跑几千步，不能把音效全放出来。
@@ -1609,7 +2221,30 @@ func _play_hit(kind: String, pitch: float = 1.0) -> void:
 		return
 	if _sim_silent:
 		return
+	# 录制实际命中：回放时整张表提前进原生调度环，不再等命中发生才补排。
+	if _recording and _record != null:
+		_record.add_hit(_chart_ms(), kind, pitch)
+	# AUTO 的整张预排表已知；回放自带命中表时整张表也已知，两者都不再即时出声。
+	if _sfx_pre_scheduled:
+		if replay_mode:
+			if not _replay_hits.is_empty():
+				# 表里已经有这一声（含 anchor），这里再响就是双声。
+				return
+			if kind in SFX_PRE_KINDS:
+				_queue_replay_sfx(kind, pitch)
+				return
+		elif kind in SFX_PRE_KINDS:
+			return
 	_sfx.play(kind, pitch)
+
+
+## 老回放没有命中表：press 只带按键/坐标，不带 kind，无法提前映射成音符命中；
+## 所以这里在命中真正发生时把音效排到当前音频时间。复用 AUTO 的锚点、1 秒窗口
+## 和游标，但这是“当前音频时间”的排程，不是对原始 press 的采样级还原。
+func _queue_replay_sfx(kind: String, pitch: float) -> void:
+	var ms := _chart_ms()
+	_sfx_events.append({"ms": ms, "kind": kind, "pitch": pitch})
+	_pump_sfx(ms)
 
 
 ## 回放时用录制里的 offset，不去改用户设置。
@@ -1716,10 +2351,60 @@ func _request_replay() -> void:
 
 
 ## 驱动报告 0 的平台上用设置里的回退值（Android/Web 常见）。
+## 统一混音的输出比 playhead 晚一个限幅 lookahead，必须算进“听到的时间”。
 func _effective_latency() -> float:
+	var base := 0.0
 	if _app != null:
-		return _app.effective_latency_sec()
-	return maxf(0.0, AudioServer.get_output_latency())
+		base = _app.effective_latency_sec()
+	else:
+		base = maxf(0.0, AudioServer.get_output_latency())
+	if _unified:
+		base += AudioMix.LIMITER_LOOKAHEAD_MS / 1000.0
+	return base
+
+
+## --audio-debug：每帧记一行 BGM 与打击音播放头的帧数，用来验证两者是否稳定。
+## 只写 user://audio_debug.csv，不参与判定；没有原生层时整段跳过。
+## 每帧而不是每 250ms：250ms 的采样间隔看不到 512 帧（10.7ms）的块边界，
+## 块周期和回调抖动就没法从 CSV 反推。
+func _debug_audio_tick() -> void:
+	if _hit_player == null or _audio == null:
+		return
+	if _audio_debug_file == null:
+		_audio_debug_file = FileAccess.open("user://audio_debug.csv", FileAccess.WRITE)
+		if _audio_debug_file == null:
+			return
+		_audio_debug_start_ms = Time.get_ticks_msec()
+		_audio_debug_last_ms = -1
+		_audio_debug_file.store_line(
+			"t_ms,hit_frames,bgm_frames,clock_ms,latency_ms,tslm_ms,mix_rate,playing,"
+			+ "mix_blocks,block_frames,max_gap_ms")
+	var now := Time.get_ticks_msec()
+	if now == _audio_debug_last_ms or not _hit_player.playing:
+		return
+	var playback := _hit_player.get_stream_playback()
+	if playback == null or not playback.has_method("get_playhead_frames"):
+		return
+	_audio_debug_last_ms = now
+	var rate: float = AudioServer.get_mix_rate()
+	var blocks := 0
+	var block_frames := 0
+	var max_gap := 0.0
+	if playback.has_method("get_mix_blocks"):
+		blocks = int(playback.call("get_mix_blocks"))
+		block_frames = int(playback.call("get_last_block_frames"))
+		max_gap = float(playback.call("get_max_block_gap_ms"))
+	_audio_debug_file.store_line("%d,%d,%d,%.1f,%.4f,%.3f,%d,%d,%d,%d,%.3f" % [
+		now - _audio_debug_start_ms,
+		int(playback.call("get_playhead_frames")),
+		int(round(_audio.get_playback_position() * rate)),
+		_clock.clock_ms if _clock != null else 0.0,
+		AudioServer.get_output_latency() * 1000.0,
+		AudioServer.get_time_since_last_mix() * 1000.0,
+		int(rate),
+		1 if _audio.playing else 0,
+		blocks, block_frames, max_gap])
+	_audio_debug_file.flush()
 
 
 func _chart_ms() -> float:
@@ -1743,7 +2428,16 @@ func _chart_ms_inner() -> float:
 	var playback := _audio.get_playback_position() if playing else 0.0
 	var mix := AudioServer.get_time_since_last_mix() if playing else 0.0
 	var latency := _effective_latency() if playing else 0.0
-	var ms := _clock.update(now_usec, playing, playback, chart.offset_ms, latency, mix, playback_rate, _audio_stream_rate)
+	# 统一流的播放头是输出帧：1 输出秒 = 1/playback_rate 谱面秒，锚点位置是源秒数。
+	# 换算回谱面时间要按 playback_rate 拉伸，并扣掉锚点那一段源秒数。
+	# 1× 时两者都退化成原值；legacy 的播放头本来就是流时间，保持 stream_rate。
+	var clock_offset := chart.offset_ms
+	var clock_rate := _audio_stream_rate
+	var clock_playback := playback
+	if _unified and not is_equal_approx(playback_rate, 1.0):
+		clock_rate = playback_rate
+		clock_offset = _sfx_anchor_ms - _sfx_anchor_sec * 1000.0 * playback_rate
+	var ms := _clock.update(now_usec, playing, clock_playback, clock_offset, latency, mix, playback_rate, clock_rate)
 	# 起播锚定要把驱动延迟减掉，是一次真实的回跳；只允许这一帧不单调。
 	if _clock.consume_anchor_jump():
 		_last_chart_ms = -INF
@@ -1793,6 +2487,7 @@ static func hold_release_grace_alive(released_ms: float, now_ms: float) -> bool:
 	return now_ms - released_ms < HOLD_RELEASE_GRACE_MS
 
 
+## `beat` 是画面拍号：AUTO 光标要贴着画出来的星星走；按键时刻仍用 `ms`。
 func _auto_step(ms: float, beat: float, _delta: float) -> void:
 	if chart == null or _preview == null:
 		return
@@ -1920,7 +2615,7 @@ func _auto_body_point(note: Note, ms: float, beat: float, end_ms: float) -> Vect
 	return _auto_path_point(note, ms, beat, end_ms)
 
 
-## Path 的尾巴是「光标靠近就算」，半径 192px 很大：离判定时间还远时，
+## Path 的尾巴是「光标靠近就算」，半径 160px 很大：离判定时间还远时，
 ## 光标要沿着轨迹往回退一点，否则尾巴会被提前判成 BAD。
 func _auto_path_point(note: Note, ms: float, beat: float, end_ms: float) -> Vector2:
 	if not note.show_trail:
@@ -1974,6 +2669,15 @@ func _inside_red(point: Vector2, beat: float) -> bool:
 
 func _toggle_auto() -> void:
 	auto_play = not auto_play
+	# AUTO 预排跟随开关；中途打开时从当前时间重建事件表，关闭时立刻恢复即时出声。
+	if auto_play and not replay_mode and not offline_mode and _hit_player != null \
+			and (_unified or is_equal_approx(playback_rate, _audio_stream_rate)):
+		_build_sfx_events()
+		var now_ms := _last_chart_ms if is_finite(_last_chart_ms) else _timeline_start_ms
+		_set_sfx_anchor(now_ms, sfx_sec_for(_sfx_anchor_ms, _sfx_anchor_sec, now_ms, playback_rate))
+		_sfx_pre_scheduled = true
+	else:
+		_sfx_pre_scheduled = false
 	# 和设置里的勾选保持一致：现在 F8 关掉后，下一次试玩不会又自动打开。
 	if _app != null:
 		_app.playtest_auto = auto_play
@@ -2011,7 +2715,27 @@ func _take_over_from_auto(source: String) -> void:
 	_show_toast("%s输入已接管，AUTO 已关闭" % source)
 
 
+## 把「上一次判定 → 音频现在」这一段按 ≤JUDGE_STEP_MS 的子步补算。
+## 渲染帧 16.7ms 就补 4 步，4.2ms 就 1 步；卡顿 200ms 也不会一口气把整段甩过去。
+## 跨度太大（seek、暂停恢复）或时间倒退时只结算一次。
+func _judge_span(judge_ms: float, beat: float) -> void:
+	var span := judge_ms - _last_judge_ms
+	if _last_judge_ms < 0.0 or span <= 0.0 or span > JUDGE_SUBSTEP_MAX_MS:
+		_judge_all(judge_ms, beat)
+		_last_judge_ms = judge_ms
+		return
+	var t := _last_judge_ms
+	while t + JUDGE_STEP_MS < judge_ms:
+		t += JUDGE_STEP_MS
+		_judge_all(t, beat)
+	_judge_all(judge_ms, beat)
+	_last_judge_ms = judge_ms
+
+
+## `beat` 是音频时钟的拍号（与 `ms` 同一时刻）。画面用 VisualClock 单独追，
+## 但判定几何只认这个 beat，渲染帧慢下来不会改变判定位置。
 func _judge_all(ms: float, beat: float) -> void:
+	_judge_beat_now = beat
 	_judge_anchor_pairs(ms, beat)
 	_assign_presses(ms, beat)
 	var mouse: Vector2 = _preview.mouse_screen
@@ -2031,10 +2755,7 @@ func _judge_all(ms: float, beat: float) -> void:
 		if live_end_ms < ms - JUDGE_LOOKBEHIND_MS:
 			# 主线程停顿/时钟跳变会把整段音符甩到身后。这里绝不能静默跳过，
 			# 否则玩家看到的就是“这段 Tap 完全没反应”。
-			_miss_count += 1
-			_add_judgement("MISS")
-			_combo = 0
-			note_state["done"] = true
+			_settle(note, "MISS", INF)
 			if i == _judge_from:
 				_judge_from += 1
 			continue
@@ -2047,8 +2768,6 @@ func _judge_all(ms: float, beat: float) -> void:
 				_judge_path(note, ms, beat, mouse)
 			"seek":
 				_judge_seek(note, ms, beat)
-			"anchor":
-				_judge_anchor(note, ms, beat)
 			"bell":
 				_judge_bell(note, ms, beat, mouse)
 	_judge_red(ms, beat, mouse)
@@ -2075,32 +2794,45 @@ func _judge_seek(note: Note, ms: float, beat: float) -> void:
 	else:
 		candidate = seek_burst_pick(_seek_presses, target, Callable(), window)
 	if not candidate.is_empty():
+		var judge: Dictionary = candidate.get("judge", {})
+		var press_time := float(judge.get("time", target))
+		# 早 flick 先攒着：等到 target 再判，后到的滚轮格也在队列里，
+		# 这时挑的才是离 target 最近的一组，而不是早窗里最靠前的一组。
+		if ms < target and press_time < target:
+			return
 		var indices: Array = candidate["indices"]
 		for k in range(indices.size() - 1, -1, -1):
 			_seek_presses.remove_at(int(indices[k]))
-		var press: Dictionary = candidate["judge"]
-		state["done"] = true
+		var error := press_error(judge, target)
+		var tier := _seek_tier(error)
 		_preview.set_note_state(note.id, "hit", beat)
-		_register_hit("PERFECT")
-		var color := UITheme.SEEK_IN if note.seek_orien == 1 else UITheme.SEEK_OUT
+		_settle(note, tier, press_time - target, 1,
+			"Seek #%d %s" % [note.id, tier], press_time)
+		var color := _tier_color(tier)
 		var hit_point: Vector2 = _preview.seek_screen(note, beat) if narrow else _preview.project_design(Vector2.ZERO)
-		_pulse_at(note.angle if narrow else 0.0, beat, color, "PERFECT",
-			note.seek_width() if narrow else 360.0, "seek", "SEEK", hit_point)
+		# 整圈 Seek 的爆点留在环心；窄弧补一段轨道光，颜色跟档位一致。
+		if narrow:
+			_preview.add_track_hit(note.angle, color, note.seek_width())
+		_pulse_at(note.angle if narrow else 0.0, beat, color, tier,
+			note.seek_width() if narrow else 360.0, "seek", _timing_detail(error, tier), hit_point)
 		_play_hit("bell", randf_range(0.98, 1.02))
-		_record_error(float(press["time"]) - target, "Seek #%d PERFECT" % note.id, "PERFECT", float(press["time"]))
+		_add_log("Seek #%d %s" % [note.id, tier])
 		return
 	if ms > target + window.y:
-		state["done"] = true
 		_preview.set_note_state(note.id, "miss", beat)
-		_miss_count += 1
-		_add_judgement("MISS")
-		_combo = 0
+		_settle(note, "MISS", INF)
 		var miss_point: Vector2 = _preview.seek_screen(note, beat) if narrow else _preview.project_design(Vector2.ZERO)
 		_pulse_at(note.angle if narrow else 0.0, beat, UITheme.RED, "MISS",
 			note.seek_width() if narrow else 360.0, "seek", "", miss_point)
 		_add_log("MISS Seek #%d @ %.0fms" % [note.id, target])
 		# 这颗已经结束：窗口内的滚轮格不能再留给下一颗（蹭键的另一条路径）。
-		_drop_seek_presses(target - window.x, target + window.y)
+		# 但最后 120ms 里可能是下一颗的起手格，留着。
+		_drop_seek_presses(target - window.x, seek_miss_drop_to(target, window))
+
+
+## MISS 清窗的上界：保留窗口末尾一个 burst 间隔（120ms）的滚轮格给下一颗。
+static func seek_miss_drop_to(target: float, window: Vector2) -> float:
+	return maxf(target - window.x, target + window.y - SEEK_BURST_GAP_MS)
 
 
 func _drop_seek_presses(from_ms: float, to_ms: float) -> void:
@@ -2121,22 +2853,16 @@ func _judge_tap(note: Note, ms: float, beat: float) -> void:
 	if not press.is_empty():
 		var error := press_error(press, target)
 		var tier := _tier_for(error)
-		state["done"] = true
 		_preview.set_note_state(note.id, "hit")
 		_preview.add_note_pop("tap", note, beat)
-		_preview.add_ring_light(note, tier == "PERFECT")
 		_preview.add_track_hit(note.angle, _tier_color(tier), note.arc_width())
-		_register_hit(tier)
+		_settle(note, tier, error, 1, "Tap #%d %s" % [note.id, tier], float(press["time"]))
 		_pulse_at(note.angle, beat, _tier_color(tier), tier, note.arc_width(), "tap", _timing_detail(error, tier))
 		_play_hit("don", randf_range(0.98, 1.02))
-		_record_error(float(press["time"]) - target, "Tap #%d %s" % [note.id, tier], tier, float(press["time"]))
 		return
 	if ms > target + HIT_WINDOW_MS:
-		state["done"] = true
 		_preview.set_note_state(note.id, "miss")
-		_miss_count += 1
-		_add_judgement("MISS")
-		_combo = 0
+		_settle(note, "MISS", INF)
 		_pulse_at(note.angle, beat, UITheme.RED, "MISS", note.arc_width())
 		_add_log("MISS Tap #%d @ %.0fms" % [note.id, target])
 
@@ -2158,18 +2884,14 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 			state["head_tier"] = head_tier
 			_preview.set_note_state(note.id, "holding")
 			_preview.add_note_pop("hold", note, beat)
-			_preview.add_ring_light(note, head_tier == "PERFECT")
 			_preview.add_track_hit(note.angle, _tier_color(head_tier), note.arc_width())
 			_pulse_at(note.angle, beat, _tier_color(head_tier), head_tier, note.arc_width(), "hold", _timing_detail(head_error, head_tier))
 			_play_hit("don")
-			_add_log("HOLD #%d HEAD %s" % [note.id, head_tier])
+			_record_error(head_error, "HOLD #%d HEAD %s" % [note.id, head_tier], head_tier, float(press["time"]))
 			return
 		if ms > target + HIT_WINDOW_MS:
-			state["done"] = true
 			_preview.set_note_state(note.id, "miss", beat)
-			_miss_count += 1
-			_add_judgement("MISS")
-			_combo = 0
+			_settle(note, "MISS", INF)
 			_pulse_at(note.angle, beat, UITheme.RED, "MISS", note.arc_width())
 			_add_log("MISS Hold #%d (head)" % note.id)
 		return
@@ -2186,34 +2908,48 @@ func _judge_hold(note: Note, ms: float, beat: float) -> void:
 		var release_ms := float(state["release_ms"])
 		if hold_release_grace_alive(release_ms, ms):
 			return
-		# 最后 1/2 拍内松手算 PERFECT；更早松手按已按住的比例降级，不断连。
+		# 最后 1/2 拍内松手算 PERFECT；更早松手按已按住的比例降级，不足 10% 整颗 MISS。
 		var release_window := 60000.0 / maxf(1.0, chart.timing.bpm_at(note.beat)) * 0.5
 		var held_tier := "PERFECT"
 		if release_ms < end_ms - release_window:
 			var head_ms := float(state["target_ms"])
 			var held := clampf((release_ms - head_ms) / maxf(1.0, end_ms - head_ms), 0.0, 1.0)
-			held_tier = "GREAT" if held >= 0.5 else "GOOD"
-		state["done"] = true
+			held_tier = hold_tail_tier(held)
+		# 头判和松手档取较差：头打歪不能靠“最后半拍松手”洗回 PERFECT。
+		var head_tier := String(state.get("head_tier", "PERFECT"))
+		var tier := worse_tier(head_tier, held_tier)
+		# 尾判 PERFECT（含最后半拍松手）不压头判：头 Critical 仍然是 Critical。
+		if tier == "PERFECT" and head_tier == "CRITICAL" and held_tier == "PERFECT":
+			tier = "CRITICAL"
+		if tier == "MISS":
+			# 尾判 MISS 让整颗 Hold MISS：只记一次 MISS、断连，不登记命中。
+			_preview.set_note_state(note.id, "miss", beat)
+			_settle(note, "MISS", INF)
+			_pulse_at(note.angle, beat, UITheme.RED, "MISS", note.arc_width())
+			_add_log("HOLD #%d EARLY RELEASE MISS (head %s)" % [note.id, head_tier])
+			return
 		_preview.set_note_state(note.id, "hit", beat)
-		_register_hit(held_tier)
-		_preview.add_track_hit(note.angle, _tier_color(held_tier), note.arc_width())
-		_pulse_at(note.angle, beat, _tier_color(held_tier), held_tier, note.arc_width(), "tap")
-		# 提前松手不算时机样本，避免污染平均偏差和动态 offset。
-		if held_tier == "PERFECT":
-			_record_error(release_ms - end_ms, "HOLD #%d COMPLETE PERFECT" % note.id, "PERFECT")
-		else:
-			_add_log("HOLD #%d EARLY RELEASE %s" % [note.id, held_tier])
+		_settle(note, tier, INF)
+		_preview.add_track_hit(note.angle, _tier_color(tier), note.arc_width())
+		# 尾判 >= PERFECT（CRITICAL / PERFECT）不出爆点/本体闪光；只有更差才补。
+		if Preview3D.judge_tier_rank(held_tier) > Preview3D.judge_tier_rank("PERFECT"):
+			_preview.add_note_pop("hold", note, beat)
+			_pulse_at(note.angle, beat, _tier_color(tier), tier, note.arc_width(), "tap")
+		# 松手不是按键时间样本：bias / UR / 动态 offset 只收头判那一次按下。
+		_add_log("HOLD #%d EARLY RELEASE %s (head %s)" % [note.id, tier, head_tier])
 		return
 	state.erase("release_ms")
 	if _preview.note_state(note.id) == "slip":
 		_preview.set_note_state(note.id, "holding")
 	if ms >= end_ms:
 		var tier := String(state.get("head_tier", "PERFECT"))
-		state["done"] = true
 		_preview.set_note_state(note.id, "hit", beat)
-		_register_hit(tier)
-		_pulse_at(note.angle, beat, _tier_color(tier), tier, note.arc_width(), "tap")
-		_record_error(ms - end_ms, "HOLD #%d COMPLETE %s" % [note.id, tier], tier, ms)
+		_settle(note, tier, INF)
+		_preview.add_track_hit(note.angle, _tier_color(tier), note.arc_width())
+		# 按住到结尾，尾判恒为 PERFECT：只留轨道光，不补爆点/本体闪光。
+		# 头判的反馈在按下那一刻已经给过，这里再爆一次会糊。
+		# 头判已经在按下时进过 timing 样本；完成帧不是按键时间，不再重复记。
+		_add_log("HOLD #%d COMPLETE %s" % [note.id, tier])
 
 
 ## 星星开始沿轨迹移动的时刻：note.slide_start_beat()（wait 夹在 duration 内），再加判定偏移。
@@ -2230,14 +2966,12 @@ func _judge_tap_path(note: Note, ms: float, beat: float) -> void:
 	if ms < head_ms - EARLY_MS:
 		return
 	if ms > head_ms + HIT_WINDOW_MS:
-		state["done"] = true
 		state["head_judged"] = true
 		state["tail_judged"] = true
 		state["head_hit"] = false
-		_miss_count += 1
-		_add_judgement("MISS")
-		_combo = 0
-		_pulse_at(note.path_head_angle(), beat, UITheme.RED, "MISS", note.arc_width())
+		_settle(note, "MISS", INF)
+		_pulse_at(note.path_head_angle(), beat, UITheme.RED, "MISS", note.arc_width(),
+			"tap", "", Vector2.INF, {}, Preview3D.PATH_BURST_SEC)
 		_add_log("PATH #%d HEAD MISS (tap-like)" % note.id)
 		_preview.set_path_head_state(note.id, false, beat)
 		return
@@ -2251,16 +2985,29 @@ func _judge_tap_path(note: Note, ms: float, beat: float) -> void:
 	state["head_judged"] = true
 	state["tail_judged"] = true
 	state["tail_hit"] = true
-	state["done"] = true
-	_register_hit(tier)
-	_preview.add_track_hit(note.path_head_angle(), _tier_color(tier))
+	_settle(note, tier, head_error, 1,
+		"PATH #%d HEAD %s (tap-like)" % [note.id, tier], float(press["time"]))
+	_preview.add_track_hit(note.path_head_angle(), _tier_color(tier), 0.0, Preview3D.PATH_TRACK_SEC)
 	_play_hit("don", randf_range(0.98, 1.02))
 	_pulse_at(note.path_head_angle(), beat, _tier_color(tier), tier, note.arc_width(), "path",
-		_timing_detail(head_error, tier), head_point)
-	_record_error(head_error, "PATH #%d HEAD %s (tap-like)" % [note.id, tier], tier, float(press["time"]))
+		_timing_detail(head_error, tier), head_point,
+		{"follow": "path", "local": note.path_local_at(0.0)}, Preview3D.PATH_BURST_SEC)
 	_preview.set_path_head_state(note.id, true, beat)
 	_preview.add_note_pop("path", note, beat)
 	_add_log("PATH #%d TAP-LIKE %s" % [note.id, tier])
+
+
+## 星尾三态只看身体：身体走完、覆盖率够高且踩进尾区 = FULL；
+## 有部分推进 = FRAY；完全没动 = LOST。跳过的组不算覆盖率，所以“跳完身体”
+## 只能拿 FRAY。
+func _path_tail_state(state: Dictionary, tracker: PathProgress) -> String:
+	if tracker.body_ready() and tracker.coverage >= PathProgress.FULL_COVERAGE \
+			and is_finite(float(state.get("path_finish_ms", INF))):
+		return "FULL"
+	if tracker.next_gate > 1 or tracker.coverage > 0.0 \
+			or bool(state.get("path_tail_touched", false)):
+		return "FRAY"
+	return "LOST"
 
 
 func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
@@ -2289,88 +3036,96 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 				var head_error := press_error(press, head_ms)
 				var tier := _tier_for(head_error)
 				state["head_hit"] = true
+				state["head_tier"] = tier
 				tracker.confirm_head(press.get("mouse", mouse) as Vector2)
 				_write_path_input_log({"kind": "head", "note": note.id, "time_ms": ms,
 					"error_ms": head_error, "mouse": _path_log_point(press.get("mouse", Vector2.INF))})
-				_register_hit(tier)
+				# 星头先落半份准确率（不加音符分母），结算条记头判档；正主是同尾的另半份。
+				_settle(note, tier, head_error, 1,
+					"PATH #%d HEAD %s" % [note.id, tier], float(press["time"]), false,
+					0.5 * _tier_weight(tier), true, tier, false)
 				_play_hit("don", randf_range(0.98, 1.02))
 				# 星头用实际的星头屏幕位置，平面星星（V / 折线）也能炸在正确的位置。
-				_pulse_at(note.path_head_angle(), beat, _tier_color(tier), tier, note.arc_width(), "path", _timing_detail(head_error, tier), head_point)
+				_pulse_at(note.path_head_angle(), beat, _tier_color(tier), tier, note.arc_width(),
+					"path", _timing_detail(head_error, tier), head_point,
+					{"follow": "path", "local": note.path_local_at(0.0)}, Preview3D.PATH_BURST_SEC)
 				# 星头是按键时机，和 Tap 同源，可以喂给动态校准与散布图。
 				# 星尾不算：tail_error 量的是“进尾区”相对星星的时刻，早到是设计内行为。
-				_record_error(head_error, "PATH #%d HEAD %s" % [note.id, tier], tier, float(press["time"]))
 				_preview.set_path_head_state(note.id, true, beat)
 				_preview.add_note_pop("path", note, beat)
-				_preview.add_track_hit(note.path_head_angle(), _tier_color(tier))
+				_preview.add_track_hit(note.path_head_angle(), _tier_color(tier), 0.0, Preview3D.PATH_TRACK_SEC)
 				state["head_judged"] = true
 			elif ms > head_ms + HIT_WINDOW_MS:
 				state["head_hit"] = false
-				_miss_count += 1
-				_add_judgement("MISS")
-				_combo = 0
-				_pulse_at(note.path_head_angle(), beat, UITheme.RED, "MISS", note.arc_width())
+				state["head_tier"] = "MISS"
+				# 头漏不结束整颗：头半份记 0（结算条补 MISS），身体继续从起点走。
+				tracker.confirm_head(mouse)
+				_settle(note, "MISS", INF, 1, "", -1.0, false,
+					0.5 * _tier_weight("MISS"), true, "MISS", false)
+				_pulse_at(note.path_head_angle(), beat, UITheme.RED, "MISS", note.arc_width(),
+					"tap", "", Vector2.INF, {}, Preview3D.PATH_BURST_SEC)
 				_add_log("PATH #%d HEAD MISS" % note.id)
 				_preview.set_path_head_state(note.id, false, beat)
 				state["head_judged"] = true
 	if not state["tail_judged"]:
 		var tail_point: Vector2 = _preview.path_point(note, note.duration(), beat)
-		var chord := PATH_TAIL_RADIUS
+		var px := _judge_px_scale()
+		var tail_cap := PATH_TAIL_RADIUS * px
+		var chord := tail_cap
 		var start_point: Vector2 = _preview.path_point(note, 0.0, beat)
 		if start_point.is_finite() and tail_point.is_finite():
 			chord = start_point.distance_to(tail_point)
-		var tail_radius := clampf(minf(PATH_TAIL_RADIUS, chord * PATH_TAIL_RADIUS_RATIO), 56.0, PATH_TAIL_RADIUS)
+		var tail_radius := clampf(minf(tail_cap, chord * PATH_TAIL_RADIUS_RATIO), 56.0 * px, tail_cap)
 		state["path_tail_radius"] = tail_radius
 		_update_path_progress(note, state, tracker, ms, beat, mouse, tail_radius)
 		var entry_chart := float(state.get("path_tail_ref_chart_ms", tail_ms))
 		var dwell := float(state.get("path_tail_dwell_ms", 0.0))
 		var end_sample := float(state.get("path_tail_end_ms", tail_ms))
 		var finish_ms := float(state["path_finish_ms"])
-		if is_finite(finish_ms):
+		var tail_state := _path_tail_state(state, tracker)
+		var tail_contact := bool(state.get("path_tail_contact", false))
+		var tail_ref_ms := float(state.get("path_tail_ref_ms", tail_ms))
+		# 身体没清完但已经在参考时刻后踩进尾区：立即落 FRAY，不再等到 +320ms。
+		var settle_now := tail_contact and ms >= tail_ref_ms and tail_state != "FULL"
+		if tail_state == "FULL":
 			var tail_error := finish_ms - entry_chart
-			var tier := tail_tier(tail_error, dwell)
 			state["tail_hit"] = true
-			_register_hit(tier)
-			_preview.add_track_hit(note.tail_angle, _tier_color(tier))
-			_pulse_at(note.tail_angle, beat, _tier_color(tier), tier, note.tail_width, "path", _timing_detail(tail_error, tier))
+			state["path_tail_state"] = "FULL"
+			# 尾半份：头判 CRITICAL 时补到 0.51，整颗 Path 和其它音符一样能到 1.02。
+			_settle(note, "PERFECT", INF, 1, "", -1.0, false,
+				path_tail_half("FULL", String(state.get("head_tier", ""))), true, "", true, false)
+			_preview.add_track_hit(note.tail_angle, UITheme.MINT, 0.0, Preview3D.PATH_TRACK_SEC)
+			_preview.add_note_pop("path_tail", note, beat)
 			_play_hit("tail", randf_range(0.98, 1.02))
-			_add_log("PATH #%d TAIL %s" % [note.id, tier])
+			_add_log("PATH #%d TAIL FULL" % note.id)
 			state["tail_judged"] = true
 			tracker.mark_complete()
-			_write_path_input_log({"kind": "tail", "note": note.id, "tier": tier,
+			_write_path_input_log({"kind": "tail", "note": note.id, "state": "FULL",
 				"error_ms": tail_error, "end_error_ms": finish_ms - tail_ms,
 				"dwell_ms": dwell, "coverage": tracker.coverage})
-		elif ms > end_sample + TAIL_GOOD_MS:
-			# 只剩最后一组没消：给 GOOD，避免“差一点白划”；差更多仍判 MISS。
+		elif settle_now or ms > end_sample + TAIL_BAD_MS:
+			# 时间窗内没踩进尾区，或已经在参考时刻后进了尾区但身体没清完：
+			# 按身体进度分 FRAY / LOST，不再给时间档位。
 			var remaining := tracker.remaining_groups()
-			var near_complete := bool(state["head_hit"]) and remaining <= 1 and tracker.next_gate > 1
 			state["tail_hit"] = false
-			if near_complete:
-				_register_hit("GOOD")
-				_preview.add_track_hit(note.tail_angle, _tier_color("GOOD"))
-				_pulse_at(note.tail_angle, beat, _tier_color("GOOD"), "GOOD", note.tail_width, "path")
-				_add_log("PATH #%d TAIL GOOD (remaining %d)" % [note.id, remaining])
-			else:
-				_miss_count += 1
-				_add_judgement("MISS")
-				_combo = 0
-				_pulse_at(note.tail_angle, beat, UITheme.RED, "MISS", note.tail_width)
-				_add_log("PATH #%d TAIL MISS (remaining %d)" % [note.id, remaining])
+			state["path_tail_state"] = tail_state
+			_settle(note, "MISS", INF, 1, "", -1.0, false,
+				0.5 * path_tail_weight(tail_state), true, "", true, false)
+			_add_log("PATH #%d TAIL %s (remaining %d)" % [note.id, tail_state, remaining])
 			state["tail_judged"] = true
-			_write_path_input_log({"kind": "tail", "note": note.id,
-				"tier": "GOOD" if near_complete else "MISS",
+			_write_path_input_log({"kind": "tail", "note": note.id, "state": tail_state,
 				"coverage": tracker.coverage, "next": tracker.next_index,
 				"remaining": remaining})
 	if state["tail_judged"] and not state["done"]:
-		var head_ok := bool(state["head_hit"])
-		var tail_ok := bool(state["tail_hit"])
-		var status := "FULL" if head_ok and tail_ok else ("FRAY" if head_ok or tail_ok else "LOST")
+		var status := String(state.get("path_tail_state", "LOST"))
 		match status:
 			"FULL": _path_full += 1
 			"FRAY": _path_fray += 1
 			"LOST": _path_lost += 1
 		_add_log("PATH #%d %s" % [note.id, status])
 		var status_color := UITheme.MINT if status == "FULL" else (UITheme.AMBER if status == "FRAY" else UITheme.RED)
-		_pulse_at(note.tail_angle, beat, status_color, status, note.tail_width, "path")
+		_pulse_at(note.tail_angle, beat, status_color, status, note.tail_width, "path",
+			"", Vector2.INF, {}, Preview3D.PATH_BURST_SEC)
 		state["done"] = true
 	# The guide ball follows music time; confirmed input alone erases arrows.
 	# 判定组只决定是否有效；画面上按连续投影 + 100ms 缓动推进。
@@ -2387,6 +3142,7 @@ func _update_path_progress(note: Note, state: Dictionary, tracker: PathProgress,
 	var tail_ms := float(state["end_ms"])
 	if ms < start_ms - HIT_WINDOW_MS or tracker.points.size() < 2:
 		return
+	state["path_tail_contact"] = false
 	var projected := _preview.path_judgement_points(tracker.points, beat)
 	var radius := tracker.contact_radius * _preview.path_judgement_scale()
 	# maimai 的尾判参考：星星进入尾区的那一刻，而不是 Slide 结束。
@@ -2416,12 +3172,17 @@ func _update_path_progress(note: Note, state: Dictionary, tracker: PathProgress,
 			index += 1
 		state["path_auto_index"] = index
 	else:
-		for sample in _path_motion_samples:
+		var seen := int(state.get("path_motion_seen", 0))
+		while seen < _path_motion_samples.size():
+			var sample: Dictionary = _path_motion_samples[seen]
+			var sample_ms := float(sample["time"])
+			if sample_ms > ms:
+				break
 			if bool(sample.get("break", false)):
 				tracker.reset_motion()
-			var sample_ms := float(sample["time"])
-			if sample_ms <= ms:
-				_feed_path_sample(state, tracker, sample["point"], sample_ms, projected, radius, start_ms, tail_radius)
+			_feed_path_sample(state, tracker, sample["point"], sample_ms, projected, radius, start_ms, tail_radius)
+			seen += 1
+		state["path_motion_seen"] = seen
 		# A stationary cursor supplies contact without skipping unchecked regions.
 		_feed_path_sample(state, tracker, mouse, ms, projected, radius, start_ms, tail_radius)
 	_record_path_input_frame(note, state, tracker, ms, beat, mouse, start_ms, projected, radius)
@@ -2429,18 +3190,36 @@ func _update_path_progress(note: Note, state: Dictionary, tracker: PathProgress,
 
 func _feed_path_sample(state: Dictionary, tracker: PathProgress, point: Vector2, ms: float, projected: PackedVector2Array, radius: float, start_ms: float, tail_radius: float) -> void:
 	tracker.feed(point, ms, projected, radius, start_ms, radius / tracker.contact_radius)
+	# 尾区接触也算身体有推进：FULL 没成的 FRAY 判定的兜底。
+	if ms >= start_ms and point.is_finite() and tail_radius > 0.0 and not projected.is_empty() \
+			and projected[projected.size() - 1].is_finite() \
+			and point.distance_to(projected[projected.size() - 1]) <= tail_radius:
+		state["path_tail_touched"] = true
+		state["path_tail_contact"] = true
 	if is_finite(float(state["path_finish_ms"])):
 		return
 	var ref := float(state.get("path_tail_ref_ms", float(state["end_ms"])))
 	var end_sample := float(state.get("path_tail_end_ms", float(state["end_ms"])))
 	var perfect := float(state.get("path_tail_perfect_early_ms", TAIL_PERFECT_MS))
-	state["path_finish_ms"] = tracker.finish_contact(ref - maxf(PATH_TAIL_SWEEP_EARLY_MS, perfect),
-		end_sample + TAIL_GOOD_MS, tail_radius, ref, perfect)
+	var finish := tracker.finish_contact(ref - maxf(PATH_TAIL_SWEEP_EARLY_MS, perfect),
+		end_sample + TAIL_BAD_MS, tail_radius, ref, perfect)
+	# 尾区接触只补最后一组里没划到的弧长；前面跳过的组仍然不算 coverage。
+	if is_finite(finish) and tracker.body_ready():
+		tracker.cover_tail_gap()
+	state["path_finish_ms"] = finish
+
+
+func _clear_path_motion_samples() -> void:
+	_path_motion_samples.clear()
+	_live_motion_pending = false
+	_live_motion_count = 0
+	for state in _states.values():
+		state["path_motion_seen"] = 0
 
 
 func _reset_path_motion() -> void:
 	_write_path_input_log({"kind": "motion_reset", "paused": _paused, "auto": auto_play})
-	_path_motion_samples.clear()
+	_clear_path_motion_samples()
 	for state in _states.values():
 		var tracker: PathProgress = state.get("path_tracker")
 		if tracker != null:
@@ -2448,11 +3227,27 @@ func _reset_path_motion() -> void:
 
 
 func _queue_path_motion(point: Vector2, ms: float) -> void:
+	_live_motion_pending = false
 	var discontinuity := _path_motion_samples.size() >= PATH_INPUT_CAPACITY
 	if discontinuity:
 		# Bound stalled-frame memory without joining across discarded movements.
-		_path_motion_samples.clear()
+		_clear_path_motion_samples()
 	_path_motion_samples.append({"point": point, "time": ms, "break": discontinuity})
+
+
+## 实时鼠标一帧能来十几个 motion。判定保留前 16 个并按顺序喂给 Path，
+## 快速曲线/切角不会只剩最后一个点；录制仍然只记帧内最后一点。
+func _queue_live_motion(point: Vector2, ms: float) -> void:
+	if _live_motion_count >= LIVE_MOTION_PER_FRAME:
+		for i in range(_path_motion_samples.size() - 1, -1, -1):
+			if bool(_path_motion_samples[i].get("live", false)):
+				_path_motion_samples[i]["point"] = point
+				_path_motion_samples[i]["time"] = ms
+				return
+	_queue_path_motion(point, ms)
+	_path_motion_samples[-1]["live"] = true
+	_live_motion_count += 1
+	_live_motion_pending = true
 
 
 func _open_path_input_log() -> void:
@@ -2470,6 +3265,97 @@ func _open_path_input_log() -> void:
 		"offset_ms": _active_offset(),
 		"preview_size": _path_log_point(_preview.size), "start_beat": start_beat, "auto": auto_play})
 	print("[path-input-log] ", ProjectSettings.globalize_path(_path_input_log_path))
+
+
+func _init_hitch_log() -> void:
+	if _hitch_log != null:
+		return
+	if not "--hitch-log" in OS.get_cmdline_user_args():
+		return
+	var budget := _frame_budget_ms()
+	_hitch_budget_ms = maxf(0.0, budget)
+	for arg in OS.get_cmdline_user_args():
+		if String(arg).begins_with("--hitch-ms="):
+			_hitch_threshold_ms = maxf(1.0, float(String(arg).get_slice("=", 1)))
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path("user://logs"))
+	var stamp := Time.get_datetime_string_from_system().replace(":", "-")
+	_hitch_log_path = "user://logs/hitch_%s_%d.jsonl" % [stamp, Time.get_ticks_usec()]
+	_hitch_log = FileAccess.open(_hitch_log_path, FileAccess.WRITE)
+	if _hitch_log == null:
+		push_warning("hitch log open failed: %s" % _hitch_log_path)
+		return
+	print("[hitch] log=", ProjectSettings.globalize_path(_hitch_log_path),
+		" threshold=%s budget=%s" % [
+			("%.1fms" % _hitch_threshold_ms) if _hitch_threshold_ms > 0.0 else "auto",
+			("%.1fms" % _hitch_budget_ms) if _hitch_budget_ms > 0.0 else "unlimited",
+		])
+
+
+## 一帧算不算「看得出来卡了一下」。
+## 有目标帧时按帧预算；不设上限（unlimited）时没人告诉我们该多快，就按最近中位帧的相对倍数。
+func _hitch_limit_ms() -> float:
+	if _hitch_threshold_ms > 0.0:
+		return _hitch_threshold_ms
+	if _hitch_budget_ms <= 0.0:
+		if _hitch_median_ms > 0.0:
+			return maxf(8.0, _hitch_median_ms * 2.0)
+		return 25.0
+	var limit := maxf(10.0, _hitch_budget_ms * 1.8)
+	if _hitch_median_ms > 0.0:
+		limit = maxf(limit, _hitch_median_ms * 2.0)
+	return limit
+
+
+## 只在真正超阈值时写盘；250ms 内最多一条，避免卡顿本身被日志 I/O 放大。
+func _write_hitch(frame_ms: float, gap_ms: float, process_ms: float, phases: Dictionary) -> void:
+	if _hitch_log == null:
+		return
+	var now := Time.get_ticks_msec()
+	if now - _hitch_last_write_ms < 250:
+		return
+	_hitch_last_write_ms = now
+	var snapshot: Dictionary = _preview.hitch_snapshot() if _preview != null else {}
+	var underruns := 0
+	if _audio != null:
+		var playback := _audio.get_stream_playback()
+		if playback != null and playback.has_method("get_music_underruns"):
+			underruns = int(playback.call("get_music_underruns"))
+	var chart_ms := _chart_ms() if chart != null else 0.0
+	var record := {
+		"t": Time.get_time_string_from_system(),
+		"chart_ms": snappedf(chart_ms, 0.1),
+		"beat": snappedf(chart.timing.chart_ms_to_beat(chart_ms), 0.01) if chart != null else 0.0,
+		"frame_ms": snappedf(frame_ms, 0.01),
+		"gap_ms": snappedf(gap_ms, 0.01),
+		"process_ms": snappedf(process_ms, 0.01),
+		"phases_us": phases,
+		"notes": _ordered_notes.size(),
+		"record_events": _record.events.size() if _record != null else 0,
+		"underruns": underruns,
+		"preview": snapshot,
+	}
+	_hitch_log.store_line(JSON.stringify(record))
+	_hitch_log.flush()
+	print("[hitch] t=", record["t"], " gap=%.1fms frame=%.1fms process=%.1fms beat=%.1f" % [
+		gap_ms, frame_ms, process_ms, float(record["beat"])])
+
+
+func _write_frame_window(n: int, median: float, p95: float, p99: float, worst: float,
+		over: int, budget: float) -> void:
+	if _hitch_log == null:
+		return
+	_hitch_log.store_line(JSON.stringify({
+		"kind": "window",
+		"beat": snappedf(chart.timing.chart_ms_to_beat(_chart_ms()), 0.01) if chart != null else 0.0,
+		"n": n,
+		"p50": snappedf(median, 0.01),
+		"p95": snappedf(p95, 0.01),
+		"p99": snappedf(p99, 0.01),
+		"max": snappedf(worst, 0.01),
+		"over": over,
+		"budget": snappedf(budget, 0.01),
+	}))
+	_hitch_log.flush()
 
 
 func _write_path_input_log(record: Dictionary) -> void:
@@ -2520,7 +3406,7 @@ func _record_path_input_frame(note: Note, state: Dictionary, tracker: PathProgre
 		"head_hit": state["head_hit"], "coverage": tracker.coverage, "progress": tracker.progress,
 		"erase": snappedf(tracker.fraction, 0.0001), "visual": snappedf(tracker.visual_fraction, 0.0001),
 		"next": tracker.next_index, "next_gate": tracker.next_gate, "gate_count": tracker.group_count,
-		"tolerance": tracker.tolerance, "remaining": tracker.remaining_groups(), "body_ready": tracker.body_ready(),
+		"remaining": tracker.remaining_groups(), "body_ready": tracker.body_ready(),
 		"count": projected.size(), "cursor": _path_log_point(mouse), "target": _path_log_point(target),
 		"distance": snappedf(distance, 0.01) if is_finite(distance) else -1.0,
 		"radius": radius, "target_radius": target_radius, "target_index": next,
@@ -2543,50 +3429,43 @@ func _judge_bell(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 	# 一串 Bell，快速扫过时只要按点采样会整帧跨过金键、把整条路线判成漏。
 	var previous: Vector2 = state.get("last_mouse", mouse)
 	state["last_mouse"] = mouse
-	var tolerance := Preview3D.BELL_CHAIN_TOLERANCE if bool(state.get("sweep_chain", false)) else Preview3D.BELL_RADIAL_TOLERANCE
-	if not bool(state.get("armed", false)):
+	var tolerance := (Preview3D.BELL_CHAIN_TOLERANCE if bool(state.get("sweep_chain", false)) \
+		else Preview3D.BELL_RADIAL_TOLERANCE) * _judge_px_scale()
+	if not bool(state.get("armed", false)) and ms <= target + BELL_WINDOW_MS:
 		if _preview.bell_swept_contains(note, beat, previous, mouse, tolerance):
 			state["armed"] = true
 			var lock: Dictionary = _preview.bell_screen(note, beat)
 			if not lock.is_empty():
 				_preview.add_hit_pulse(lock["center"], UITheme.KEY_YELLOW, "", "lock")
-	if ms < target:
+	# 金键只判“到线时是否在场”：锁上就 PERFECT，不再按最近接触时刻分档。
+	if bool(state.get("armed", false)) and ms < target:
 		return
 	if bool(state.get("armed", false)):
-		state["done"] = true
+		var tier := "PERFECT"
 		_preview.set_note_state(note.id, "hit")
 		_preview.add_note_pop("bell", note, beat)
-		_preview.add_ring_light(note, true)
-		_preview.add_track_hit(note.angle, _tier_color("PERFECT"), note.bell_width())
-		_register_hit("PERFECT")
+		_preview.add_track_hit(note.angle, _tier_color(tier), note.bell_width())
+		# 标签是 PERFECT，但准确率按 CRITICAL 权重记，纯 Bell 谱仍能到 102%。
+		_settle(note, tier, INF, 1, "", -1.0, true, CRITICAL_WEIGHT)
 		var bell: Dictionary = _preview.bell_screen(note, beat)
 		if not bell.is_empty():
-			_preview.add_hit_pulse(bell["center"], UITheme.KEY_YELLOW, "PERFECT", "bell")
+			_preview.add_hit_pulse(bell["center"], _tier_color(tier), tier, "bell")
 		# 结算发生在判定线上，声音天然和音乐对齐。
 		_play_hit("bell", randf_range(0.99, 1.01))
-		_add_log("BELL #%d PERFECT" % note.id)
+		_add_log("BELL #%d %s" % [note.id, tier])
 		return
 	if ms > target + BELL_WINDOW_MS:
-		state["done"] = true
 		_preview.set_note_state(note.id, "miss")
-		_miss_count += 1
-		_add_judgement("MISS")
-		_combo = 0
+		_settle(note, "MISS", INF)
 		var missed: Dictionary = _preview.bell_screen(note, beat)
 		if not missed.is_empty():
 			_pulse_at(note.center_u * 360.0, beat, UITheme.RED, "MISS", note.bell_width(), "tap", "", missed["center"])
 		_add_log("MISS Bell #%d @%.0fms" % [note.id, target])
-		var dbg: Dictionary = _preview.bell_screen(note, beat)
-		print("[bell-debug] id=%d beat=%.2f mouse=%s center=%s d=%.1f armed=%s sweep_tol=%.0f red=%s" % [
-			note.id, beat, mouse, dbg.get("center", Vector2.INF),
-			mouse.distance_to(dbg.get("center", mouse)) if not dbg.is_empty() else -1.0,
-			state.get("armed", false), Preview3D.BELL_RADIAL_TOLERANCE,
-			_inside_red(mouse, beat)])
 
 
-## 双押 Anchor：一对算一个判定单元。窗口与 Tap 相同；
-## 光标在任一锚点 140px 内、两次按键相差 ≤40ms 才成立，档位取较差的一次。
-## 命中与失误都只记一次，连击与准确率也只算一个样本。
+## 双押 Anchor：一对算一个判定单元（准确率 1 份、连击 +2）。
+## 光标在任一锚点 140px 内、两次按键相差 ≤40ms 才成立，准确率取两次权重的平均，
+## 档位取较差的一次；失误只断一次连击、准确率记 1 个 MISS。
 func _judge_anchor_pairs(ms: float, beat: float) -> void:
 	for owner_id in _anchor_owner_ids:
 		var state: Dictionary = _states[owner_id]
@@ -2601,12 +3480,11 @@ func _judge_anchor_pairs(ms: float, beat: float) -> void:
 		var partner_state: Dictionary = _states[partner_id]
 		var owner_note: Note = _note_index.get(owner_id)
 		var partner_note: Note = _note_index.get(partner_id)
-		var pa := _preview.note_head_screen(owner_note, beat)
-		var pb := _preview.note_head_screen(partner_note, beat)
 		# 判定区跟着胶囊当前的位置：整段胶囊都接按键。
-		var band_a := _preview.note_live_band(owner_note, beat)
-		var band_b := _preview.note_live_band(partner_note, beat)
-		var tolerance := POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius("anchor"))
+		var band_a := _preview.note_judge_band(owner_note, beat)
+		var band_b := _preview.note_judge_band(partner_note, beat)
+		var tolerance := POSITION_TOLERANCE_PX * _judge_px_scale() \
+			+ float(_preview.note_graphic_radius("anchor"))
 		var pending: Array = state.get("anchor_pending", [])
 		# 第一键只留 40ms 等第二键；超时就不算同一组多押。
 		var fresh_pending: Array = []
@@ -2631,43 +3509,34 @@ func _judge_anchor_pairs(ms: float, beat: float) -> void:
 		state["anchor_pending"] = pending
 		var picked := _pick_anchor_pair(pending, target)
 		if not picked.is_empty():
-			var press_a: Dictionary = picked["a"]
-			var press_b: Dictionary = picked["b"]
 			var worse := float(picked["error"])
 			var tier := _tier_for(worse)
-			state["done"] = true
+			var tier_a := _tier_for(press_error(picked["a"], target))
+			var tier_b := _tier_for(press_error(picked["b"], target))
 			partner_state["done"] = true
 			state["anchor_pending"] = []
 			_preview.set_note_state(owner_id, "hit")
 			_preview.set_note_state(partner_id, "hit")
 			_preview.add_note_pop("anchor", owner_note, beat)
 			_preview.add_note_pop("anchor", partner_note, beat)
-			_preview.add_ring_light(owner_note, tier == "PERFECT")
-			_preview.add_ring_light(partner_note, tier == "PERFECT")
 			_preview.add_track_hit(owner_note.angle, _tier_color(tier), owner_note.anchor_width())
 			_preview.add_track_hit(partner_note.angle, _tier_color(tier), partner_note.anchor_width())
-			# 两颗都算完整命中：连击 +2、准确率两个样本、档位计数 +2。
-			_register_hit(tier)
-			_register_hit(tier)
-			# 判定字放在玩家实际靠近的那颗锚点上。
-			var aim_angle := owner_note.angle
-			var aim_mouse: Vector2 = press_a.get("mouse", pa)
-			if aim_mouse.distance_to(pb) < aim_mouse.distance_to(pa):
-				aim_angle = partner_note.angle
-			_pulse_at(aim_angle, beat, _tier_color(tier), tier, owner_note.anchor_width(), "tap", _timing_detail(worse, tier))
+			# 两颗算完整命中：连击 +2，但准确率只有一颗的份额，权重取两按平均。
+			_settle(owner_note, tier, worse, 2,
+				"ANCHOR PAIR #%d/#%d %s" % [owner_id, partner_id, tier], float(picked["time"]),
+				true, _average_weight(tier_a, tier_b), true, worse_tier(tier_a, tier_b))
+			# 只给主音符一个爆点，副音符只放大。
+			_pulse_at(owner_note.angle, beat, _tier_color(tier), tier, owner_note.anchor_width(),
+				"tap", _timing_detail(worse, tier))
 			_play_hit("anchor")
-			_record_error(worse, "ANCHOR PAIR #%d/#%d %s" % [owner_id, partner_id, tier], tier,
-				float(picked["time"]))
 			continue
 		if ms > target + HIT_WINDOW_MS:
-			state["done"] = true
 			partner_state["done"] = true
 			state["anchor_pending"] = []
 			_preview.set_note_state(owner_id, "miss")
 			_preview.set_note_state(partner_id, "miss")
-			_miss_count += 1
-			_add_judgement("MISS")
-			_combo = 0
+			# 整对失误：连击清零、断 FC，但准确率仍是这一颗的一个 MISS 份额。
+			_settle(owner_note, "MISS", INF, 2, "", -1.0, true, 0.0, true, "MISS")
 			_pulse_at(owner_note.angle, beat, UITheme.RED, "MISS", owner_note.anchor_width())
 			_add_log("MISS Anchor PAIR #%d/#%d" % [owner_id, partner_id])
 
@@ -2710,22 +3579,6 @@ static func _near_anchor(point: Vector2, band_a: PackedVector2Array, band_b: Pac
 	return _distance_to_polyline(point, band_a) <= tolerance or _distance_to_polyline(point, band_b) <= tolerance
 
 
-## 成对的 Anchor 已经在 _judge_anchor_pairs 里整对结算；这里只兜底单颗旧谱。
-func _judge_anchor(note: Note, ms: float, beat: float) -> void:
-	var state: Dictionary = _states[note.id]
-	if not bool(state.get("anchor_unpaired", false)):
-		return
-	var target := float(state["target_ms"])
-	if ms > target + HIT_WINDOW_MS:
-		state["done"] = true
-		_preview.set_note_state(note.id, "miss")
-		_miss_count += 1
-		_add_judgement("MISS")
-		_combo = 0
-		_pulse_at(note.angle, beat, UITheme.RED, "MISS", 70.0)
-		_add_log("MISS Anchor #%d (unpaired)" % note.id)
-
-
 func _judge_red(ms: float, beat: float, mouse: Vector2) -> void:
 	for region in chart.regions:
 		var state: Dictionary = _red_states[region.id]
@@ -2740,9 +3593,7 @@ func _judge_red(ms: float, beat: float, mouse: Vector2) -> void:
 		var polygon := _preview.red_region_polygon(region, beat)
 		var inside := polygon.size() >= 3 and Geometry2D.is_point_in_polygon(mouse, polygon)
 		if limit_dwell_break(state, inside, step_sec, RED_LIMIT_SEC):
-			_red_breaks += 1
-			_miss_count += 1
-			_add_judgement("MISS")
+			_register_limit_break()
 			# 红区断连：真的清空连击，并在红区中心炸一次红色反馈。
 			_combo = 0
 			var center := Vector2.ZERO
@@ -2751,6 +3602,21 @@ func _judge_red(ms: float, beat: float, mouse: Vector2) -> void:
 			if not polygon.is_empty():
 				_preview.add_hit_pulse(center / float(polygon.size()), UITheme.RED, "LIMIT", "tap")
 			_add_log("LIMIT #%d BREAK @ %.0fms" % [region.id, ms])
+
+
+## Limit 断连：断 FC/AP 并扣固定准度；它不是音符，只在结算条补一个 MISS，
+## 不进准确率分母（否则断连会稀释已判音符的权重）。
+func _register_limit_break() -> void:
+	_red_breaks += 1
+	_miss_count += 1
+	_add_judgement("MISS", -1.0, false)
+
+
+## 每次 Limit 断连扣 2.0% / 区数，总罚分封顶 2.0%。
+func _limit_penalty() -> float:
+	if _limit_zones <= 0 or _red_breaks <= 0:
+		return 0.0
+	return minf(2.0, 2.0 * float(_red_breaks) / float(_limit_zones))
 
 
 ## 红区驻留：进入的那一帧不计时（否则会把进区之前的时间也记成停留）；
@@ -2770,7 +3636,9 @@ static func limit_dwell_break(state: Dictionary, inside: bool, step_sec: float, 
 	return false
 
 
-func _pulse_at(angle_degrees: float, beat: float, color: Color, label: String, _width: float = 60.0, kind: String = "tap", detail: String = "", screen_point: Vector2 = Vector2.INF) -> void:
+func _pulse_at(angle_degrees: float, beat: float, color: Color, label: String, _width: float = 60.0,
+		kind: String = "tap", detail: String = "", screen_point: Vector2 = Vector2.INF,
+		follow: Dictionary = {}, fx_sec: float = Preview3D.FX_BURST_SEC) -> void:
 	if _preview == null:
 		return
 	var p := screen_point
@@ -2780,10 +3648,10 @@ func _pulse_at(angle_degrees: float, beat: float, color: Color, label: String, _
 		var show_label := Preview3D.judge_label_visible(label,
 			String(_preview.hud_options.get("judge_filter", "all")))
 		# 「命中特效 = 关」而且这颗不进判定字时不必塞脉冲：免得把 20 条预算吃满。
-		# Seek / Path 的反馈是功能性的，不跟着这个开关关。
-		if _preview.fx_budget == "off" and not show_label and kind not in ["seek", "path"]:
+		# Path 的反馈是功能性的，不跟着这个开关关；Seek 和其它音符一样。
+		if _preview.fx_budget == "off" and not show_label and kind != "path":
 			return
-		_preview.add_hit_pulse(p, color, label, kind, detail)
+		_preview.add_hit_pulse(p, color, label, kind, detail, follow, fx_sec)
 
 
 ## One press belongs to the note whose timing/position fits it best. This runs
@@ -2821,10 +3689,11 @@ func _assign_presses(ms: float, beat: float) -> void:
 			if press_is_stray(stamp, note_target, _last_hit_press_ms):
 				continue
 			# 光标已经压在图形上的那颗优先：按住时长再近，也不能把玩家指着的音符抢走。
-			var on_shape := distance <= ON_SHAPE_PX
+			var on_shape_px := ON_SHAPE_PX * _judge_px_scale()
+			var on_shape := distance <= on_shape_px
 			if bool(target.get("dense", false)):
 				var ring := maxf(1.0, float(target.get("ring_radius", 330.0)))
-				on_shape = distance <= rad_to_deg(ON_SHAPE_PX / ring)
+				on_shape = distance <= rad_to_deg(on_shape_px / ring)
 			var late := stamp > note_target
 			pairs.append({
 				"press": press_index,
@@ -2861,8 +3730,10 @@ static func press_is_stray(stamp: float, target: float, last_hit: float) -> bool
 
 
 ## 从滚轮队列里找一组同向、连续、间隔 ≤120ms 的 FLICK 手势。
-## 返回 {"indices": 整组索引, "judge": 第二格（完成 flick 的那格）}；没有合法两格返回 {}。
+## 返回 {"indices": 这次用掉的两格索引, "judge": 第二格（完成 flick 的那格）}。
 ## window = (early, late)：基础 ±150ms，相邻 Seek 会在中点进一步切。
+## 只要求完成格在窗口内（WACCA 按第二格触发），第一格只要在 120ms 间隔内；
+## 命中后只消费这两格，后面的滚轮留给下一颗 Seek。
 ## position_ok 可选：窄 Seek 用来要求两格光标都在弧上且方向正确。
 static func seek_burst_pick(presses: Array, target: float, position_ok := Callable(),
 		window := Vector2(SEEK_WINDOW_MS, SEEK_WINDOW_MS)) -> Dictionary:
@@ -2886,7 +3757,9 @@ static func seek_burst_pick(presses: Array, target: float, position_ok := Callab
 		for k in range(run.size() - 1):
 			var a: Dictionary = presses[run[k]]
 			var b: Dictionary = presses[run[k + 1]]
-			if not _seek_tick_in_window(a, target, window) or not _seek_tick_in_window(b, target, window):
+			# 只认完成格在窗口内：第一格允许落在早窗之前，否则跨中点切窗的
+			# 自然 flick 会两颗都不算。动作间隔由上面的 run 保证 ≤120ms。
+			if not _seek_tick_in_window(b, target, window):
 				continue
 			if position_ok.is_valid() \
 					and (not bool(position_ok.call(a)) or not bool(position_ok.call(b))):
@@ -2896,7 +3769,7 @@ static func seek_burst_pick(presses: Array, target: float, position_ok := Callab
 				+ absf(float(a.get("time", target)) - target) * 0.001
 			if cost < best_cost:
 				best_cost = cost
-				best = {"indices": run.duplicate(), "judge": b}
+				best = {"indices": [run[k], run[k + 1]], "judge": b}
 		i = j if j > i else i + 1
 	return best
 
@@ -2948,33 +3821,30 @@ func _press_target(note: Note, ms: float, beat: float) -> Dictionary:
 	if bool(state.get("done", false)):
 		return {}
 	var target := float(state["target_ms"])
-	# A press is only assigned once the note is actually judgeable; otherwise an
-	# early press would be consumed while the note is still outside its window.
-	if ms < target - EARLY_MS:
-		return {}
-	# Skip notes far outside the current press pool before projecting anything.
+	# 300ms 内的提前按都有可能被判定带吃掉（见 _assign_presses 的 MISS 分支）；
+	# 更远的音符不参与这一帧的按键分配。
 	if target + HIT_WINDOW_MS < ms - 60.0 or target - EARLY_MS > ms + 60.0:
 		return {}
 	match note.type:
 		"tap":
 			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
-				_preview.note_live_band(note, beat, 0.0),
-				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius(note.type)), 0.0)
+				_preview.note_judge_band(note, beat, 0.0),
+				POSITION_TOLERANCE_PX * _judge_px_scale() \
+					+ float(_preview.note_graphic_radius(note.type)), 0.0)
 		"hold":
 			if bool(state.get("started", false)):
 				return {}
 			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
-				_preview.note_live_band(note, beat, HOLD_ARC_PAD),
-				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius(note.type)), HOLD_ARC_PAD)
+				_preview.note_judge_band(note, beat, HOLD_ARC_PAD),
+				POSITION_TOLERANCE_PX * _judge_px_scale() \
+					+ float(_preview.note_graphic_radius(note.type)), HOLD_ARC_PAD)
 		"path":
-			if bool(state.get("head_judged", false)) or ms < target - EARLY_MS:
+			if bool(state.get("head_judged", false)):
 				return {}
 			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
 				_preview.path_head_arc(note, beat),
-				POSITION_TOLERANCE_PX + float(_preview.note_graphic_radius("path")), 0.0)
-		"anchor":
-			# 成对 Anchor 由 _judge_anchor_pairs 整对收键，不走单键分配。
-			return {}
+				POSITION_TOLERANCE_PX * _judge_px_scale() \
+					+ float(_preview.note_graphic_radius("path")), 0.0)
 	return {}
 
 
@@ -3049,6 +3919,10 @@ static func _distance_to_polyline(point: Vector2, points: PackedVector2Array) ->
 
 func _record_error(error_ms: float, label: String, tier: String = "", time_ms: float = -1.0) -> void:
 	_errors.append(error_ms)
+	if error_ms <= -CRITICAL_MS:
+		_early_count += 1
+	elif error_ms >= CRITICAL_MS:
+		_late_count += 1
 	if not tier.is_empty():
 		_scatter.append({
 			"offset": error_ms,
@@ -3105,7 +3979,7 @@ func _add_log(line: String) -> void:
 func _update_hud_state() -> void:
 	if _preview == null or chart == null:
 		return
-	var accuracy := _accuracy()
+	var accuracy := _hud_accuracy_display()
 	_preview.hud_accuracy = accuracy
 	_preview.hud_rating = _rating(accuracy)
 	_preview.hud_errors = _errors.slice(maxi(0, _errors.size() - 64))
@@ -3113,14 +3987,47 @@ func _update_hud_state() -> void:
 	_preview.hud_max_combo = _max_combo
 	_preview.hud_tiers = _tier_counts.duplicate()
 	_preview.hud_auto = auto_play
-	_preview.hud_ms = _chart_ms()
+	_preview.hud_ms = _visual_ms
 	_preview.hud_total_ms = chart.timing.beat_to_chart_ms(chart.duration_beats())
 
 
 func _accuracy() -> float:
 	if _judged_total <= 0:
 		return -1.0
-	return 100.0 * _accuracy_sum / float(_judged_total)
+	return maxf(0.0, 100.0 * _accuracy_sum / float(_judged_total) - _limit_penalty())
+
+
+## 真正漏掉的音符数（一颗只算一次），和断连次数分开显示。
+func _missed_notes() -> int:
+	var total := 0
+	for state in _states.values():
+		if bool(state.get("missed", false)):
+			total += 1
+	return total
+
+
+## 游玩 HUD 按设置投影；暂停、结算和结算入场一律用最终准确率。
+func _hud_accuracy_display() -> float:
+	var mode := String(_app.accuracy_mode) if _app != null else "static"
+	if not _running or _paused or _finished:
+		return _accuracy()
+	return display_accuracy(mode, _accuracy_sum, _judged_total, _expected_total(), _limit_penalty())
+
+
+## 纯函数：static = 当前最终准确率；add 从 0 累加；down 从 102 递减。
+## expected 是音符数；显示夹在 0..102。
+static func display_accuracy(mode: String, weight_sum: float, judged_total: int,
+		expected: int, penalty: float) -> float:
+	if mode == "add" or mode == "down":
+		if expected <= 0:
+			return 0.0
+		var base := 100.0 * weight_sum / float(expected)
+		if mode == "down":
+			base = 100.0 * (weight_sum + CRITICAL_WEIGHT * float(expected - judged_total)) / float(expected)
+		return clampf(base - penalty, 0.0, 102.0)
+	if judged_total <= 0:
+		return -1.0
+	return maxf(0.0, 100.0 * weight_sum / float(judged_total) - penalty)
 
 
 ## 基准模式：给每颗接近判定时间的 Tap 塞一个“完美”按键，制造真实特效负载。
@@ -3165,10 +4072,14 @@ func _frame_budget_ms() -> float:
 	var refresh := DisplayServer.window_get_vsync_mode() != DisplayServer.VSYNC_DISABLED
 	if cap <= 0 and not refresh:
 		return 0.0
+	# VRR/省电会把瞬时刷新率报到 40/125Hz，逐窗口重读会让阈值和掉帧统计乱跳；
+	# 取见过的最高刷新率当目标，一局里就稳定了。
 	var hz := DisplayServer.screen_get_refresh_rate()
-	var limit := float(cap) if cap > 0 else 1.0e9
 	if hz > 1.0:
-		limit = minf(limit, hz)
+		_hz_peak = maxf(_hz_peak, hz)
+	var limit := float(cap) if cap > 0 else 1.0e9
+	if _hz_peak > 1.0:
+		limit = minf(limit, _hz_peak)
 	if limit > 1.0e8:
 		limit = 60.0
 	return 1000.0 / maxf(30.0, limit)
@@ -3189,13 +4100,24 @@ func _probe_frame_time() -> void:
 	var n := sorted.size()
 	var median := float(sorted[n / 2]) / 1000.0
 	var p95 := float(sorted[int(n * 0.95)]) / 1000.0
+	var p99 := float(sorted[int(n * 0.99)]) / 1000.0
 	var worst := float(sorted[n - 1]) / 1000.0
+	var budget := _frame_budget_ms()
+	# 掉帧窗口：数「这一帧还装不装得下一帧」，而不是相对中位数。不设上限时没有目标帧，
+	# 就用检测器自己的阈值（相对中位帧）当基准。
+	var ref := budget * 1.25 if budget > 0.0 else _hitch_limit_ms()
+	var over := 0
+	for value in sorted:
+		if float(value) / 1000.0 > ref:
+			over += 1
 	var spikes := 0
 	for value in sorted:
 		if float(value) > float(sorted[n / 2]) * 2.0:
 			spikes += 1
+	if _hitch_log != null:
+		_write_frame_window(n, median, p95, p99, worst, over, ref)
+		_hitch_median_ms = median
 	# 弱机保护：连续两个统计窗口都装不下目标帧时降一档画质（只降不升，避免来回抖）。
-	var budget := _frame_budget_ms()
 	if budget > 0.0 and median > budget * 1.12:
 		_slow_windows += 1
 		if _slow_windows >= 2 and _preview.quality_level == 0:
@@ -3236,68 +4158,93 @@ static func press_error(press: Dictionary, target: float) -> float:
 	return clampf(target, lo, hi) - target
 
 
-func _tier_for(error_ms: float) -> String:
-	var error := absf(error_ms)
-	if error <= PERFECT_MS:
-		return "PERFECT"
-	if error <= GREAT_MS:
+## Hold 的头判和尾判各管一段：完成时取较差的一档，头打歪不能靠早松手洗回 PERFECT。
+static func worse_tier(a: String, b: String) -> String:
+	return a if TIER_ORDER.find(a) >= TIER_ORDER.find(b) else b
+
+
+## Hold 尾判：早松手按实际按住的比例分档。
+static func hold_tail_tier(held: float) -> String:
+	if held >= 0.90:
+		return "CRITICAL"
+	if held >= 0.70:
 		return "GREAT"
-	if error <= GOOD_MS:
+	if held >= 0.40:
 		return "GOOD"
-	if error <= BAD_MS:
+	if held >= 0.10:
 		return "BAD"
 	return "MISS"
 
 
-## 星尾档位：连续滑动有鼠标延迟，窗口比 Tap 宽一档。
-## 尾判档位。参考点是「星星进入尾区」：
-## - 早到按 entry 算，Perfect/Great 用尾区停留/4 扩展（maimai 的 dwell 补偿）；
-## - 晚到按 end 算，避免“跟着星星走到终点”反而被判晚。
-## 这样尾区入口和终点都会落在 PERFECT，符合 maimai
-## “贴着星星划”和“等星星进最后区再划”判得一样”的设计。
-static func tail_tier(error_ms: float, dwell_ms := 0.0) -> String:
-	var dwell := maxf(0.0, dwell_ms)
-	var extension := minf(dwell * 0.25, TAIL_EXT_MAX_MS)
-	var perfect_early := TAIL_PERFECT_MS + extension
-	var great_early := maxf(TAIL_GREAT_MS + extension, perfect_early)
-	if error_ms < 0.0:
-		var early := -error_ms
-		if early <= perfect_early:
-			return "PERFECT"
-		if early <= great_early:
-			return "GREAT"
-		# maimai 的滑条早到永远不会 Miss（Fast Good）。
-		return "GOOD"
-	var late := error_ms - dwell
-	if late <= TAIL_PERFECT_MS:
-		return "PERFECT"
-	if late <= TAIL_GREAT_MS:
-		return "GREAT"
-	if late <= TAIL_GOOD_MS:
-		return "GOOD"
-	return "MISS"
+func _tier_for(error_ms: float) -> String:
+	return JudgeMath.tier_for(error_ms)
+
+
+## Seek 的手势窗口 ±150 比 BAD 的 130 宽：窗内但超出 BAD 的滚轮按 BAD 记，
+## 不判 MISS，否则会记成失误却同时播命中音、把音符设成命中状态。
+static func _seek_tier(error_ms: float) -> String:
+	if absf(error_ms) > SEEK_WINDOW_MS:
+		return "MISS"
+	return JudgeMath.tier_for(clampf(error_ms, -BAD_MS, BAD_MS))
+
+
+## 星尾三态权重：身体走完并踩进尾区 = FULL 1.0，只走了一部分 = FRAY 0.6，
+## 完全没动 = LOST 0。尾判不再按时间误差分 CRITICAL/PERFECT/…。
+static func path_tail_weight(state: String) -> float:
+	match state:
+		"FULL": return 1.0
+		"FRAY": return 0.6
+	return 0.0
+
+
+## 尾半份的权重。头判 CRITICAL 且尾 FULL 时补到 0.51，让整颗 Path 和其它音符
+## 一样能到 1.02（尾没有时间维度，所以 CP 奖励只在这一种组合下给）。
+static func path_tail_half(state: String, head_tier: String) -> float:
+	if state == "FULL" and head_tier == "CRITICAL":
+		return 0.5 * CRITICAL_WEIGHT
+	return 0.5 * path_tail_weight(state)
 
 
 ## 命中登记：BAD 只扣准确率，不计命中也不断连。
 ## 判定字下面那行：只分早了还是晚了，不报具体毫秒。
 func _timing_detail(error_ms: float, tier: String) -> String:
-	if not timing_detail or tier == "PERFECT":
+	if not timing_detail or tier in ["CRITICAL", "PERFECT"]:
 		return ""
 	return "FAST" if error_ms < 0.0 else "LATE"
 
 
-func _register_hit(tier: String) -> void:
-	if tier == "BAD":
-		_add_judgement("BAD")
-		return
-	_hit_count += 1
-	_combo += 1
-	_max_combo = maxi(_max_combo, _combo)
-	_add_judgement(tier)
+## 判定结算的唯一入口：结束标记、连击、命中/失误数和 timing 样本都从这里走。
+## `combo_samples` 按部件记连击（Anchor 对、Path 头尾 = 2）；准确率由 `accuracy_share`
+## 决定是否给这一颗音符记一份，`weight_override` < 0 用档位默认权重，`bar_tier` 决定
+## 结算条目落在哪一档。`count_note` / `count_entry` 分别控制是否加音符分母和结算条
+## （Path 头只加半份权重，尾加另半份但不再加结算条）。`error` 传 INF 表示这次不喂
+## timing 样本；`finished=false` 给 Path 头/尾这种分段落账用（音符要到状态块才真正结束）。
+func _settle(note: Note, tier: String, error: float, combo_samples: int = 1,
+		label: String = "", time_ms: float = -1.0, finished: bool = true,
+		weight_override: float = -1.0, accuracy_share: bool = true,
+		bar_tier: String = "", count_note: bool = true, count_entry: bool = true) -> void:
+	if finished:
+		_states[note.id]["done"] = true
+	if tier == "MISS":
+		_miss_count += combo_samples
+		_combo = 0
+		# 结算页要分开“漏了几颗音符”和“断了几次连击”：一颗 Path 头尾各断一次，
+		# 但音符只漏一颗。
+		if _states.has(note.id):
+			_states[note.id]["missed"] = true
+	elif tier != "BAD":
+		_hit_count += combo_samples
+		_combo += combo_samples
+		_max_combo = maxi(_max_combo, _combo)
+	if accuracy_share:
+		_add_judgement(tier, weight_override, true, bar_tier, count_note, count_entry)
+	if is_finite(error):
+		_record_error(error, label, tier, time_ms)
 
 
 func _tier_color(tier: String) -> Color:
 	match tier:
+		"CRITICAL": return UITheme.ACCENT
 		"PERFECT": return UITheme.GOLD
 		"GREAT": return UITheme.CYAN
 		"GOOD": return UITheme.MUTED
@@ -3306,16 +4253,41 @@ func _tier_color(tier: String) -> Color:
 	return UITheme.INK
 
 
-func _add_judgement(tier: String) -> void:
-	var weight := 1.0 if tier == "PERFECT" else (0.7 if tier == "GREAT" else (0.3 if tier == "GOOD" else 0.0))
-	_accuracy_sum += weight
-	_judged_total += 1
-	_tier_counts[tier] = int(_tier_counts.get(tier, 0)) + 1
+## 单颗音符的准确率权重：CRITICAL 带 >100 的 SS 奖励，其余档位按判定质量递减。
+static func _tier_weight(tier: String) -> float:
+	match tier:
+		"CRITICAL": return CRITICAL_WEIGHT
+		"PERFECT": return 1.00
+		"GREAT": return 0.85
+		"GOOD": return 0.60
+		"BAD": return 0.30
+	return 0.0
+
+
+## Anchor 的一颗音符由两次按键组成：准确率取两权重平均，结算条取较差档位。
+static func _average_weight(a: String, b: String) -> float:
+	return (_tier_weight(a) + _tier_weight(b)) * 0.5
+
+
+## `accuracy_share=false` 只落结算条（Limit 断连），不进准确率分母。
+## `count_note=false` 加权重但不加音符分母（Path 头只占半份）；`count_entry=false`
+## 不往结算条再记一档（Path 尾沿用头的那一条）。
+func _add_judgement(tier: String, weight_override: float = -1.0, accuracy_share: bool = true,
+		bar_tier: String = "", count_note: bool = true, count_entry: bool = true) -> void:
+	if accuracy_share:
+		_accuracy_sum += weight_override if weight_override >= 0.0 else _tier_weight(tier)
+		if count_note:
+			_judged_total += 1
+	if count_entry:
+		var count_tier := bar_tier if not bar_tier.is_empty() else tier
+		_tier_counts[count_tier] = int(_tier_counts.get(count_tier, 0)) + 1
 
 
 static func _rating(accuracy: float) -> String:
 	if accuracy < 0.0:
 		return "—"
+	if accuracy > 100.0:
+		return "SS"
 	if accuracy >= 95.0:
 		return "S+"
 	if accuracy >= 90.0:
@@ -3341,7 +4313,13 @@ func _format_ms(ms: float) -> String:
 ## 判定时用这个区间取对玩家最有利的落点：帧越长（低帧率、卡顿帧）不确定度越大，
 ## 但最多只放宽 INPUT_SPAN_MAX_MS，不会变成白送。
 func _input_interval(now_ms: float) -> Vector2:
-	var span := minf(_last_frame_ms, INPUT_SPAN_MAX_MS)
+	# 区间用音频时钟量：上一次判定到现在的真实谱面跨度。倍速已经算进时钟里，
+	# 不再乘 playback_rate；卡顿时最多放宽到 INPUT_SPAN_MAX_MS。
+	var span := minf(_last_frame_ms * maxf(0.01, playback_rate), INPUT_SPAN_MAX_MS)
+	if _last_judge_ms >= 0.0:
+		var gap := now_ms - _last_judge_ms
+		if is_finite(gap) and gap > 0.0:
+			span = minf(gap, INPUT_SPAN_MAX_MS)
 	return Vector2(now_ms - span, now_ms)
 
 
@@ -3363,6 +4341,14 @@ func _replay_point(x: float, y: float) -> Vector2:
 		return Vector2(x / _replay_recorded_size.x * _preview.size.x,
 			y / _replay_recorded_size.y * _preview.size.y)
 	return Vector2(x, y)
+
+
+## 回放/导出按录制窗口的像素尺子判定：预览高度变了，绝对像素容差要等比缩放。
+## 本相机的取景按高度铺满判定环；aspect < 1 时宽度会成为限制，属于已接受的偏差。
+func _judge_px_scale() -> float:
+	if not replay_mode or _preview == null or _replay_recorded_size.y <= 1.0:
+		return 1.0
+	return clampf(_preview.size.y / _replay_recorded_size.y, 0.25, 4.0)
 
 
 ## 鼠标按钮 → 合成键位；不是左右键返回 0。
@@ -3427,9 +4413,14 @@ func _input(event: InputEvent) -> void:
 		if _running and not _paused and not _finished and not auto_play and not replay_mode:
 			var point: Vector2 = _preview.get_global_transform_with_canvas().affine_inverse() * event.position
 			var move_ms := _chart_ms() + _active_offset()
-			_queue_path_motion(point, move_ms)
+			var was_pending := _live_motion_pending
+			_queue_live_motion(point, move_ms)
 			if _recording and _record != null:
-				_record.add_move(move_ms, _unit_point(point))
+				# 和实时判定一样：一帧只记最后一个位置，1000Hz 鼠标不再把录制数组撑大。
+				if was_pending:
+					_record.update_last_move(move_ms, _unit_point(point))
+				else:
+					_record.add_move(move_ms, _unit_point(point))
 		return
 	if event is InputEventMouseButton and event.pressed and (event.button_index == MOUSE_BUTTON_WHEEL_UP or event.button_index == MOUSE_BUTTON_WHEEL_DOWN):
 		# 只有正在跑的一局才收滚轮：暂停菜单、结算页和回放里的滚动不能攒成 Seek。
@@ -3573,10 +4564,59 @@ func _input(event: InputEvent) -> void:
 			get_viewport().set_input_as_handled()
 
 
+## 结算前把还没落账的音符补上。Path 头的半份先进了 Σ、分母要等尾判才 +1，
+## 所以尾没结算时准度会虚高（BPM ≥ 375 时尾判截止晚于结算，或对局提前结束）。
+## 不播特效/音效，只落判定。
+func _settle_pending_notes() -> void:
+	var mouse: Vector2 = _preview.mouse_screen if _preview != null else Vector2.ZERO
+	for note in _ordered_notes:
+		var state: Dictionary = _states[note.id]
+		if bool(state.get("done", false)):
+			continue
+		if note.type == "path" and note.show_trail:
+			var tracker: PathProgress = state["path_tracker"]
+			if not bool(state.get("head_judged", false)):
+				state["head_hit"] = false
+				state["head_tier"] = "MISS"
+				state["head_judged"] = true
+				tracker.confirm_head(mouse)
+				_settle(note, "MISS", INF, 1, "", -1.0, false, 0.0, true, "MISS", false)
+			if not bool(state.get("tail_judged", false)):
+				var tail_state := _path_tail_state(state, tracker)
+				# 结账这一刻光标可能刚离开尾区：身体走完且进过尾区就算 FULL，
+				# 不能因为我们提前结算把它降成 FRAY。覆盖率仍是硬条件。
+				if tail_state != "FULL" and tracker.body_ready() \
+						and tracker.coverage >= PathProgress.FULL_COVERAGE \
+						and bool(state.get("path_tail_touched", false)):
+					tail_state = "FULL"
+				state["path_tail_state"] = tail_state
+				match tail_state:
+					"FULL": _path_full += 1
+					"FRAY": _path_fray += 1
+					"LOST": _path_lost += 1
+				_settle(note, "PERFECT" if tail_state == "FULL" else "MISS", INF, 1, "", -1.0,
+					false, path_tail_half(tail_state, String(state.get("head_tier", ""))),
+					true, "", true, false)
+				state["tail_judged"] = true
+			state["done"] = true
+			continue
+		if note.type == "anchor":
+			# 伙伴由 owner 一起结算；先遇到伙伴就跳过。
+			if not bool(state.get("anchor_owner", false)):
+				continue
+			var partner_id := int(state.get("anchor_pair_id", -1))
+			if _states.has(partner_id):
+				_states[partner_id]["done"] = true
+			_settle(note, "MISS", INF, 2, "", -1.0, true, 0.0, true, "MISS")
+			continue
+		_settle(note, "MISS", INF)
+
+
 func _finish(hold: bool = true) -> void:
 	if _finished:
 		return
 	_finished = true
+	_settle_pending_notes()
 	if _replay_bar != null:
 		_replay_bar.visible = false
 	if _record != null and not replay_mode:
@@ -3599,7 +4639,8 @@ func _finish(hold: bool = true) -> void:
 	var accuracy := _accuracy()
 	var average_error := _mean_error()
 	var full_combo: bool = _judged_total > 0 and _miss_count == 0
-	var all_perfect: bool = full_combo and int(_tier_counts.get("PERFECT", 0)) == _judged_total
+	var perfect_like := int(_tier_counts.get("CRITICAL", 0)) + int(_tier_counts.get("PERFECT", 0))
+	var all_perfect: bool = full_combo and perfect_like == _judged_total
 	var can_replay: bool = replay_source != null if replay_mode else (_record != null and _record.event_count() > 0)
 	var delta := -average_error
 	var can_apply: bool = not auto_play and not replay_mode and _errors.size() >= 8 and absf(delta) >= 1.0 \
@@ -3629,12 +4670,16 @@ func _finish(hold: bool = true) -> void:
 		"creator": String(chart.metadata.get("creator", "")) if chart != null else "",
 		"max_combo": _max_combo,
 		"judged": _judged_total,
+		"miss_notes": _missed_notes(),
+		"miss_breaks": _miss_count,
 		"ur": _unstable_rate(),
 		"bias": average_error,
 		"limit_breaks": _red_breaks,
 		"path_full": _path_full,
 		"path_fray": _path_fray,
 		"path_lost": _path_lost,
+		"early": _early_count,
+		"late": _late_count,
 		"tiers": _tier_counts.duplicate(),
 		"cover": cover,
 		"backdrop": _backdrop_texture(cover, String(chart.metadata.get("background", "")) if chart != null else ""),
@@ -3701,14 +4746,21 @@ static func chart_offset_for_bias(current_offset_ms: float, bias_ms: float) -> f
 	return clampf(current_offset_ms - bias_ms, -10000.0, 10000.0)
 
 
+## PB 失效判定用稳定的谱面音符总数；判定样本数会随 Anchor/Path 口径变化。
+func _pb_note_count() -> int:
+	return chart.notes.size() if chart != null else 0
+
+
 ## 只有正常打完的真人局才写 PB；新纪录顺手把这一局存成该谱面的最佳回放。
+## 音符数用稳定的谱面音符总数（不是判定样本数），Anchor/Path 不会让记录无故失效。
 func _record_best(accuracy: float) -> Dictionary:
 	if chart == null or auto_play or replay_mode or _judged_total <= 0:
 		return {}
 	var chart_key := PlaytestPB.key(chart_path, String(chart.difficulty))
 	if chart_key.is_empty():
 		return {}
-	var stored := PlaytestPB.entry(chart_key, _judged_total)
+	var note_count := _pb_note_count()
+	var stored := PlaytestPB.entry(chart_key, note_count)
 	var stored_accuracy := float(stored.get("accuracy", -1.0))
 	if stored.is_empty() or accuracy > stored_accuracy:
 		var replay_path := PlaytestPB.replay_path(chart_key)
@@ -3717,7 +4769,7 @@ func _record_best(accuracy: float) -> Dictionary:
 				"accuracy": accuracy,
 				"grade": _rating(accuracy),
 				"max_combo": _max_combo,
-				"note_count": _judged_total,
+				"note_count": note_count,
 				"played_at": int(Time.get_unix_time_from_system()),
 				"replay": replay_path,
 			}
@@ -3809,7 +4861,7 @@ func _play_best_replay() -> void:
 	if chart == null:
 		return
 	var chart_key := PlaytestPB.key(chart_path, String(chart.difficulty))
-	var stored := PlaytestPB.entry(chart_key, _judged_total)
+	var stored := PlaytestPB.entry(chart_key, _pb_note_count())
 	var path := String(stored.get("replay", ""))
 	if path.is_empty() or not FileAccess.file_exists(path):
 		_notify_result("最佳回放已失效（谱面改过或文件被删）")
@@ -3876,8 +4928,6 @@ const VIDEO_READBACK_FPS := [[1280, 720, 186], [1920, 1080, 130], [2560, 1440, 9
 func _export_video() -> void:
 	if _video_options == null:
 		_video_options = AcceptDialog.new()
-		_video_options.title = "导出设置"
-		_video_options.ok_button_text = "选保存位置…"
 		var box := VBoxContainer.new()
 		box.custom_minimum_size = Vector2(360, 0)
 		box.add_theme_constant_override("separation", 6)
@@ -3910,6 +4960,8 @@ func _export_video() -> void:
 		_video_size_option.item_selected.connect(func(_i: int) -> void: _update_video_warning())
 		_video_fps_option.item_selected.connect(func(_i: int) -> void: _update_video_warning())
 		add_child(_video_options)
+		_video_options.title = "导出设置"
+		_video_options.ok_button_text = "选保存位置…"
 	_update_video_warning()
 	_video_options.popup_centered()
 
@@ -3972,6 +5024,8 @@ func _start_video_export(path: String) -> void:
 		)
 		add_child(_video_export)
 	_video_export.encoder_pref = String(_app.video_encoder if _app != null else "auto")
+	# 导出期间会解除帧率/垂直同步；结束后让编辑器按用户设置重设，而不是硬编码回 60。
+	_video_export.restore_frame_cap = Callable(_app, "apply_frame_cap") if _app != null else Callable()
 	_video_export.background_brightness = float(_app.background_brightness) / 100.0 if _app != null else 1.0
 	_video_export.size = _selected_video_size()
 	_video_export.fps = _selected_video_fps()
@@ -4081,14 +5135,21 @@ func _exit() -> void:
 
 
 func _exit_tree() -> void:
+	if _hitch_log != null:
+		_hitch_log.close()
+		_hitch_log = null
 	for job in _audio_load_jobs:
 		job.wait_to_finish()
 	_audio_load_jobs.clear()
+	_music_decoder.stop()
 
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_PREDELETE or what == NOTIFICATION_WM_CLOSE_REQUEST:
 		_close_path_input_log()
+		if _hitch_log != null:
+			_hitch_log.close()
+			_hitch_log = null
 		Input.set_use_accumulated_input(true)
 		Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 	elif what == NOTIFICATION_APPLICATION_FOCUS_OUT:

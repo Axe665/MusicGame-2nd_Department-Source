@@ -9,7 +9,7 @@
 ## 功能
 
 - **编辑**：u×时间画布，吸附到「小节线 × 角度格线」；支持框选、批量剪贴、镜像和 200 步撤销（按音符总量限内存）
-- **8 种音符**：Tap、Hold、Path（滑条）、Seek（滚轮）、Anchor（双押）、Bell（扫键）、Limit（红区）和 Trace
+- **7 种音符**：Tap、Hold、Path（滑条）、Seek（滚轮）、Anchor（双押）、Bell（扫键）和 Limit（红区）
 - **边界与镜头**：分段曲线边界，在环编辑器的时间轴上编排形状、镜头关键帧和演出指令（判定线、文本、29 种全屏滤镜）
 - **3D 预览**：GPU 绘制的环网格、相机投影、BGA 视频和 osu! storyboard
 - **试玩**：按 F5 进入，使用真实判定（PERFECT / GREAT / GOOD / BAD / MISS），支持 AUTO 演示、判定偏移校准、结算统计和回放视频导出
@@ -56,6 +56,7 @@ godot --path .
 | [故事板与回放导出](docs/storyboard-and-replay.md) | osu! storyboard、故事板编辑器、回放视频导出 |
 | [谱面格式](docs/chart-format.md) | 谱面文件夹、紧凑代码、难度套组、存档 |
 | [媒体与音频](docs/media-and-audio.md) | 支持的格式、ffmpeg、BPM 检测、打击音效 |
+| [音频后端重做方案](docs/audio-backend.md) | BGM/打击音单时钟、候选库、迁移与测量 |
 | [测试与性能](docs/testing.md) | 测试命令、覆盖范围、性能基准 |
 | [已知限制](docs/limitations.md) | 未实现的功能和已知问题 |
 | [路线图](docs/roadmap.md) | 早期开发的工作记录 |

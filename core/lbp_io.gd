@@ -194,20 +194,41 @@ static func _pack_dict(chart: Chart) -> Dictionary:
 
 ## 读包：{"entries": [{"name", "stars", "chart"}], "index": int}；打不开返回空字典。
 static func read_package(path: String) -> Dictionary:
-	last_error = ""
+	var loaded := read_package_data(path)
+	if loaded.is_empty():
+		return {}
+	unpack_package(path, String(loaded.get("base", "")), loaded.get("files", []))
+	return loaded
+
+
+static func _set_error(state, message: String) -> void:
+	if state != null:
+		state.error = message
+	else:
+		last_error = message
+
+
+static func _current_error(state) -> String:
+	return state.error if state != null else last_error
+
+
+## 解析阶段：只读 manifest / 谱面 JSON，返回解包目录和素材清单。
+## 素材落盘是 I/O，由主线程调 unpack_package 完成；Worker 里不写文件。
+static func read_package_data(path: String, state = null) -> Dictionary:
+	_set_error(state, "")
 	var zip := ZIPReader.new()
 	if zip.open(path) != OK:
-		last_error = "不是可读的谱面包：%s" % path.get_file()
+		_set_error(state, "不是可读的谱面包：%s" % path.get_file())
 		return {}
 	var manifest = JSON.parse_string(zip.read_file(PACK_MANIFEST).get_string_from_utf8())
 	if not (manifest is Dictionary) or String((manifest as Dictionary).get("format", "")) != PACK_FORMAT:
 		zip.close()
-		last_error = "不是 Tamaki 谱面包"
+		_set_error(state, "不是 Tamaki 谱面包")
 		return {}
 	var current = JSON.parse_string(zip.read_file(PACK_CHART).get_string_from_utf8())
 	if not (current is Dictionary):
 		zip.close()
-		last_error = "谱面包里的谱面损坏"
+		_set_error(state, "谱面包里的谱面损坏")
 		return {}
 	# 按包内容取目录：同一份谱重复导出/导入（哪怕文件名前缀变了）仍然落到同一个目录，
 	# 素材换过则内容 hash 变化，自动换新目录，不会沿用旧素材。
@@ -217,16 +238,12 @@ static func read_package(path: String) -> Dictionary:
 	if stamp.is_empty():
 		stamp = path.md5_text()
 	var base := "user://imports/lbp_%s" % stamp.substr(0, 8)
+	var files: Array[String] = []
 	for name in zip.get_files():
 		if name == PACK_MANIFEST or name == PACK_CHART or name.begins_with(PACK_CHARTS) \
 				or not _pack_safe(name):
 			continue
-		var target := base + "/" + name
-		DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(target.get_base_dir()))
-		var file := FileAccess.open(target, FileAccess.WRITE)
-		if file != null:
-			file.store_buffer(zip.read_file(name))
-			file.close()
+		files.append(String(name))
 
 	# 难度组：manifest 带 difficulties 时整组读回来；没有就读 chart.json 这一份。
 	var datas: Array[Dictionary] = []
@@ -258,7 +275,7 @@ static func read_package(path: String) -> Dictionary:
 	zip.close()
 	var entries: Array = []
 	for i in datas.size():
-		var chart := ChartIO.chart_from_dict(_unpack_dict(datas[i], base))
+		var chart := ChartIO.chart_from_dict(_unpack_dict(datas[i], base), state)
 		if chart == null:
 			continue
 		var name := names[i] if not names[i].is_empty() else String(chart.metadata.get("version", "难度"))
@@ -266,9 +283,26 @@ static func read_package(path: String) -> Dictionary:
 		# 难度组包在导出时已经把 version 写成难度名了。
 		entries.append({"name": name, "stars": stars[i], "chart": chart})
 	if entries.is_empty():
-		last_error = "谱面包里的谱面无法解析"
+		_set_error(state, "谱面包里的谱面无法解析")
 		return {}
-	return {"entries": entries, "index": clampi(index, 0, entries.size() - 1)}
+	return {"entries": entries, "index": clampi(index, 0, entries.size() - 1), "base": base, "files": files}
+
+
+## 素材落盘：主线程在应用解析结果前调用，保证 switch_difficulty 时音频已就位。
+static func unpack_package(path: String, base: String, files: Array) -> void:
+	if base.is_empty() or files.is_empty():
+		return
+	var zip := ZIPReader.new()
+	if zip.open(path) != OK:
+		return
+	for name in files:
+		var target := base + "/" + String(name)
+		DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(target.get_base_dir()))
+		var file := FileAccess.open(target, FileAccess.WRITE)
+		if file != null:
+			file.store_buffer(zip.read_file(String(name)))
+			file.close()
+	zip.close()
 
 
 static func import_package(path: String) -> Chart:

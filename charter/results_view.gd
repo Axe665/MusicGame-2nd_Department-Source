@@ -1,7 +1,7 @@
 class_name ResultsView
 extends Control
 
-## 试玩结算页：三环（封面 / 五档占比 / 评级刻度）＋ 右列数字 ＋ 底部动作。
+## 试玩结算页：三环（封面 / 六档占比 / 评级刻度）＋ 右列数字 ＋ 底部动作。
 ## 只管显示与入场动画；动作通过 action(id) 交回 Playtest，音频通过信号交给它播。
 ## 版式按 1600×900 设计，整体等比缩放居中，窗口比例变化时不会把环拉成椭圆。
 
@@ -25,7 +25,7 @@ const PANEL_RECT := Rect2(24.0, 408.0, 1552.0, 352.0)
 const BAND_FROM := [0.0, 60.0, 70.0, 80.0, 90.0, 95.0]
 const BAND_TO := [60.0, 70.0, 80.0, 90.0, 95.0, 100.0]
 const BAND_LABEL := ["D", "C", "B", "A", "S", "S+"]
-const TIER_ORDER := ["PERFECT", "GREAT", "GOOD", "BAD", "MISS"]
+const TIER_ORDER := ["CRITICAL", "PERFECT", "GREAT", "GOOD", "BAD", "MISS"]
 
 const ACTION_TEXT := {
 	"apply_bias": "把本局偏差写进本谱面",
@@ -122,7 +122,9 @@ func _build_right_column() -> void:
 	var column := VBoxContainer.new()
 	column.position = RIGHT_RECT.position
 	column.size = RIGHT_RECT.size
-	column.add_theme_constant_override("separation", 12)
+	# 六档明细比原来的五档多一行；间距压到 8，整列底部停在页脚上方 28px。
+	# 保持 12 会撑到 796，回放/导出这一排直接压到页脚按钮上。
+	column.add_theme_constant_override("separation", 8)
 	_design.add_child(column)
 
 	# 准确率 + 个人最佳
@@ -203,11 +205,22 @@ func _build_right_column() -> void:
 	_ur = _stat(stats, "不稳定率 UR")
 	_bias = _stat(stats, "平均偏差 ms")
 	_limit = _stat(stats, "Limit 断连")
+	_miss = _stat(stats, "MISS 音符 / 断连")
 	_path_line = Label.new()
 	UITheme.style_mono(_path_line, 13, UITheme.MUTED)
-	column.add_child(_path_line)
+	var summary := HBoxContainer.new()
+	summary.add_theme_constant_override("separation", 16)
+	summary.add_child(_path_line)
+	var summary_push := Control.new()
+	summary_push.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	summary.add_child(summary_push)
+	_early_line = Label.new()
+	_early_line.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	UITheme.style_mono(_early_line, 13, UITheme.MUTED)
+	summary.add_child(_early_line)
+	column.add_child(summary)
 
-	# 五档明细
+	# 六档明细
 	var tiers := VBoxContainer.new()
 	tiers.add_theme_constant_override("separation", 5)
 	column.add_child(tiers)
@@ -463,7 +476,7 @@ func show_data(data: Dictionary) -> void:
 		String(data.get("grade", "—"))
 	)
 
-	_target_accuracy = maxf(0.0, float(data.get("accuracy", -1.0)))
+	_target_accuracy = float(data.get("accuracy", -1.0))
 	var band := String(data.get("grade", "—"))
 	_grade.text = band
 	_badge_style.bg_color = UITheme.rank_color(band)
@@ -489,8 +502,12 @@ func show_data(data: Dictionary) -> void:
 	_ur.text = "%.2f" % float(data.get("ur", 0.0))
 	_bias.text = "%+.1f" % float(data.get("bias", 0.0))
 	_limit.text = "%d" % int(data.get("limit_breaks", 0))
+	_miss.text = "%d / %d" % [int(data.get("miss_notes", 0)), int(data.get("miss_breaks", 0))]
 	_path_line.text = "Path  FULL %d    FRAY %d    LOST %d" % [
 		int(data.get("path_full", 0)), int(data.get("path_fray", 0)), int(data.get("path_lost", 0)),
+	]
+	_early_line.text = "EARLY %d / LATE %d" % [
+		int(data.get("early", 0)), int(data.get("late", 0)),
 	]
 
 	var tiers: Dictionary = data.get("tiers", {})
@@ -607,12 +624,13 @@ func _apply_intro(t: float) -> void:
 		# 指针到位：读数定住，剩下的 0.5% 直接补齐，避免等级都弹了数字还在爬。
 		eased = 1.0
 	_ring.donut_reveal = eased
+	var has_accuracy := _target_accuracy >= 0.0
 	var shown := _target_accuracy * eased
-	_accuracy.text = "%.2f" % shown if _target_accuracy > 0.0 else "—"
-	_ring.shown_accuracy = shown
+	_accuracy.text = "%.2f" % shown if has_accuracy else "—"
+	_ring.shown_accuracy = shown if has_accuracy else -1.0
 	_ring.queue_redraw()
 	# tick 跟显示的数字走：数字变一位才响，和游标/读数的速度一致；到位就停。
-	if _intro_active and not settled:
+	if _intro_active and not settled and has_accuracy:
 		var step := int(floor(shown * 100.0 + 0.0001))
 		if step != _last_tick_step:
 			_last_tick_step = step
@@ -632,6 +650,7 @@ func _apply_intro(t: float) -> void:
 		var start := 1.9 + float(i) * 0.2
 		(_stat_boxes[i] as Control).modulate.a = _quint_out(clampf((t - start) / 0.25, 0.0, 1.0))
 	_path_line.modulate.a = _quint_out(clampf((t - 2.1) / 0.3, 0.0, 1.0))
+	_early_line.modulate.a = _path_line.modulate.a
 	for tier in TIER_ORDER:
 		(_tier_rows[tier] as Control).modulate.a = _quint_out(clampf((t - 2.2) / 0.3, 0.0, 1.0))
 	_footer.modulate.a = _quint_out(clampf((t - 2.5) / 0.35, 0.0, 1.0))
@@ -676,7 +695,7 @@ class GradeRing:
 
 	## 外圈评级刻度的扫开进度 0–1。
 	var reveal := 0.0
-	## 内圈五档占比环的扫开进度 0–1。
+	## 内圈六档占比环的扫开进度 0–1。
 	var donut_reveal := 0.0
 	var accuracy := -1.0
 	## 入场时指针跟着滚动的数值走；-1 = 用最终准确率。
@@ -758,7 +777,7 @@ class GradeRing:
 			])
 			draw_colored_polygon(points, UITheme.ACCENT)
 
-		# 内圈：五档占比。
+		# 内圈：六档占比。
 		var donut_radius := radius - 108.0
 		var donut_width := 24.0
 		draw_arc(center, donut_radius, 0.0, TAU, 96, Color(1, 1, 1, 0.06), donut_width, true)
@@ -861,7 +880,9 @@ var _combo: Label
 var _ur: Label
 var _bias: Label
 var _limit: Label
+var _miss: Label
 var _path_line: Label
+var _early_line: Label
 var _tier_bars: Dictionary = {}
 var _tier_counts: Dictionary = {}
 var _chips: Dictionary = {}

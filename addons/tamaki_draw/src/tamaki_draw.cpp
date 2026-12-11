@@ -1,0 +1,889 @@
+#include "tamaki_draw.h"
+
+#include <cmath>
+
+#include <godot_cpp/core/math.hpp>
+
+#include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/core/class_db.hpp>
+#include <godot_cpp/core/defs.hpp>
+#include <godot_cpp/variant/packed_vector3_array.hpp>
+
+using namespace godot;
+
+namespace {
+
+// 与 Camera3D::unproject_position 同一条公式：相机逆变换 → 投影 → NDC → 像素。
+// 相机矩阵和投影矩阵由调用方每帧算一次，这里只做逐点乘加。
+inline Vector2 project_world(const Vector3 &p_world, const Transform3D &p_camera_inv,
+		const Projection &p_projection, const Vector2 &p_viewport_size) {
+	const Vector3 local = p_camera_inv.xform(p_world);
+	const Vector4 clip = p_projection.xform(Vector4(local.x, local.y, local.z, 1.0));
+	if (clip.w == 0.0) {
+		return Vector2();
+	}
+	const double inv_w = 1.0 / clip.w;
+	const double x = clip.x * inv_w;
+	const double y = clip.y * inv_w;
+	return Vector2((real_t)((x * 0.5 + 0.5) * p_viewport_size.x),
+			(real_t)((-y * 0.5 + 0.5) * p_viewport_size.y));
+}
+
+// 与 Preview3D._fx_ring_point 逐元素相同：查表、缺口判断、线性插值。
+inline bool sample_ring(const PackedVector2Array &p_ring, const PackedByteArray &p_gaps,
+		double p_angle, double p_scale, Vector2 &r_point) {
+	const int count = p_ring.size();
+	if (count == 0 || p_gaps.size() != count) {
+		return false;
+	}
+	const double u = Math::fposmod(p_angle, 360.0) / 360.0 * (double)count;
+	const int index = (int)u % count;
+	if (p_gaps[index] != 0) {
+		return false;
+	}
+	const real_t q = (real_t)(u - Math::floor(u));
+	r_point = p_ring[index].lerp(p_ring[(index + 1) % count], q) * (real_t)p_scale;
+	return true;
+}
+
+} // namespace
+
+TamakiDraw *TamakiDraw::singleton = nullptr;
+
+TamakiDraw *TamakiDraw::get_singleton() {
+	if (singleton == nullptr) {
+		singleton = memnew(TamakiDraw);
+		Engine::get_singleton()->register_singleton("TamakiDraw", singleton);
+	}
+	return singleton;
+}
+
+TamakiDraw::TamakiDraw() {}
+
+TamakiDraw::~TamakiDraw() {
+	if (singleton == this) {
+		Engine::get_singleton()->unregister_singleton("TamakiDraw");
+		singleton = nullptr;
+	}
+}
+
+bool TamakiDraw::available() const {
+	return true;
+}
+
+// 这里和下面的 strip/chevrons 都是 charter/ 里 GDScript 实现的逐元素移植：
+// Vector2 运算留在 real_t（float32），只有 GDScript 里本来是 double 的中间量
+// （width * 0.5、i / count、弧长累加、clamp 阈值）才用 double，避免双重舍入差异。
+Array TamakiDraw::ribbon(const PackedVector2Array &p_ring, const PackedVector2Array &p_normals,
+		const PackedByteArray &p_gaps, double p_width, double p_z, bool p_with_uvs) const {
+	const int count = MIN(MIN(p_ring.size(), p_normals.size()), p_gaps.size());
+	const double half = p_width * 0.5;
+	PackedVector3Array vertices;
+	PackedVector2Array uvs;
+	vertices.resize(count * 6);
+	if (p_with_uvs) {
+		uvs.resize(count * 6);
+	}
+	int used = 0;
+	for (int i = 0; i < count; ++i) {
+		const int next = (i + 1) % count;
+		if (p_gaps[i] != 0 || p_gaps[next] != 0) {
+			continue;
+		}
+		const Vector2 pa = p_ring[i];
+		const Vector2 pb = p_ring[next];
+		if ((pb - pa).length_squared() < 0.000001) {
+			continue;
+		}
+		const Vector2 na = p_normals[i] * half;
+		const Vector2 nb = p_normals[next] * half;
+		const Vector2 v0 = pa + na;
+		const Vector2 v1 = pa - na;
+		const Vector2 v2 = pb + nb;
+		const Vector2 v3 = pb - nb;
+		vertices[used] = Vector3(v0.x, v0.y, (real_t)p_z);
+		vertices[used + 1] = Vector3(v1.x, v1.y, (real_t)p_z);
+		vertices[used + 2] = Vector3(v2.x, v2.y, (real_t)p_z);
+		vertices[used + 3] = Vector3(v1.x, v1.y, (real_t)p_z);
+		vertices[used + 4] = Vector3(v3.x, v3.y, (real_t)p_z);
+		vertices[used + 5] = Vector3(v2.x, v2.y, (real_t)p_z);
+		if (p_with_uvs) {
+			const double u0 = (double)i / (double)count;
+			const double u1 = (double)(i + 1) / (double)count;
+			uvs[used] = Vector2(u0, 1.0);
+			uvs[used + 1] = Vector2(u0, 0.0);
+			uvs[used + 2] = Vector2(u1, 1.0);
+			uvs[used + 3] = Vector2(u0, 0.0);
+			uvs[used + 4] = Vector2(u1, 0.0);
+			uvs[used + 5] = Vector2(u1, 1.0);
+		}
+		used += 6;
+	}
+	vertices.resize(used);
+	if (p_with_uvs) {
+		uvs.resize(used);
+	}
+	Array out;
+	out.push_back(vertices);
+	out.push_back(uvs);
+	return out;
+}
+
+Dictionary TamakiDraw::strip(const PackedVector2Array &p_points, double p_half, bool p_closed) const {
+	PackedVector2Array verts;
+	PackedVector2Array uvs;
+	PackedInt32Array indices;
+	const int count = p_points.size();
+	if (count >= 2) {
+		verts.resize(count * 2);
+		uvs.resize(count * 2);
+		PackedFloat32Array walked;
+		walked.resize(count);
+		double total = 0.0;
+		for (int i = 0; i < count; ++i) {
+			if (i > 0) {
+				total += p_points[i - 1].distance_to(p_points[i]);
+			}
+			walked[i] = (float)total;
+		}
+		for (int i = 0; i < count; ++i) {
+			const Vector2 prev = p_closed ? p_points[(i - 1 + count) % count] : p_points[MAX(i - 1, 0)];
+			const Vector2 next = p_closed ? p_points[(i + 1) % count] : p_points[MIN(i + 1, count - 1)];
+			const Vector2 tangent = (next - prev).normalized();
+			Vector2 normal = Vector2(-tangent.y, tangent.x);
+			real_t miter = 1.0;
+			if (i > 0 && i < count - 1) {
+				const Vector2 incoming = (p_points[i] - p_points[i - 1]).normalized();
+				const Vector2 outgoing = (p_points[i + 1] - p_points[i]).normalized();
+				const Vector2 average = Vector2(-(incoming.y + outgoing.y), incoming.x + outgoing.x);
+				if (average.length_squared() > 0.0001) {
+					normal = average.normalized();
+					miter = (real_t)CLAMP(1.0 / MAX(0.4, (double)normal.dot(Vector2(-outgoing.y, outgoing.x))), 1.0, 1.8);
+				}
+			}
+			const Vector2 offset = normal * (real_t)p_half * miter;
+			verts[i * 2] = p_points[i] + offset;
+			verts[i * 2 + 1] = p_points[i] - offset;
+			const double u = total > 0.0 ? (double)walked[i] / total : 0.0;
+			uvs[i * 2] = Vector2(u, 1.0);
+			uvs[i * 2 + 1] = Vector2(u, 0.0);
+		}
+		indices.resize((count - 1) * 6 + (p_closed ? 6 : 0));
+		int at = 0;
+		for (int i = 0; i < count - 1; ++i) {
+			const int b = i * 2;
+			indices[at++] = b;
+			indices[at++] = b + 1;
+			indices[at++] = b + 2;
+			indices[at++] = b + 1;
+			indices[at++] = b + 3;
+			indices[at++] = b + 2;
+		}
+		if (p_closed) {
+			const int last = (count - 1) * 2;
+			indices[at++] = last;
+			indices[at++] = last + 1;
+			indices[at++] = 0;
+			indices[at++] = last + 1;
+			indices[at++] = 1;
+			indices[at++] = 0;
+		}
+	}
+	Dictionary out;
+	out["points"] = verts;
+	out["uvs"] = uvs;
+	out["indices"] = indices;
+	return out;
+}
+
+Dictionary TamakiDraw::chevrons(const PackedVector2Array &p_points, double p_spacing, double p_min_gap,
+		double p_offset, double p_full_total) const {
+	PackedFloat64Array fractions;
+	PackedVector2Array points_out;
+	PackedVector2Array directions;
+	if (p_points.size() >= 2 && p_spacing > 0.1) {
+		PackedFloat64Array lengths;
+		double total = 0.0;
+		for (int i = 0; i < p_points.size() - 1; ++i) {
+			const double span = p_points[i].distance_to(p_points[i + 1]);
+			lengths.push_back(span);
+			total += span;
+		}
+		if (total >= 0.5) {
+			const double full = p_full_total > 0.0 ? p_full_total : p_offset + total;
+			const double step = MAX(p_spacing, full / 48.0);
+			PackedVector2Array placed;
+			int edge = 0;
+			double cursor = 0.0;
+			int k = (int)ceil((p_offset - step * 0.5) / step);
+			while (true) {
+				const double absolute = ((double)k + 0.5) * step;
+				const double target = absolute - p_offset;
+				k += 1;
+				if (target > total) {
+					break;
+				}
+				if (target < 0.0) {
+					continue;
+				}
+				while (edge < lengths.size() - 1 && cursor + lengths[edge] < target) {
+					cursor += lengths[edge];
+					edge += 1;
+				}
+				const double q = lengths[edge] <= 0.0001 ? 0.0 : (target - cursor) / lengths[edge];
+				const Vector2 spot = p_points[edge].lerp(p_points[edge + 1], (real_t)q);
+				bool crowded = false;
+				for (int p = 0; p < placed.size(); ++p) {
+					if ((double)placed[p].distance_to(spot) < p_min_gap) {
+						crowded = true;
+						break;
+					}
+				}
+				if (crowded) {
+					continue;
+				}
+				placed.push_back(spot);
+				const double fraction = CLAMP(absolute / full, 0.0, 1.0);
+				int tangent_edge = edge;
+				double tangent_start = cursor;
+				while (tangent_edge < lengths.size() && lengths[tangent_edge] <= 0.01) {
+					tangent_start += lengths[tangent_edge];
+					tangent_edge += 1;
+				}
+				Vector2 sample_point;
+				Vector2 sample_direction;
+				if (tangent_edge < lengths.size()) {
+					const double weight = (target - tangent_start) / lengths[tangent_edge];
+					sample_point = p_points[tangent_edge].lerp(p_points[tangent_edge + 1], (real_t)weight);
+					sample_direction = p_points[tangent_edge + 1] - p_points[tangent_edge];
+				} else {
+					sample_point = p_points[p_points.size() - 1];
+					sample_direction = p_points[p_points.size() - 1] - p_points[p_points.size() - 2];
+				}
+				fractions.push_back(fraction);
+				points_out.push_back(sample_point);
+				directions.push_back(sample_direction);
+			}
+		}
+	}
+	Dictionary out;
+	out["fractions"] = fractions;
+	out["points"] = points_out;
+	out["directions"] = directions;
+	return out;
+}
+
+
+PackedVector2Array TamakiDraw::project_ring(const PackedVector2Array &p_ring, const PackedByteArray &p_gaps,
+		const PackedFloat64Array &p_angles, const PackedFloat64Array &p_scales,
+		const Transform3D &p_ring_transform, const Transform3D &p_camera_transform,
+		const Projection &p_projection, const Vector2 &p_viewport_size) const {
+	const int count = p_angles.size();
+	PackedVector2Array out;
+	out.resize(count);
+	const Transform3D camera_inv = p_camera_transform.affine_inverse();
+	for (int i = 0; i < count; ++i) {
+		Vector2 design;
+		if (!sample_ring(p_ring, p_gaps, p_angles[i], i < p_scales.size() ? p_scales[i] : 1.0, design)) {
+			out[i] = Vector2(INFINITY, INFINITY);
+			continue;
+		}
+		const Vector3 world = p_ring_transform.xform(Vector3(design.x, design.y, 0.0));
+		out[i] = project_world(world, camera_inv, p_projection, p_viewport_size);
+	}
+	return out;
+}
+
+PackedVector2Array TamakiDraw::project_points(const PackedVector2Array &p_points,
+		const Transform3D &p_ring_transform, const Transform3D &p_camera_transform,
+		const Projection &p_projection, const Vector2 &p_viewport_size) const {
+	const int count = p_points.size();
+	PackedVector2Array out;
+	out.resize(count);
+	const Transform3D camera_inv = p_camera_transform.affine_inverse();
+	for (int i = 0; i < count; ++i) {
+		const Vector2 design = p_points[i];
+		if (!Math::is_finite(design.x) || !Math::is_finite(design.y)) {
+			out[i] = Vector2(INFINITY, INFINITY);
+			continue;
+		}
+		const Vector3 world = p_ring_transform.xform(Vector3(design.x, design.y, 0.0));
+		out[i] = project_world(world, camera_inv, p_projection, p_viewport_size);
+	}
+	return out;
+}
+
+PackedVector2Array TamakiDraw::local_points(const PackedVector2Array &p_ring, const PackedByteArray &p_gaps,
+		const PackedVector2Array &p_locals, const Transform3D &p_ring_transform,
+		const Transform3D &p_camera_transform, const Projection &p_projection,
+		const Vector2 &p_viewport_size) const {
+	const int count = p_locals.size();
+	PackedVector2Array out;
+	out.resize(count);
+	const Transform3D camera_inv = p_camera_transform.affine_inverse();
+	for (int i = 0; i < count; ++i) {
+		const Vector2 local = p_locals[i];
+		const real_t radius = local.length();
+		Vector2 design;
+		if (radius > 0.0001) {
+			const double deg = Math::fposmod(Math::rad_to_deg(Math::atan2((double)local.y, (double)local.x)), 360.0);
+			if (!sample_ring(p_ring, p_gaps, deg, (double)radius, design)) {
+				out[i] = Vector2(INFINITY, INFINITY);
+				continue;
+			}
+		}
+		const Vector3 world = p_ring_transform.xform(Vector3(design.x, design.y, 0.0));
+		out[i] = project_world(world, camera_inv, p_projection, p_viewport_size);
+	}
+	return out;
+}
+
+Array TamakiDraw::arc_runs(const PackedVector2Array &p_ring, const PackedByteArray &p_gaps,
+		double p_start_deg, double p_span_deg, int p_steps, double p_scale, double p_pull,
+		bool p_split, const Transform3D &p_ring_transform, const Transform3D &p_camera_transform,
+		const Projection &p_projection, const Vector2 &p_viewport_size) const {
+	Array out;
+	const int steps = MAX(p_steps, 1);
+	PackedVector2Array run;
+	run.resize(steps + 1);
+	int used = 0;
+	const Transform3D camera_inv = p_camera_transform.affine_inverse();
+	const Vector2 center = project_world(p_ring_transform.xform(Vector3(0, 0, 0)), camera_inv,
+			p_projection, p_viewport_size);
+	for (int i = 0; i <= steps; ++i) {
+		const double angle = p_start_deg + p_span_deg * (double)i / (double)steps;
+		Vector2 design;
+		bool valid = sample_ring(p_ring, p_gaps, angle, p_scale, design);
+		Vector2 point = Vector2(INFINITY, INFINITY);
+		if (valid) {
+			const Vector3 world = p_ring_transform.xform(Vector3(design.x, design.y, 0.0));
+			point = project_world(world, camera_inv, p_projection, p_viewport_size);
+			valid = Math::is_finite(point.x) && Math::is_finite(point.y);
+		}
+		if (!valid) {
+			if (p_split) {
+				if (used >= 2) {
+					PackedVector2Array piece;
+					piece.resize(used);
+					for (int k = 0; k < used; ++k) {
+						piece[k] = run[k];
+					}
+					out.push_back(piece);
+				}
+				used = 0;
+			}
+			continue;
+		}
+		if (p_pull != 1.0) {
+			point = center.lerp(point, (real_t)p_pull);
+		}
+		run[used++] = point;
+	}
+	if (used >= 2) {
+		PackedVector2Array piece;
+		piece.resize(used);
+		for (int k = 0; k < used; ++k) {
+			piece[k] = run[k];
+		}
+		out.push_back(piece);
+	}
+	return out;
+}
+
+PackedVector2Array TamakiDraw::circle_points(double p_radius, double p_start_rad, double p_span_rad,
+		int p_steps, const Transform3D &p_ring_transform, const Transform3D &p_camera_transform,
+		const Projection &p_projection, const Vector2 &p_viewport_size) const {
+	const int steps = MAX(p_steps, 1);
+	PackedVector2Array out;
+	out.resize(steps + 1);
+	const Transform3D camera_inv = p_camera_transform.affine_inverse();
+	for (int i = 0; i <= steps; ++i) {
+		const double angle = p_start_rad + p_span_rad * (double)i / (double)steps;
+		const Vector2 design = Vector2(Math::cos(angle), Math::sin(angle)) * (real_t)p_radius;
+		const Vector3 world = p_ring_transform.xform(Vector3(design.x, design.y, 0.0));
+		const Vector2 point = project_world(world, camera_inv, p_projection, p_viewport_size);
+		if (!Math::is_finite(point.x) || !Math::is_finite(point.y)) {
+			return PackedVector2Array();
+		}
+		out[i] = point;
+	}
+	return out;
+}
+
+PackedVector2Array TamakiDraw::arc_grid(const PackedVector2Array &p_ring, const PackedByteArray &p_gaps,
+		const PackedFloat64Array &p_bases, double p_half_span, int p_steps,
+		const PackedFloat64Array &p_scales, const Transform3D &p_ring_transform,
+		const Transform3D &p_camera_transform, const Projection &p_projection,
+		const Vector2 &p_viewport_size) const {
+	const int lights = p_bases.size();
+	const int bands = p_scales.size();
+	const int steps = MAX(p_steps, 1);
+	PackedVector2Array out;
+	if (lights <= 0 || bands <= 0) {
+		return out;
+	}
+	out.resize(lights * bands * (steps + 1));
+	const Transform3D camera_inv = p_camera_transform.affine_inverse();
+	int at = 0;
+	for (int l = 0; l < lights; ++l) {
+		for (int b = 0; b < bands; ++b) {
+			for (int i = 0; i <= steps; ++i) {
+				const double q = (double)i / (double)steps * 2.0 - 1.0;
+				const double angle = p_bases[l] + q * p_half_span;
+				Vector2 design;
+				if (!sample_ring(p_ring, p_gaps, angle, p_scales[b], design)) {
+					out[at++] = Vector2(INFINITY, INFINITY);
+					continue;
+				}
+				const Vector3 world = p_ring_transform.xform(Vector3(design.x, design.y, 0.0));
+				out[at++] = project_world(world, camera_inv, p_projection, p_viewport_size);
+			}
+		}
+	}
+	return out;
+}
+
+Array TamakiDraw::glow_lines(const PackedVector2Array &p_projected, int p_steps,
+		const PackedFloat64Array &p_light_alpha, const PackedColorArray &p_light_colors,
+		const PackedFloat64Array &p_band_lighten, const PackedFloat64Array &p_band_alpha) const {
+	Array out;
+	const int steps = MAX(p_steps, 1);
+	const int band_count = p_band_alpha.size();
+	const int line_size = steps + 1;
+	if (band_count <= 0 || p_projected.size() < line_size) {
+		return out;
+	}
+	const int light_count = p_projected.size() / (line_size * band_count);
+	for (int l = 0; l < light_count; ++l) {
+		const real_t light_alpha = l < p_light_alpha.size() ? (real_t)p_light_alpha[l] : 1.0f;
+		const Color light_color = l < p_light_colors.size() ? p_light_colors[l] : Color(1, 1, 1, 1);
+		for (int b = 0; b < band_count; ++b) {
+			const real_t lighten = b < p_band_lighten.size() ? (real_t)p_band_lighten[b] : 0.0f;
+			const real_t band_alpha = b < p_band_alpha.size() ? (real_t)p_band_alpha[b] : 1.0f;
+			PackedVector2Array points;
+			PackedColorArray colors;
+			points.resize(line_size);
+			colors.resize(line_size);
+			int used = 0;
+			const int base = (l * band_count + b) * line_size;
+			for (int i = 0; i <= steps; ++i) {
+				const Vector2 point = p_projected[base + i];
+				if (!Math::is_finite(point.x) || !Math::is_finite(point.y) || point.x >= 1.0e9 || point.y >= 1.0e9) {
+					continue;
+				}
+				const double q = (double)i / (double)steps * 2.0 - 1.0;
+				const double envelope = Math::pow(MAX(0.0, Math::cos(q * Math::PI * 0.5)), 1.4);
+				points[used] = point;
+				const Color tint = light_color.lightened(lighten);
+				colors[used] = Color(tint.r, tint.g, tint.b, band_alpha * light_alpha * (real_t)envelope);
+				++used;
+			}
+			if (used >= 2) {
+				points.resize(used);
+				colors.resize(used);
+				Dictionary line;
+				line["band"] = b;
+				line["points"] = points;
+				line["colors"] = colors;
+				out.push_back(line);
+			}
+		}
+	}
+	return out;
+}
+
+Array TamakiDraw::wedges(const PackedVector2Array &p_ring, const PackedByteArray &p_gaps,
+		double p_base_deg, double p_span_deg, int p_samples, double p_scale, double p_inner,
+		const Color &p_color, double p_alpha, const Transform3D &p_ring_transform,
+		const Transform3D &p_camera_transform, const Projection &p_projection,
+		const Vector2 &p_viewport_size) const {
+	Array out;
+	const int samples = MAX(p_samples, 1);
+	PackedVector2Array points;
+	PackedColorArray colors;
+	points.resize(samples + 1);
+	colors.resize(samples + 1);
+	int used = 0;
+	const Transform3D camera_inv = p_camera_transform.affine_inverse();
+	const Vector2 center = project_world(p_ring_transform.xform(Vector3(0, 0, 0)), camera_inv,
+			p_projection, p_viewport_size);
+	const double half = CLAMP(p_span_deg, 1.0, 359.0) * 0.5;
+	const auto flush = [&]() {
+		if (used < 2) {
+			return;
+		}
+		PackedVector2Array polygon;
+		PackedColorArray polygon_colors;
+		polygon.resize(used * 2);
+		polygon_colors.resize(used * 2);
+		for (int i = 0; i < used; ++i) {
+			polygon[i] = points[i];
+			polygon_colors[i] = colors[i];
+		}
+		for (int i = used - 1; i >= 0; --i) {
+			const int at = used + (used - 1 - i);
+			polygon[at] = center + (points[i] - center) * (real_t)p_inner;
+			const Color c = colors[i];
+			polygon_colors[at] = Color(c.r, c.g, c.b, 0.0);
+		}
+		Dictionary poly;
+		poly["points"] = polygon;
+		poly["colors"] = polygon_colors;
+		out.push_back(poly);
+	};
+	for (int i = 0; i <= samples; ++i) {
+		const double q = (double)i / (double)samples * 2.0 - 1.0;
+		Vector2 design;
+		if (!sample_ring(p_ring, p_gaps, p_base_deg + q * half, p_scale, design)) {
+			flush();
+			used = 0;
+			continue;
+		}
+		const Vector3 world = p_ring_transform.xform(Vector3(design.x, design.y, 0.0));
+		const Vector2 point = project_world(world, camera_inv, p_projection, p_viewport_size);
+		if (!Math::is_finite(point.x) || !Math::is_finite(point.y)) {
+			flush();
+			used = 0;
+			continue;
+		}
+		const double envelope = Math::pow(MAX(0.0, Math::cos(q * Math::PI * 0.5)), 1.5);
+		points[used] = point;
+		colors[used] = Color(p_color.r, p_color.g, p_color.b, (real_t)(p_alpha * envelope));
+		++used;
+	}
+	flush();
+	return out;
+}
+
+PackedVector2Array TamakiDraw::affine_arc(const Vector2 &p_center, const Vector2 &p_x_axis,		const Vector2 &p_y_axis, double p_radius, double p_start_rad, double p_span_rad,
+		int p_steps) const {
+	const int steps = MAX(p_steps, 1);
+	PackedVector2Array out;
+	out.resize(steps + 1);
+	for (int i = 0; i <= steps; ++i) {
+		const double angle = p_start_rad + p_span_rad * (double)i / (double)steps;
+		const Vector2 design = Vector2(Math::cos(angle), Math::sin(angle)) * (real_t)p_radius;
+		out[i] = p_center + p_x_axis * design.x + p_y_axis * design.y;
+	}
+	return out;
+}
+
+Dictionary TamakiDraw::pairs(const PackedVector2Array &p_inner, const PackedVector2Array &p_outer) const {
+	const int count = MIN(p_inner.size(), p_outer.size());
+	PackedVector2Array verts;
+	PackedVector2Array uvs;
+	PackedInt32Array indices;
+	if (count >= 2) {
+		verts.resize(count * 2);
+		uvs.resize(count * 2);
+		indices.resize((count - 1) * 6);
+		int at = 0;
+		for (int i = 0; i < count; ++i) {
+			verts[i * 2] = p_inner[i];
+			verts[i * 2 + 1] = p_outer[i];
+			uvs[i * 2] = Vector2(0.0, 0.0);
+			uvs[i * 2 + 1] = Vector2(1.0, 1.0);
+		}
+		for (int i = 0; i < count - 1; ++i) {
+			const int b = i * 2;
+			indices[at++] = b;
+			indices[at++] = b + 1;
+			indices[at++] = b + 2;
+			indices[at++] = b + 1;
+			indices[at++] = b + 3;
+			indices[at++] = b + 2;
+		}
+	}
+	Dictionary out;
+	out["points"] = verts;
+	out["uvs"] = uvs;
+	out["indices"] = indices;
+	return out;
+}
+
+PackedVector2Array TamakiDraw::spiky(const Vector2 &p_center, double p_spin, double p_outer, double p_inner,
+		int p_count) const {
+	const int count = MAX(p_count, 1);
+	PackedVector2Array out;
+	out.resize(count * 2);
+	for (int i = 0; i < count; ++i) {
+		const double outer_angle = p_spin + Math::TAU * (double)i / (double)count;
+		const double inner_angle = p_spin + Math::TAU * ((double)i + 0.5) / (double)count;
+		out[i * 2] = p_center + Vector2(Math::cos(outer_angle), Math::sin(outer_angle)) * (real_t)p_outer;
+		out[i * 2 + 1] = p_center + Vector2(Math::cos(inner_angle), Math::sin(inner_angle)) * (real_t)p_inner;
+	}
+	return out;
+}
+
+PackedVector2Array TamakiDraw::chevron(const Vector2 &p_tip, const Vector2 &p_direction, double p_depth) const {
+	const Vector2 back = p_tip - p_direction * (real_t)p_depth;
+	const Vector2 wing = p_direction.orthogonal() * (real_t)(0.42 * p_depth);
+	PackedVector2Array out;
+	out.resize(6);
+	out[0] = p_tip;
+	out[1] = back + wing;
+	out[2] = back + wing * 0.52f;
+	out[3] = p_tip - p_direction * (real_t)(0.58 * p_depth);
+	out[4] = back - wing * 0.52f;
+	out[5] = back - wing;
+	return out;
+}
+
+PackedVector2Array TamakiDraw::chevron_quads(const PackedVector2Array &p_points,
+		const PackedVector2Array &p_directions, double p_size) const {
+	const int count = MIN(p_points.size(), p_directions.size());
+	PackedVector2Array out;
+	out.resize(count * 4);
+	int at = 0;
+	for (int i = 0; i < count; ++i) {
+		const Vector2 dir = p_directions[i].normalized();
+		if (dir.length_squared() < 0.1f) {
+			continue;
+		}
+		const Vector2 along = dir * (real_t)p_size;
+		const Vector2 across = Vector2(-dir.y, dir.x) * (real_t)p_size;
+		const Vector2 point = p_points[i];
+		out[at++] = point - along - across;
+		out[at++] = point + along - across;
+		out[at++] = point + along + across;
+		out[at++] = point - along + across;
+	}
+	out.resize(at);
+	return out;
+}
+
+Dictionary TamakiDraw::path_metrics(const PackedVector2Array &p_points, const Array &p_erased) const {
+	const int count = p_points.size();
+	PackedFloat64Array distances;
+	distances.resize(count);
+	Array runs;
+	PackedInt32Array starts;
+	double distance = 0.0;
+	PackedVector2Array run;
+	const auto valid = [](const Vector2 &p) {
+		return Math::is_finite(p.x) && Math::is_finite(p.y) && p.x < 1.0e9 && p.y < 1.0e9;
+	};
+	for (int i = 0; i < count; ++i) {
+		const Vector2 point = p_points[i];
+		if (i > 0 && valid(point) && valid(p_points[i - 1])) {
+			distance += (double)point.distance_to(p_points[i - 1]);
+		}
+		distances[i] = distance;
+		const bool hidden = i < p_erased.size() && p_erased[i].booleanize();
+		if (hidden || !valid(point)) {
+			if (run.size() > 1) {
+				runs.push_back(run);
+				starts.push_back(i - run.size());
+			}
+			run.clear();
+			continue;
+		}
+		run.push_back(point);
+	}
+	if (run.size() > 1) {
+		runs.push_back(run);
+		starts.push_back(count - run.size());
+	}
+	Dictionary out;
+	out["distances"] = distances;
+	out["runs"] = runs;
+	out["starts"] = starts;
+	return out;
+}
+
+PackedVector2Array TamakiDraw::scale_points(const PackedVector2Array &p_points, const Vector2 &p_center,
+		double p_factor) const {
+	const int count = p_points.size();
+	PackedVector2Array out;
+	out.resize(count);
+	for (int i = 0; i < count; ++i) {
+		out[i] = p_center + (p_points[i] - p_center) * (real_t)p_factor;
+	}
+	return out;
+}
+
+Dictionary TamakiDraw::sparks(const PackedVector2Array &p_ring, const PackedByteArray &p_gaps,
+		const PackedFloat64Array &p_angles, const PackedFloat64Array &p_radii,
+		const PackedFloat64Array &p_sizes, const PackedFloat64Array &p_ages,
+		const PackedFloat64Array &p_lives, const PackedColorArray &p_colors,
+		const PackedVector2Array &p_octagon,
+		const Transform3D &p_ring_transform, const Transform3D &p_camera_transform,
+		const Projection &p_projection, const Vector2 &p_viewport_size) const {
+	const int count = p_angles.size();
+	const int corners = p_octagon.size();
+	PackedVector2Array verts;
+	PackedColorArray colors;
+	PackedInt32Array indices;
+	if (count > 0 && corners >= 3) {
+		verts.resize(count * corners);
+		colors.resize(count * corners);
+		indices.resize(count * (corners - 2) * 3);
+		const Transform3D camera_inv = p_camera_transform.affine_inverse();
+		int v = 0;
+		int idx = 0;
+		for (int i = 0; i < count; ++i) {
+			Vector2 design;
+			const double radius = i < p_radii.size() ? p_radii[i] : 1.0;
+			if (!sample_ring(p_ring, p_gaps, p_angles[i], radius, design)) {
+				continue;
+			}
+			const Vector3 world = p_ring_transform.xform(Vector3(design.x, design.y, 0.0));
+			const Vector2 p = project_world(world, camera_inv, p_projection, p_viewport_size);
+			if (!Math::is_finite(p.x) || !Math::is_finite(p.y) || p.x >= 1.0e9 || p.y >= 1.0e9) {
+				continue;
+			}
+			const double life = i < p_lives.size() ? MAX(p_lives[i], 0.001) : 0.001;
+			const double fade = 1.0 - (i < p_ages.size() ? p_ages[i] : 0.0) / life;
+			const Color source = i < p_colors.size() ? p_colors[i] : Color(1, 1, 1, 1);
+			const Color tint(source.r, source.g, source.b, (real_t)(fade * 0.85));
+			const real_t size = (real_t)(i < p_sizes.size() ? p_sizes[i] : 0.0);
+			const int base = v;
+			for (int c = 0; c < corners; ++c) {
+				verts[v] = p + p_octagon[c] * size;
+				colors[v] = tint;
+				++v;
+			}
+			for (int k = 0; k < corners - 2; ++k) {
+				indices[idx++] = base;
+				indices[idx++] = base + k + 1;
+				indices[idx++] = base + k + 2;
+			}
+		}
+		verts.resize(v);
+		colors.resize(v);
+		indices.resize(idx);
+	}
+	Dictionary out;
+	out["points"] = verts;
+	out["colors"] = colors;
+	out["indices"] = indices;
+	return out;
+}
+
+Dictionary TamakiDraw::rects(const PackedVector4Array &p_rects, const PackedColorArray &p_colors) const {
+	// 每个矩形 4 顶点 / 6 索引，顶点坐标和颜色逐位等于 CanvasItem.draw_rect 的四边形，
+	// 所以整批一次提交和逐条 draw_rect 的画面完全一致（只有提交次数变少）。
+	const int count = MIN(p_rects.size(), p_colors.size());
+	PackedVector2Array verts;
+	PackedColorArray colors;
+	PackedInt32Array indices;
+	verts.resize(count * 4);
+	colors.resize(count * 4);
+	indices.resize(count * 6);
+	int v = 0;
+	int idx = 0;
+	for (int i = 0; i < count; ++i) {
+		const Vector4 r = p_rects[i];
+		const Vector2 high = Vector2(r.x + r.z, r.y + r.w);
+		const Color color = p_colors[i];
+		verts[v] = Vector2(r.x, r.y);
+		verts[v + 1] = Vector2(high.x, r.y);
+		verts[v + 2] = high;
+		verts[v + 3] = Vector2(r.x, high.y);
+		colors[v] = color;
+		colors[v + 1] = color;
+		colors[v + 2] = color;
+		colors[v + 3] = color;
+		indices[idx++] = v;
+		indices[idx++] = v + 1;
+		indices[idx++] = v + 2;
+		indices[idx++] = v;
+		indices[idx++] = v + 2;
+		indices[idx++] = v + 3;
+		v += 4;
+	}
+	Dictionary out;
+	out["points"] = verts;
+	out["colors"] = colors;
+	out["indices"] = indices;
+	return out;
+}
+
+Dictionary TamakiDraw::circles(const PackedVector2Array &p_centers,
+		const PackedFloat64Array &p_radii, const PackedColorArray &p_colors) const {
+	// 一批实心圆，顶点和索引与引擎 draw_circle（canvas_item_add_ellipse）逐位相同：
+	// 每圆 65 个边点（i*TAU/64，第 65 个是接缝重复点）+ 圆心存最后，
+	// 三角形 (圆心, i, i+1)。一个圆一个扇形，直接喂 canvas_item_add_triangle_array。
+	const int count = MIN(p_centers.size(), MIN(p_radii.size(), p_colors.size()));
+	PackedVector2Array verts;
+	PackedColorArray colors;
+	PackedInt32Array indices;
+	if (count > 0) {
+		verts.resize(count * 66);
+		colors.resize(count * 66);
+		indices.resize(count * 64 * 3);
+		int v = 0;
+		int idx = 0;
+		for (int c = 0; c < count; ++c) {
+			const Vector2 center = p_centers[c];
+			const real_t radius = (real_t)p_radii[c];
+			const Color color = p_colors[c];
+			const int base = v;
+			for (int i = 0; i <= 64; ++i) {
+				const double angle = (double)i * Math::TAU / 64.0;
+				verts[v] = center + Vector2((real_t)Math::cos(angle), (real_t)Math::sin(angle)) * radius;
+				colors[v] = color;
+				++v;
+			}
+			verts[v] = center;
+			colors[v] = color;
+			++v;
+			const int center_index = base + 65;
+			for (int i = 0; i < 64; ++i) {
+				indices[idx++] = center_index;
+				indices[idx++] = base + i;
+				indices[idx++] = base + i + 1;
+			}
+		}
+	}
+	Dictionary out;
+	out["points"] = verts;
+	out["colors"] = colors;
+	out["indices"] = indices;
+	return out;
+}
+
+void TamakiDraw::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("available"), &TamakiDraw::available);
+	ClassDB::bind_method(D_METHOD("ribbon", "ring", "normals", "gaps", "width", "z", "with_uvs"), &TamakiDraw::ribbon,
+			DEFVAL(true));
+	ClassDB::bind_method(D_METHOD("strip", "points", "half", "closed"), &TamakiDraw::strip);
+	ClassDB::bind_method(D_METHOD("chevrons", "points", "spacing", "min_gap", "offset", "full_total"),
+			&TamakiDraw::chevrons);
+	ClassDB::bind_method(D_METHOD("project_ring", "ring", "gaps", "angles", "scales", "ring_transform",
+			"camera_transform", "projection", "viewport_size"), &TamakiDraw::project_ring);
+	ClassDB::bind_method(D_METHOD("project_points", "points", "ring_transform",
+			"camera_transform", "projection", "viewport_size"), &TamakiDraw::project_points);
+	ClassDB::bind_method(D_METHOD("local_points", "ring", "gaps", "locals", "ring_transform",
+			"camera_transform", "projection", "viewport_size"), &TamakiDraw::local_points);
+	ClassDB::bind_method(D_METHOD("arc_runs", "ring", "gaps", "start_deg", "span_deg", "steps",
+			"scale", "pull", "split", "ring_transform", "camera_transform", "projection",
+			"viewport_size"), &TamakiDraw::arc_runs);
+	ClassDB::bind_method(D_METHOD("circle_points", "radius", "start_rad", "span_rad", "steps",
+			"ring_transform", "camera_transform", "projection", "viewport_size"),
+			&TamakiDraw::circle_points);
+	ClassDB::bind_method(D_METHOD("arc_grid", "ring", "gaps", "bases", "half_span", "steps",
+			"scales", "ring_transform", "camera_transform", "projection", "viewport_size"),
+			&TamakiDraw::arc_grid);
+	ClassDB::bind_method(D_METHOD("glow_lines", "projected", "steps", "light_alpha", "light_colors",
+			"band_lighten", "band_alpha"), &TamakiDraw::glow_lines);
+	ClassDB::bind_method(D_METHOD("wedges", "ring", "gaps", "base_deg", "span_deg", "samples",
+			"scale", "inner", "color", "alpha", "ring_transform", "camera_transform", "projection",
+			"viewport_size"), &TamakiDraw::wedges);
+	ClassDB::bind_method(D_METHOD("affine_arc", "center", "x_axis", "y_axis", "radius",
+			"start_rad", "span_rad", "steps"), &TamakiDraw::affine_arc);
+	ClassDB::bind_method(D_METHOD("pairs", "inner", "outer"), &TamakiDraw::pairs);
+	ClassDB::bind_method(D_METHOD("spiky", "center", "spin", "outer", "inner", "count"),
+			&TamakiDraw::spiky);
+	ClassDB::bind_method(D_METHOD("chevron", "tip", "direction", "depth"), &TamakiDraw::chevron);
+	ClassDB::bind_method(D_METHOD("chevron_quads", "points", "directions", "size"),
+			&TamakiDraw::chevron_quads);
+	ClassDB::bind_method(D_METHOD("path_metrics", "points", "erased"), &TamakiDraw::path_metrics);
+	ClassDB::bind_method(D_METHOD("scale_points", "points", "center", "factor"),
+			&TamakiDraw::scale_points);
+	ClassDB::bind_method(D_METHOD("rects", "rects", "colors"), &TamakiDraw::rects);
+	ClassDB::bind_method(D_METHOD("circles", "centers", "radii", "colors"), &TamakiDraw::circles);
+	ClassDB::bind_method(D_METHOD("sparks", "ring", "gaps", "angles", "radii", "sizes", "ages", "lives",
+			"colors", "octagon", "ring_transform", "camera_transform", "projection", "viewport_size"),
+			&TamakiDraw::sparks);
+}

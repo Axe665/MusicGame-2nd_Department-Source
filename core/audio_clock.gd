@@ -24,10 +24,18 @@ const CORRECTION_RATE := 0.05
 const MAX_CORRECTION_MS := 1.0
 const MAX_CATCHUP_ERROR_MS := 600.0
 const MAX_CATCHUP_MS := 8.0
+## 连续这么多帧误差仍超出 MAX_CATCHUP_ERROR_MS，就认定不是坏采样，直接重锚。
+const REANCHOR_FRAMES := 3
 
 var clock_ms := -INF
 ## 已经用真实播放位置锚定过。
 var anchored := false
+## 连续大误差帧数（按渲染帧，不按 update 调用次数）；诊断和测试用。
+var far_error_frames := 0
+## 累计重锚次数；诊断和测试用。
+var reanchors := 0
+## 上一次计入 far_error_frames 的渲染帧号。
+var _last_far_frame := -1
 var _last_usec := 0
 var _started := false
 var _latency := 0.0
@@ -49,10 +57,32 @@ func start(at_ms: float, now_usec: int) -> void:
 	_latency_samples.clear()
 	_latency_frozen = false
 	_anchor_jump = false
+	far_error_frames = 0
+	reanchors = 0
+	_last_far_frame = -1
 
 
 func resume(now_usec: int) -> void:
 	_last_usec = now_usec
+
+
+## 循环换圈/seek 时把位置挪到新圈起点：保留已经冻结的驱动延迟，不重新测一轮。
+func rebase(at_ms: float, now_usec: int) -> void:
+	clock_ms = at_ms
+	_last_usec = now_usec
+	_started = true
+	anchored = false
+	_anchor_jump = false
+	far_error_frames = 0
+	_last_far_frame = -1
+
+
+## 设备切换后重新采样驱动延迟，不重置时钟位置。
+func reset_latency() -> void:
+	_latency = 0.0
+	latency_ms = 0.0
+	_latency_samples.clear()
+	_latency_frozen = false
 
 
 ## 起播锚定是一次真实的向后对齐（要把延迟减掉），调用方要允许这一帧回跳。
@@ -67,8 +97,11 @@ func consume_anchor_jump() -> bool:
 ##   谱面时间时也要乘它。
 ## `stream_rate` = 当前音频流的时间伸缩倍率（1 = 原始音频；2 = 已经用
 ##   atempo 拉长/压缩过，流里 1 秒对应谱面 2 秒）。
+## `frame_id` = 渲染帧号，用来按帧而不是按调用次数计大误差；默认取当前进程帧。
+##   同一帧内鼠标/判定会多次调用 update，不能各算一帧。
 func update(now_usec: int, audio_playing: bool, playback_sec: float, chart_offset_ms: float,
-		latency_sec: float, mix_sec: float, rate: float = 1.0, stream_rate: float = 1.0) -> float:
+		latency_sec: float, mix_sec: float, rate: float = 1.0, stream_rate: float = 1.0,
+		frame_id: int = -1) -> float:
 	if not _started:
 		return 0.0
 	var speed := maxf(0.01, rate)
@@ -95,9 +128,29 @@ func update(now_usec: int, audio_playing: bool, playback_sec: float, chart_offse
 		return clock_ms
 	var wall := clock_ms + step
 	var error := audio_ms - wall
+	if absf(error) > MAX_CATCHUP_ERROR_MS:
+		# 单次卡顿后的误差靠上面的 8ms/帧追不上：连续几帧都偏这么远就直接重锚，
+		# 否则 wall 和 audio 同速前进，误差永远缩不回来。偶发坏采样只计一帧。
+		# 同一帧会被输入/判定多次调用，所以按渲染帧计数，不按调用次数。
+		var frame := frame_id if frame_id >= 0 else Engine.get_process_frames()
+		if frame != _last_far_frame:
+			_last_far_frame = frame
+			far_error_frames += 1
+		if far_error_frames < REANCHOR_FRAMES:
+			if is_finite(wall):
+				clock_ms = wall
+			return clock_ms
+		far_error_frames = 0
+		reanchors += 1
+		if audio_ms < clock_ms:
+			# 向后重锚是真实回跳，调用方可以这一帧不保持单调。
+			_anchor_jump = true
+		clock_ms = audio_ms
+		return clock_ms
+	far_error_frames = 0
 	# 按经过时间缩放：鼠标事件会一帧调用多次，固定步长会把时钟推快。
 	var scale := clampf(dt / 16.0, 0.0, 4.0)
-	if absf(error) > DEADBAND_MS and absf(error) <= MAX_CATCHUP_ERROR_MS:
+	if absf(error) > DEADBAND_MS:
 		if absf(error) <= 120.0:
 			wall += clampf(error * CORRECTION_RATE * scale,
 				-MAX_CORRECTION_MS * scale, MAX_CORRECTION_MS * scale)

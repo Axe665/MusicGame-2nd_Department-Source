@@ -22,6 +22,8 @@ func set_hits(values: Array, total_ms: float = 0.0) -> void:
 
 static func tier_color(tier: String) -> Color:
 	match tier:
+		"CRITICAL":
+			return Color(1.0, 0.97, 0.72)
 		"PERFECT":
 			return Color(0.62, 0.88, 1.0)
 		"GREAT":

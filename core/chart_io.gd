@@ -27,6 +27,9 @@ static func chart_to_dict(chart: Chart) -> Dictionary:
 	var timing_points: Array[Dictionary] = []
 	for point in chart.timing.points:
 		timing_points.append(point.to_dict())
+	var signature_rows: Array[Dictionary] = []
+	for signature in chart.timing.signatures:
+		signature_rows.append(signature.to_dict())
 	var shape_code := BoundaryShape.shapes_to_code(chart.sorted_shapes())
 	# 直接对原始数组排序，不读 Chart 的排序缓存：缓存失效一旦漏掉，
 	# 这里会把新加的关键帧整帧丢掉（存盘/撤销快照都会少一帧）。
@@ -202,6 +205,9 @@ static func chart_to_dict(chart: Chart) -> Dictionary:
 			"rail_snap": bool(chart.editor.get("rail_snap", true)),
 		},
 	}
+	# 只有真的用了拍号关键帧才写这个键：老谱存盘结果保持逐字节不变。
+	if not signature_rows.is_empty():
+		result["timing"]["signatures"] = signature_rows
 	# 只有真的用了配色才写这两个键：老谱存盘结果保持逐字节不变。
 	if not chart.palette.is_empty():
 		result["palette"] = _palette_rows(chart)
@@ -384,10 +390,31 @@ static var parse_done: int = 0
 static var parse_total: int = 0
 
 
-static func chart_from_dict(data: Dictionary) -> Chart:
-	last_error = ""
-	parse_done = 0
-	parse_total = 0
+## 后台任务传自己的状态对象（error/done/total），静态变量只留给同步调用：
+## 两个 Worker 同时解析时不能互相覆盖。
+static func _set_error(state, message: String) -> void:
+	if state != null:
+		state.error = message
+	else:
+		last_error = message
+
+
+static func _set_progress(state, done: int, total: int) -> void:
+	if state != null:
+		state.done = done
+		state.total = total
+	else:
+		parse_done = done
+		parse_total = total
+
+
+static func _current_error(state) -> String:
+	return state.error if state != null else last_error
+
+
+static func chart_from_dict(data: Dictionary, state = null) -> Chart:
+	_set_error(state, "")
+	_set_progress(state, 0, 0)
 	if String(data.get("format", FORMAT)) != FORMAT:
 		last_error = "不是 Tamaki₃ 谱面文件"
 		return null
@@ -425,6 +452,13 @@ static func chart_from_dict(data: Dictionary) -> Chart:
 		if raw is Dictionary:
 			chart.timing.points.append(TimingPoint.from_dict(raw))
 	chart.timing.sort_points()
+	chart.timing.signatures.clear()
+	var signatures_raw: Variant = timing_data.get("signatures", [])
+	if signatures_raw is Array:
+		for raw in signatures_raw:
+			if raw is Dictionary:
+				chart.timing.signatures.append(TimeSignature.from_dict(raw))
+	chart.timing.sort_signatures()
 	chart.groups.clear()
 	var groups_raw: Variant = data.get("groups", [])
 	if groups_raw is Array:
@@ -530,7 +564,7 @@ static func chart_from_dict(data: Dictionary) -> Chart:
 		# 旧谱的局部 u 事件没有对应的关键帧表达：拒绝打开，避免悄悄改掉形变。
 		for event in chart.events:
 			if event.target_u0 > 0.0001 or event.target_u1 < 0.9999:
-				last_error = "旧谱里的局部形变事件 %s 无法转换，请先在旧版本合并成整环再保存" % event.id
+				_set_error(state, "旧谱里的局部形变事件 %s 无法转换，请先在旧版本合并成整环再保存" % event.id)
 				return null
 		chart.shape_keys = _keys_from_events(chart)
 		chart.events.clear()
@@ -589,9 +623,12 @@ static func chart_from_dict(data: Dictionary) -> Chart:
 				chart.palette.append(_palette_row(raw))
 	chart.notes.clear()
 	var notes_raw: Variant = data.get("notes", [])
-	parse_total = notes_raw.size() if notes_raw is Array else 0
+	var total: int = notes_raw.size() if notes_raw is Array else 0
+	_set_progress(state, 0, total)
+	var done := 0
 	for raw in notes_raw:
-		parse_done += 1
+		done += 1
+		_set_progress(state, done, total)
 		if raw is String:
 			var code: String = raw.strip_edges()
 			if code.contains("path{"):
@@ -638,6 +675,8 @@ static func chart_from_dict(data: Dictionary) -> Chart:
 			note.path_legacy = false
 	chart.merge_center_bells()
 	chart.editor = data.get("editor", {}).duplicate(true)
+	# 旧的编辑器区间字段已废弃：读入时丢弃，保存也不再写回。
+	chart.editor.erase("loop")
 	chart.refresh_ids()
 	chart.ensure_key_ids()
 	return chart
@@ -647,18 +686,18 @@ static func to_json(chart: Chart) -> String:
 	return JSON.stringify(chart_to_dict(chart), "\t", false) + "\n"
 
 
-static func from_json(text: String) -> Chart:
-	last_error = ""
+static func from_json(text: String, state = null) -> Chart:
+	_set_error(state, "")
 	var parser := JSON.new()
 	var err := parser.parse(text)
 	if err != OK:
-		last_error = "JSON 解析失败：%s（第 %d 行）" % [parser.get_error_message(), parser.get_error_line()]
+		_set_error(state, "JSON 解析失败：%s（第 %d 行）" % [parser.get_error_message(), parser.get_error_line()])
 		return null
 	var data: Variant = parser.data
 	if data is not Dictionary:
-		last_error = "谱面根节点必须是对象"
+		_set_error(state, "谱面根节点必须是对象")
 		return null
-	return chart_from_dict(data)
+	return chart_from_dict(data, state)
 
 
 static func load_chart(path: String) -> Chart:
@@ -726,26 +765,30 @@ static func is_set_dict(data: Dictionary) -> bool:
 
 ## 读一个套组文件：entries = [{"name": String, "chart": Chart}]。
 ## [param base_dir] 用来把音轨/曲绘的相对路径还原成绝对路径；留空取文件所在目录。
-static func load_set(path: String, base_dir: String = "") -> Dictionary:
-	last_error = ""
+static func load_set(path: String, base_dir: String = "", state = null) -> Dictionary:
+	_set_error(state, "")
 	if not FileAccess.file_exists(path):
-		last_error = "文件不存在：%s" % path
-		return {"ok": false, "error": last_error}
+		_set_error(state, "文件不存在：%s" % path)
+		return {"ok": false, "error": _current_error(state)}
 	var file := FileAccess.open(path, FileAccess.READ)
 	if file == null:
-		last_error = "无法读取：%s" % path
-		return {"ok": false, "error": last_error}
+		_set_error(state, "无法读取：%s" % path)
+		return {"ok": false, "error": _current_error(state)}
 	var text := file.get_as_text()
 	file.close()
 	var parser := JSON.new()
 	if parser.parse(text) != OK:
-		last_error = "JSON 解析失败：%s" % parser.get_error_message()
-		return {"ok": false, "error": last_error}
+		_set_error(state, "JSON 解析失败：%s" % parser.get_error_message())
+		return {"ok": false, "error": _current_error(state)}
 	var data: Variant = parser.data
 	if not (data is Dictionary) or not is_set_dict(data):
-		last_error = "不是难度套组文件"
-		return {"ok": false, "error": last_error}
-	var raw: Dictionary = data
+		_set_error(state, "不是难度套组文件")
+		return {"ok": false, "error": _current_error(state)}
+	return set_from_dict(data, base_dir if not base_dir.is_empty() else path.get_base_dir(), state)
+
+
+## 已经解析好的套组 JSON → 结果；后台任务先读一次文本、判断是单谱还是套组再调这里。
+static func set_from_dict(raw: Dictionary, base_dir: String, state = null) -> Dictionary:
 	var entries: Array = []
 	for item in raw.get("difficulties", []):
 		if not (item is Dictionary):
@@ -754,18 +797,18 @@ static func load_set(path: String, base_dir: String = "") -> Dictionary:
 		var chart_data: Variant = entry.get("chart", {})
 		if not (chart_data is Dictionary):
 			continue
-		var chart := chart_from_dict(chart_data)
+		var chart := chart_from_dict(chart_data, state)
 		if chart == null:
 			continue
 		var name := String(entry.get("name", "难度"))
 		# 难度名用 entry.name 显示；谱面自己的 version 不要被覆盖（工程里两者可以不同）。
 		if String(chart.metadata.get("version", "")).is_empty():
 			chart.metadata["version"] = name
-		_resolve_project_assets(chart, base_dir if not base_dir.is_empty() else path.get_base_dir())
+		_resolve_project_assets(chart, base_dir)
 		entries.append({"name": name, "stars": float(entry.get("stars", -1.0)), "chart": chart})
 	if entries.is_empty():
-		last_error = "套组里没有可用的难度"
-		return {"ok": false, "error": last_error}
+		_set_error(state, "套组里没有可用的难度")
+		return {"ok": false, "error": _current_error(state)}
 	return {
 		"ok": true,
 		"title": String(raw.get("title", "")),
@@ -846,12 +889,13 @@ static func _project_file(dir: String, stem: String) -> String:
 
 
 ## 打开工程文件夹：set.json 是主文件；旧 main.tmc / main.json 先转换再打开。
-static func load_project(path: String) -> Dictionary:
-	last_error = ""
+## [param state] 后台解析状态；旧工程转换要写盘，只走同步路径（state 为 null）。
+static func load_project(path: String, state = null) -> Dictionary:
+	_set_error(state, "")
 	var dir := project_dir_for(path)
 	var main_path := dir.path_join(PROJECT_FILE)
 	if FileAccess.file_exists(main_path):
-		var loaded := load_set(main_path, dir)
+		var loaded := load_set(main_path, dir, state)
 		if not bool(loaded.get("ok", false)):
 			return loaded
 		loaded["dir"] = dir
@@ -867,8 +911,23 @@ static func load_project(path: String) -> Dictionary:
 		if not bool(legacy.get("ok", false)):
 			return legacy
 		return _convert_legacy_project(dir, legacy)
-	last_error = "不是 Tamaki 谱面工程：%s" % dir
-	return {"ok": false, "error": last_error}
+	_set_error(state, "不是 Tamaki 谱面工程：%s" % dir)
+	return {"ok": false, "error": _current_error(state)}
+
+
+## 套组文件探测：约定后缀 .set.json 直接认；其余只读头部，避免主线程整读大谱面。
+## 头部没命中时后台任务还会解析一次 JSON 再判断，不会把大道具套组当单谱。
+static func is_set_file(path: String) -> bool:
+	if path.to_lower().ends_with(".set.json"):
+		return true
+	if not FileAccess.file_exists(path):
+		return false
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return false
+	var head := file.get_buffer(4096).get_string_from_utf8()
+	file.close()
+	return head.contains("\"tamaki3-set\"")
 
 
 ## 相对路径按工程目录还原；绝对路径和 res:// / user:// 原样保留。
@@ -1794,11 +1853,17 @@ static func can_decode_video_directly(path: String) -> bool:
 	return ffmpeg_video_available() and ext in MediaIO.SUPPORTED_VIDEO
 
 
-static func resolve_path(_chart_path: String, path: String) -> String:
+static func resolve_path(chart_path: String, path: String) -> String:
 	if path.is_empty():
 		return ""
 	if path.begins_with("res://") or path.begins_with("user://") or path.is_absolute_path():
 		return path
+	# 老的单文件谱、拖进来的谱面：相对路径是相对谱面文件本身，例如 "song.mp3"。
+	# 解析不出来就退化成占位线/没声音，所以这里必须先试谱面目录。
+	if not chart_path.is_empty():
+		var near := chart_path.get_base_dir().path_join(path)
+		if FileAccess.file_exists(near):
+			return near
 	# v2.1 paths are relative to the project, not to the chart file.
 	return "res://" + path.trim_prefix("/")
 
@@ -1832,17 +1897,17 @@ static func is_three_file_path(path: String) -> bool:
 	return not String(found["chart"]).is_empty() and not String(found["audio"]).is_empty() and not String(found["jacket"]).is_empty()
 
 
-static func load_three_file(path: String) -> Chart:
-	last_error = ""
+static func load_three_file(path: String, state = null) -> Chart:
+	_set_error(state, "")
 	var dir := path if DirAccess.dir_exists_absolute(path) else path.get_base_dir()
 	var found := _three_find(dir)
 	var chart_name := String(found.get("chart", ""))
 	if chart_name.is_empty():
-		last_error = "谱面文件夹缺少谱面文件"
+		_set_error(state, "谱面文件夹缺少谱面文件")
 		return null
-	var chart := from_json(FileAccess.get_file_as_string(dir.path_join(chart_name)))
+	var chart := from_json(FileAccess.get_file_as_string(dir.path_join(chart_name)), state)
 	if chart == null:
-		last_error = "无法读取谱面文件"
+		_set_error(state, "无法读取谱面文件")
 		return null
 	var audio_name := String(found.get("audio", ""))
 	var jacket_name := String(found.get("jacket", ""))

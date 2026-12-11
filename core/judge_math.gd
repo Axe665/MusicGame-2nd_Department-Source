@@ -6,6 +6,29 @@ extends RefCounted
 
 const EPS := 0.000001
 
+## 判定窗口是唯一来源：试玩、视频导出和测试都读这里。
+const CRITICAL_MS := 25.0
+const PERFECT_MS := 50.0
+const GREAT_MS := 85.0
+const GOOD_MS := 110.0
+const BAD_MS := 130.0
+
+
+## 按键误差 → 判定档位。误差按绝对值算，早/晚同档。
+static func tier_for(error_ms: float) -> String:
+	var error := absf(error_ms)
+	if error <= CRITICAL_MS:
+		return "CRITICAL"
+	if error <= PERFECT_MS:
+		return "PERFECT"
+	if error <= GREAT_MS:
+		return "GREAT"
+	if error <= GOOD_MS:
+		return "GOOD"
+	if error <= BAD_MS:
+		return "BAD"
+	return "MISS"
+
 
 static func normalize_angle(angle: float) -> float:
 	return fposmod(angle, 360.0)
@@ -135,6 +158,8 @@ static func trace_distance(point: Vector2, polyline: Array[Vector2]) -> float:
 	for i in range(polyline.size() - 1):
 		var a := polyline[i]
 		var b := polyline[i + 1]
+		if not a.is_finite() or not b.is_finite():
+			continue
 		var ab := b - a
 		var denom := ab.length_squared()
 		var t := 0.0 if denom <= EPS else clampf((point - a).dot(ab) / denom, 0.0, 1.0)

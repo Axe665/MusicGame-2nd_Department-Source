@@ -21,20 +21,25 @@ func _run() -> void:
 	_test_tracker()
 	_test_tail_visual()
 	_test_erase_visual()
+	_test_erase_overlap()
 	_test_tail_entry()
 	_test_scan_model()
+	_test_folded_path_coverage()
+	_test_tail_gap_fill()
 	_test_forgiving_corridor()
 	root.size = Vector2i(1600, 900)
 	var app := root.get_node_or_null("App")
 	if app != null:
 		app.playtest_offset_ms = 0.0
 	await _test_playtest()
+	await _test_input_coalescing()
 	await _test_tap_like_path()
 	await _test_bell_judgement()
 	await _test_bell_chain()
 	await _test_seek_wysiwyg()
 	await _test_press_interval()
 	await _test_real_motion()
+	await _test_catchup_beat_sync()
 	print("Path judgement: %d passed, %d failed" % [passed, failed])
 	quit(1 if failed else 0)
 
@@ -63,6 +68,33 @@ func _test_tail_visual() -> void:
 
 
 ## 头部命中只清判定组，不应擦轨迹；擦除位置跟随鼠标的连续投影并做 100ms 缓动。
+## 多层 Path 堆叠：反向叠层不能被另一条的滑动擦掉；同向叠层仍可正常擦。
+func _test_erase_overlap() -> void:
+	var pts := PackedVector2Array([Vector2(0, 0), Vector2(50, 0), Vector2(100, 0)])
+	var params := PackedFloat32Array([0.0, 0.5, 1.0])
+	var forward := Tracker.new()
+	forward.configure(pts, params)
+	var t := 0.0
+	for i in 11:
+		forward.feed(Vector2(10.0 * float(i), 0), t, forward.points, 5.0, 0.0)
+		t += 16.0
+	check(forward.fraction > 0.99, "a forward swipe erases its own path")
+	var reverse := Tracker.new()
+	reverse.configure(PackedVector2Array([Vector2(100, 0), Vector2(50, 0), Vector2(0, 0)]), params)
+	t = 0.0
+	for i in 11:
+		reverse.feed(Vector2(10.0 * float(i), 0), t, reverse.points, 5.0, 0.0)
+		t += 16.0
+	check(reverse.fraction < 0.01, "a reverse-stacked path is not erased by the other path's swipe")
+	var twin := Tracker.new()
+	twin.configure(pts, params)
+	t = 0.0
+	for i in 11:
+		twin.feed(Vector2(10.0 * float(i), 0), t, twin.points, 5.0, 0.0)
+		t += 16.0
+	check(twin.fraction > 0.99, "same-direction overlapping paths still both erase")
+
+
 func _test_erase_visual() -> void:
 	var straight := _tracker([Vector2.ZERO, Vector2.RIGHT])
 	straight.confirm_head()
@@ -186,7 +218,7 @@ func _test_tracker() -> void:
 	check(zero.points.is_empty(), "zero-length paths cannot auto-complete")
 	var short_path := _tracker([Vector2.ZERO, Vector2(0.1, 0)])
 	short_path.feed(Vector2.ZERO, 0.0, short_path.points, short_path.contact_radius, 0.0)
-	check(short_path.coverage < 0.2, "short-path tolerance cannot swallow most of its body")
+	check(short_path.coverage < 0.2, "parking at the head cannot swallow the short body")
 	short_path.feed(Vector2(0.1, 0), 100.0, short_path.points, short_path.contact_radius, 0.0)
 	check(short_path.coverage > 0.99, "short paths still accept a fast ordered movement")
 	check(Tracker.circle_interval(Vector2(-1, 1), Vector2(1, 1), Vector2.ZERO, 1.0).x == 0.5, "tangent contact is accepted")
@@ -225,9 +257,9 @@ func _wide_feed(tracker: PathProgress, point: Vector2, ms: float, start_ms := 0.
 
 func _test_scan_model() -> void:
 	var long_path := _tracker([Vector2.ZERO, Vector2(4, 0)])
-	check(long_path.tolerance == Tracker.SKIP_TOLERANCE, "long slides allow one skipped group")
+	check(long_path.group_count > Tracker.NO_SKIP_GROUP_LIMIT, "long slides open the two-group window")
 	var short_path := _tracker([Vector2.ZERO, Vector2.RIGHT])
-	check(short_path.tolerance == 0, "three-group slides protect every group")
+	check(short_path.group_count <= Tracker.NO_SKIP_GROUP_LIMIT, "short slides never allow skipping")
 	var u_turn := _tracker([Vector2.ZERO, Vector2(0, 1), Vector2.ONE, Vector2.RIGHT])
 	_wide_feed(u_turn, Vector2.ZERO, 0.0)
 	_wide_feed(u_turn, Vector2.RIGHT, 100.0)
@@ -238,6 +270,100 @@ func _test_scan_model() -> void:
 	_wide_feed(straight, Vector2(4, 0), 1000.0)
 	check(straight.body_ready(), "a continuous sweep clears every group")
 	check(straight.coverage > 0.99, "a continuous sweep keeps full corridor coverage")
+	# 停在两组的交界点：只是擦到下一组的入口，零位移不会把任何东西清掉。
+	# 长滑条允许跳组也照样不推进——跳组要求光标真的落到下一组里面。
+	var parked := _tracker([Vector2.ZERO, Vector2(3, 0)])
+	var boundary := parked.points[int(parked.gates[1])]
+	for i in 6:
+		parked.feed(boundary, 100.0 + float(i * 16), parked.points, parked.contact_radius, 0.0)
+	check(parked.next_gate == 0 and parked.cleared[0] == 0,
+		"parking on a group boundary clears nothing")
+	# 长滑条跳组：越过一组落到最后一组上，被跳过的那组不算覆盖率。
+	var hop := _tracker([Vector2.ZERO, Vector2(3, 0)])
+	hop.confirm_head()
+	_wide_feed(hop, Vector2(1.2, 0), 100.0)
+	hop.reset_motion()
+	_wide_feed(hop, Vector2(2.9, 0), 200.0)
+	check(hop.next_gate == 2 and hop.cleared[1] != 0, "leaving into the next group clears the first one")
+	_wide_feed(hop, Vector2(2.9, 0), 300.0)
+	check(hop.body_ready() and hop.cleared[2] != 0 and hop.group_on[2] == 0,
+		"a long slide skips one group through the window")
+	check(hop.coverage < Tracker.FULL_COVERAGE,
+		"a skipped group stays uncovered instead of backfilling the corridor")
+	# 反向小抖动：已经进入的短组不因后退被判离开，也不会点亮前方组。
+	var wiggle := _tracker([Vector2.ZERO, Vector2.RIGHT])
+	wiggle.confirm_head()
+	_wide_feed(wiggle, Vector2(0.34, 0), 100.0)
+	_wide_feed(wiggle, Vector2(0.45, 0), 160.0)
+	_wide_feed(wiggle, Vector2(0.36, 0), 220.0)
+	_wide_feed(wiggle, Vector2(0.44, 0), 280.0)
+	check(wiggle.next_gate == 1 and wiggle.cleared[1] == 0,
+		"a reverse wiggle inside a short group does not clear it")
+	check(wiggle.group_on[1] != 0 and wiggle.group_off[1] == 0,
+		"the entered group stays On through the wiggle")
+	check(wiggle.group_on[2] == 0, "backward movement does not enter the group ahead")
+	# 短滑条不能跳过没进过的组：光标只在第二组里也不推进。
+	var blocked := _tracker([Vector2.ZERO, Vector2.RIGHT])
+	blocked.confirm_head()
+	blocked.reset_motion()
+	_wide_feed(blocked, Vector2(0.9, 0), 100.0)
+	check(blocked.next_gate == 1 and blocked.cleared[1] == 0,
+		"a short slide cannot skip a group it never entered")
+	blocked.reset_motion()
+	_wide_feed(blocked, Vector2(0.34, 0), 200.0)
+	_wide_feed(blocked, Vector2(0.9, 0), 260.0)
+	check(blocked.next_gate >= 2, "entering the first group still unlocks the next one")
+
+
+## 折返路径（V / 手绘回环）：两条臂在顶点附近互相进入判定走廊。前面的臂
+## 还没进组时，不能因为“离后一条臂很近”就把前面的组当跳组清掉。
+func _test_folded_path_coverage() -> void:
+	var note := Note.new("path", 0.0, 0.0, 60.0)
+	note.end_beat = 1.0
+	note.wait_beat = 0.5
+	note.trace_pts = [
+		{"x": -0.9239, "y": 0.3827, "db": 0.0},
+		{"x": -0.8084, "y": 0.3348, "db": 0.0625},
+		{"x": -0.6929, "y": 0.2870, "db": 0.125},
+		{"x": -0.4619, "y": 0.1913, "db": 0.25},
+		{"x": -0.2310, "y": 0.0957, "db": 0.375},
+		{"x": 0.0, "y": 0.0, "db": 0.5},
+		{"x": -0.0478, "y": 0.1155, "db": 0.5625},
+		{"x": -0.0957, "y": 0.2310, "db": 0.625},
+		{"x": -0.1913, "y": 0.4619, "db": 0.75},
+		{"x": -0.2870, "y": 0.6929, "db": 0.875},
+		{"x": -0.3348, "y": 0.8084, "db": 0.9375},
+		{"x": -0.3827, "y": 0.9239, "db": 1.0},
+	]
+	var folded := Tracker.for_note(note)
+	folded.confirm_head()
+	for i in folded.points.size():
+		var ms := (0.5 + 0.5 * float(folded.parameters[i])) * 1000.0
+		folded.feed(folded.points[i], ms, folded.points, folded.contact_radius, 500.0)
+	check(folded.body_ready(), "an exact folded stroke clears every group")
+	check(folded.coverage >= Tracker.FULL_COVERAGE,
+		"an exact folded stroke keeps enough coverage for FULL")
+
+
+## 尾区白圈和 coverage 口径对齐：只补最后一组里没划到的弧长，前面跳过的组不补。
+func _test_tail_gap_fill() -> void:
+	var straight := _tracker([Vector2.ZERO, Vector2(4, 0)])
+	straight.confirm_head()
+	for x in [0.5, 1.2, 2.0, 2.8, 3.5]:
+		_wide_feed(straight, Vector2(x, 0), 100.0 + x * 10.0)
+	check(straight.body_ready(), "the final group is entered before the stop point")
+	check(straight.coverage < Tracker.FULL_COVERAGE,
+		"the untraced tail gap keeps coverage below FULL")
+	straight.cover_tail_gap()
+	check(straight.coverage >= 0.99, "tail contact fills the final group's gap")
+	var hop := _tracker([Vector2.ZERO, Vector2(3, 0)])
+	hop.confirm_head()
+	_wide_feed(hop, Vector2(1.2, 0), 100.0)
+	hop.reset_motion()
+	_wide_feed(hop, Vector2(2.9, 0), 200.0)
+	hop.cover_tail_gap()
+	check(hop.coverage < Tracker.FULL_COVERAGE,
+		"a skipped group stays uncovered after the tail fill")
 
 
 func _test_forgiving_corridor() -> void:
@@ -340,8 +466,8 @@ func _test_playtest() -> void:
 	check(debug["points"] == run._preview.path_judgement_points(live.points, 2.0), "visible regions use the exact live judgement coordinates")
 	check(absf(float(debug["radius"]) - live.contact_radius * run._preview.path_judgement_scale()) < 0.001, "visible radii match actual contact tolerance")
 	check(debug["mandatory"] == live.mandatory and int(debug["required"]) == live.required_index, "overlay marks the live mandatory and completion checkpoints")
-	check(int(debug["group_count"]) == live.group_count and int(debug["tolerance"]) == live.tolerance,
-		"overlay reads the live group count and skip tolerance")
+	check(int(debug["group_count"]) == live.group_count and debug["on"] == live.group_on,
+		"overlay reads the live group count and window state")
 	run._path_judgement_toggle.button_pressed = false
 	check(not run._preview.show_path_judgement, "pause switch can disable judgement regions")
 	run._set_paused(true)
@@ -358,8 +484,10 @@ func _test_playtest() -> void:
 	check(not run._preview.path_erased(note, 2.0), "music time alone does not erase the middle")
 	_at(run, 3000.0, tail)
 	check(not bool(run._states[1]["tail_hit"]), "playtest rejects jumping directly to the tail")
-	_at(run, 3351.0, tail)
-	check(bool(run._states[1]["tail_judged"]) and run._miss_count == 1, "incomplete path misses after its deadline")
+	var tail_ref := float(run._states[1].get("path_tail_ref_ms", 3351.0))
+	_at(run, tail_ref + 1.0, tail)
+	check(bool(run._states[1]["tail_judged"]) and int(run._path_fray) == 1 and run._miss_count == 1,
+		"tail contact after the reference settles FRAY immediately")
 
 	_reset(run, chart)
 	_at(run, 1000.0, head)
@@ -368,8 +496,8 @@ func _test_playtest() -> void:
 		tracker.cleared[group] = 1
 	tracker.next_gate = tracker.group_count - 1
 	_at(run, 3351.0, head)
-	check(int(run._tier_counts["GOOD"]) == 1 and run._miss_count == 0,
-		"missing only the last group earns GOOD instead of a miss")
+	check(bool(run._states[1]["tail_judged"]) and int(run._path_fray) == 1 and run._miss_count == 1,
+		"missing only the last group is FRAY, not a free GOOD")
 
 	_reset(run, chart)
 	head = run._preview.path_point(note, 0.0, 2.0)
@@ -381,12 +509,38 @@ func _test_playtest() -> void:
 	run._queue_path_motion(tail, 3000.0)
 	_at(run, 3300.0, tail + Vector2(400, 300))
 	check(bool(run._states[1]["tail_hit"]), "input batch preserves a full fast slide between frames")
-	check(int(run._tier_counts["PERFECT"]) == 1, "fast slide scores its actual contact time")
+	check(int(run._path_full) == 1 and run._judged_total == 1,
+		"fast slide completes the tail FULL share")
+	var tail_labels: Array[String] = []
+	for pulse in run._preview._pulses:
+		tail_labels.append(String(pulse["label"]))
+	check(tail_labels == ["FULL"], "tail emits only the status label, not a stacked tier label")
 	check(float(run._states[1]["path_finish_ms"]) <= 3000.0, "a delayed frame still accepts contact recorded before the deadline")
 	check(run._preview.path_erased(note, 2.0), "confirmed movement erases the actual middle")
 	var hits := run._hit_count
 	_at(run, 3120.0, tail)
 	check(run._hit_count == hits, "tail is scored exactly once")
+
+	# 头漏掉不结束整颗：身体还能从起点继续，尾判照样能 FULL。
+	_reset(run, chart)
+	run._states[1]["head_judged"] = false
+	run._states[1]["head_hit"] = false
+	head = run._preview.path_point(note, 0.0, 2.0)
+	tail = run._preview.path_point(note, 4.0, 2.0)
+	bend = run._preview.path_point(note, 2.0, 6.0)
+	var head_ms := float(run._states[1]["target_ms"])
+	_at(run, head_ms + Playtest.HIT_WINDOW_MS + 1.0, head)
+	check(bool(run._states[1]["head_judged"]) and not bool(run._states[1]["head_hit"]),
+		"a missed head does not end the whole Path")
+	check((run._states[1]["path_tracker"] as PathProgress).next_gate > 0,
+		"a missed head still unlocks the body from group 0")
+	run._queue_path_motion(head, head_ms + 140.0)
+	run._queue_path_motion(bend, 2000.0)
+	run._queue_path_motion(tail, 3000.0)
+	_at(run, 3000.0, tail)
+	check(bool(run._states[1]["tail_hit"]) and run._path_full == 1,
+		"a missed head can still earn a FULL tail")
+	check(absf(run._accuracy() - 50.0) < 0.001, "head MISS + tail FULL scores only the tail half")
 
 	_reset(run, chart)
 	_at(run, 1000.0, head)
@@ -426,7 +580,7 @@ func _test_playtest() -> void:
 	for path in chart.notes:
 		run._judge_path(path, 2960.0, 5.92, Vector2.INF)
 	check(bool(run._states[1]["tail_hit"]) and bool(run._states[2]["tail_hit"]), "AUTO completes simultaneous paths through ordered checks")
-	check(int(run._tier_counts["PERFECT"]) == 2, "AUTO keeps both tails inside the perfect window")
+	check(run._path_full == 2 and run._judged_total == 2, "AUTO keeps both tails FULL")
 
 	_reset(run, chart)
 	run._queue_path_motion(head, 1000.0)
@@ -448,6 +602,15 @@ func _test_playtest() -> void:
 	tracker = run._states[1]["path_tracker"]
 	check(tracker.coverage == 0.0 and run._preview.path_cuts.is_empty(), "restart resets judgement and visual progress")
 	check(not run._preview.is_processing(), "preview geometry is advanced by the playtest once per frame")
+	# 身体走完但覆盖率不到 9 成（跳过太多组）：尾判只能是 FRAY，不是 FULL。
+	tracker.next_gate = tracker.group_count
+	tracker.coverage = PathProgress.FULL_COVERAGE - 0.05
+	run._states[1]["path_finish_ms"] = 2000.0
+	check(run._path_tail_state(run._states[1], tracker) == "FRAY",
+		"a finished body with low coverage is FRAY")
+	tracker.coverage = 1.0
+	check(run._path_tail_state(run._states[1], tracker) == "FULL",
+		"a finished body with real coverage is FULL")
 	var short_chart := _chart()
 	var short_note := short_chart.notes[0]
 	short_note.end_beat = 2.4
@@ -471,6 +634,8 @@ func _test_playtest() -> void:
 	run._key_presses.append(Playtest.auto_press_payload(1000.0, off_center_head, short_note.angle, KEY_A))
 	_at(run, 1000.0, off_center_head)
 	check(bool(run._states[1]["head_hit"]), "head accepts its normal hit-area tolerance")
+	check(run._judged_total == 0, "the Path head adds no note count")
+	check(run._accuracy_sum > 0.0, "the Path head adds its half accuracy weight")
 	check(run._preview.path_cuts.is_empty(), "hitting the head does not erase the trail")
 	tracker = run._states[1]["path_tracker"]
 	check(tracker.next_index > 1, "accepted off-centre head does not leave the body blocked at checkpoint zero")
@@ -507,6 +672,68 @@ func _test_playtest() -> void:
 	await process_frame
 
 
+## 高频鼠标：一帧最多保留 16 个 motion，按顺序喂给 Path；按键事件不被合并、顺序不变。
+func _test_input_coalescing() -> void:
+	var chart := _chart()
+	var run := Playtest.new()
+	run.path_input_logging = false
+	root.add_child(run)
+	await process_frame
+	_reset(run, chart)
+	var to_screen := run._preview.get_global_transform_with_canvas()
+	var wanted := Vector2(420, 260)
+	for i in 100:
+		var motion := InputEventMouseMotion.new()
+		motion.position = to_screen * (wanted + Vector2(float(i), 0.0))
+		run._input(motion)
+	check(run._path_motion_samples.size() == Playtest.LIVE_MOTION_PER_FRAME,
+		"100 same-frame motions keep the capped 16 path samples (got %d)" % run._path_motion_samples.size())
+	var last := wanted + Vector2(99, 0)
+	check((run._path_motion_samples[-1]["point"] as Vector2).distance_to(last) < 0.01,
+		"the capped sample keeps the latest position")
+
+	# 中间夹按键：按键样本用它自己的位置，后面的移动不能覆盖它。
+	run._clear_path_motion_samples()
+	var app := root.get_node_or_null("App")
+	var mouse_keys_before := bool(app.mouse_keys) if app != null else true
+	if app != null:
+		app.mouse_keys = true
+	var before := Vector2(200, 180)
+	var press_at := Vector2(260, 210)
+	var after := Vector2(320, 240)
+	for p in [before, before + Vector2(4, 0)]:
+		var move := InputEventMouseMotion.new()
+		move.position = to_screen * p
+		run._input(move)
+	var click := InputEventMouseButton.new()
+	click.button_index = MOUSE_BUTTON_LEFT
+	click.pressed = true
+	click.position = to_screen * press_at
+	run._input(click)
+	var tail_move := InputEventMouseMotion.new()
+	tail_move.position = to_screen * after
+	run._input(tail_move)
+	check(run._path_motion_samples.size() == 4,
+		"two motions, a press and a tail motion keep four samples (got %d)" % run._path_motion_samples.size())
+	check((run._path_motion_samples[0]["point"] as Vector2).distance_to(before) < 0.01,
+		"the first motion keeps its own position")
+	check((run._path_motion_samples[1]["point"] as Vector2).distance_to(before + Vector2(4, 0)) < 0.01,
+		"the second motion keeps its own position")
+	check((run._path_motion_samples[2]["point"] as Vector2).distance_to(press_at) < 0.01,
+		"the press sample keeps the click position")
+	check((run._path_motion_samples[3]["point"] as Vector2).distance_to(after) < 0.01,
+		"motion after the press is not merged backwards")
+	var presses: Array = run._key_presses
+	check(not presses.is_empty() and (presses[-1]["mouse"] as Vector2).distance_to(press_at) < 0.01,
+		"press judgement uses the click-time position")
+	check((run._path_motion_samples[-1]["point"] as Vector2).distance_to(after) < 0.01,
+		"the final path position matches the raw event stream")
+	if app != null:
+		app.mouse_keys = mouse_keys_before
+	run.queue_free()
+	await process_frame
+
+
 ## 金键：窗口内光标在场只预备，到判定线才结算；越界才是 MISS，且不进 BIA。
 func _test_tap_like_path() -> void:
 	var chart := _chart()
@@ -525,7 +752,7 @@ func _test_tap_like_path() -> void:
 	run._judge_path(note, tms, note.beat, Vector2.INF)
 	check(bool(run._states[note.id]["done"]), "tap-like path completes at the head")
 	check(bool(run._states[note.id]["tail_judged"]), "tap-like path has no tail phase")
-	check(int(run._tier_counts["PERFECT"]) == 1, "tap-like path scores one head judgement")
+	check(int(run._tier_counts["CRITICAL"]) + int(run._tier_counts["PERFECT"]) == 1, "tap-like path scores one head judgement")
 	check(run._preview.path_cuts.is_empty(), "tap-like path never erases a trail")
 	run.setup(chart, 0.0, "")
 	run.set_process(false)
@@ -597,10 +824,29 @@ func _test_bell_judgement() -> void:
 		"a single frame sweeping across the gold note arms it")
 	run._judge_bell(band, target, beat, point)
 	check(bool(run._states[1]["done"]), "the gold note resolves on the judgement line")
-	check(int(run._tier_counts["PERFECT"]) == 1, "presence scores a PERFECT")
+	check(int(run._tier_counts.get("PERFECT", 0)) == 1,
+		"sweeping across the gold note 105ms early still scores PERFECT")
 	check(run._combo == 1, "a gold note adds combo")
-	check(run._errors.is_empty(), "a gold note never feeds BIA")
+	check(run._errors.size() == 0, "a gold note feeds no timing sample")
 	run.queue_free()
+	await process_frame
+
+	# 停在键上也只是“在场”，到线统一 PERFECT，不再按最近接触时刻分档。
+	var parked := Playtest.new()
+	parked.path_input_logging = false
+	root.add_child(parked)
+	await process_frame
+	parked.setup(chart, 0.0, "")
+	parked.set_process(false)
+	parked._preview.prepare_playtest_frame(beat, 0.0)
+	parked._judge_bell(band, target - 105.0, beat, point)
+	parked._judge_bell(band, target - 40.0, beat, point)
+	parked._judge_bell(band, target, beat, point)
+	check(bool(parked._states[1]["done"]), "a parked cursor still resolves on the line")
+	check(int(parked._tier_counts.get("PERFECT", 0)) == 1,
+		"a parked cursor scores PERFECT")
+	check(parked._errors.size() == 0, "a parked cursor feeds no timing sample")
+	parked.queue_free()
 	await process_frame
 
 	var miss := Playtest.new()
@@ -739,9 +985,10 @@ func _test_press_interval() -> void:
 	run.setup(chart, 0.0, "")
 	run.set_process(false)
 	run._last_frame_ms = 33.0
+	run._last_judge_ms = 967.0
 	var span: Vector2 = run._input_interval(1000.0)
-	check(is_equal_approx(span.y - span.x, 33.0), "a press spans the last frame")
-	run._last_frame_ms = 400.0
+	check(is_equal_approx(span.y - span.x, 33.0), "a press spans the judge-clock gap")
+	run._last_judge_ms = 0.0
 	check(is_equal_approx(run._input_interval(1000.0).x, 1000.0 - Playtest.INPUT_SPAN_MAX_MS), "a long stall stops widening at the cap")
 	run._preview.prepare_playtest_frame(1.0, 0.0)
 	var point: Vector2 = run._preview.note_head_screen(tap, 1.0)
@@ -817,3 +1064,49 @@ func _test_real_motion() -> void:
 	run.queue_free()
 	await process_frame
 	app.playtest_offset_ms = 0.0
+
+
+## 卡顿后的时钟行为：判定只认音频拍；画面落后不超过 VISUAL_SNAP_MS 时逐帧追，
+## 超过就直落回音频（否则画的和判的会差快一秒）。
+func _test_catchup_beat_sync() -> void:
+	var chart := _chart()
+	var run := Playtest.new()
+	run.path_input_logging = false
+	root.add_child(run)
+	await process_frame
+	run.setup(chart, 0.0, "")
+	run.set_process(false)
+	run._preview.mouse_tilt = false
+	var base_ms := chart.timing.beat_to_chart_ms(2.0)
+	run._visual_ms = base_ms
+	run._last_chart_ms = -INF
+	run._clock.start(base_ms, Time.get_ticks_usec())
+	run._process(1.0 / 60.0)
+	check(is_equal_approx(run._preview.time_beat, run._judge_beat_now),
+		"a normal frame judges at the drawn beat")
+	# 小卡顿 100ms：画面逐帧追，判定仍按音频拍。
+	run._clock.start(base_ms + 100.0, Time.get_ticks_usec())
+	run._process(1.0 / 60.0)
+	var lag := run._last_chart_ms - run._visual_ms
+	check(lag > 20.0, "a 100ms hitch leaves the display behind the audio clock")
+	check(is_equal_approx(run._judge_beat_now, chart.timing.chart_ms_to_beat(run._last_chart_ms)),
+		"judgement uses the audio beat while the display catches up")
+	var frames := 0
+	while frames < 60 and run._last_chart_ms - run._visual_ms > 0.001:
+		frames += 1
+		run._clock.start(run._last_chart_ms + 1000.0 / 60.0, Time.get_ticks_usec())
+		run._process(1.0 / 60.0)
+	check(frames > 1, "a short hitch takes more than one frame to catch up")
+	check(is_equal_approx(run._visual_ms, run._last_chart_ms), "the display converges to the audio clock")
+	# 长卡顿 500ms：直接落回音频，画面不再落后。
+	var before := run._last_chart_ms
+	run._clock.start(before + 500.0, Time.get_ticks_usec())
+	run._process(1.0 / 60.0)
+	check(absf(run._last_chart_ms - run._visual_ms) < 1.0,
+		"a long hitch snaps the display to the audio clock")
+	check(is_equal_approx(run._judge_beat_now, chart.timing.chart_ms_to_beat(run._last_chart_ms)),
+		"judgement follows the audio clock through a long hitch")
+	check(absf(run._last_chart_ms - run._visual_ms) <= VisualClock.SNAP_MS,
+		"the display clock rejoins the audio clock")
+	run.queue_free()
+	await process_frame

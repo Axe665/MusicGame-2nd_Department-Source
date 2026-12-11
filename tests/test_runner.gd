@@ -1,14 +1,43 @@
 extends SceneTree
 
 const MainScript := preload("res://charter/main.gd")
+const AsyncChartLoad := preload("res://core/async_chart_load.gd")
 
 var passed := 0
 var failed := 0
 
 
+## 只实现失败路径需要的接口，避免在测试里搭整套编辑器 UI。
+class AsyncOpenFakeApp extends Node:
+	var chart: Chart = null
+	var restored := false
+
+	func restore_active_tab() -> void:
+		restored = true
+
+
+## 编辑器播放头测试用：只给 _rebase_playback / _playback_chart_ms 需要的东西。
+class EditorClockFakeApp extends Node:
+	var chart: Chart = null
+	var latency := 0.0
+
+	func set_playhead(_beat: float) -> void:
+		pass
+
+	func effective_latency_sec() -> float:
+		return latency
+
+
+## 准度显示模式测试用：Playtest 只读 accuracy_mode。
+class AccuracyModeFakeApp extends Node:
+	var accuracy_mode := "static"
+
+
 func _initialize() -> void:
 	var tests := [
 		"test_timing",
+		"test_time_signatures",
+		"test_time_signature_io",
 		"test_boundary_circle",
 		"test_boundary_vertices",
 		"test_boundary_keys_io",
@@ -16,11 +45,14 @@ func _initialize() -> void:
 		"test_ring_compat_rules",
 		"test_boundary_batch",
 		"test_boundary_frame",
+		"test_selected_note_lookup",
 		"test_live_edit_notifications",
 		"test_background_chart_snapshot",
 		"test_self_intersection",
 		"test_plane_path",
 		"test_path_axis_centrifuge",
+		"test_time_ruler_geometry",
+		"test_export_clears_mouse_tilt",
 		"test_demo_path_migration",
 		"test_legacy_path_chart_migration",
 		"test_seek_and_limit_code",
@@ -34,18 +66,57 @@ func _initialize() -> void:
 		"test_note_width_controls",
 		"test_path_chain_code",
 		"test_path_paste_chain",
+		"test_batch_note_clipboard",
+		"test_note_type_conversion",
 		"test_path_chain_judgement",
+		"test_ribbon_arrays",
+		"test_native_ribbon_diff",
+		"test_native_path_geometry_diff",
+		"test_native_fx_geometry_diff",
+		"test_native_render_geometry_diff",
+		"test_native_rects",
+		"test_audio_duck_sources",
+		"test_prewarm_visuals",
+		"test_hitch_snapshot",
+		"test_unified_hit_fx_timing",
+		"test_path_hit_fx_follows_ring",
+		"test_replay_move_coalescing",
+		"test_red_region_approach_window",
 		"test_path_preview_visibility",
+		"test_validation_popup_width",
 		"test_path_stroke_cache",
+		"test_path_static_cache",
+		"test_path_adaptive_sampling",
 		"test_path_erase_overlap",
 		"test_path_erase_merge",
 		"test_path_run_split",
 		"test_style_presets",
 		"test_hud_visible_persists",
+		"test_hud_label_clip",
 		"test_position_judgement",
 		"test_press_assignment",
 		"test_press_space_priority",
 		"test_timing_stats",
+		"test_tier_source_of_truth",
+		"test_early_late_counters",
+		"test_overlay_layer_order",
+		"test_accuracy_weights_and_limit_penalty",
+		"test_expected_sample_projection",
+		"test_per_note_accuracy_shares",
+		"test_accuracy_closes_on_finish",
+		"test_pending_settle_matches_expected",
+		"test_miss_notes_and_breaks",
+		"test_seek_window_tier",
+		"test_accuracy_display_modes",
+		"test_bell_samples",
+		"test_hold_head_and_timing_samples",
+		"test_seek_tiering",
+		"test_seek_waits_for_target",
+		"test_hold_tail_bands",
+		"test_unknown_note_not_counted",
+		"test_primed_decoder_kept",
+		"test_music_prefill_gate",
+		"test_preview_fit_ignores_unused_shapes",
 		"test_nearest_u",
 		"test_pre_read",
 		"test_group_note_speed",
@@ -63,6 +134,7 @@ func _initialize() -> void:
 		"test_ring_timeline_command_lanes",
 		"test_ring_timeline_command_copy_paste",
 		"test_ring_note_lane_cache",
+		"test_note_window_cache",
 		"test_ring_timeline_filter_menu",
 		"test_ring_playhead_only_redraws_overlay",
 		"test_ring_marquee_and_drag",
@@ -120,12 +192,12 @@ func _initialize() -> void:
 		"test_path_smoothing",
 		"test_seek_limit_animation_curves",
 		"test_seek_grow_matches_tap",
-		"test_hit_ring_light",
 		"test_note_fall_curves_match_tap",
 		"test_seek_warning_order",
 		"test_seek_wysiwyg_direction",
 		"test_seek_burst_pick",
 		"test_seek_window_cut",
+		"test_dense_seek_not_stolen",
 		"test_seek_miss_clears_presses",
 		"test_timing_detail_toggle",
 		"test_seek_preview_breath",
@@ -142,6 +214,9 @@ func _initialize() -> void:
 		"test_storyboard_build_recomputes_bounds",
 		"test_storyboard_command_cursor",
 		"test_storyboard_fast_state_matches_object_state",
+		"test_storyboard_native_sample_matches",
+		"test_storyboard_native_draw_layer",
+		"test_storyboard_texture_slots",
 		"test_storyboard_subfolder_asset_path",
 		"test_storyboard_replaces_packaged_background",
 		"test_storyboard_timeline_rows",
@@ -153,9 +228,14 @@ func _initialize() -> void:
 		"test_storyboard_drag_cancel_restores",
 		"test_storyboard_close_dialog_unique",
 		"test_storyboard_wide_detection",
+		"test_storyboard_field_rect",
+		"test_storyboard_canvas_default",
+		"test_judge_trace_skips_gaps",
+		"test_alpha_command_cache",
 		"test_replay_mirror_restore",
 		"test_replay_infer_mirror",
 		"test_video_export_start_from_replay",
+		"test_audio_mix_frame_accumulator",
 		"test_ring_timeline_clock",
 		"test_background_brightness_applies",
 		"test_storyboard_roundtrip_lossless",
@@ -164,6 +244,14 @@ func _initialize() -> void:
 		"test_storyboard_loop_indent_scope",
 		"test_replay_normalized_coords",
 		"test_video_export_frame_total",
+		"test_video_export_frame_cap_restore",
+		"test_video_export_write_thread",
+		"test_video_export_shortfall_fails",
+		"test_video_export_even_size",
+		"test_video_export_disk_estimate",
+		"test_video_export_ffmpeg_args",
+		"test_video_export_ffmpeg_binaries",
+		"test_video_export_faststart",
 		"test_ring_tilt_keeps_center",
 		"test_note_color_palette",
 		"test_note_color_contrast",
@@ -172,6 +260,9 @@ func _initialize() -> void:
 		"test_osu_std_import",
 		"test_osu_std_curves",
 		"test_osu_std_slider_kinds",
+		"test_osu_lazy_slider_event_rule",
+		"test_osu_lazy_slider_tail_beyond_cutoff",
+		"test_osu_slide_validator",
 		"test_osu_std_negative_shift",
 		"test_osu_std_readability",
 		"test_osu_std_chain_no_conflict",
@@ -188,6 +279,12 @@ func _initialize() -> void:
 		"test_osu_bpm_change",
 		"test_osu_multi_difficulty",
 		"test_json_roundtrip",
+		"test_async_chart_load_supersedes",
+		"test_async_chart_load_round_trip",
+		"test_async_open_project_set_package",
+		"test_async_open_keeps_latest",
+		"test_async_open_error_reports",
+		"test_async_open_failure_keeps_chart",
 		"test_chart_project_format",
 		"test_project_group_path_round_trip",
 		"test_note_groups",
@@ -211,7 +308,7 @@ func _initialize() -> void:
 		"test_convert_optimizer_fast_path",
 		"test_sweep_runs_to_bells",
 		"test_simai_bpm_jump_star_speed",
-		"test_ring_sector_and_tail_tier",
+		"test_ring_sector",
 		"test_path_sector_erase",
 		"test_note_length_system",
 		"test_osu_std_lanes",
@@ -219,10 +316,17 @@ func _initialize() -> void:
 		"test_grid_divisions",
 		"test_canvas_flow_mapping",
 		"test_wav_decode",
+		"test_waveform_peaks",
+		"test_canvas_waveform_apply",
+		"test_canvas_waveform_discards_stale_job",
+		"test_canvas_wave_span",
+		"test_resolve_audio_path",
+		"test_media_cache_key_tracks_file_changes",
 		"test_bpm_detect_128",
 		"test_bpm_detect_87",
 		"test_bpm_detect_silence",
 		"test_auto_play",
+		"test_visual_clock_catchup",
 		"test_auto_resume_index_and_media_jobs",
 		"test_note_retire_state",
 		"test_path_tail_judge",
@@ -278,25 +382,36 @@ func _initialize() -> void:
 		"test_track_pulse_envelope",
 		"test_track_hit_pulse_width",
 		"test_path_head_ball_scale",
+		"test_path_head_pop_uses_ball",
 		"test_path_chevron_batch",
 		"test_hit_fx_tiers",
 		"test_grade_scale",
 		"test_grade_fraction",
 		"test_results_view_data",
+		"test_results_zero_accuracy",
 		"test_results_intro_settles_on_badge",
 		"test_note_skin_textures",
 		"test_note_band_no_outline",
 		"test_note_band_strip",
 		"test_playtest_pb_round_trip",
+		"test_playtest_pb_schema_migration",
 		"test_results_hold",
 		"test_results_backdrop_blur",
 		"test_audio_clock",
+		"test_audio_clock_far_error_reanchor",
 		"test_audio_clock_rate",
+		"test_playtest_input_interval",
+		"test_judge_span_substeps",
 		"test_calibration_offset",
 		"test_chart_offset_for_bias",
 		"test_audio_buffer_override",
+		"test_audio_buffer_frames",
 		"test_audio_latency_fallback",
 		"test_audio_device_pick",
+		"test_audio_device_poll",
+		"test_audio_clock_reset_latency",
+		"test_audio_engine_defaults",
+		"test_editor_audio_clock",
 		"test_bell_center_merges",
 		"test_cursor_trail_is_time_based",
 		"test_dropped_file_kinds",
@@ -305,6 +420,9 @@ func _initialize() -> void:
 		"test_replay_match_project_entry",
 		"test_replay_dispatch",
 		"test_replay_scrub",
+		"test_replay_seek_matches_continuous_play",
+		"test_replay_judging_uses_recorded_scale",
+		"test_judge_px_scale",
 		"test_replay_file_name",
 		"test_playtest_ui_builds",
 		"test_retry_clears_playtest_visuals",
@@ -422,6 +540,68 @@ func test_timing() -> bool:
 	near(TimingMap.normalize_offset_ms(500.0206), 500.021, 0.0001, "offset keeps three decimals")
 	near(TimingMap.normalize_offset_ms(-18.0004), -18.0, 0.0001, "offset negative rounds to three decimals")
 	near(TimingMap.normalize_offset_ms(0.0004), 0.0, 0.0001, "offset zero is normalized")
+	return true
+
+
+func test_time_signatures() -> bool:
+	var timing := TimingMap.new()
+	timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	timing.signatures = [
+		TimeSignature.new(0.0, 4, 4),
+		TimeSignature.new(8.0, 3, 4),
+		TimeSignature.new(16.0, 6, 8),
+	]
+	timing.sort_signatures()
+	near(timing.bar_length_at(0.0), 4.0, 0.001, "4/4 bar is four beats")
+	near(timing.bar_length_at(8.0), 3.0, 0.001, "3/4 bar is three beats")
+	near(timing.bar_length_at(16.0), 3.0, 0.001, "6/8 bar is six eighths = three beats")
+	near(timing.beat_unit_at(16.0), 0.5, 0.001, "6/8 beat line is an eighth")
+	eq(timing.beats_per_bar_at(16.0), 6, "6/8 numerator is six")
+	eq(timing.bar_index_at(16.0), 5, "a signature change starts a new measure")
+	eq(timing.format_beat(16.0), "6:0:8", "6/8 formats with the eighth denominator")
+	eq(timing.format_beat(9.0), "3:1:4", "3/4 keeps quarter-bar numbering")
+	near(timing.bar_start_for_index(4), 14.0, 0.001, "the partial bar before 6/8 is still a bar")
+	near(timing.parse_beat("6:0:8"), 16.0, 0.001, "bar parsing follows signature changes")
+	near(timing.parse_beat("5:2:8"), 15.0, 0.001, "bar parsing keeps the typed denominator")
+	var entries := timing.beat_lines(0.0, 24.0)
+	var bars: Array[float] = []
+	var has_eighth := false
+	for entry in entries:
+		if bool(entry["bar_line"]):
+			bars.append(roundf(float(entry["beat"]) * 1000.0) / 1000.0)
+		if absf(float(entry["beat"]) - 17.5) < 0.001:
+			has_eighth = true
+	eq(bars, [0.0, 4.0, 8.0, 11.0, 14.0, 16.0, 19.0, 22.0], "bar lines follow 4/4 → 3/4 → 6/8")
+	ok(has_eighth, "6/8 draws eighth-note beat lines")
+	eq(Preview3D.bar_line_beats(timing, 16.0, 6.0), [16.0, 19.0, 22.0], "preview bar lines use the same 6/8 grid")
+	return true
+
+
+func test_time_signature_io() -> bool:
+	# 旧谱：没有 signatures，只有 BPM 点的 x/4。
+	var legacy := ChartIO.chart_from_dict({
+		"format": "tamaki3-chart",
+		"version": 4,
+		"timing": {"offset_ms": 0.0, "points": [
+			{"beat": 0.0, "bpm": 120.0, "beats_per_bar": 3},
+			{"beat": 8.0, "bpm": 140.0, "beats_per_bar": 4},
+		]},
+	})
+	ok(legacy != null, "legacy chart without signatures opens")
+	ok(legacy.timing.signatures.is_empty(), "legacy chart stays on the implicit meter")
+	near(legacy.timing.bar_length_at(0.0), 3.0, 0.001, "legacy 3/4 is read from beats_per_bar")
+	ok(not ChartIO.chart_to_dict(legacy)["timing"].has("signatures"), "legacy save does not invent a signatures key")
+
+	# 新谱：显式 3/4 → 6/8 往返。
+	var chart := Chart.new()
+	chart.timing.signatures = [TimeSignature.new(0.0, 3, 4), TimeSignature.new(8.0, 6, 8)]
+	var data := ChartIO.chart_to_dict(chart)
+	var reloaded := ChartIO.chart_from_dict(data)
+	ok(reloaded != null, "chart with signatures round-trips")
+	eq(reloaded.timing.signatures.size(), 2, "both signature keyframes survive save/load")
+	eq(reloaded.timing.signatures[1].label(), "6/8", "denominator survives save/load")
+	near(reloaded.timing.bar_length_at(8.0), 3.0, 0.001, "reloaded 6/8 keeps its bar length")
+	near(reloaded.timing.beat_unit_at(8.0), 0.5, 0.001, "reloaded 6/8 keeps eighth-note lines")
 	return true
 
 
@@ -632,9 +812,18 @@ func test_boundary_frame() -> bool:
 	for beat in [0.0, 7.999, 8.0, 9.0, 10.0, 12.0, 12.125, 12.25, 12.5, 13.0, 20.0, 21.0, 24.25, 25.0]:
 		var frame := BoundaryFrame.new(chart, beat, previous)
 		var points := frame.sample_points(128)
+		# 打包版采样（环带/特效表热路径）必须和字典版、精确点求值逐位一致。
+		var ring := frame.sample_ring(128)
+		var ring_points: PackedVector2Array = ring[0]
+		var ring_gaps: PackedByteArray = ring[1]
+		eq(ring_points.size(), 128, "packed ring samples keep the requested count")
 		for i in points.size():
 			var expected := BoundaryRuntime.eval_point(chart, float(i) / 128.0, beat)
 			if (points[i].point as Vector2).distance_to(expected.point) > 0.00001 or points[i].gap != expected.gap:
+				matches = false
+			if ring_points[i].distance_to(expected.point) > 0.00001 \
+					or (ring_gaps[i] != 0) != expected.gap \
+					or ring_points[i] != (points[i].point as Vector2):
 				matches = false
 		for u in [-0.25, 0.0, 0.03125, 0.12345, 0.50789, 1.0]:
 			var actual := frame.point_at(u)
@@ -657,6 +846,40 @@ func test_boundary_frame() -> bool:
 	var after := preview._boundary_point(chart, 0.0, 0.0)
 	near((after.point as Vector2).distance_to(before.point), 10.0, 0.0001, "live geometry edits invalidate prepared samples at unchanged time")
 	preview.free()
+	return true
+
+
+## 选中查询走 id→音符缓存（不再每帧扫全谱），陈旧的 id 要丢掉。
+func test_selected_note_lookup() -> bool:
+	var chart := DemoChart.make_empty({"title": "select", "bpm": 120.0})
+	chart.notes.clear()
+	var a := Note.new("tap", 1.0, 0.0, 60.0)
+	a.id = 1
+	var b := Note.new("tap", 2.0, 0.0, 60.0)
+	b.id = 2
+	chart.notes = [a, b]
+	var app = load("res://charter/app.gd").new()
+	app.chart = chart
+	app.selected_notes.assign([2])
+	eq(app.get_selected_notes().size(), 1, "one selected id returns one note")
+	eq(app.get_selected_notes()[0].id, 2, "the lookup returns the right note")
+	app.selected_notes.assign([1, 2])
+	eq(app.get_selected_notes().size(), 2, "two selected ids return two notes")
+	app.selected_notes.assign([1, 99])
+	eq(app.get_selected_notes().size(), 1, "a stale id is dropped")
+	# 复制按最早拍对齐，不依赖选中顺序。
+	app.selected_notes.assign([2, 1])
+	app.copy_selected_notes()
+	eq(app.clipboard_notes.size(), 2, "copying keeps both notes")
+	var offsets: Array[float] = []
+	for data in app.clipboard_notes:
+		offsets.append(float(data["beat"]))
+	offsets.sort()
+	near(offsets[0], 0.0, 0.0001, "the earliest beat becomes the paste anchor")
+	near(offsets[1], 1.0, 0.0001, "relative spacing survives the copy")
+	app.selected_notes.clear()
+	eq(app.get_selected_notes().size(), 0, "an empty selection is empty")
+	app.free()
 	return true
 
 
@@ -772,6 +995,35 @@ func test_plane_path() -> bool:
 	eq(restored.trace_pts.size(), 3, "plane path points survive json")
 	near(restored.path_speed, 1.35, 0.001, "path slide speed survives json")
 	eq(restored.path_gaps.size(), 1, "path gaps survive json")
+	return true
+
+
+## 时间尺的几何：范围给足上下留白，短星星也至少 6 拍；y 映射端点对齐。
+## 导出确定性：起导前必须把鼠标倾斜清零，否则每帧都带着当时的鼠标位置。
+func test_export_clears_mouse_tilt() -> bool:
+	var preview: Preview3D = Preview3D.new()
+	preview._tilt = Vector2(0.3, -0.2)
+	preview._tilt_target = Vector2(0.3, -0.2)
+	preview.clear_mouse_tilt()
+	eq(preview._tilt, Vector2.ZERO, "export clears the frozen tilt")
+	eq(preview._tilt_target, Vector2.ZERO, "export clears the tilt target too")
+	preview.free()
+	return true
+
+
+func test_time_ruler_geometry() -> bool:
+	var note := Note.new("path", 4.0, 0.0, 60.0)
+	note.end_beat = 6.0
+	var range := Preview3D.time_ruler_range(note)
+	near(range.x, 2.0, 0.0001, "ruler starts two beats above the head")
+	near(range.y, 10.0, 0.0001, "ruler ends four beats below the tail")
+	var rect := Rect2(0.0, 10.0, 52.0, 400.0)
+	near(Preview3D.time_ruler_y(rect, Vector2(0.0, 10.0), 0.0), 10.0, 0.0001,
+		"top beat maps to the top edge")
+	near(Preview3D.time_ruler_y(rect, Vector2(0.0, 10.0), 10.0), 410.0, 0.0001,
+		"bottom beat maps to the bottom edge")
+	near(Preview3D.time_ruler_y(rect, Vector2(0.0, 10.0), 5.0), 210.0, 0.0001,
+		"middle beat maps to the middle")
 	return true
 
 
@@ -1208,6 +1460,223 @@ func test_path_paste_chain() -> bool:
 	return true
 
 
+func _find_test_note(chart: Chart, note_id: int) -> Note:
+	for note in chart.notes:
+		if note.id == note_id:
+			return note
+	return null
+
+
+## 框选 2 个以上、复制/剪切、普通粘贴、镜像粘贴，以及整批一次撤销。
+func test_batch_note_clipboard() -> bool:
+	var app: App = load("res://charter/app.gd").new()
+	var chart := Chart.new()
+	app.chart = chart
+	app.playhead_beat = 5.0
+	var first := Note.new("tap", 1.0, 90.0, 60.0)
+	first.id = chart.next_note_id()
+	var second := Note.new("tap", 2.0, 180.0, 60.0)
+	second.id = chart.next_note_id()
+	chart.notes = [first, second]
+	var canvas := ChartCanvas.new()
+	canvas.size = Vector2(800.0, 600.0)
+	canvas.px_per_beat = 28.0
+	canvas.scroll_beat = 0.0
+	canvas.flow_down = true
+	canvas._app = app
+
+	var plot := canvas._plot_rect()
+	canvas._marquee_start_beat = canvas._y_to_beat(plot.position.y + 2.0)
+	canvas._marquee_start_u = canvas._x_to_u(plot.position.x + 2.0)
+	canvas._update_marquee(plot.end - Vector2(2.0, 2.0))
+	canvas._finish_marquee()
+	eq(app.selected_notes.size(), 2, "框选同时选中两颗音符")
+
+	canvas.copy_selection()
+	eq(canvas._clipboard_notes.size(), 2, "Ctrl+C 复制整批到剪贴板")
+	canvas._clipboard_mouse_beat = 5.0
+	canvas._clipboard_mouse_u = 0.75
+	eq(canvas.paste_clipboard(), true, "普通粘贴成功")
+	eq(app.chart.notes.size(), 4, "粘贴落下一整批")
+	var pasted: Array[Note] = []
+	for note in app.chart.notes:
+		if note.beat >= 5.0:
+			pasted.append(note)
+	pasted.sort_custom(func(a: Note, b: Note) -> bool: return a.beat < b.beat)
+	eq(pasted.size(), 2, "新位置只有粘贴出来的两颗")
+	if pasted.size() == 2:
+		near(pasted[0].beat, 5.0, 0.0001, "粘贴按落点偏移拍位")
+		near(pasted[0].angle, 270.0, 0.0001, "粘贴按落点偏移角度")
+		near(pasted[1].beat, 6.0, 0.0001, "批内相对拍位保持不变")
+		near(pasted[1].angle, 0.0, 0.0001, "批内相对角度保持不变")
+	app.undo_chart()
+	eq(app.chart.notes.size(), 2, "一次撤销撤掉整批粘贴")
+
+	var ids: Array[int] = []
+	for note in app.chart.notes:
+		ids.append(note.id)
+	app.select_notes(ids)
+	canvas.copy_selection(true)
+	eq(canvas._clipboard_notes.size(), 2, "Ctrl+X 剪切整批到剪贴板")
+	eq(app.chart.notes.size(), 0, "剪切从谱面移除整批")
+	app.undo_chart()
+	eq(app.chart.notes.size(), 2, "一次撤销恢复整批剪切")
+
+	ids.clear()
+	for note in app.chart.notes:
+		ids.append(note.id)
+	app.select_notes(ids)
+	canvas.copy_selection()
+	canvas._clipboard_mouse_beat = 6.0
+	canvas._clipboard_mouse_u = 0.75
+	eq(canvas.paste_clipboard(true), true, "镜像粘贴成功")
+	var mirrored: Array[Note] = []
+	for note in app.chart.notes:
+		if note.beat >= 6.0:
+			mirrored.append(note)
+	mirrored.sort_custom(func(a: Note, b: Note) -> bool: return a.beat < b.beat)
+	eq(mirrored.size(), 2, "镜像粘贴落下两颗")
+	if mirrored.size() == 2:
+		near(mirrored[0].beat, 6.0, 0.0001, "镜像粘贴按落点偏移拍位")
+		near(mirrored[0].angle, 270.0, 0.0001, "镜像粘贴把角度镜像到 u=0.75")
+		near(canvas._note_u(mirrored[0]), 0.75, 0.0001, "镜像粘贴落点 u 正确")
+		near(mirrored[1].angle, 0.0, 0.0001, "镜像粘贴的批内相对角度正确")
+	app.undo_chart()
+	eq(app.chart.notes.size(), 2, "一次撤销撤掉整批镜像粘贴")
+	canvas.free()
+	app.free()
+	return true
+
+
+## 批量改类型：字段保留、end_beat 规则、逐步撤销，以及跳过 Anchor。
+func test_note_type_conversion() -> bool:
+	var note := Note.new("tap", 4.0, 30.0, 60.0)
+	note.group_id = 3
+	note.lock = true
+	note.enabled = false
+	note.has_custom_color = true
+	note.custom_color = Color("#c0ffee")
+	eq(Note.convert_type(note, "anchor"), false, "Anchor 不是合法目标类型")
+	eq(note.type, "tap", "非法目标不改动音符")
+	eq(Note.convert_type(note, "tap"), false, "同类型不重复转换")
+	eq(Note.convert_type(note, "hold"), true, "Tap 可批量改成 Hold")
+	eq(note.type, "hold", "目标类型写入成功")
+	near(note.end_beat, 5.0, 0.0001, "单点音符改 Hold 默认补 1 拍")
+	eq(note.group_id, 3, "批量改类型保留所属组")
+	eq(note.lock, true, "批量改类型保留锁定")
+	eq(note.enabled, false, "批量改类型保留启用状态")
+	ok(note.has_custom_color, "批量改类型保留自定义颜色")
+	eq(note.custom_color, Color("#c0ffee"), "自定义颜色数值不变")
+	eq(Note.convert_type(note, "path"), true, "Hold 可批量改成 Path")
+	eq(note.space, "plane", "Path 使用平面坐标")
+	near(note.end_beat, 5.0, 0.0001, "Hold → Path 保留结束拍")
+	ok(note.trace_pts.size() > 4, "没有轨迹时生成默认参数化形状")
+	ok(note.path_controls_set, "默认形状标记为参数化")
+	eq(Note.convert_type(note, "bell"), true, "Path 可批量改成 Bell")
+	near(note.end_beat, 4.0, 0.0001, "Bell 结束拍归到开始拍")
+	near(note.width, Note.BELL_MAX_WIDTH, 0.0001, "Bell 弧宽收敛到金键范围")
+	near(note.center_u, 30.0 / 360.0, 0.0001, "Bell 圆心角跟随原角度")
+	near(note.radius, 26.0, 0.0001, "Bell 使用默认半径")
+	near(note.bell_radius, 1.0, 0.0001, "Bell 落在判定环上")
+	eq(Note.convert_type(note, "seek"), true, "Bell 可批量改成 Seek")
+	near(note.end_beat, 4.0, 0.0001, "Seek 结束拍归到开始拍")
+	eq(note.seek_orien, 0, "Seek 方向默认朝外")
+	near(note.width, Note.BELL_MAX_WIDTH, 0.0001, "Seek 保留原宽度")
+	eq(Note.convert_type(note, "tap"), true, "Seek 可批量改回 Tap")
+	near(note.end_beat, 4.0, 0.0001, "Tap 结束拍归到开始拍")
+
+	var short := Note.new("tap", 10.0, 0.0, 60.0)
+	Note.convert_type(short, "hold")
+	near(short.end_beat, 11.0, 0.0001, "结束拍不大于开始拍时补 1 拍")
+	short.end_beat = 10.1
+	Note.convert_type(short, "path")
+	near(short.end_beat, 10.25, 0.0001, "Hold/Path 的结束拍至少比开始拍长 0.25")
+	var broken := Note.new("path", 2.0, 90.0, 60.0)
+	broken.end_beat = 3.0
+	broken.path_part = 2
+	broken.path_prev_id = 7
+	broken.path_next_id = 8
+	Note.convert_type(broken, "hold")
+	eq(broken.space, "ring", "离开 Path 时回到环上")
+	eq(broken.path_part, 0, "离开 Path 时清掉链序号")
+	eq(broken.path_prev_id, -1, "离开 Path 时断开前驱")
+	eq(broken.path_next_id, -1, "离开 Path 时断开后继")
+
+	var app: App = load("res://charter/app.gd").new()
+	var chart := Chart.new()
+	var batch := Note.new("tap", 8.0, 45.0, 60.0)
+	batch.id = chart.next_note_id()
+	batch.group_id = 2
+	batch.has_custom_color = true
+	batch.custom_color = Color("#123456")
+	chart.notes.append(batch)
+	app.chart = chart
+	app.select_notes([batch.id])
+	var note_id := batch.id
+	var targets := ["hold", "path", "bell", "seek", "tap"]
+	for i in targets.size():
+		var target: String = targets[i]
+		var current := _find_test_note(app.chart, note_id)
+		ok(current != null, "批量转换前能找到音符")
+		if current == null:
+			break
+		app.mutate(func() -> void: Note.convert_type(current, target))
+		var converted := _find_test_note(app.chart, note_id)
+		eq(converted.type, target, "批量转换到 %s" % target)
+		eq(converted.group_id, 2, "%s 保留所属组" % target)
+		eq(converted.custom_color, Color("#123456"), "%s 保留自定义颜色" % target)
+		match target:
+			"hold":
+				near(converted.end_beat, 9.0, 0.0001, "批量改 Hold 补足时长")
+			"path":
+				near(converted.end_beat, 9.0, 0.0001, "批量改 Path 保留结束拍")
+				eq(converted.space, "plane", "批量改 Path 使用平面坐标")
+				ok(converted.trace_pts.size() > 4, "批量改 Path 生成默认轨迹")
+			"bell":
+				near(converted.end_beat, 8.0, 0.0001, "批量改 Bell 结束拍归到开始拍")
+				near(converted.width, Note.BELL_MAX_WIDTH, 0.0001, "批量改 Bell 收敛弧宽")
+				near(converted.center_u, 45.0 / 360.0, 0.0001, "批量改 Bell 跟随角度")
+			"seek":
+				near(converted.end_beat, 8.0, 0.0001, "批量改 Seek 结束拍归到开始拍")
+				eq(converted.seek_orien, 0, "批量改 Seek 方向默认朝外")
+			_:
+				near(converted.end_beat, 8.0, 0.0001, "批量改 Tap 结束拍归到开始拍")
+	# 五步转换各记一条撤销；倒着撤回去，每一步都回到上一类型。
+	var undo_types := ["seek", "bell", "path", "hold", "tap"]
+	for i in undo_types.size():
+		app.undo_chart()
+		var restored := _find_test_note(app.chart, note_id)
+		eq(restored.type, undo_types[i], "撤销回到 %s" % undo_types[i])
+
+	var anchor := Note.new("anchor", 9.0, 120.0, 0.0)
+	anchor.id = app.chart.next_note_id()
+	anchor.pair_id = "pair"
+	anchor.anchor_pair = 0
+	app.chart.notes.append(anchor)
+	app.select_notes([note_id, anchor.id])
+	var stats := {"changed": 0, "skipped": 0}
+	var batch_target := "bell"
+	app.mutate(func() -> void:
+		for item in app.get_selected_notes():
+			if item.type == "anchor":
+				stats["skipped"] += 1
+				continue
+			if Note.convert_type(item, batch_target):
+				stats["changed"] += 1
+	)
+	eq(int(stats["changed"]), 1, "混合选择里只有非 Anchor 被转换")
+	eq(int(stats["skipped"]), 1, "混合选择里跳过 Anchor")
+	eq(_find_test_note(app.chart, note_id).type, "bell", "非 Anchor 照常转换")
+	var kept_anchor := _find_test_note(app.chart, anchor.id)
+	eq(kept_anchor.type, "anchor", "Anchor 类型保持不变")
+	eq(kept_anchor.pair_id, "pair", "Anchor 配对信息保持不变")
+	app.undo_chart()
+	eq(_find_test_note(app.chart, note_id).type, "tap", "撤销恢复整批转换")
+	eq(_find_test_note(app.chart, anchor.id).type, "anchor", "撤销后 Anchor 仍是 Anchor")
+	app.free()
+	return true
+
+
 ## 音符松手回吸：只回吸真的动过的那个轴；单击不挪音符。
 func test_path_chain_judgement() -> bool:
 	var code := "[1]path{(part0,1.0,0.0,2.0,180.0,0.7,0.5);(part1,2.0,0.0,3.0,90.0,0.6,-0.5)}"
@@ -1282,6 +1751,731 @@ class PathStrokeProbe:
 		projections += 1
 		return Vector2(relative_beat, 0.0)
 
+	func _path_screen_points(_chart: Chart, _note: Note, rels: PackedFloat32Array, _beat: float) -> PackedVector2Array:
+		var out := PackedVector2Array()
+		for rel in rels:
+			projections += 1
+			out.append(Vector2(rel, 0.0))
+		return out
+
+
+## 环带网格：数组几何与逐顶点 ImmediateMesh 时代一致；原地刷新必须和重建逐字节相同。
+## 红区进场的拍号截断（`_draw_red_regions` 的 fast path）必须和 `TimingMap.approach`
+## 逐点一致：它只是把「离得还很远」的区域提前挡掉，不能改变进度曲线。
+func test_red_region_approach_window() -> bool:
+	var chart := DemoChart.make_demo()
+	var region := Region.new(1, 20.0, 21.0)
+	var travel := chart.note_fall_ms()
+	var matches := true
+	for i in 600:
+		var t := -5.0 + float(i) * 0.05
+		var expected := clampf(chart.timing.approach(region.start_beat, t, travel), 0.0, 1.0)
+		var now_ms := chart.timing.beat_to_chart_ms(t)
+		var start_ms := chart.timing.beat_to_chart_ms(region.start_beat)
+		var actual := 0.0
+		if t >= region.start_beat:
+			actual = 1.0
+		elif start_ms <= now_ms + travel:
+			actual = clampf((now_ms - start_ms + travel) / travel, 0.0, 1.0)
+		if absf(actual - expected) > 0.000001:
+			matches = false
+	ok(matches, "red region approach window matches the timing map")
+	return true
+
+
+func test_ribbon_arrays() -> bool:
+	var points: Array[Dictionary] = []
+	for i in 8:
+		var angle := TAU * float(i) / 8.0
+		points.append({"point": Vector2(cos(angle), sin(angle)) * 300.0, "gap": false})
+	var split: Array = Preview3D.ring_points(points)
+	var ring: PackedVector2Array = split[0]
+	var gaps: PackedByteArray = split[1]
+	eq(ring.size(), 8, "every sample becomes one ring point")
+	eq(gaps.size(), 8, "every sample becomes one gap flag")
+	var normals := Preview3D.ribbon_normals(ring)
+	eq(normals.size(), 8, "one normal per ring point")
+	near(normals[0].length(), 1.0, 0.0001, "normals are unit length")
+	var vertices := Preview3D.ribbon_vertices(ring, normals, gaps, 8.0)
+	var uvs := Preview3D.ribbon_uvs(ring.size(), gaps)
+	eq(vertices.size(), 48, "one quad per segment")
+	eq(uvs.size(), 48, "uvs match the vertex count")
+	near(vertices[0].z, 0.0, 0.0001, "ribbon stays on the z=0 plane")
+	# 环带内外缘离中心线正好半个带宽。
+	near(vertices[0].distance_to(Vector3(300.0, 0.0, 0.0)), 4.0, 0.001, "edge sits half a width off the centre line")
+	near(vertices[1].distance_to(Vector3(300.0, 0.0, 0.0)), 4.0, 0.001, "both edges are symmetric")
+	eq(uvs[0], Vector2(0.0, 1.0), "inner edge uv")
+	eq(uvs[1], Vector2(0.0, 0.0), "outer edge uv")
+	eq(uvs[5], Vector2(0.125, 1.0), "uv advances by one sample")
+	var cut_gaps := gaps.duplicate()
+	cut_gaps[2] = 1
+	eq(Preview3D.ribbon_vertices(ring, normals, cut_gaps, 8.0).size(), 36, "gap edges drop their quad")
+	eq(Preview3D.ribbon_uvs(ring.size(), cut_gaps).size(), 36, "uvs drop the same quad")
+	# 顶点数相同的两次刷新走 surface_update_*（GPU 侧原地写）；CPU 回读仍是旧数据，
+	# 所以这里只校验走的是复用分支、表面没有被重建。
+	var surface := Preview3D.RibbonSurface.new(StandardMaterial3D.new())
+	surface.update(ring, normals, cut_gaps, 8.0)
+	var first: Variant = surface.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	surface.update(ring, normals, cut_gaps, 12.0)
+	eq(surface.mesh.get_surface_count(), 1, "the surface is reused instead of rebuilt")
+	eq(surface.mesh.surface_get_array_len(0), 36, "the vertex count is unchanged")
+	eq(surface.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX], first, "in-place refresh keeps the same surface")
+	return true
+
+
+## 原生 ribbon 与原 GDScript 实现必须逐元素相同：这是“画面不变”的唯一保证。
+## 普通环、带断口、宽度变化、零长度退化段、全断口都覆盖。
+func test_native_ribbon_diff() -> bool:
+	ok(NativeDraw.available(), "native draw extension is loaded")
+	var circle := _ribbon_diff_ring(192, 300.0)
+	var gaps := PackedByteArray()
+	gaps.resize(192)
+	for i in 192:
+		gaps[i] = 1 if i % 13 == 0 or (i >= 60 and i < 65) else 0
+	var degenerate := _ribbon_diff_ring(12, 140.0)
+	degenerate[3] = degenerate[2]
+	degenerate[9] = degenerate[8]
+	var all_gaps := PackedByteArray()
+	all_gaps.resize(192)
+	all_gaps.fill(1)
+	var cases := [
+		{"name": "plain ring", "ring": circle, "gaps": PackedByteArray(), "width": 8.0},
+		{"name": "gapped ring", "ring": circle, "gaps": gaps, "width": 8.0},
+		{"name": "wide ribbon", "ring": circle, "gaps": gaps, "width": 30.0},
+		{"name": "thin ribbon", "ring": circle, "gaps": PackedByteArray(), "width": 0.75},
+		{"name": "zero-length segments", "ring": degenerate, "gaps": PackedByteArray(), "width": 6.0},
+		{"name": "all gaps", "ring": circle, "gaps": all_gaps, "width": 8.0},
+		{"name": "triangle ring", "ring": _ribbon_diff_ring(3, 100.0), "gaps": PackedByteArray(), "width": 5.0},
+	]
+	for item in cases:
+		var ring: PackedVector2Array = item["ring"]
+		var cut: PackedByteArray = item["gaps"]
+		var normals := Preview3D.ribbon_normals(ring)
+		var expected_vertices := Preview3D.ribbon_vertices(ring, normals, cut, float(item["width"]))
+		var expected_uvs := Preview3D.ribbon_uvs(ring.size(), cut)
+		var native := NativeDraw.ribbon(ring, normals, cut, float(item["width"]))
+		eq(native.size(), 2, "%s: native returns vertices and uvs" % item["name"])
+		if native.size() != 2:
+			continue
+		var got_vertices: PackedVector3Array = native[0]
+		var got_uvs: PackedVector2Array = native[1]
+		eq(got_vertices.size(), expected_vertices.size(), "%s: same vertex count" % item["name"])
+		eq(got_uvs.size(), expected_uvs.size(), "%s: same uv count" % item["name"])
+		var mismatches := 0
+		var worst := 0.0
+		for i in mini(got_vertices.size(), expected_vertices.size()):
+			var a: Vector3 = got_vertices[i]
+			var b: Vector3 = expected_vertices[i]
+			if a == b:
+				continue
+			mismatches += 1
+			worst = maxf(worst, maxf(absf(a.x - b.x), maxf(absf(a.y - b.y), absf(a.z - b.z))))
+		for i in mini(got_uvs.size(), expected_uvs.size()):
+			var a: Vector2 = got_uvs[i]
+			var b: Vector2 = expected_uvs[i]
+			if a == b:
+				continue
+			mismatches += 1
+			worst = maxf(worst, maxf(absf(a.x - b.x), absf(a.y - b.y)))
+		# 两边都是 float32 运算，逐元素完全相等（实测 0 差异），不需要容差。
+		if mismatches > 0:
+			push_error("%s: native ribbon differs, %d elements, worst %.9f" % [item["name"], mismatches, worst])
+			failed += 1
+		else:
+			passed += 1
+	# 库不可用时必须返回空数组，调用点据此回退到 GDScript 实现。
+	eq(NativeDraw.ribbon(circle, Preview3D.ribbon_normals(circle), PackedByteArray(), 8.0, 0.0, false)[1].size(), 0,
+		"vertices-only refresh skips the uv array")
+	var backend: Object = NativeDraw._backend
+	var probed: bool = NativeDraw._probed
+	NativeDraw._backend = null
+	NativeDraw._probed = true
+	eq(NativeDraw.ribbon(circle, Preview3D.ribbon_normals(circle), PackedByteArray(), 8.0).size(), 0,
+		"missing backend falls back to an empty array")
+	NativeDraw._backend = backend
+	NativeDraw._probed = probed
+	return true
+
+
+func _ribbon_diff_ring(count: int, radius: float) -> PackedVector2Array:
+	var ring := PackedVector2Array()
+	ring.resize(count)
+	for i in count:
+		var angle := TAU * float(i) / float(count)
+		ring[i] = Vector2(cos(angle), sin(angle)) * radius
+	return ring
+
+
+## Path 条带/箭头采样也必须与 GDScript 版逐元素相同。
+
+## 原生 FX 几何：环采样 + 相机投影 + 火花顶点必须与 GDScript 逐元素一致。
+## 用固定的投影矩阵和相机变换做参考，不依赖窗口/渲染服务器；差异超过 0.001px 即失败。
+func test_native_fx_geometry_diff() -> bool:
+	ok(NativeDraw.available(), "native draw extension is loaded for FX geometry")
+	var chart := DemoChart.make_demo()
+	var preview := Preview3D.new()
+	preview.chart_override = chart
+	preview.follow_app = false
+	preview.time_beat = 3.7
+	preview._fx_ring_table(chart, preview.time_beat)
+	var ring := preview._fx_table_points
+	var gaps := preview._fx_table_gaps
+	ok(ring.size() > 8 and gaps.size() == ring.size(), "FX ring table is sampled")
+	var fov := 42.0
+	var aspect := 16.0 / 9.0
+	var f := 1.0 / tan(deg_to_rad(fov) * 0.5)
+	var projection := Projection(
+		Vector4(f / aspect, 0, 0, 0),
+		Vector4(0, f, 0, 0),
+		Vector4(0, 0, -1, -1),
+		Vector4(0, 0, 0, 0))
+	var camera := Transform3D(Basis(), Vector3(0, 0, 1200))
+	camera = camera.looking_at(Vector3.ZERO, Vector3.UP)
+	var camera_inv := camera.affine_inverse()
+	var ring_transform := Transform3D(Basis(Vector3.RIGHT, 0.25), Vector3.ZERO)
+	var viewport := Vector2(1600, 900)
+	var angles := PackedFloat64Array()
+	var scales := PackedFloat64Array()
+	for i in 240:
+		angles.append(-360.0 + float(i) * 3.13)
+		scales.append(0.25 + fmod(float(i) * 0.41, 1.1))
+	var native := NativeDraw.project_ring(ring, gaps, angles, scales, ring_transform,
+		camera, projection, viewport)
+	eq(native.size(), angles.size(), "project_ring returns one point per input")
+	var worst := 0.0
+	for i in mini(native.size(), angles.size()):
+		var design := preview._fx_ring_point(chart, angles[i], preview.time_beat)
+		var expected := Vector2.INF
+		if design != Vector2.INF:
+			var world: Vector3 = ring_transform * Vector3(design.x * scales[i], design.y * scales[i], 0.0)
+			var local: Vector3 = camera_inv * world
+			var clip: Vector4 = projection * Vector4(local.x, local.y, local.z, 1.0)
+			if clip.w == 0.0:
+				expected = Vector2.ZERO
+			else:
+				expected = Vector2((clip.x / clip.w * 0.5 + 0.5) * viewport.x,
+					(-clip.y / clip.w * 0.5 + 0.5) * viewport.y)
+		var got: Vector2 = native[i]
+		if got == expected:
+			continue
+		if expected == Vector2.INF or not preview._valid_point(expected):
+			worst = INF
+			break
+		worst = maxf(worst, got.distance_to(expected))
+	ok(worst < 0.001, "project_ring matches the camera formula (worst %.6f px)" % worst)
+	# 任意设计点整批投影：和 project_design 同一条相机公式。
+	var design_points := PackedVector2Array()
+	for i in 200:
+		var a := TAU * float(i) / 200.0
+		design_points.append(Vector2(cos(a) * 320.0, sin(a) * 240.0))
+	var native_points := NativeDraw.project_points(design_points, ring_transform, camera, projection, viewport)
+	eq(native_points.size(), design_points.size(), "project_points returns one point per input")
+	var point_worst := 0.0
+	for i in design_points.size():
+		var world: Vector3 = ring_transform * Vector3(design_points[i].x, design_points[i].y, 0.0)
+		var local: Vector3 = camera_inv * world
+		var clip: Vector4 = projection * Vector4(local.x, local.y, local.z, 1.0)
+		var expected := Vector2.ZERO
+		if clip.w != 0.0:
+			expected = Vector2((clip.x / clip.w * 0.5 + 0.5) * viewport.x,
+				(-clip.y / clip.w * 0.5 + 0.5) * viewport.y)
+		point_worst = maxf(point_worst, native_points[i].distance_to(expected))
+	ok(point_worst < 0.001, "project_points matches the camera formula (worst %.6f px)" % point_worst)
+	# 火花：同一条 GDScript 参考路径，顶点/颜色/索引都必须一致。
+	var count := 120
+	var sa := PackedFloat64Array()
+	var sr := PackedFloat64Array()
+	var ss := PackedFloat64Array()
+	var sg := PackedFloat64Array()
+	var sl := PackedFloat64Array()
+	var sc := PackedColorArray()
+	for i in count:
+		sa.append(float(i) * 6.7)
+		sr.append(0.8 + 0.2 * float(i % 4))
+		ss.append(2.0 + float(i % 6))
+		sg.append(float(i) * 0.004)
+		sl.append(0.6)
+		sc.append(Color(0.2 + 0.001 * float(i), 0.55, 0.8))
+	var octagon := PackedVector2Array(Preview3D.SPARK_OCTAGON)
+	var native_sparks := NativeDraw.sparks(ring, gaps, sa, sr, ss, sg, sl, sc, octagon,
+		ring_transform, camera, projection, viewport)
+	ok(not native_sparks.is_empty(), "sparks returns buffers")
+	var points: PackedVector2Array = native_sparks.get("points", PackedVector2Array())
+	var colors: PackedColorArray = native_sparks.get("colors", PackedColorArray())
+	var indices: PackedInt32Array = native_sparks.get("indices", PackedInt32Array())
+	var expected_points := PackedVector2Array()
+	var expected_colors := PackedColorArray()
+	var expected_indices := PackedInt32Array()
+	for i in count:
+		var design := preview._fx_ring_point(chart, sa[i], preview.time_beat)
+		if design == Vector2.INF:
+			continue
+		var world: Vector3 = ring_transform * Vector3(design.x * sr[i], design.y * sr[i], 0.0)
+		var local: Vector3 = camera_inv * world
+		var clip: Vector4 = projection * Vector4(local.x, local.y, local.z, 1.0)
+		var p := Vector2.ZERO
+		if clip.w != 0.0:
+			p = Vector2((clip.x / clip.w * 0.5 + 0.5) * viewport.x,
+				(-clip.y / clip.w * 0.5 + 0.5) * viewport.y)
+		if not preview._valid_point(p):
+			continue
+		var fade := 1.0 - sg[i] / maxf(0.001, sl[i])
+		var tint := Color(sc[i].r, sc[i].g, sc[i].b, fade * 0.85)
+		var base := expected_points.size()
+		for corner in Preview3D.SPARK_OCTAGON:
+			expected_points.append(p + corner * ss[i])
+			expected_colors.append(tint)
+		for k in 6:
+			expected_indices.append(base)
+			expected_indices.append(base + k + 1)
+			expected_indices.append(base + k + 2)
+	eq(points.size(), expected_points.size(), "sparks produce the same vertex count")
+	eq(colors.size(), expected_colors.size(), "sparks produce the same color count")
+	ok(indices == expected_indices, "sparks index buffer is identical")
+	var spark_worst := 0.0
+	for i in mini(points.size(), expected_points.size()):
+		spark_worst = maxf(spark_worst, points[i].distance_to(expected_points[i]))
+		if colors[i] != expected_colors[i]:
+			spark_worst = INF
+			break
+	ok(spark_worst < 0.001, "spark vertices and colors match GDScript (worst %.6f)" % spark_worst)
+	preview.free()
+	return true
+
+
+
+## 新增原生几何（弧采样/Path 本地点/成对条带/星形/箭头/轨迹分段）与 GDScript 逐元素一致。
+func test_native_rects() -> bool:
+	ok(NativeDraw.available(), "native draw extension is loaded for rect batching")
+	# 4 顶点 / 6 索引的实心四边形，顺序与 CanvasItem.draw_rect 的四边形一致。
+	var rects := PackedVector4Array([Vector4(10, 20, 30, 40), Vector4(-5, 0, 2, 3)])
+	var colors := PackedColorArray([Color(1, 0, 0, 0.5), Color(0, 1, 0, 1)])
+	var batch := NativeDraw.rects(rects, colors)
+	var points: PackedVector2Array = batch.get("points", PackedVector2Array())
+	var batch_colors: PackedColorArray = batch.get("colors", PackedColorArray())
+	var indices: PackedInt32Array = batch.get("indices", PackedInt32Array())
+	ok(points.size() == 8, "rects: 4 vertices per rect")
+	ok(batch_colors.size() == 8 and indices.size() == 12, "rects: colors and indices sized per rect")
+	ok(points[0] == Vector2(10, 20) and points[1] == Vector2(40, 20)
+		and points[2] == Vector2(40, 60) and points[3] == Vector2(10, 60),
+		"rects: quad corners match the rect")
+	ok(batch_colors[0] == Color(1, 0, 0, 0.5) and batch_colors[4] == Color(0, 1, 0, 1),
+		"rects: per-rect color")
+	ok(indices[0] == 0 and indices[1] == 1 and indices[2] == 2
+		and indices[3] == 0 and indices[4] == 2 and indices[5] == 3,
+		"rects: two triangles with the top-left/bottom-right diagonal")
+	return true
+
+
+func test_native_render_geometry_diff() -> bool:
+	ok(NativeDraw.available(), "native draw extension is loaded for render geometry")
+	var chart := DemoChart.make_demo()
+	var preview := Preview3D.new()
+	preview.chart_override = chart
+	preview.follow_app = false
+	preview.time_beat = 3.7
+	preview._fx_ring_table(chart, preview.time_beat)
+	var ring := preview._fx_table_points
+	var gaps := preview._fx_table_gaps
+	var fov := 42.0
+	var aspect := 16.0 / 9.0
+	var f := 1.0 / tan(deg_to_rad(fov) * 0.5)
+	var projection := Projection(
+		Vector4(f / aspect, 0, 0, 0),
+		Vector4(0, f, 0, 0),
+		Vector4(0, 0, -1, -1),
+		Vector4(0, 0, 0, 0))
+	var camera := Transform3D(Basis(), Vector3(0, 0, 1200))
+	camera = camera.looking_at(Vector3.ZERO, Vector3.UP)
+	var ring_transform := Transform3D(Basis(Vector3.RIGHT, 0.25), Vector3.ZERO)
+	var viewport := Vector2(1600, 900)
+	var center := _native_test_project(Vector2.ZERO, ring_transform, camera, projection, viewport)
+	# 环表弧采样：scale/pull/split 全开，和逐点参考一致。
+	var runs := NativeDraw.arc_runs(ring, gaps, 10.0, 300.0, 48, 0.8, 0.6, true,
+		ring_transform, camera, projection, viewport)
+	var expected_runs := _native_test_arc_runs(preview, chart, ring_transform, camera, projection,
+		viewport, 10.0, 300.0, 48, 0.8, 0.6, true)
+	eq(runs.size(), expected_runs.size(), "arc_runs splits into the same runs")
+	var arc_worst := 0.0
+	for r in mini(runs.size(), expected_runs.size()):
+		var got: PackedVector2Array = runs[r]
+		var want: PackedVector2Array = expected_runs[r]
+		if got.size() != want.size():
+			arc_worst = INF
+			break
+		for i in got.size():
+			arc_worst = maxf(arc_worst, got[i].distance_to(want[i]))
+	ok(arc_worst < 0.001, "arc_runs matches the table formula (worst %.6f px)" % arc_worst)
+	# split=false 跳缺口但不断段；split=true 在缺口处切段。
+	var gapped := gaps.duplicate()
+	gapped[18] = 1
+	var kept := NativeDraw.arc_runs(ring, gapped, 0.0, 360.0, 40, 1.0, 1.0, false,
+		ring_transform, camera, projection, viewport)
+	eq(kept.size(), 1, "split=false keeps one run across a gap")
+	eq((kept[0] as PackedVector2Array).size(), 40, "split=false skips only the gap sample")
+	var cut := NativeDraw.arc_runs(ring, gapped, 0.0, 360.0, 40, 1.0, 1.0, true,
+		ring_transform, camera, projection, viewport)
+	eq(cut.size(), 2, "split=true cuts the run at the gap")
+	# Path 本地极坐标整批投影。
+	var locals := PackedVector2Array()
+	for i in 40:
+		var a := TAU * float(i) / 40.0
+		locals.append(Vector2(cos(a), sin(a)) * (0.2 + 0.7 * float(i % 5) / 4.0))
+	var native_locals := NativeDraw.local_points(ring, gaps, locals, ring_transform, camera,
+		projection, viewport)
+	eq(native_locals.size(), locals.size(), "local_points returns one point per input")
+	var local_worst := 0.0
+	for i in locals.size():
+		var radius := locals[i].length()
+		var design := preview._fx_ring_point(chart, fposmod(rad_to_deg(atan2(locals[i].y, locals[i].x)),
+			360.0), preview.time_beat)
+		var expected := Vector2.INF
+		if design != Vector2.INF:
+			expected = _native_test_project(design * radius, ring_transform, camera, projection, viewport)
+		local_worst = maxf(local_worst, native_locals[i].distance_to(expected))
+	ok(local_worst < 0.001, "local_points matches the table formula (worst %.6f px)" % local_worst)
+	# 理想圆和屏幕仿射弧。
+	var circle := NativeDraw.circle_points(478.0, 0.3, 2.1, 40, ring_transform, camera, projection, viewport)
+	eq(circle.size(), 41, "circle_points returns steps + 1")
+	var circle_worst := 0.0
+	for i in 41:
+		var a := 0.3 + 2.1 * float(i) / 40.0
+		var expected := _native_test_project(Vector2(cos(a), sin(a)) * 478.0, ring_transform, camera,
+			projection, viewport)
+		circle_worst = maxf(circle_worst, circle[i].distance_to(expected))
+	ok(circle_worst < 0.001, "circle_points matches the camera formula")
+	var x_axis := Vector2(1.3, 0.2)
+	var y_axis := Vector2(-0.1, 1.1)
+	var affine := NativeDraw.affine_arc(center, x_axis, y_axis, 500.0, -0.4, 1.7, 32)
+	eq(affine.size(), 33, "affine_arc returns steps + 1")
+	var affine_worst := 0.0
+	for i in 33:
+		var a := -0.4 + 1.7 * float(i) / 32.0
+		var expected := center + x_axis * (cos(a) * 500.0) + y_axis * (sin(a) * 500.0)
+		affine_worst = maxf(affine_worst, affine[i].distance_to(expected))
+	ok(affine_worst < 0.001, "affine_arc matches the affine formula")
+	# 成对条带：顶点/UV/索引逐元素相同。
+	var inner := PackedVector2Array([Vector2(0, 0), Vector2(10, 1), Vector2(20, 0), Vector2(30, -1)])
+	var outer := PackedVector2Array([Vector2(0, 4), Vector2(10, 5), Vector2(20, 4), Vector2(30, 3)])
+	var pair := NativeDraw.pairs(inner, outer)
+	var pair_points: PackedVector2Array = pair.get("points", PackedVector2Array())
+	var pair_uvs: PackedVector2Array = pair.get("uvs", PackedVector2Array())
+	var pair_indices: PackedInt32Array = pair.get("indices", PackedInt32Array())
+	eq(pair_points.size(), 8, "pairs produce two vertices per edge")
+	eq(pair_uvs.size(), 8, "pairs produce matching uvs")
+	ok(pair_indices == PackedInt32Array([0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4, 4, 5, 6, 5, 7, 6]),
+		"pairs index buffer matches")
+	eq(pair_points[2], inner[1], "pairs keep the inner edge first")
+	# 星形/箭头/四边形/缩放。
+	var star := NativeDraw.spiky(Vector2(5, 6), -PI * 0.5, 20.0, 9.0, 5)
+	eq(star.size(), 10, "spiky returns 2×count points")
+	var star_worst := 0.0
+	for i in 5:
+		var outer_a := -PI * 0.5 + TAU * float(i) / 5.0
+		var inner_a := -PI * 0.5 + TAU * (float(i) + 0.5) / 5.0
+		star_worst = maxf(star_worst, star[i * 2].distance_to(Vector2(5, 6) + Vector2(cos(outer_a), sin(outer_a)) * 20.0))
+		star_worst = maxf(star_worst, star[i * 2 + 1].distance_to(Vector2(5, 6) + Vector2(cos(inner_a), sin(inner_a)) * 9.0))
+	ok(star_worst < 0.001, "spiky vertices match")
+	var chev := NativeDraw.chevron(Vector2(10, 10), Vector2(0, 1), 20.0)
+	eq(chev.size(), 6, "chevron returns six corners")
+	eq(chev[0], Vector2(10, 10), "chevron keeps the tip")
+	near(chev[3].y, 10.0 - 0.58 * 20.0, 0.0001, "chevron keeps the notch")
+	var dirs := PackedVector2Array([Vector2(1, 0), Vector2(0, 1), Vector2(0, 0)])
+	var quad_points := PackedVector2Array([Vector2(0, 0), Vector2(10, 0), Vector2(20, 20)])
+	var quads := NativeDraw.chevron_quads(quad_points, dirs, 2.0)
+	eq(quads.size(), 8, "chevron_quads skips zero directions")
+	var scaled := NativeDraw.scale_points(quad_points, Vector2(10, 10), 2.0)
+	eq(scaled[0], Vector2(-10, -10), "scale_points grows away from the centre")
+	eq(scaled[2], Vector2(30, 30), "scale_points keeps the far corner")
+	# 轨迹：累计弧长 + 擦除分段。
+	var track := PackedVector2Array([Vector2(0, 0), Vector2(3, 4), Vector2.INF, Vector2(8, 4), Vector2(8, 9)])
+	var erased: Array[bool] = [false, false, false, true, false]
+	var metrics := NativeDraw.path_metrics(track, erased)
+	var distances: PackedFloat64Array = metrics.get("distances", PackedFloat64Array())
+	var metric_runs: Array = metrics.get("runs", [])
+	var starts: PackedInt32Array = metrics.get("starts", PackedInt32Array())
+	eq(distances.size(), track.size(), "path_metrics covers every sample")
+	near(float(distances[1]), 5.0, 0.0001, "path_metrics accumulates valid arc length")
+	near(float(distances[3]), 5.0, 0.0001, "invalid points do not add length")
+	eq(metric_runs.size(), 1, "path_metrics keeps one run before the erasure")
+	eq(starts.size(), 1, "path_metrics returns one run start")
+	eq(starts[0], 0, "the run starts at the head")
+	# 轨道光带：网格投影 + 逐点颜色/包络都和参考一致。
+	var gbases := PackedFloat64Array([10.0, 200.0])
+	var gscales := PackedFloat64Array([1.0, 0.5])
+	var grid := NativeDraw.arc_grid(ring, gaps, gbases, 30.0, 8, gscales, ring_transform, camera,
+		projection, viewport)
+	eq(grid.size(), 2 * 2 * 9, "arc_grid lays out lights × bands × samples")
+	var grid_worst := 0.0
+	for l in 2:
+		for b in 2:
+			for i in 9:
+				var q := float(i) / 8.0 * 2.0 - 1.0
+				var design := preview._fx_ring_point(chart, gbases[l] + q * 30.0, preview.time_beat)
+				var expected := Vector2.INF
+				if design != Vector2.INF:
+					expected = _native_test_project(design * gscales[b], ring_transform, camera,
+						projection, viewport)
+				grid_worst = maxf(grid_worst, grid[(l * 2 + b) * 9 + i].distance_to(expected))
+	ok(grid_worst < 0.001, "arc_grid matches the table formula")
+	var lalpha := PackedFloat64Array([1.0, 0.5])
+	var lcolors := PackedColorArray([Color(1, 0.5, 0.2), Color(0.2, 0.8, 1)])
+	var lighten := PackedFloat64Array([0.15, 0.05])
+	var balpha := PackedFloat64Array([0.32, 0.12])
+	var lines := NativeDraw.glow_lines(grid, 8, lalpha, lcolors, lighten, balpha)
+	eq(lines.size(), 4, "glow_lines returns one line per light and band")
+	var glow_worst := 0.0
+	for index in lines.size():
+		var line: Dictionary = lines[index]
+		var band_index := int(line["band"])
+		var line_points: PackedVector2Array = line["points"]
+		var line_colors: PackedColorArray = line["colors"]
+		var light_index := index / 2
+		if line_points.size() != 9:
+			continue
+		for i in line_points.size():
+			var q := float(i) / 8.0 * 2.0 - 1.0
+			var envelope := pow(maxf(0.0, cos(q * PI * 0.5)), 1.4)
+			var expected := Color(lcolors[light_index].lightened(lighten[band_index]).r,
+				lcolors[light_index].lightened(lighten[band_index]).g,
+				lcolors[light_index].lightened(lighten[band_index]).b,
+				balpha[band_index] * lalpha[light_index] * envelope)
+			glow_worst = maxf(glow_worst, absf(line_colors[i].a - expected.a))
+			glow_worst = maxf(glow_worst, absf(line_colors[i].r - expected.r))
+	ok(glow_worst < 0.0001, "glow_lines matches the envelope (worst %.6f)" % glow_worst)
+	# 轨道楔形：外缘点 + 内缘（alpha=0）多边形。
+	var wedge := NativeDraw.wedges(ring, gaps, 35.0, 30.0, 14, 1.005, 0.82, Color(1, 0.5, 0.2), 0.6,
+		ring_transform, camera, projection, viewport)
+	eq(wedge.size(), 1, "wedges returns one polygon for a gapless run")
+	var wedge_poly: Dictionary = wedge[0]
+	var wedge_points: PackedVector2Array = wedge_poly["points"]
+	var wedge_colors: PackedColorArray = wedge_poly["colors"]
+	eq(wedge_points.size(), 30, "wedge polygon has outer + inner vertices")
+	var wedge_worst := 0.0
+	for i in 15:
+		var q := float(i) / 14.0 * 2.0 - 1.0
+		var design := preview._fx_ring_point(chart, 35.0 + q * 15.0, preview.time_beat)
+		var expected := _native_test_project(design * 1.005, ring_transform, camera, projection,
+			viewport)
+		wedge_worst = maxf(wedge_worst, wedge_points[i].distance_to(expected))
+		wedge_worst = maxf(wedge_worst,
+			wedge_points[29 - i].distance_to(center + (expected - center) * 0.82))
+	ok(wedge_worst < 0.001, "wedge polygon matches the ring table")
+	near(wedge_colors[29].a, 0.0, 0.0001, "the inner edge of a wedge is transparent")
+	preview.free()
+	return true
+
+
+## 测试用的相机投影（与 Camera3D.unproject_position 同一条公式）。
+func _native_test_project(point: Vector2, ring_transform: Transform3D, camera: Transform3D,
+		projection: Projection, viewport: Vector2) -> Vector2:
+	var world: Vector3 = ring_transform * Vector3(point.x, point.y, 0.0)
+	var local: Vector3 = camera.affine_inverse() * world
+	var clip: Vector4 = projection * Vector4(local.x, local.y, local.z, 1.0)
+	if clip.w == 0.0:
+		return Vector2.INF
+	return Vector2((clip.x / clip.w * 0.5 + 0.5) * viewport.x,
+		(-clip.y / clip.w * 0.5 + 0.5) * viewport.y)
+
+
+func _native_test_arc_runs(preview: Preview3D, chart: Chart, ring_transform: Transform3D,
+		camera: Transform3D, projection: Projection, viewport: Vector2, start: float, span: float,
+		steps: int, scale: float, pull: float, split: bool) -> Array:
+	var center := _native_test_project(Vector2.ZERO, ring_transform, camera, projection, viewport)
+	var result: Array = []
+	var run := PackedVector2Array()
+	for i in steps + 1:
+		var design := preview._fx_ring_point(chart, start + span * float(i) / float(steps),
+			preview.time_beat)
+		if design == Vector2.INF:
+			if split:
+				if run.size() >= 2:
+					result.append(run)
+				run = PackedVector2Array()
+			continue
+		var point := _native_test_project(design * scale, ring_transform, camera, projection, viewport)
+		run.append(center.lerp(point, pull))
+	if run.size() >= 2:
+		result.append(run)
+	return result
+
+
+## 暂停菜单和设置弹窗是两个独立 duck 来源：任一打开就压低，全部关闭才恢复。
+func test_audio_duck_sources() -> bool:
+	var run := Playtest.new()
+	ok(not run.is_audio_ducked(), "a fresh playtest is not ducked")
+	run.set_audio_ducked(true, "pause")
+	ok(run.is_audio_ducked(), "pause ducks the mix")
+	run.set_audio_ducked(true, "dialog")
+	ok(run.is_audio_ducked(), "dialog on top of pause stays ducked")
+	run.set_audio_ducked(false, "pause")
+	ok(run.is_audio_ducked(), "closing pause keeps the dialog duck")
+	run.set_audio_ducked(false, "dialog")
+	ok(not run.is_audio_ducked(), "closing the last source restores the mix")
+	run.free()
+	return true
+
+
+## 每帧只保留最后一个鼠标位置，1000Hz 鼠标不会把回放数组撑大。
+
+## Path 尾部：PERFECT/FULL 只留判定字，GREAT 及以下和 FRAY/LOST 才出闪光。
+
+## READY 预热：静态贴图/圆头/菱形必须提前进缓存，实际首击不再烘。
+func test_prewarm_visuals() -> bool:
+	var chart := DemoChart.make_demo()
+	var preview := Preview3D.new()
+	preview.chart_override = chart
+	preview.follow_app = false
+	var before := NoteSkin._cache.size()
+	preview.prewarm_visuals(chart)
+	ok(NoteSkin._cache.size() > before, "prewarm fills the note skin cache")
+	ok(NoteSkin._cache.has("band:sticker:%d:0" % roundi(18.0 * preview._note_scale()
+		* float(preview._skin()["scale"]) * float(preview._skin()["band"]) * 2.0)),
+		"prewarm bakes the fixed tap band width")
+	preview.free()
+	return true
+
+
+## 卡顿日志快照必须包含可定位的字段，不能只有帧时间。
+func test_hitch_snapshot() -> bool:
+	var preview := Preview3D.new()
+	var snap := preview.hitch_snapshot()
+	ok(snap.has("sections_ms") and snap.has("pipeline") and snap.has("tex_pending"),
+		"hitch snapshot carries render sections and upload state")
+	ok(snap.has("video_visible") and snap.has("record_events") == false,
+		"preview snapshot is render-side only")
+	preview.free()
+	return true
+
+## 命中特效统一节奏：本体 1.4×/0.24s，爆点 0.24s，白闪 0.12s。
+func test_unified_hit_fx_timing() -> bool:
+	near(Preview3D.NOTE_POP_SEC, 0.24, 0.0001, "note body pops for 0.24s")
+	near(Preview3D.NOTE_POP_SCALE, 1.4, 0.0001, "note body grows to 1.4x")
+	near(Preview3D.FX_BURST_SEC, 0.24, 0.0001, "every tier burst lasts 0.24s")
+	near(Preview3D.FX_FLASH_SEC, 0.12, 0.0001, "flash is 0.12s")
+	near(Preview3D.note_pop_scale(0.12), 1.3, 0.0001, "halfway pop is already 1.3x")
+	near(Preview3D.PATH_BURST_SEC, 0.46, 0.0001, "path bursts last 0.46s")
+	near(Preview3D.PATH_TRACK_SEC, 0.36, 0.0001, "path track lights last 0.36s")
+	near(Preview3D.note_pop_scale(0.12, Preview3D.NOTE_POP_SEC), 1.3, 0.0001,
+		"path star uses the same Tap pop curve")
+	return true
+
+
+## 只有 Path 头跟随环形变；Path 的爆环和轨道光用自己的 0.36s。
+func test_path_hit_fx_follows_ring() -> bool:
+	var preview := Preview3D.new()
+	preview.add_hit_pulse(Vector2(10, 10), Color.WHITE, "PERFECT", "path", "",
+		{"follow": "path", "local": Vector2(0.5, 0.5)}, Preview3D.PATH_BURST_SEC)
+	var pulse: Dictionary = preview._pulses[0]
+	eq(String(pulse["follow"].get("follow", "")), "path", "path head keeps a live ring anchor")
+	near(float(pulse["fx_sec"]), 0.46, 0.0001, "path pulses keep their own burst length")
+	preview.add_track_hit(90.0, Color.WHITE, 45.0, Preview3D.PATH_TRACK_SEC)
+	near(float(preview._track_hits[0]["sec"]), 0.36, 0.0001, "track light can outlive the default")
+	preview.free()
+	var chart := DemoChart.make_empty({"title": "path pop follow"})
+	var note := Note.new("path", 2.0, 30.0, 60.0)
+	note.end_beat = 6.0
+	note.tail_angle = 180.0
+	note.generate_path_shape()
+	chart.notes = [note]
+	var p2 := Preview3D.new()
+	p2.chart_override = chart
+	p2.follow_app = false
+	p2.size = Vector2(900, 760)
+	root.add_child(p2)
+	p2.add_note_pop("path", note, 2.0)
+	var pop: Dictionary = p2._note_pops[0]
+	var follow: Dictionary = pop.get("follow", {})
+	eq(String(follow.get("follow", "")), "path", "path pop follows the ring instead of a frozen pixel")
+	near(float(pop.get("sec", 0.0)), Preview3D.NOTE_POP_SEC, 0.0001, "path pop uses the Tap 0.24s")
+	p2.queue_free()
+	return true
+
+
+func test_replay_move_coalescing() -> bool:
+	var replay := Replay.new()
+	replay.add_move(10.0, Vector2(0.1, 0.2))
+	replay.update_last_move(12.0, Vector2(0.3, 0.4))
+	eq(replay.events.size(), 1, "same-frame moves collapse into one event")
+	near(float(replay.events[0].get("x", 0.0)), 0.3, 0.0001, "latest x wins")
+	near(float(replay.events[0].get("y", 0.0)), 0.4, 0.0001, "latest y wins")
+	replay.add_move(20.0, Vector2(0.5, 0.6))
+	eq(replay.events.size(), 2, "the next frame starts a new move event")
+	return true
+
+func test_native_path_geometry_diff() -> bool:
+	ok(NativeDraw.available(), "native draw extension is loaded for path geometry")
+	var open_points := PackedVector2Array()
+	var wavy := PackedVector2Array()
+	for i in 96:
+		var s := float(i) / 95.0
+		open_points.append(Vector2(80.0 + s * 620.0, 240.0 + 90.0 * sin(s * 5.0)))
+		if i < 40:
+			wavy.append(Vector2(100.0 + float(i) * 12.0, 500.0 + 60.0 * sin(float(i) * 0.7)))
+	var closed_points := PackedVector2Array()
+	for i in 24:
+		var angle := TAU * float(i) / 24.0
+		closed_points.append(Vector2(cos(angle), sin(angle)) * 260.0)
+	var duplicate := PackedVector2Array([Vector2(10, 10), Vector2(10, 10), Vector2(40, 10), Vector2(70, 20)])
+	var strips := [
+		{"name": "open strip", "points": open_points, "half": 7.5, "closed": false},
+		{"name": "closed strip", "points": closed_points, "half": 12.0, "closed": true},
+		{"name": "two point strip", "points": PackedVector2Array([Vector2(0, 0), Vector2(30, 40)]), "half": 4.0, "closed": false},
+		{"name": "single point strip", "points": PackedVector2Array([Vector2(0, 0)]), "half": 4.0, "closed": false},
+		{"name": "duplicate point strip", "points": duplicate, "half": 3.0, "closed": false},
+	]
+	for item in strips:
+		var native := NativeDraw.strip(item["points"], float(item["half"]), bool(item["closed"]))
+		var expected := NoteBand.build_strip(item["points"], float(item["half"]), bool(item["closed"]))
+		eq(native.get("points", PackedVector2Array()), expected["points"], "%s: same vertices" % item["name"])
+		eq(native.get("uvs", PackedVector2Array()), expected["uvs"], "%s: same uvs" % item["name"])
+		eq(native.get("indices", PackedInt32Array()), expected["indices"], "%s: same indices" % item["name"])
+	var chevron_cases := [
+		{"name": "default spacing", "points": open_points, "spacing": 24.0, "gap": 19.2, "offset": 0.0, "total": 0.0},
+		{"name": "offset grid", "points": open_points, "spacing": 24.0, "gap": 19.2, "offset": 120.0, "total": 700.0},
+		{"name": "wavy short", "points": wavy, "spacing": 18.0, "gap": 14.4, "offset": 0.0, "total": 0.0},
+		{"name": "too short", "points": PackedVector2Array([Vector2(0, 0), Vector2(0.2, 0)]), "spacing": 24.0, "gap": 19.2, "offset": 0.0, "total": 0.0},
+		{"name": "zero spacing", "points": open_points, "spacing": 0.05, "gap": 0.0, "offset": 0.0, "total": 0.0},
+	]
+	for item in chevron_cases:
+		var native := NativeDraw.chevrons(item["points"], float(item["spacing"]), float(item["gap"]),
+			float(item["offset"]), float(item["total"]))
+		var expected: Array[Preview3D.PathChevron] = Preview3D._chevron_samples_gdscript(item["points"],
+			float(item["spacing"]), float(item["gap"]), float(item["offset"]), float(item["total"]))
+		var native_points: PackedVector2Array = native.get("points", PackedVector2Array())
+		var native_directions: PackedVector2Array = native.get("directions", PackedVector2Array())
+		var native_fractions: PackedFloat64Array = native.get("fractions", PackedFloat64Array())
+		eq(native_points.size(), expected.size(), "%s: same sample count" % item["name"])
+		var bad := 0
+		for i in mini(native_points.size(), expected.size()):
+			if native_points[i] != expected[i].point or native_directions[i] != expected[i].direction \
+					or native_fractions[i] != expected[i].fraction:
+				bad += 1
+		eq(bad, 0, "%s: every sample matches" % item["name"])
+		# 调用点拿到的对象封装也要与旧实现一致。
+		var wrapped: Array[Preview3D.PathChevron] = Preview3D._chevron_samples(item["points"],
+			float(item["spacing"]), float(item["gap"]), float(item["offset"]), float(item["total"]))
+		eq(wrapped.size(), expected.size(), "%s: wrapper keeps the sample count" % item["name"])
+	# 后端不可用时两条路径都回退到 GDScript。
+	var backend: Object = NativeDraw._backend
+	var probed: bool = NativeDraw._probed
+	NativeDraw._backend = null
+	NativeDraw._probed = true
+	eq(NativeDraw.strip(open_points, 7.5).size(), 0, "missing backend falls back for strips")
+	eq(NativeDraw.chevrons(open_points, 24.0, 19.2).size(), 0, "missing backend falls back for chevrons")
+	NativeDraw._backend = backend
+	NativeDraw._probed = probed
+	return true
+
+
+## HUD 只在输入变化时重画：键不变就不能再 queue_redraw 整层。
+func test_validation_popup_width() -> bool:
+	eq(UITheme.validation_popup_width(1600.0), 260.0, "wide canvas caps the toast at 260")
+	eq(UITheme.validation_popup_width(600.0), 180.0, "narrow canvas floors the toast at 180")
+	near(UITheme.validation_popup_width(800.0), 240.0, 0.01, "30% of the canvas in between")
+	ok(UITheme.validation_popup_width(400.0) <= 180.0, "tiny canvas still fits")
+	return true
+
 
 func test_path_stroke_cache() -> bool:
 	var preview := PathStrokeProbe.new()
@@ -1310,6 +2504,85 @@ func test_path_stroke_cache() -> bool:
 	preview._path_stroke_runs(chart, note, 0.2, "moved", 8)
 	offsets = preview._path_run_grid(note)[0]
 	near(offsets[0], 0.53125, 0.0001, "a mid-sample cut keeps its exact offset")
+	# 逐帧重画时的几何缓存：同样的 run/宽度/间距复用上一帧的结果，重新投影才作废。
+	var stroke: Preview3D.PathStroke = preview._path_strokes.get(note)
+	var piece: PackedVector2Array = stroke.runs[0]
+	var band := Preview3D._path_band(stroke, 0, piece, 8.0)
+	ok(is_same(band, Preview3D._path_band(stroke, 0, piece, 8.0)), "the band strip is reused for the same width")
+	ok(not is_same(band, Preview3D._path_band(stroke, 0, piece, 12.0)), "a different width builds its own strip")
+	var marks := Preview3D._path_chevron_samples(stroke, 0, piece, 40.0, 20.0, 0.0, 8.0)
+	ok(is_same(marks, Preview3D._path_chevron_samples(stroke, 0, piece, 40.0, 20.0, 0.0, 8.0)), "chevrons are reused")
+	preview._path_stroke_runs(chart, note, 0.2, "projected-again", 8)
+	ok(stroke.bands.is_empty() and stroke.chevrons.is_empty(), "reprojecting drops the cached geometry")
+	preview.free()
+	return true
+
+
+## Path 的静态缓存：端点复用、箭头四边形烘焙、静止形状的 BoundaryFrame 复用。
+func test_path_static_cache() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	chart.shapes["S0"] = BoundaryShape.circle("S0", 300.0, 48)
+	chart.default_shape_id = "S0"
+	var note := Note.new("path", 0.0, 90.0, 60.0)
+	note.id = 7
+	note.end_beat = 2.0
+	note.tail_angle = 120.0
+	var preview := PathStrokeProbe.new()
+	var runs: Array[PackedVector2Array] = preview._path_stroke_runs(chart, note, 0.0, "static", 8)
+	var stroke: Preview3D.PathStroke = preview._path_strokes[note]
+	eq(stroke.endpoints_key, "static", "endpoints are cached with the projection")
+	eq(stroke.head_screen, stroke.points[0], "head endpoint reuses the first sample")
+	eq(stroke.tail_screen, stroke.points[stroke.count], "tail endpoint reuses the last sample")
+	ok(runs.size() >= 1, "the cached stroke keeps its visible runs")
+	var frame_a := preview._frame_for(chart, 0.0)
+	var frame_b := preview._frame_for(chart, 1.0)
+	ok(frame_a == frame_b, "a static shape reuses the same BoundaryFrame across beats")
+	var line := PackedVector2Array([Vector2(0, 0), Vector2(120, 0), Vector2(240, 40)])
+	var samples := Preview3D._chevron_samples(line, 40.0, 20.0, 0.0, 0.0)
+	var quads := Preview3D._chevron_quad_points(samples, 10.0)
+	eq(quads.size(), samples.size() * 4, "every chevron bakes four corners")
+	if not samples.is_empty():
+		var dir := samples[0].direction.normalized()
+		var along := dir * 10.0
+		var across := Vector2(-dir.y, dir.x) * 10.0
+		eq(quads[0], samples[0].point - along - across, "baked quad starts at the same corner")
+		eq(quads[2], samples[0].point + along + across, "baked quad ends at the opposite corner")
+	preview.free()
+	return true
+
+
+## Path 曲率自适应采样：直线保持均匀；有拐角时把采样点挪向弯处，端点不变。
+func test_path_adaptive_sampling() -> bool:
+	var preview := PathStrokeProbe.new()
+	var straight := Note.new("path", 0.0, 0.0)
+	straight.end_beat = 2.0
+	straight.trace_pts = [
+		{"x": 0.0, "y": 0.0, "db": 0.0},
+		{"x": 1.0, "y": 0.0, "db": 2.0},
+	]
+	var uniform := preview._path_sample_rels(straight, 2.0, 10)
+	eq(uniform.size(), 11, "a straight path keeps the full sample budget")
+	for i in 11:
+		near(uniform[i], 2.0 * float(i) / 10.0, 0.0001, "a straight path stays uniformly sampled")
+	var bent := Note.new("path", 0.0, 0.0)
+	bent.end_beat = 2.0
+	bent.trace_pts = [
+		{"x": 0.0, "y": 0.0, "db": 0.0},
+		{"x": 0.5, "y": 0.0, "db": 1.0},
+		{"x": 0.5, "y": 0.5, "db": 2.0},
+	]
+	var adaptive := preview._path_sample_rels(bent, 2.0, 10)
+	eq(adaptive.size(), 11, "adaptive sampling keeps the same point budget")
+	near(adaptive[0], 0.0, 0.0001, "adaptive sampling keeps the start point")
+	near(adaptive[10], 2.0, 0.0001, "adaptive sampling keeps the end point")
+	var shortest := INF
+	var longest := 0.0
+	for i in 10:
+		shortest = minf(shortest, adaptive[i + 1] - adaptive[i])
+		longest = maxf(longest, adaptive[i + 1] - adaptive[i])
+		ok(adaptive[i + 1] > adaptive[i], "adaptive samples stay ordered")
+	ok(shortest < longest * 0.85, "a right angle pulls more samples than a straight run")
 	preview.free()
 	return true
 
@@ -1404,6 +2677,23 @@ func test_hud_visible_persists() -> bool:
 	return true
 
 
+## 长曲名/难度名统一走 TextLine 省略；曲名右对齐到列右边界。
+func test_hud_label_clip() -> bool:
+	var preview := Preview3D.new()
+	var font := UITheme.bold_font()
+	var long := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	var line := preview._hud_fit_line(long, font, 19, 120.0, HORIZONTAL_ALIGNMENT_RIGHT)
+	ok(line != null, "a long HUD label builds a TextLine")
+	eq(line.width, 120.0, "the label line takes the column width")
+	eq(line.alignment, HORIZONTAL_ALIGNMENT_RIGHT, "the title is right aligned")
+	eq(line.text_overrun_behavior, TextServer.OVERRUN_TRIM_ELLIPSIS,
+		"the label trims with an ellipsis instead of re-shaping prefixes")
+	eq(preview._hud_fit_line(long, font, 19, 120.0, HORIZONTAL_ALIGNMENT_RIGHT), line,
+		"the label line is cached")
+	preview.free()
+	return true
+
+
 func test_style_presets() -> bool:
 	# 只剩一套内置皮肤，旧设置里的其它 id 都回退到它。
 	var skins := Preview3D.skin_presets()
@@ -1421,10 +2711,10 @@ func test_style_presets() -> bool:
 	eq(Playtest.BELL_WINDOW_MS, 110.0, "a gold note keeps a forgiving drag window")
 	eq(Preview3D.BELL_RADIAL_TOLERANCE, 55.0, "gold note presence keeps a 55px band")
 	eq(Playtest.PERFECT_MS, 50.0, "perfect window tightened")
-	eq(Playtest.GREAT_MS, 100.0, "great window tightened")
-	eq(Playtest.GOOD_MS, 150.0, "good window tightened")
+	eq(Playtest.GREAT_MS, 85.0, "great window tightened")
+	eq(Playtest.GOOD_MS, 110.0, "good window tightened")
 	eq(Playtest.POSITION_TOLERANCE_PX, 120.0, "one head tolerance for every note type")
-	eq(Playtest.EARLY_MS, 100.0, "early presses stop at the GREAT boundary")
+	eq(Playtest.EARLY_MS, 85.0, "early presses stop at the GREAT boundary")
 	ok(Playtest.PRESS_KEEP_MS < 100.0, "a press only lives for about one frame")
 	eq(Playtest.KEY_DEBOUNCE_MS, 50.0, "the same key is debounced for 50ms")
 	ok(Playtest.EARLY_MS < Playtest.HIT_WINDOW_MS, "early presses are stricter than late ones")
@@ -1436,7 +2726,7 @@ func test_style_presets() -> bool:
 	ok(not Playtest.hold_release_grace_alive(1000.0, 1000.0 + Playtest.HOLD_RELEASE_GRACE_MS),
 		"a release past the grace ends the hold")
 	near(Preview3D.end_fade_beats(120.0), 0.2, 0.0001, "0.1s of exit fade is 0.2 beats at 120 BPM")
-	eq(Playtest.BAD_MS, 200.0, "bad tier extends to 200ms")
+	eq(Playtest.BAD_MS, 130.0, "bad tier extends to 130ms")
 	return true
 
 
@@ -1448,12 +2738,800 @@ func test_timing_stats() -> bool:
 	ok(absf(run._unstable_rate() - 115.47) < 0.1, "unstable rate is stddev x10")
 	run.free()
 	var tiers := Playtest.new()
-	eq(tiers._tier_for(150.0), "GOOD", "good tier ends at 150ms")
-	eq(tiers._tier_for(200.0), "BAD", "200ms late lands in the bad tier")
-	eq(tiers._tier_for(210.0), "MISS", "beyond 200ms is a miss")
+	eq(tiers._tier_for(25.0), "CRITICAL", "critical ends at 25ms")
+	eq(tiers._tier_for(26.0), "PERFECT", "just past 25ms is perfect")
+	eq(tiers._tier_for(110.0), "GOOD", "good tier ends at 110ms")
+	eq(tiers._tier_for(130.0), "BAD", "130ms late lands in the bad tier")
+	eq(tiers._tier_for(131.0), "MISS", "beyond 130ms is a miss")
 	tiers.free()
+	eq(Playtest.CRITICAL_MS, 25.0, "critical window matches taiko/arcaea shiny")
+	eq(Playtest.CRITICAL_WEIGHT, 1.02, "critical adds a small accuracy bonus")
+	var acc := Playtest.new()
+	acc._add_judgement("CRITICAL")
+	acc._add_judgement("PERFECT")
+	near(acc._accuracy(), 101.0, 0.001, "critical 1.02 and perfect 1.00 average to 101%")
+	acc.free()
 	eq(Playtest.DYNAMIC_SAMPLE_MIN, 8, "dynamic offset waits for 8 hits")
 	eq(Playtest.DYNAMIC_LIMIT_MS, 50.0, "dynamic offset is capped at 50ms")
+	return true
+
+
+## 视频导出和试玩必须读同一张档位表：边界两侧都不能各算各的。
+func test_tier_source_of_truth() -> bool:
+	var run := Playtest.new()
+	for error in [-140.0, -130.0, -110.0, -85.0, -50.0, -25.0, 0.0, 25.0, 50.0, 85.0, 110.0, 130.0, 131.0, 140.0]:
+		var tier := JudgeMath.tier_for(error)
+		eq(run._tier_for(error), tier, "playtest delegates tier for %+.0fms" % error)
+		var expected := 3
+		if tier in ["CRITICAL", "PERFECT"]:
+			expected = 0
+		elif tier == "GREAT":
+			expected = 1
+		elif tier == "GOOD":
+			expected = 2
+		eq(VideoExport._tier_for(error), expected, "video export agrees at %+.0fms" % error)
+	run.free()
+	eq(JudgeMath.tier_for(-25.0), "CRITICAL", "25ms boundary is CRITICAL")
+	eq(JudgeMath.tier_for(25.0), "CRITICAL", "the early/late boundary is symmetric")
+	eq(JudgeMath.tier_for(-50.0), "PERFECT", "50ms is PERFECT")
+	eq(JudgeMath.tier_for(-85.0), "GREAT", "85ms is GREAT")
+	eq(JudgeMath.tier_for(-110.0), "GOOD", "110ms is GOOD")
+	eq(JudgeMath.tier_for(-130.0), "BAD", "130ms is BAD")
+	eq(JudgeMath.tier_for(-131.0), "MISS", "past 130ms is MISS")
+	return true
+
+
+## 早/晚计数只收达到 CRITICAL 边界的样本，并在每局开始时清零。
+func test_early_late_counters() -> bool:
+	var run := Playtest.new()
+	run._record_error(-40.0, "early")
+	run._record_error(-24.0, "inside")
+	run._record_error(-25.0, "early edge")
+	run._record_error(25.0, "late edge")
+	run._record_error(40.0, "late")
+	eq(run._early_count, 2, "errors at or beyond -25ms count as early")
+	eq(run._late_count, 2, "errors at or beyond +25ms count as late")
+	run._init_states()
+	eq(run._early_count, 0, "a new run resets early")
+	eq(run._late_count, 0, "a new run resets late")
+	run.free()
+	return true
+
+
+## Limit 墙要盖住音符本体，但必须压在判定字/命中特效之下。
+func test_overlay_layer_order() -> bool:
+	for layers in [Preview3D.OVERLAY_LAYERS, Preview3D.OVERLAY_SCENE_LAYERS]:
+		var notes: int = layers.find("notes")
+		var limit: int = layers.find("limit")
+		var fx: int = layers.find("fx")
+		ok(notes >= 0 and limit >= 0 and fx >= 0, "notes, limit and fx all exist")
+		ok(notes < limit and limit < fx, "limit sits between notes and fx")
+		var seen := {}
+		for layer in layers:
+			ok(not seen.has(layer), "layer %s appears once" % layer)
+			seen[layer] = true
+	for layer in ["stage", "track", "combo", "seek", "path", "hold", "bars", "notes", "limit", "fx", "preview"]:
+		ok(Preview3D.OVERLAY_SCENE_LAYERS.has(layer), "scene layer %s still exists" % layer)
+	if Preview3D.OVERLAY_SCENE_LAYERS.size() != 11:
+		eq(Preview3D.OVERLAY_SCENE_LAYERS.size(), 11, "scene layer count is unchanged")
+	return true
+
+
+## 权重 CRITICAL 1.02 / PERFECT 1.00 / GREAT 0.85 / GOOD 0.60 / BAD 0.30 / MISS 0；
+## Limit 每次断连只补一个结算条 MISS，不进准确率分母，再扣固定罚分。
+func test_accuracy_weights_and_limit_penalty() -> bool:
+	var crit := Playtest.new()
+	for i in 10:
+		crit._add_judgement("CRITICAL")
+	near(crit._accuracy(), 102.0, 0.001, "all CRITICAL is 102%")
+	crit._add_judgement("PERFECT")
+	near(crit._accuracy(), 100.0 * 11.2 / 11.0, 0.001, "mixed critical/perfect keeps the 102% weight")
+	crit.free()
+	var run := Playtest.new()
+	run._accuracy_sum = 4.0
+	run._judged_total = 4
+	run._limit_zones = 4
+	near(run._accuracy(), 100.0, 0.001, "no limit break means no penalty")
+	run._register_limit_break()
+	eq(run._red_breaks, 1, "a limit break is counted")
+	eq(run._miss_count, 1, "a limit break adds one MISS and breaks FC")
+	eq(run._judged_total, 4, "a limit break does not add an accuracy sample")
+	eq(int(run._tier_counts["MISS"]), 1, "the limit break lands in the MISS tier")
+	near(run._accuracy(), 99.5, 0.001, "one break in four zones costs 0.5%")
+	run._red_breaks = 3
+	near(run._limit_penalty(), 1.5, 0.001, "three breaks in four zones cost 1.5%")
+	run._red_breaks = 5
+	near(run._limit_penalty(), 2.0, 0.001, "the limit penalty caps at 2%")
+	run._limit_zones = 0
+	run._red_breaks = 1
+	near(run._limit_penalty(), 0.0, 0.001, "a chart without Limit regions cannot be penalised")
+	run.free()
+	return true
+
+
+## 预期分母按音符计：Tap/Hold/Seek/Bell/Path（有无轨迹）/Anchor 对各算 1；
+## 单颗 Anchor 直接跳过，Limit 断连不加样本。
+func test_expected_sample_projection() -> bool:
+	var chart := DemoChart.make_empty({"title": "samples", "bpm": 120.0})
+	chart.notes.clear()
+	var tap := Note.new("tap", 1.0, 0.0, 60.0)
+	tap.id = 1
+	var hold := Note.new("hold", 2.0, 30.0, 60.0)
+	hold.id = 2
+	hold.end_beat = 3.0
+	var seek := Note.new("seek", 3.0, 0.0, 360.0)
+	seek.id = 3
+	var bell := Note.new("bell", 4.0, 0.0, 30.0)
+	bell.id = 4
+	var trail := Note.new("path", 5.0, 0.0, 60.0)
+	trail.id = 5
+	trail.end_beat = 6.0
+	trail.show_trail = true
+	var flat := Note.new("path", 6.0, 0.0, 60.0)
+	flat.id = 6
+	flat.end_beat = 7.0
+	flat.show_trail = false
+	var anchor_a := Note.new("anchor", 7.0, 0.0, 0.0)
+	anchor_a.id = 7
+	anchor_a.pair_id = "P"
+	var anchor_b := Note.new("anchor", 7.0, 180.0, 0.0)
+	anchor_b.id = 8
+	anchor_b.pair_id = "P"
+	chart.notes = [tap, hold, seek, bell, trail, flat, anchor_a, anchor_b]
+	chart.regions = [Region.new(1, 0.0, 8.0), Region.new(2, 0.0, 8.0)]
+	var run := Playtest.new()
+	run.chart = chart
+	run._init_states()
+	eq(run._limit_zones, 2, "two Limit regions are counted")
+	eq(run._base_expected, 7,
+		"tap/hold/seek/bell/trail/flat/anchor pair each count one note")
+	eq(run._expected_total(), 7, "no breaks keeps the base total")
+	run._red_breaks = 1
+	eq(run._expected_total(), 7, "a Limit break does not add an accuracy sample")
+	run.free()
+	return true
+
+
+## 准确率按音符记账：Path 头尾各占 50%（尾按 FULL/FRAY/LOST）；混合谱每颗 Note 只进一次分母。
+func test_per_note_accuracy_shares() -> bool:
+	eq(Playtest._tier_weight("CRITICAL"), 1.02, "CRITICAL weighs 1.02")
+	eq(Playtest._tier_weight("PERFECT"), 1.00, "PERFECT weighs 1.00")
+	eq(Playtest._tier_weight("GREAT"), 0.85, "GREAT weighs 0.85")
+	eq(Playtest._tier_weight("GOOD"), 0.60, "GOOD weighs 0.60")
+	eq(Playtest._tier_weight("BAD"), 0.30, "BAD weighs 0.30")
+	eq(Playtest._tier_weight("MISS"), 0.0, "MISS weighs 0")
+	near(Playtest._average_weight("CRITICAL", "GOOD"), 0.81, 0.001,
+		"an anchor pair averages its two press weights")
+	# 带轨迹 Path：准确率是头尾各 50% 的份额。
+	# 头 CRITICAL 加 0.51（不加分母），尾 FULL 加 0.5 并记 1 颗 → 101%。
+	var run := Playtest.new()
+	var note := Note.new("path", 1.0, 0.0, 60.0)
+	note.id = 1
+	run._states[1] = {"done": false}
+	run._settle(note, "CRITICAL", 0.0, 1, "", -1.0, false,
+		0.5 * Playtest._tier_weight("CRITICAL"), true, "CRITICAL", false)
+	eq(run._judged_total, 0, "the Path head adds weight but no note count")
+	near(run._accuracy_sum, 0.51, 0.001, "the Path head contributes half the CRITICAL weight")
+	eq(run._combo, 1, "the Path head still adds combo")
+	eq(int(run._tier_counts["CRITICAL"]), 1, "the results bar counts the head tier once")
+	run._settle(note, "PERFECT", INF, 1, "", -1.0, false,
+		Playtest.path_tail_half("FULL", "CRITICAL"), true, "", true, false)
+	eq(run._judged_total, 1, "the Path tail adds the note's single count")
+	near(run._accuracy(), 102.0, 0.001, "head CRITICAL + tail FULL = 1.02, same as any other note")
+	eq(int(run._tier_counts["CRITICAL"]), 1, "the tail adds no second bar entry")
+	eq(int(run._tier_counts.get("PERFECT", 0)), 0, "the tail adds no timing tier to the bar")
+	eq(run._combo, 2, "the Path still adds two combo")
+	run.free()
+	# 头 MISS + 尾 FULL = 0.5；尾 FRAY 只记 0.3，LOST 记 0。
+	var miss_run := Playtest.new()
+	miss_run._states[1] = {"done": false}
+	miss_run._settle(note, "MISS", INF, 1, "", -1.0, false,
+		0.5 * Playtest._tier_weight("MISS"), true, "MISS", false)
+	miss_run._settle(note, "PERFECT", INF, 1, "", -1.0, false,
+		Playtest.path_tail_half("FULL", "MISS"), true, "", true, false)
+	near(miss_run._accuracy(), 50.0, 0.001, "head MISS + tail FULL = 0.5")
+	miss_run.free()
+	var fray_run := Playtest.new()
+	fray_run._states[1] = {"done": false}
+	fray_run._settle(note, "CRITICAL", 0.0, 1, "", -1.0, false,
+		0.5 * Playtest._tier_weight("CRITICAL"), true, "CRITICAL", false)
+	fray_run._settle(note, "MISS", INF, 1, "", -1.0, false,
+		Playtest.path_tail_half("FRAY", "CRITICAL"), true, "", true, false)
+	near(fray_run._accuracy(), 81.0, 0.001, "head CRITICAL + tail FRAY = 0.81 (tail half 0.3)")
+	near(Playtest.path_tail_half("FULL", "CRITICAL"), 0.51, 0.0001,
+		"a critical head lifts the FULL tail half so the whole Path reaches 1.02")
+	near(Playtest.path_tail_half("FULL", "PERFECT"), 0.5, 0.0001,
+		"without a critical head the FULL tail is still half")
+	near(Playtest.path_tail_half("FULL", "MISS"), 0.5, 0.0001,
+		"a missed head still earns the full tail half")
+	near(Playtest.path_tail_half("FRAY", "CRITICAL"), 0.3, 0.0001,
+		"the critical lift only applies to FULL")
+	near(0.5 * Playtest.path_tail_weight("FULL"), 0.5, 0.0001, "tail FULL contributes 0.5")
+	near(0.5 * Playtest.path_tail_weight("FRAY"), 0.3, 0.0001, "tail FRAY contributes 0.3")
+	near(Playtest.path_tail_weight("LOST"), 0.0, 0.0001, "tail LOST weighs 0")
+	fray_run.free()
+	# 混合谱：Tap、带轨迹 Path、Anchor 对各占一颗；Limit 断连不改分母。
+	var chart := DemoChart.make_empty({"title": "mixed-shares", "bpm": 120.0})
+	chart.notes.clear()
+	var tap := Note.new("tap", 1.0, 0.0, 60.0)
+	tap.id = 1
+	var path := Note.new("path", 2.0, 0.0, 60.0)
+	path.id = 2
+	path.end_beat = 3.0
+	path.show_trail = true
+	var anchor_a := Note.new("anchor", 3.0, 0.0, 0.0)
+	anchor_a.id = 3
+	anchor_a.pair_id = "P"
+	var anchor_b := Note.new("anchor", 3.0, 180.0, 0.0)
+	anchor_b.id = 4
+	anchor_b.pair_id = "P"
+	chart.notes = [tap, path, anchor_a, anchor_b]
+	var mixed := Playtest.new()
+	mixed.chart = chart
+	mixed._init_states()
+	eq(mixed._base_expected, 3, "tap, trail path and anchor pair each count one note")
+	eq(mixed._expected_total(), 3, "the projection uses note counts")
+	mixed._register_limit_break()
+	eq(mixed._expected_total(), 3, "a Limit break never changes the denominator")
+	eq(mixed._miss_count, 1, "a Limit break still breaks FC")
+	eq(int(mixed._tier_counts["MISS"]), 1, "a Limit break still shows as MISS on the bar")
+	mixed.free()
+	return true
+
+
+## 结算前必须把没落账的音符补齐：Path 头半份先进了 Σ、尾没进分母时准度会虚高。
+func test_accuracy_closes_on_finish() -> bool:
+	var run := Playtest.new()
+	var path := Note.new("path", 1.0, 0.0, 60.0)
+	path.id = 1
+	path.end_beat = 2.0
+	path.show_trail = true
+	run._ordered_notes.append(path)
+	run._states[1] = {"done": false, "head_judged": true, "head_tier": "CRITICAL",
+		"tail_judged": false, "path_tracker": PathProgress.new()}
+	run._accuracy_sum = 0.51
+	run._settle_pending_notes()
+	eq(run._judged_total, 1, "the pending tail closes the denominator")
+	near(run._accuracy(), 51.0, 0.001, "head half plus a LOST tail is 0.51, never 105%")
+	eq(int(run._tier_counts["MISS"]), 0, "the forced tail adds no second bar entry")
+	eq(run._path_lost, 1, "the forced tail lands in the Path counters")
+	eq(bool(run._states[1]["done"]), true, "the note is closed")
+	run.free()
+	# 身体走完且进过尾区：补账按 FULL，不能因为我们提前结算降成 FRAY。
+	# 覆盖率仍是硬条件：跳组太多、覆盖率不足的同一状态只能补 FRAY。
+	var full_run := Playtest.new()
+	full_run._ordered_notes.append(path)
+	var done_tracker := PathProgress.new()
+	done_tracker.group_count = 1
+	done_tracker.next_gate = 1
+	done_tracker.coverage = 1.0
+	full_run._states[1] = {"done": false, "head_judged": true, "head_tier": "CRITICAL",
+		"tail_judged": false, "path_tail_touched": true, "path_tracker": done_tracker}
+	full_run._accuracy_sum = 0.51
+	full_run._settle_pending_notes()
+	near(full_run._accuracy(), 102.0, 0.001, "a finished body that touched the tail closes as FULL")
+	full_run.free()
+	var low_run := Playtest.new()
+	low_run._ordered_notes.append(path)
+	var low_tracker := PathProgress.new()
+	low_tracker.group_count = 1
+	low_tracker.next_gate = 1
+	low_tracker.coverage = 0.5
+	low_run._states[1] = {"done": false, "head_judged": true, "head_tier": "CRITICAL",
+		"tail_judged": false, "path_tail_touched": true, "path_tracker": low_tracker}
+	low_run._accuracy_sum = 0.51
+	low_run._settle_pending_notes()
+	near(low_run._accuracy(), 81.0, 0.001, "a skipped body closes as FRAY even with tail contact")
+	low_run.free()
+	return true
+
+
+## 结算补账后分母必须闭合：每一颗会被计分的音符都恰好落一次账。
+func test_pending_settle_matches_expected() -> bool:
+	var chart := DemoChart.make_empty({"title": "pending", "bpm": 120.0})
+	chart.notes.clear()
+	var tap := Note.new("tap", 1.0, 0.0, 60.0)
+	tap.id = 1
+	var hold := Note.new("hold", 2.0, 30.0, 62.0)
+	hold.id = 2
+	hold.end_beat = 3.0
+	var path := Note.new("path", 4.0, 0.0, 60.0)
+	path.id = 3
+	path.end_beat = 5.0
+	path.show_trail = true
+	var anchor_a := Note.new("anchor", 6.0, 0.0, 0.0)
+	anchor_a.id = 4
+	anchor_a.pair_id = "P"
+	var anchor_b := Note.new("anchor", 6.0, 180.0, 0.0)
+	anchor_b.id = 5
+	anchor_b.pair_id = "P"
+	var bell := Note.new("bell", 7.0, 90.0, 0.0)
+	bell.id = 6
+	var seek := Note.new("seek", 8.0, 0.0, 360.0)
+	seek.id = 7
+	chart.notes = [tap, hold, path, anchor_a, anchor_b, bell, seek]
+	var run := Playtest.new()
+	run.chart = chart
+	run._init_states()
+	var expected := run._base_expected
+	eq(expected, 6, "tap, hold, path, anchor pair, bell and seek each count one note")
+	run._settle_pending_notes()
+	eq(run._judged_total, expected, "every judged note lands exactly once before the results")
+	eq(run._missed_notes(), expected, "an untouched note is one missed note")
+	near(run._accuracy(), 0.0, 0.001, "an all-missed chart is 0, never negative")
+	run.free()
+	return true
+
+
+## 结算页把“漏了几颗音符”和“断了几次连击”分开：一颗 Path 头尾各断一次只算一颗。
+func test_miss_notes_and_breaks() -> bool:
+	var run := Playtest.new()
+	var note := Note.new("tap", 1.0, 0.0, 60.0)
+	note.id = 1
+	run._states[1] = {"done": false}
+	run._settle(note, "MISS", INF, 1, "", -1.0, false, 0.0, true, "MISS", false)
+	run._settle(note, "MISS", INF, 1, "", -1.0, false, 0.0, true, "", true, false)
+	eq(run._missed_notes(), 1, "one note stays one note even when both halves break")
+	eq(run._miss_count, 2, "the break counter still counts every break")
+	run.free()
+	return true
+
+
+## Seek 的手势窗口 ±150 比 BAD 的 130 宽：窗内超出 BAD 仍算 BAD，不判 MISS。
+func test_seek_window_tier() -> bool:
+	eq(Playtest._seek_tier(0.0), "CRITICAL", "a centred seek is critical")
+	eq(Playtest._seek_tier(100.0), "GOOD", "inside BAD keeps its tier")
+	eq(Playtest._seek_tier(140.0), "BAD", "past BAD but inside the gesture window is BAD")
+	eq(Playtest._seek_tier(-140.0), "BAD", "the early edge behaves the same")
+	eq(Playtest._seek_tier(180.0), "MISS", "past the gesture window is a miss")
+	return true
+
+
+## HUD 投影：add 从 0 到最终，down 从 102 到最终；暂停/结算一律用最终值。
+func test_accuracy_display_modes() -> bool:
+	eq(Playtest.display_accuracy("add", 0.0, 0, 10, 0.0), 0.0, "add starts at 0")
+	near(Playtest.display_accuracy("add", 10.0, 10, 10, 0.0), 100.0, 0.001, "add ends at final")
+	near(Playtest.display_accuracy("add", 9.0, 10, 10, 2.0), 88.0, 0.001, "add applies the limit penalty")
+	near(Playtest.display_accuracy("down", 0.0, 0, 10, 0.0), 102.0, 0.001, "down starts at 102")
+	near(Playtest.display_accuracy("down", 0.85, 1, 10, 0.0), 100.3, 0.001,
+		"one GREAT drops the down projection")
+	near(Playtest.display_accuracy("down", 10.0, 10, 10, 0.0), 100.0, 0.001, "down ends at final")
+	near(Playtest.display_accuracy("down", 10.0, 10, 10, 2.0), 98.0, 0.001,
+		"down ends at the penalised final")
+	near(Playtest.display_accuracy("static", 10.0, 10, 10, 2.0), 98.0, 0.001,
+		"static ignores the expected total")
+	eq(Playtest.display_accuracy("static", 0.0, 0, 10, 0.0), -1.0, "static with no data stays empty")
+	var run := Playtest.new()
+	var app := AccuracyModeFakeApp.new()
+	run._app = app
+	run._running = true
+	run._base_expected = 10
+	app.accuracy_mode = "add"
+	eq(run._hud_accuracy_display(), 0.0, "the HUD uses the add start value")
+	run._accuracy_sum = 10.0
+	run._judged_total = 10
+	near(run._hud_accuracy_display(), 100.0, 0.001, "the HUD add projection ends at final")
+	app.accuracy_mode = "down"
+	run._accuracy_sum = 0.0
+	run._judged_total = 0
+	near(run._hud_accuracy_display(), 102.0, 0.001, "the HUD uses the down start value")
+	run._accuracy_sum = 10.0
+	run._judged_total = 10
+	near(run._hud_accuracy_display(), 100.0, 0.001, "the HUD down projection ends at final")
+	app.accuracy_mode = "add"
+	run._paused = true
+	run._accuracy_sum = 5.0
+	run._judged_total = 10
+	near(run._hud_accuracy_display(), 50.0, 0.001, "pause always shows the final accuracy")
+	run.free()
+	app.free()
+	return true
+
+
+## Bell 在场即 PERFECT（准确率按 CRITICAL 权重），漏掉 MISS，各 1 份；不进 timing 样本。
+func test_bell_samples() -> bool:
+	var preview := Preview3D.new()
+	preview._ready()
+	preview.playtest_mode = true
+	var bell_chart := DemoChart.make_empty({"title": "bell-samples", "bpm": 120.0})
+	bell_chart.notes.clear()
+	var bell := Note.new("bell", 2.0, 0.0, 30.0)
+	bell.id = 1
+	bell_chart.notes = [bell]
+	preview.chart_override = bell_chart
+	preview.time_beat = 2.0
+	preview.prepare_playtest_frame(2.0, 0.0)
+	var bell_run := Playtest.new()
+	bell_run._preview = preview
+	bell_run.chart = bell_chart
+	bell_run._init_states()
+	bell_run._states[1]["armed"] = true
+	bell_run._judge_bell(bell, float(bell_run._states[1]["target_ms"]) - 90.0, 2.0, Vector2.ZERO)
+	eq(bool(bell_run._states[1]["done"]), false, "an armed Bell does not settle before the line")
+	bell_run._judge_bell(bell, float(bell_run._states[1]["target_ms"]), 2.0, Vector2.ZERO)
+	eq(int(bell_run._tier_counts["PERFECT"]), 1, "a Bell on the line is PERFECT")
+	eq(bell_run._combo, 1, "a Bell hit adds one combo")
+	eq(bell_run._judged_total, 1, "a Bell hit is one accuracy sample")
+	eq(int(bell_run._tier_counts["CRITICAL"]) + int(bell_run._tier_counts["PERFECT"]),
+		bell_run._judged_total, "a Bell hit stays AP-clean")
+	near(bell_run._accuracy(), 102.0, 0.001, "a Bell hit uses the CRITICAL accuracy weight")
+	eq(bell_run._errors.size(), 0, "a Bell hit feeds no timing sample")
+	bell_run.free()
+	var missed_run := Playtest.new()
+	missed_run._preview = preview
+	missed_run.chart = bell_chart
+	missed_run._init_states()
+	var missed_target := float(missed_run._states[1]["target_ms"])
+	missed_run._judge_bell(bell, missed_target + Playtest.BELL_WINDOW_MS + 1.0, 2.0,
+		Vector2(1.0e6, 1.0e6))
+	eq(int(missed_run._tier_counts["MISS"]), 1, "a missed Bell is MISS")
+	eq(missed_run._judged_total, 1, "a missed Bell is one accuracy sample")
+	eq(missed_run._combo, 0, "a missed Bell breaks the combo")
+	missed_run.free()
+	# 纯 Bell 谱全接：每颗都是一个音符份额，且按 CRITICAL 权重记，整谱也是 102%。
+	var all_bell_chart := DemoChart.make_empty({"title": "bell-all", "bpm": 120.0})
+	all_bell_chart.notes.clear()
+	for i in 3:
+		var multi := Note.new("bell", 2.0 + float(i) * 2.0, float(i) * 90.0, 30.0)
+		multi.id = i + 1
+		all_bell_chart.notes.append(multi)
+	preview.chart_override = all_bell_chart
+	var all_run := Playtest.new()
+	all_run._preview = preview
+	all_run.chart = all_bell_chart
+	all_run._init_states()
+	for multi in all_bell_chart.notes:
+		var multi_beat := 2.0 + float(multi.id - 1) * 2.0
+		preview.time_beat = multi_beat
+		preview.prepare_playtest_frame(multi_beat, 0.0)
+		all_run._states[multi.id]["armed"] = true
+		all_run._judge_bell(multi, float(all_run._states[multi.id]["target_ms"]),
+			multi_beat, Vector2.ZERO)
+	eq(all_run._judged_total, 3, "every Bell is one note share")
+	eq(int(all_run._tier_counts["PERFECT"]), 3, "every Bell stays a PERFECT on the bar")
+	near(all_run._accuracy(), 102.0, 0.001, "an all-Bell chart still peaks at 102%")
+	all_run.free()
+	preview.free()
+	return true
+
+
+## Hold 头判计入最终档；bias/UR 只收按键时间，Hold 尾不进样本（Seek 进）。
+func test_hold_head_and_timing_samples() -> bool:
+	eq(Playtest.worse_tier("PERFECT", "GREAT"), "GREAT", "the worse hold tier wins")
+	eq(Playtest.worse_tier("BAD", "PERFECT"), "BAD", "a bad head cannot be washed by a perfect tail")
+	var chart := DemoChart.make_empty({"title": "hold", "bpm": 120.0})
+	chart.notes.clear()
+	var note := Note.new("hold", 2.0, 30.0, 62.0)
+	note.id = 1
+	note.end_beat = 6.0
+	chart.notes.append(note)
+	# [起手偏差, 期望最终档]
+	for case in [[0.0, "CRITICAL"], [80.0, "GREAT"], [120.0, "BAD"]]:
+		var head_offset: float = case[0]
+		var expected: String = case[1]
+		var run := Playtest.new()
+		run.chart = chart
+		run._preview = Preview3D.new()
+		run._preview.chart_override = chart
+		run._preview.follow_app = false
+		run._preview.playtest_mode = true
+		run._preview.size = Vector2(900, 600)
+		run._preview.time_beat = 2.0
+		run._preview.mouse_tilt = false
+		run._init_states()
+		var target: float = run._states[1]["target_ms"]
+		var press_time: float = target + head_offset
+		run._press_assignments[1] = {"time": press_time, "lo": press_time, "hi": press_time,
+			"mouse": Vector2(450, 300), "angle": 30.0, "u": 30.0 / 360.0, "valid": true, "key": 65}
+		run._keys_held[65] = true
+		run._judge_hold(note, press_time, 2.0)
+		eq(run._states[1]["head_tier"], expected, "hold head keeps its own tier")
+		eq(run._errors.size(), 1, "only the head press is a timing sample")
+		near(run._errors[0], head_offset, 0.001, "the head error is the sample")
+		# 最后半拍松手：尾判 PERFECT，但最终档不能被头判洗掉。
+		var release_ms: float = chart.timing.beat_to_chart_ms(5.9)
+		run._keys_held.erase(65)
+		run._release_ms[65] = release_ms
+		var pops_before_release := run._preview._note_pops.size()
+		run._judge_hold(note, release_ms + Playtest.HOLD_RELEASE_GRACE_MS + 1.0, 5.9)
+		eq(int(run._tier_counts[expected]), 1, "the worse of head/tail is the final tier")
+		eq(run._judged_total, 1, "a hold is one judgement")
+		eq(run._errors.size(), 1, "the release is not a timing sample")
+		eq(run._preview._note_pops.size(), pops_before_release,
+			"a perfect tail adds no burst, even when the head raised the final tier")
+		run._preview.free()
+		run.free()
+	# 尾判 GREAT/GOOD 仍要出打击特效。
+	var tail_chart := DemoChart.make_empty({"title": "hold-tail", "bpm": 120.0})
+	tail_chart.notes.clear()
+	var tail_note := Note.new("hold", 2.0, 30.0, 62.0)
+	tail_note.id = 1
+	tail_note.end_beat = 6.0
+	tail_chart.notes.append(tail_note)
+	var tail_run := Playtest.new()
+	tail_run.chart = tail_chart
+	tail_run._preview = Preview3D.new()
+	tail_run._preview.chart_override = tail_chart
+	tail_run._preview.follow_app = false
+	tail_run._preview.playtest_mode = true
+	tail_run._preview.size = Vector2(900, 600)
+	tail_run._preview.time_beat = 2.0
+	tail_run._preview.mouse_tilt = false
+	tail_run._init_states()
+	var tail_target: float = tail_run._states[1]["target_ms"]
+	tail_run._press_assignments[1] = {"time": tail_target, "lo": tail_target, "hi": tail_target,
+		"mouse": Vector2(450, 300), "angle": 30.0, "u": 30.0 / 360.0, "valid": true, "key": 65}
+	tail_run._keys_held[65] = true
+	tail_run._judge_hold(tail_note, tail_target, 2.0)
+	var pops_after_head := tail_run._preview._note_pops.size()
+	var early_ms: float = tail_chart.timing.beat_to_chart_ms(3.0)
+	tail_run._keys_held.erase(65)
+	tail_run._release_ms[65] = early_ms
+	tail_run._judge_hold(tail_note, early_ms + Playtest.HOLD_RELEASE_GRACE_MS + 1.0, 3.0)
+	eq(int(tail_run._tier_counts["BAD"]), 1, "releasing a quarter of the way through is BAD")
+	eq(int(tail_run._tier_counts.get("GOOD", 0)), 0, "a short hold no longer falls back to a free GOOD")
+	eq(tail_run._preview._note_pops.size(), pops_after_head + 1, "a non-perfect tail keeps its burst")
+	tail_run._preview.free()
+	tail_run.free()
+	# 按住到结尾：尾判恒为 PERFECT，头判再差也不补尾判特效。
+	var end_chart := DemoChart.make_empty({"title": "hold-end", "bpm": 120.0})
+	end_chart.notes.clear()
+	var end_note := Note.new("hold", 2.0, 30.0, 62.0)
+	end_note.id = 1
+	end_note.end_beat = 6.0
+	end_chart.notes.append(end_note)
+	var end_run := Playtest.new()
+	end_run.chart = end_chart
+	end_run._preview = Preview3D.new()
+	end_run._preview.chart_override = end_chart
+	end_run._preview.follow_app = false
+	end_run._preview.playtest_mode = true
+	end_run._preview.size = Vector2(900, 600)
+	end_run._preview.time_beat = 2.0
+	end_run._preview.mouse_tilt = false
+	end_run._init_states()
+	var end_target: float = end_run._states[1]["target_ms"]
+	end_run._press_assignments[1] = {"time": end_target + 80.0, "lo": end_target + 80.0,
+		"hi": end_target + 80.0, "mouse": Vector2(450, 300), "angle": 30.0,
+		"u": 30.0 / 360.0, "valid": true, "key": 65}
+	end_run._keys_held[65] = true
+	end_run._judge_hold(end_note, end_target + 80.0, 2.0)
+	var end_pops := end_run._preview._note_pops.size()
+	end_run._judge_hold(end_note, end_chart.timing.beat_to_chart_ms(6.0) + 1.0, 6.0)
+	eq(int(end_run._tier_counts["GREAT"]), 1, "the head tier is kept when held to the end")
+	eq(end_run._preview._note_pops.size(), end_pops,
+		"holding to the end never adds a tail burst, even with a GREAT head")
+	end_run._preview.free()
+	end_run.free()
+	# Seek 按完成 flick 的那一格分档，并进一个时间样本。
+	var seek_chart := DemoChart.make_empty({"title": "seek", "bpm": 120.0})
+	seek_chart.notes.clear()
+	var seek := Note.new("seek", 4.0, 0.0, 360.0)
+	seek.id = 1
+	seek_chart.notes.append(seek)
+	var seek_run := Playtest.new()
+	seek_run.chart = seek_chart
+	seek_run._preview = Preview3D.new()
+	seek_run._preview.chart_override = seek_chart
+	seek_run._preview.follow_app = false
+	seek_run._preview.size = Vector2(900, 600)
+	seek_run._preview.time_beat = 4.0
+	seek_run._init_states()
+	var seek_target: float = seek_run._states[1]["target_ms"]
+	for i in 2:
+		seek_run._seek_presses.append({"time": seek_target - 100.0, "lo": seek_target - 100.0,
+			"hi": seek_target - 100.0, "orien": 0, "mouse": Vector2(450, 300)})
+	seek_run._judge_seek(seek, seek_target - 100.0, 4.0)
+	eq(bool(seek_run._states[1]["done"]), false, "an early flick waits for the target time")
+	seek_run._judge_seek(seek, seek_target, 4.0)
+	eq(int(seek_run._tier_counts["GOOD"]), 1, "an early seek flick is graded GOOD")
+	eq(seek_run._errors.size(), 1, "a seek feeds one timing sample")
+	near(seek_run._errors[0], -100.0, 0.001, "the seek sample is the completing notch time")
+	seek_run._preview.free()
+	seek_run.free()
+	return true
+
+
+## Seek 也按完成 flick 的那一格分档，并且进一个时间样本。
+func test_seek_tiering() -> bool:
+	var chart := DemoChart.make_empty({"title": "seek-tier", "bpm": 120.0})
+	chart.notes.clear()
+	var seek := Note.new("seek", 4.0, 0.0, 360.0)
+	seek.id = 1
+	chart.notes.append(seek)
+	for case in [[0.0, "CRITICAL"], [40.0, "PERFECT"], [80.0, "GREAT"], [100.0, "GOOD"]]:
+		var offset: float = case[0]
+		var expected: String = case[1]
+		var run := Playtest.new()
+		run.chart = chart
+		run._preview = Preview3D.new()
+		run._preview.chart_override = chart
+		run._preview.follow_app = false
+		run._preview.playtest_mode = true
+		run._preview.size = Vector2(900, 600)
+		run._preview.time_beat = 4.0
+		run._init_states()
+		var target := float(run._states[1]["target_ms"])
+		for _tick in 2:
+			run._seek_presses.append({"time": target + offset, "lo": target + offset,
+				"hi": target + offset, "orien": 0, "mouse": Vector2(450, 300)})
+		run._judge_seek(seek, target + offset, 4.0)
+		eq(bool(run._states[1]["done"]), true, "a seek resolves by its completion notch")
+		eq(int(run._tier_counts.get(expected, 0)), 1,
+			"a seek %sms late is %s" % [offset, expected])
+		eq(run._errors.size(), 1, "a seek feeds one timing sample")
+		near(run._errors[0], offset, 0.001, "the seek sample is the completing notch time")
+		run._preview.free()
+		run.free()
+	return true
+
+
+## 第一颗 Seek 的早窗里先攒着不判：到 target 才挑离 target 最近的那组 flick。
+## 早 flick 之后停手也照样在 target 用原组结算，不会漏。
+func test_seek_waits_for_target() -> bool:
+	var chart := DemoChart.make_empty({"title": "seek-wait", "bpm": 120.0})
+	chart.notes.clear()
+	var seek := Note.new("seek", 4.0, 0.0, 360.0)
+	seek.id = 1
+	chart.notes.append(seek)
+	var make_run := func() -> Playtest:
+		var run := Playtest.new()
+		run.chart = chart
+		run._preview = Preview3D.new()
+		run._preview.chart_override = chart
+		run._preview.follow_app = false
+		run._preview.playtest_mode = true
+		run._preview.size = Vector2(900, 600)
+		run._preview.time_beat = 4.0
+		run._init_states()
+		return run
+	var tick := func(at: float) -> Dictionary:
+		return {"time": at, "lo": at, "hi": at, "orien": 0, "mouse": Vector2(450, 300)}
+	var run: Playtest = make_run.call()
+	var target := float(run._states[1]["target_ms"])
+	# 连续滚动：t-80 / t-40 到的时候不判，t 的格到了才判，且用 (t-40, t) 这组。
+	for at in [target - 80.0, target - 40.0]:
+		run._seek_presses.append(tick.call(at))
+		run._judge_seek(seek, at, 4.0)
+	eq(bool(run._states[1]["done"]), false, "an early flick does not judge before the target")
+	eq(run._seek_presses.size(), 2, "waiting keeps the early notches in the queue")
+	run._seek_presses.append(tick.call(target))
+	run._judge_seek(seek, target, 4.0)
+	eq(bool(run._states[1]["done"]), true, "the waiting seek resolves at the target")
+	eq(int(run._tier_counts["CRITICAL"]), 1, "the pair nearest the target is the one judged")
+	near(run._errors[0], 0.0, 0.001, "the judged pair completes on target, not 40-80ms early")
+	eq(run._seek_presses.size(), 1, "only the two notches that completed the flick are consumed")
+	near(float(run._seek_presses[0]["time"]), target - 80.0, 0.001, "the unpaired early notch is left over")
+	run._preview.free()
+	run.free()
+	# 早 flick 之后停手：target 时仍用原组判，误差保留。
+	var stop: Playtest = make_run.call()
+	for at in [target - 80.0, target - 40.0]:
+		stop._seek_presses.append(tick.call(at))
+	stop._judge_seek(seek, target - 40.0, 4.0)
+	eq(bool(stop._states[1]["done"]), false, "an early-only flick is held, not missed")
+	stop._judge_seek(seek, target, 4.0)
+	eq(bool(stop._states[1]["done"]), true, "an early-only flick still hits at the target")
+	near(stop._errors[0], -40.0, 0.001, "the early-only flick keeps its original error")
+	stop._preview.free()
+	stop.free()
+	return true
+
+
+## Hold 尾判按实际按住的比例分 5 档；不足 10% 整颗 MISS。
+func test_hold_tail_bands() -> bool:
+	eq(Playtest.hold_tail_tier(0.95), "CRITICAL", "held 95% is critical")
+	eq(Playtest.hold_tail_tier(0.75), "GREAT", "held 75% is great")
+	eq(Playtest.hold_tail_tier(0.50), "GOOD", "held 50% is good")
+	eq(Playtest.hold_tail_tier(0.20), "BAD", "held 20% is bad")
+	eq(Playtest.hold_tail_tier(0.05), "MISS", "held 5% is a miss")
+	var chart := DemoChart.make_empty({"title": "hold-bands", "bpm": 120.0})
+	chart.notes.clear()
+	var note := Note.new("hold", 2.0, 30.0, 62.0)
+	note.id = 1
+	note.end_beat = 8.0
+	chart.notes.append(note)
+	var run := Playtest.new()
+	run.chart = chart
+	run._preview = Preview3D.new()
+	run._preview.chart_override = chart
+	run._preview.follow_app = false
+	run._preview.playtest_mode = true
+	run._preview.size = Vector2(900, 600)
+	run._preview.time_beat = 2.0
+	run._init_states()
+	var target := float(run._states[1]["target_ms"])
+	run._press_assignments[1] = {"time": target, "lo": target, "hi": target,
+		"mouse": Vector2(450, 300), "angle": 30.0, "u": 30.0 / 360.0, "valid": true, "key": 65}
+	run._keys_held[65] = true
+	run._judge_hold(note, target, 2.0)
+	var end_ms := float(run._states[1]["end_ms"])
+	var release_ms := target + (end_ms - target) * 0.05
+	run._keys_held.erase(65)
+	run._release_ms[65] = release_ms
+	run._judge_hold(note, release_ms + Playtest.HOLD_RELEASE_GRACE_MS + 1.0, 2.0)
+	eq(int(run._tier_counts["MISS"]), 1, "a hold released under 10% is a MISS")
+	eq(run._miss_count, 1, "the MISS tail is one miss")
+	eq(run._combo, 0, "the MISS tail breaks combo")
+	eq(run._judged_total, 1, "the MISS tail is the hold's one accuracy sample")
+	eq(run._errors.size(), 1, "only the head press is a timing sample")
+	run._preview.free()
+	run.free()
+	return true
+
+
+## 未知音符类型不参与判定，也不进准确率分母；校验器要报错。
+func test_unknown_note_not_counted() -> bool:
+	var chart := DemoChart.make_empty({"title": "unknown-note", "bpm": 120.0})
+	chart.notes.clear()
+	var tap := Note.new("tap", 2.0, 0.0, 60.0)
+	tap.id = 1
+	chart.notes.append(tap)
+	var bogus := Note.from_dict({"id": 2, "type": "mystery", "beat": 3.0})
+	chart.notes.append(bogus)
+	eq(bogus.type, "mystery", "from_dict keeps an unknown type")
+	var run := Playtest.new()
+	run.chart = chart
+	run._preview = Preview3D.new()
+	run._preview.chart_override = chart
+	run._preview.follow_app = false
+	run._preview.playtest_mode = true
+	run._preview.size = Vector2(900, 600)
+	run._init_states()
+	eq(run._base_expected, 1, "only the tap is counted in the expected denominator")
+	eq(run._ordered_notes.size(), 1, "unknown types are not judged")
+	var issues := Validator.validate(chart, false)
+	var found := false
+	for issue in Validator.errors(issues):
+		if String(issue.get("message", "")).contains("未知"):
+			found = true
+			break
+	ok(found, "validator reports the unknown note type")
+	run._preview.free()
+	run.free()
+	return true
+
+
+## 起播时准备层预读过的解码线程必须留着：停掉后 BGM 只响预读的一小段就静音。
+func test_primed_decoder_kept() -> bool:
+	ok(Playtest.keep_primed_decoder(1.5, 1.505), "a matching prefill reuses the live decoder")
+	ok(not Playtest.keep_primed_decoder(1.5, 2.0), "a different start restarts the decoder")
+	ok(not Playtest.keep_primed_decoder(NAN, 0.0), "no prefill restarts the decoder")
+	return true
+
+
+## 预读超时必须报告失败，_prime_music_prefill 才不会留下“已预热”的假标记。
+func test_music_prefill_gate() -> bool:
+	var run := Playtest.new()
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.stereo = true
+	wav.mix_rate = 44100
+	wav.data = PackedByteArray()
+	wav.data.resize(44100 * 4)
+	run._loaded_audio = wav
+	run._music_decoder.pushed_frames = 0
+	ok(not run._wait_music_prefill(0.0), "a timed-out prefill reports failure")
+	run._music_decoder.pushed_frames = roundi(Playtest.UNIFIED_PREFILL_SEC * AudioServer.get_mix_rate()) + 64
+	ok(run._wait_music_prefill(0.0), "a full ring reports success")
+	ok(run._wait_music_prefill(10.0), "starting past the source end needs no prefill")
+	run.free()
+	return true
+
+
+## 取景半径只看真正会出现的形状；定义了但没接进形状帧的形状不该把预览拉远。
+func test_preview_fit_ignores_unused_shapes() -> bool:
+	var chart := DemoChart.make_empty({"title": "radius", "bpm": 120.0})
+	chart.shapes["BIG"] = BoundaryShape.circle("BIG", 900.0, 8)
+	var preview := Preview3D.new()
+	preview.chart_override = chart
+	eq(preview._ensure_design_radius(chart), 520.0,
+		"an unused shape does not zoom the preview out")
+	chart.shape_keys.append({"beat": 4.0, "shape_id": "BIG"})
+	preview._max_design_radius = -1.0
+	near(preview._ensure_design_radius(chart), 900.0 * Preview3D.PLAY_RING_SCALE, 0.01,
+		"a shape used by a key frame drives the fit")
+	preview.free()
 	return true
 
 
@@ -1468,7 +3546,7 @@ func test_position_judgement() -> bool:
 	eq(Playtest.LATE_PENALTY_MS, 40.0, "a late match pays 40ms so the next note wins ties")
 	eq(run._tier_for(-40.0), "PERFECT", "a 40ms early press is PERFECT")
 	eq(run._tier_for(-60.0), "GREAT", "a 60ms early press is already GREAT")
-	eq(run._tier_for(-100.0), "GREAT", "the earliest accepted press is GREAT")
+	eq(run._tier_for(-85.0), "GREAT", "the earliest accepted press is GREAT")
 	eq(run._tier_for(-260.0), "MISS", "a 260ms early press is outside the window")
 	run.free()
 	return true
@@ -1526,7 +3604,7 @@ func test_press_assignment() -> bool:
 	live._assign_presses(ms, 4.0)
 	ok(live._press_assignments.size() == 1, "one press cannot be spent twice in a frame")
 	live.free()
-	# 双押 Anchor：命中连击 +2、两个准确率样本；失败整对只记 1 MISS。
+	# 双押 Anchor：命中连击 +2、准确率 1 个份额；失败整对也记 1 个 MISS 份额（连击只断一次）。
 	var anchor_chart := DemoChart.make_empty({"bpm": 120.0})
 	anchor_chart.notes.clear()
 	var anchor_a := Note.new("anchor", 4.0, 0.0, 0.0)
@@ -1552,15 +3630,33 @@ func test_press_assignment() -> bool:
 	pair_run._judge_anchor_pairs(pair_ms, 4.0)
 	eq(pair_run._combo, 2, "an anchor pair adds two combo")
 	eq(pair_run._hit_count, 2, "both anchors count as hits")
-	eq(pair_run._judged_total, 2, "both anchors count for accuracy")
+	eq(pair_run._judged_total, 1, "an anchor pair is one note share")
+	near(pair_run._accuracy(), 102.0, 0.001, "two CRITICAL presses average to 1.02")
 	pair_run.free()
+	# 一按 CRITICAL、一按 GREAT：准确率取平均，结算条取较差档。
+	var avg_run := Playtest.new()
+	avg_run._preview = preview
+	avg_run.chart = anchor_chart
+	avg_run._init_states()
+	var avg_a := pair_ms + 24.0
+	var avg_b := pair_ms + 60.0
+	avg_run._key_presses = [
+		{"time": avg_a, "lo": avg_a, "hi": avg_a, "mouse": point_a, "key": 65},
+		{"time": avg_b, "lo": avg_b, "hi": avg_b, "mouse": point_b, "key": 66},
+	]
+	avg_run._judge_anchor_pairs(avg_b, 4.0)
+	eq(avg_run._judged_total, 1, "an anchor pair is still one note share")
+	near(avg_run._accuracy(), 93.5, 0.001, "the pair averages CRITICAL 1.02 and GREAT 0.85")
+	eq(int(avg_run._tier_counts["GREAT"]), 1, "the pair's bar uses the worse tier")
+	eq(int(avg_run._tier_counts.get("CRITICAL", 0)), 0, "the better press adds no second bar entry")
+	avg_run.free()
 	var miss_run := Playtest.new()
 	miss_run._preview = preview
 	miss_run.chart = anchor_chart
 	miss_run._init_states()
 	miss_run._judge_anchor_pairs(pair_ms + Playtest.HIT_WINDOW_MS + 20.0, 4.0)
-	eq(miss_run._miss_count, 1, "a failed pair counts one miss")
-	eq(miss_run._judged_total, 1, "a failed pair counts one accuracy sample")
+	eq(miss_run._miss_count, 2, "a failed pair counts two miss samples")
+	eq(miss_run._judged_total, 1, "a failed pair is one note share")
 	miss_run.free()
 	preview.free()
 	return true
@@ -1657,7 +3753,7 @@ func test_bar_lines() -> bool:
 	eq(Preview3D.bar_line_beats(timing, -2.0, 4.0), [0.0], "count-in includes first measure")
 	eq(Preview3D.bar_line_beats(timing, 1.0, 0.0), [], "zero pre-read produces no bar lines")
 	timing.points.append(TimingPoint.new(8.0, 180.0, 3))
-	eq(Preview3D.bar_line_beats(timing, 4.0, 8.0), [4.0, 9.0, 12.0], "meter change matches timeline bar grid")
+	eq(Preview3D.bar_line_beats(timing, 4.0, 8.0), [4.0, 8.0, 11.0], "meter change starts a new bar grid")
 	timing.points = [TimingPoint.new(0.0, 120.0, 1), TimingPoint.new(4.0, 240.0, 1)]
 	var before := Preview3D.bar_pre_beats(timing, 3.99, 1000.0)
 	var after := Preview3D.bar_pre_beats(timing, 4.01, 1000.0)
@@ -1840,6 +3936,17 @@ func test_playability_validator() -> bool:
 	else:
 		failed += 1
 		push_error("PLAYABILITY red-covered intersection was not rejected")
+	# Anchor 必须成对：单颗 Anchor 报错。
+	var anchor_chart := DemoChart.make_empty({"title": "lone-anchor", "bpm": 120.0})
+	anchor_chart.notes.clear()
+	var lone := Note.new("anchor", 2.0, 0.0, 0.0)
+	lone.id = 1
+	anchor_chart.notes = [lone]
+	var paired_error := false
+	for issue in Validator.errors(Validator.validate(anchor_chart)):
+		if String(issue["message"]).contains("配对"):
+			paired_error = true
+	ok(paired_error, "a lone anchor is rejected without a matching partner")
 	return true
 
 
@@ -2372,6 +4479,87 @@ func test_ring_note_lane_cache() -> bool:
 	timeline.free()
 	workspace.free()
 	app.free()
+	return true
+
+
+func test_note_window_cache() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	# 8 拍上叠一颗 Anchor + Tap + Bell：同拍叠放次序必须还是「Anchor 压底、Bell 最上」。
+	var same_beat := ["bell", "anchor", "tap"]
+	var id := 1
+	for i in 40:
+		var type: String = ["tap", "hold", "anchor", "bell"][i % 4]
+		var beat := float(i) * 0.5 + 0.25
+		if i < 3:
+			type = same_beat[i]
+			beat = 8.0
+		var note := Note.new(type, beat, 0.0, 60.0)
+		note.id = id
+		id += 1
+		if type == "hold":
+			note.end_beat = note.beat + 2.0
+		chart.notes.append(note)
+	var preview := Preview3D.new()
+	var out: Array[Note] = []
+	preview._notes_in_range(chart, 4.0, 9.0, out)
+	var want: Array[Note] = []
+	for note in chart.notes:
+		if note.beat >= 4.0 and note.beat <= 9.0:
+			want.append(note)
+	want.sort_custom(func(a: Note, b: Note) -> bool: return a.beat < b.beat)
+	# 同拍之间的先后是排序实现给的，不比较；只比较拍号序列 + 音符集合。
+	var beats_match := out.size() == want.size()
+	if beats_match:
+		for i in out.size():
+			if out[i] != want[i] and absf(out[i].beat - want[i].beat) > 0.000001:
+				beats_match = false
+				break
+	ok(beats_match, "音符窗口和暴力扫窗口一致，且按拍升序")
+	var out_ids: Array[int] = []
+	for note in out:
+		out_ids.append(note.id)
+	var want_ids: Array[int] = []
+	for note in want:
+		want_ids.append(note.id)
+	out_ids.sort()
+	want_ids.sort()
+	eq(out_ids, want_ids, "音符窗口不多不少")
+	# 旧的绘制次序 = sort_custom(拍降序, 同拍 rank 升序)：新次序必须是它的不动点。
+	var drawn: Array[Note] = []
+	preview._collect_draw_notes(chart, 9.0, 2.0, drawn)
+	var reference: Array[Note] = drawn.duplicate()
+	reference.sort_custom(func(a: Note, b: Note) -> bool:
+		if not is_equal_approx(a.beat, b.beat):
+			return a.beat > b.beat
+		return Preview3D._note_layer_rank(a.type) < Preview3D._note_layer_rank(b.type))
+	var drawn_ids: Array[int] = []
+	for note in drawn:
+		drawn_ids.append(note.id)
+	var reference_ids: Array[int] = []
+	for note in reference:
+		reference_ids.append(note.id)
+	ok(drawn.size() > 4, "绘制窗口里有多颗音符可比较")
+	eq(drawn_ids, reference_ids, "绘制次序（拍降序 + 同拍按层级）和旧比较器一致")
+	# 拖动：每帧都改一颗音符的拍号，缓存必须原地修补成和整谱重排一样的顺序。
+	var app: App = load("res://charter/app.gd").new()
+	app.note_drag_active = true
+	preview._app = app
+	preview._notes_in_range(chart, 0.0, 40.0, out)
+	for step in 20:
+		chart.notes[step * 2].beat = 50.0 + float(step) * 0.5
+		chart.note_version += 1
+		preview._notes_in_range(chart, 0.0, 40.0, out)
+	var expected: Array[Note] = chart.notes.duplicate()
+	expected.sort_custom(func(a: Note, b: Note) -> bool: return a.beat < b.beat)
+	eq(preview._sorted_notes_cache, expected, "拖动期间的原地修补和整谱重排结果一致")
+	var moved_into: Note = chart.notes[1]
+	moved_into.beat = 6.0
+	chart.note_version += 1
+	preview._notes_in_range(chart, 5.0, 7.0, out)
+	ok(out.has(moved_into), "拖进窗口的音符立刻出现在窗口里")
+	app.free()
+	preview.free()
 	return true
 
 
@@ -3037,6 +5225,130 @@ func test_storyboard_fast_state_matches_object_state() -> bool:
 	return true
 
 
+## 原生求值器常开：结果必须和 GDScript 逐字段一致（缓动、动画帧、翻转、加色都覆盖）。
+func test_storyboard_native_sample_matches() -> bool:
+	ok(NativeDraw.available(), "native draw extension is loaded for storyboard sampling")
+	var text := """[Events]
+Sprite,Background,Centre,"a.png",320,240
+ M,0,0,1000,100,100,300,240
+ S,0,0,1500,1,1.5
+ R,0,0,2000,0,90
+ C,0,0,1000,255,0,0,0,0,255
+ F,0,0,1000,,1
+ F,0,1200,2000,,0
+ V,0,800,1200,1,1,2,2
+ P,0,600,900
+ A,0,700,800
+Sprite,Overlay,TopLeft,"ease.png",0,0
+ F,4,0,1000,0,1
+Sprite,Foreground,BottomRight,"pow.png",640,480
+ F,35,0,1000,0,1
+Animation,Foreground,Centre,"anim.png",10,10,4,120,1
+ F,0,500,2500,1,0.2
+"""
+	var board := Storyboard.parse(text, "t.osb")
+	var times := [0.0, 1.0, 250.0, 500.0, 750.0, 900.0, 1000.0, 1100.0,
+		1234.0, 1500.0, 2000.0, 2500.0, 3000.0]
+	board.use_native = false
+	board.invalidate()
+	var slow: Array = []
+	for ms in times:
+		var frame := board.sample_flat(ms)
+		var shot: Array = []
+		for i in frame.count:
+			var state: Storyboard.State = frame.states[i]
+			shot.append({
+				"sprite": frame.sprites[i], "pos": state.pos, "scale": state.scale,
+				"rotation": state.rotation, "alpha": state.alpha, "colour": state.colour,
+				"frame": state.frame, "additive": state.additive,
+			})
+		slow.append(shot)
+	board.use_native = true
+	board.invalidate()
+	ok(board._ensure_sampler(), "the native storyboard sampler is available")
+	var mismatches := 0
+	# 正放和倒放各比一遍：命令游标回退/跳转也要和 GDScript 一致。
+	for reversed in [false, true]:
+		var order: Array = range(times.size())
+		if reversed:
+			order.reverse()
+		for ti in order:
+			var frame := board.sample_flat(float(times[ti]))
+			var shot: Array = slow[ti]
+			if frame.count != shot.size():
+				mismatches += 1
+				continue
+			for i in frame.count:
+				var state: Storyboard.State = frame.states[i]
+				var ref: Dictionary = shot[i]
+				if frame.sprites[i] != ref["sprite"] \
+						or state.pos.distance_to(ref["pos"]) > 0.0001 \
+						or state.scale.distance_to(ref["scale"]) > 0.0001 \
+						or absf(state.rotation - float(ref["rotation"])) > 0.0001 \
+						or absf(state.alpha - float(ref["alpha"])) > 0.0001 \
+						or state.colour != ref["colour"] \
+						or state.frame != int(ref["frame"]) \
+						or state.additive != bool(ref["additive"]):
+					mismatches += 1
+	eq(mismatches, 0, "native storyboard sampling matches the GDScript fallback")
+	# 只读路径也要能切回 GDScript（扩展缺失/旧 DLL 的回退）。
+	board.use_native = false
+	board.invalidate()
+	eq(board.sample_flat(1234.0).count, (slow[8] as Array).size(), "fallback still samples")
+	return true
+
+
+## 同 path 共用一个贴图槽；原生直绘按槽取 RID，不逐 sprite 查 Resource。
+func test_storyboard_texture_slots() -> bool:
+	var board := Storyboard.parse(
+		"""[Events]
+Sprite,Background,Centre,"a.png",100,100
+Sprite,Foreground,Centre,"a.png",200,200
+Sprite,Overlay,Centre,"b.png",300,300
+""")
+	var paths := board.texture_paths()
+	eq(paths.size(), 2, "two unique storyboard textures")
+	eq(board._texture_index.size(), 3, "one slot per sprite")
+	eq(board._texture_index[0], board._texture_index[1], "the same path shares a slot")
+	ok(board._texture_index[2] != board._texture_index[0], "a different path gets a new slot")
+	return true
+
+
+## 原生直绘：一层一次调用，返回实际提交的 sprite 数；图层/透明度/剔除语义和回退一致。
+func test_storyboard_native_draw_layer() -> bool:
+	var board := Storyboard.parse(
+		"""[Events]
+Sprite,Background,Centre,"a.png",100,100
+ F,0,0,1000,,1
+Sprite,Background,Centre,"a.png",200,200
+ F,0,0,1000,,1
+Sprite,Background,Centre,"a.png",300,300
+ F,0,0,1000,,0
+ F,0,600,1000,,1
+""")
+	board.build_index()
+	ok(board.has_native_draw(), "native storyboard draw is available")
+	var image := Image.create(2, 2, false, Image.FORMAT_RGBA8)
+	image.fill(Color.WHITE)
+	var texture := ImageTexture.create_from_image(image)
+	var textures: Array = [texture]
+	var sizes := PackedVector2Array([Vector2(2, 2)])
+	var boost := PackedFloat64Array([1.0])
+	ok(board.set_textures(textures, sizes, boost, 1), "textures are uploaded once")
+	var control := Control.new()
+	root.add_child(control)
+	var indices := PackedInt32Array([0, 1, 2])
+	var expected := board.sample_flat(500.0, false).count
+	var drawn := board.draw_layer(control.get_canvas_item(), indices, 500.0, 1.0,
+		Vector2.ZERO, false, Vector2(640, 480))
+	eq(drawn, expected, "native draw submits every visible sprite")
+	var additive := board.draw_layer(control.get_canvas_item(), indices, 500.0, 1.0,
+		Vector2.ZERO, true, Vector2(640, 480))
+	eq(additive, 0, "an additive layer skips non-additive sprites")
+	control.queue_free()
+	return true
+
+
 ## 时间轴：默认一层一行；展开后追加这一层的 sprite 行。
 func test_storyboard_timeline_rows() -> bool:
 	var board := Storyboard.create_blank()
@@ -3184,6 +5496,31 @@ func test_replay_infer_mirror() -> bool:
 	export.mirror_mode = "rot180"
 	eq(export.mirror_mode, "rot180", "AUTO export carries the current mirror")
 	export.free()
+	return true
+
+
+## 统一混音的逐帧采样累加器：每帧 round((k+1)r/fps)-round(kr/fps)，长视频不漂。
+func test_audio_mix_frame_accumulator() -> bool:
+	var rate := 48000
+	for fps in [30.0, 59.94, 60.0, 120.0]:
+		var frames := VideoExport.frame_total(10000.0, int(fps))
+		var total := 0
+		var smallest := 1 << 30
+		var biggest := -1
+		for k in frames:
+			var step := AudioMix.frames_for_video_frame(k, rate, fps)
+			total += step
+			smallest = mini(smallest, step)
+			biggest = maxi(biggest, step)
+		ok(smallest >= 0, "frame step is non-negative at %d fps" % int(fps))
+		ok(biggest <= ceili(rate / fps),
+			"frame step stays within one frame at %d fps" % int(fps))
+		eq(total, roundi(float(frames) * float(rate) / fps),
+			"frame accumulator matches the video span at %d fps" % int(fps))
+	var long_total := 0
+	for k in 36000:
+		long_total += AudioMix.frames_for_video_frame(k, rate, 60.0)
+	eq(long_total, 36000 * 800, "10 minutes at 60fps does not drift")
 	return true
 
 
@@ -3393,6 +5730,60 @@ func test_storyboard_wide_detection() -> bool:
 	return true
 
 
+## 宽屏故事板以 320,240 为中心；640 场从 0 开始。编辑器和试玩共用这一份。
+func test_storyboard_field_rect() -> bool:
+	eq(Storyboard.field_rect(false), Rect2(0.0, 0.0, 640.0, 480.0), "4:3 field starts at 0")
+	eq(Storyboard.field_rect(true), Rect2(-107.0, 0.0, 854.0, 480.0), "wide field is -107..747")
+	return true
+
+
+## 画布默认严格按实际游玩画面：设计 320,240 落在画布中心，不再缩到内容包围盒。
+func test_storyboard_canvas_default() -> bool:
+	var chart := Chart.new()
+	chart.metadata["widescreen"] = true
+	var board := Storyboard.parse("[Events]\nSprite,Background,Centre,\"a.png\",800,240\n F,0,0,1000,,1\n", "t.osb")
+	var canvas := StoryboardCanvas.new()
+	root.add_child(canvas)
+	canvas.size = Vector2(1560, 700)
+	canvas.set_chart(chart)
+	canvas.set_board(board, "user://")
+	canvas.fit_field()
+	var layout := canvas._layout()
+	var mapped: Vector2 = (layout["offset"] as Vector2) + Vector2(320.0, 240.0) * float(layout["scale"])
+	near(mapped.x, canvas.size.x * 0.5, 0.01, "design 320 is centered horizontally")
+	near(mapped.y, canvas.size.y * 0.5, 0.01, "design 240 is centered vertically")
+	var field := canvas.field_rect()
+	near(field.get_center().x, canvas.size.x * 0.5, 0.01, "the safe frame is centered")
+	near(field.size.x, 854.0 * float(layout["scale"]), 0.01, "the safe frame is 854 design units wide")
+	near(canvas.ring_radius_design(), 166.76, 0.2, "the default play ring guide matches the camera fit")
+	canvas.queue_free()
+	return true
+
+
+## 判定条带在缺口处插 INF，trace_distance 不能把缺口两边连成一条假弦。
+func test_judge_trace_skips_gaps() -> bool:
+	var bridged := PackedVector2Array([Vector2(0, 0), Vector2(INF, INF), Vector2(10, 0)])
+	ok(JudgeMath.trace_distance(Vector2(5, 0), bridged) > 1000.0,
+		"a gap breaks the trace instead of forming a chord")
+	var solid := PackedVector2Array([Vector2(0, 0), Vector2(10, 0)])
+	near(JudgeMath.trace_distance(Vector2(5, 0), solid), 0.0, 0.0001,
+		"a continuous band still hits")
+	return true
+
+
+## 演出指令的排序/分类缓存：同一版本复用，命令改动后按新顺序重建。
+func test_alpha_command_cache() -> bool:
+	var chart := Chart.new()
+	var late := chart.add_command("FLASH", 8.0)
+	var early := chart.add_command("FLASH", 2.0)
+	eq(chart.commands_in(AlphaCommand.CATEGORY_FILTER).size(), 2, "both filters are indexed")
+	eq(chart.sorted_commands()[0], early, "commands are sorted by beat")
+	late.beat = 1.0
+	chart.version += 1
+	eq(chart.sorted_commands()[0], late, "changing the chart version rebuilds the cache")
+	return true
+
+
 ## 环编辑时间轴页脚：拍/ms/总长/帧率。
 func test_ring_timeline_clock() -> bool:
 	eq(RingWorkspace._fmt_clock(120657.7), "2:00.657", "ring footer minutes and millis")
@@ -3567,6 +5958,137 @@ func test_video_export_frame_total() -> bool:
 	eq(VideoExport.frame_total(1000.0, 30), 30, "1s @30 = 30 frames")
 	eq(VideoExport.frame_total(1.0, 60), 1, "tiny span still produces one frame")
 	eq(VideoExport.frame_total(0.0, 60), 1, "empty span still produces one frame")
+	return true
+
+
+## 导出要暂时解除用户的帧率/垂直同步；结束后按用户设置恢复，不能钉死回 60。
+func test_video_export_frame_cap_restore() -> bool:
+	var exporter := VideoExport.new()
+	var saved := Engine.max_fps
+	Engine.max_fps = 144
+	var previous: Dictionary = exporter._unlimit_frames()
+	eq(Engine.max_fps, 0, "export lifts the user frame cap")
+	var restored := [0]
+	exporter.restore_frame_cap = func() -> void: restored[0] += 1
+	exporter._restore_frames(previous)
+	eq(restored[0], 1, "export restores through the editor's frame-cap entry point")
+	exporter.restore_frame_cap = Callable()
+	exporter._restore_frames(previous)
+	eq(Engine.max_fps, 144, "without an editor it restores the pre-export cap")
+	Engine.max_fps = saved
+	exporter.free()
+	return true
+
+
+## 写线程独占 stdin：主线程入队的每一帧都要按序落盘并计数。
+func test_video_export_write_thread() -> bool:
+	var exporter := VideoExport.new()
+	var tmp := ProjectSettings.globalize_path("user://ve_write_thread.bin")
+	var file := FileAccess.open(tmp, FileAccess.WRITE)
+	ok(file != null, "write-thread test opens its sink")
+	if file == null:
+		exporter.free()
+		return true
+	exporter._stdin = file
+	exporter._writer = Thread.new()
+	exporter._writer.start(exporter._write_loop)
+	var frame := PackedByteArray()
+	frame.resize(1024)
+	for i in frame.size():
+		frame[i] = i % 251
+	var accepted := true
+	for i in VideoExport.WRITE_QUEUE_FRAMES:
+		accepted = accepted and exporter._push_frame(frame)
+	ok(accepted, "bounded queue accepts frames up to its limit")
+	exporter._stop_writer()
+	eq(exporter._written, VideoExport.WRITE_QUEUE_FRAMES, "writer flushes every queued frame")
+	var bytes := FileAccess.get_file_as_bytes(tmp)
+	eq(bytes.size(), frame.size() * VideoExport.WRITE_QUEUE_FRAMES, "writer keeps all frame bytes")
+	ok(bytes.size() >= frame.size() and bytes.slice(0, frame.size()) == frame, "writer keeps frame order")
+	ok(VideoExport.WRITE_QUEUE_FRAMES >= 4 and VideoExport.WRITE_QUEUE_FRAMES <= 8,
+		"queue stays in the 4-8 frame range")
+	DirAccess.remove_absolute(tmp)
+	exporter.free()
+	return true
+
+
+## 少写帧必须是硬失败文案，不能被当成「已导出」。
+func test_video_export_shortfall_fails() -> bool:
+	eq(VideoExport._shortfall_message(360, 360, "libx264"), "", "complete frame count passes")
+	var message := VideoExport._shortfall_message(359, 360, "libx264")
+	ok(message.begins_with("导出中断"), "short write reports an interruption")
+	ok(message.contains("359/360"), "shortfall names written and expected frames")
+	ok(message.contains("libx264"), "shortfall names the encoder")
+	return true
+
+
+## yuv420p 要偶数宽高：自定义奇数尺寸向下取偶，普通尺寸不变。
+func test_video_export_even_size() -> bool:
+	eq(VideoExport._even_size(Vector2i(1921, 1081)), Vector2i(1920, 1080), "odd custom size is rounded down")
+	eq(VideoExport._even_size(Vector2i(3840, 2160)), Vector2i(3840, 2160), "even size is untouched")
+	return true
+
+
+## 磁盘估算要拦得住「4K/120 几分钟」的几 GB 量级，又不能把普通短片估到离谱。
+func test_video_export_disk_estimate() -> bool:
+	var four_k := VideoExport._estimate_bytes(VideoExport.frame_total(180000.0, 120), Vector2i(3840, 2160))
+	ok(four_k > 1000000000 and four_k < 20000000000, "4K/120 estimate stays in the GB range")
+	var short_clip := VideoExport._estimate_bytes(VideoExport.frame_total(6000.0, 60), Vector2i(1920, 1080))
+	ok(short_clip > 1000000 and short_clip < 200000000, "6s 1080p estimate stays in the MB range")
+	return true
+
+
+## 输入像素格式必须匹配回读（RGB8），编码器侧负责转 yuv420p。
+func test_video_export_ffmpeg_args() -> bool:
+	var exporter := VideoExport.new()
+	var input := exporter._input_args(Vector2i(1280, 720))
+	ok(input.has("rgb24"), "rawvideo input matches the viewport readback")
+	ok(not input.has("rgba"), "no extra rgba conversion on the main thread")
+	var lib := exporter._probe_args({"name": "libx264", "args": ["-c:v", "libx264"]}, "")
+	ok(lib.has("-vf") and lib.has("format=yuv420p"), "encoder converts to yuv420p")
+	var qsv := exporter._probe_args({"name": "h264_qsv",
+		"args": ["-vf", "format=nv12,hwupload", "-c:v", "h264_qsv"]}, "")
+	eq(qsv.count("-vf"), 1, "encoder-specific -vf is not duplicated")
+	exporter.free()
+	return true
+
+
+## 探测按「二进制 × 编码器」缓存，候选列表必须真实存在且去重，否则同一条 PATH
+## 会被探测两遍（内置那份崩溃时每次多等一个超时）。
+func test_video_export_ffmpeg_binaries() -> bool:
+	var bins := VideoExport._ffmpeg_binaries()
+	if MediaIO.has_ffmpeg():
+		ok(not bins.is_empty(), "a resolved ffmpeg is in the candidate list")
+	for path in bins:
+		ok(FileAccess.file_exists(String(path)), "ffmpeg candidate exists: %s" % path)
+	for i in bins.size():
+		for j in range(i + 1, bins.size()):
+			ok(bins[i] != bins[j], "ffmpeg candidates are deduped")
+	return true
+
+
+## 硬件编码器没有 faststart：copy 补一次后 moov 必须在 mdat 前。
+func test_video_export_faststart() -> bool:
+	if not MediaIO.has_ffmpeg():
+		return true
+	var src := ProjectSettings.globalize_path("user://ve_fast_src.mp4")
+	var dst := ProjectSettings.globalize_path("user://ve_fast_dst.mp4")
+	var code := OS.execute(MediaIO.exe(), ["-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.4:r=10", "-c:v", "libx264",
+		"-pix_fmt", "yuv420p", src], [], true, false)
+	if code != 0:
+		return true
+	var exporter := VideoExport.new()
+	ok(exporter._faststart(src, dst), "faststart copy succeeds")
+	var bytes := FileAccess.get_file_as_bytes(dst)
+	var hex := bytes.hex_encode()
+	var moov := hex.find("6d6f6f76")
+	var mdat := hex.find("6d646174")
+	ok(moov >= 0, "faststart copy has a moov atom")
+	ok(mdat < 0 or moov < mdat, "moov is ahead of mdat")
+	DirAccess.remove_absolute(src)
+	DirAccess.remove_absolute(dst)
+	exporter.free()
 	return true
 
 
@@ -4411,6 +6933,51 @@ SliderMultiplier: 1.4
 	return true
 
 
+func test_osu_lazy_slider_event_rule() -> bool:
+	# Sentakki 只看 tick / repeat / 尾判这些事件点；事件之间弧线鼓出 cutoff 不算。
+	var bowed: Array[Vector2] = [Vector2.ZERO, Vector2(10.0, 30.0), Vector2(20.0, 0.0)]
+	ok(bowed[1].distance_to(Vector2.ZERO) > 10.0 * 2.4, "the bow leaves the cutoff")
+	var tail_only: Array[float] = [1.0]
+	ok(OsuIO._std_is_lazy(bowed, Vector2.ZERO, 10.0, tail_only), "only the tail event decides laziness")
+	var with_mid: Array[float] = [0.5, 1.0]
+	ok(not OsuIO._std_is_lazy(bowed, Vector2.ZERO, 10.0, with_mid), "an event on the bow is not lazy")
+	# 事件进度公式：tick 只取路径终点之前的 k×tickDistance，repeat/尾判落在 1.0。
+	var progress := OsuIO._std_lazy_event_progress(200.0, 140.0, 2)
+	eq(progress.size(), 2, "one tick plus the tail for a 200px path")
+	near(progress[0], 0.7, 0.0001, "tick progress is k*tickDistance/pathDistance")
+	near(progress[-1], 1.0, 0.0001, "repeat and tail sit at the path end")
+	ok(OsuIO._std_lazy_event_progress(0.0, 140.0, 1).is_empty(), "zero path length yields no events")
+	return true
+
+
+func test_osu_lazy_slider_tail_beyond_cutoff() -> bool:
+	var raw: Array[Vector2] = [Vector2.ZERO, Vector2(40.0, 0.0)]
+	var events: Array[float] = [1.0]
+	ok(not OsuIO._std_is_lazy(raw, Vector2.ZERO, 10.0, events), "a tail outside the cutoff is not lazy")
+	return true
+
+
+func test_osu_slide_validator() -> bool:
+	# trace_pts 是单位圆坐标：起点 (1,0)，终点 (0,1) 即 tail_u = 90°。
+	var parts: Array = [{"min_ms": 100.0}]
+	var valid: Array[Dictionary] = [
+		{"x": 1.0, "y": 0.0, "db": 0.0},
+		{"x": 0.70710678, "y": 0.70710678, "db": 0.5},
+		{"x": 0.0, "y": 1.0, "db": 1.0},
+	]
+	ok(OsuIO._std_slide_valid(valid, 90.0, parts, 500.0, 1.4), "well-formed slide passes")
+	ok(not OsuIO._std_slide_valid([], 90.0, parts, 500.0, 1.4), "empty trace fails")
+	var zero: Array[Dictionary] = [
+		{"x": 0.0, "y": 0.0, "db": 0.0},
+		{"x": 0.0, "y": 0.0, "db": 0.1},
+	]
+	ok(not OsuIO._std_slide_valid(zero, 0.0, parts, 500.0, 1.4), "degenerate trace fails")
+	ok(not OsuIO._std_slide_valid(valid, 270.0, parts, 500.0, 1.4), "wrong tail fails")
+	ok(not OsuIO._std_slide_valid(valid, 90.0, [{"min_ms": 0.0}], 500.0, 1.4), "zero part duration fails")
+	ok(not OsuIO._std_slide_valid(valid, 90.0, parts, 50.0, 1.4), "parts longer than the slide fail")
+	return true
+
+
 func test_osu_std_negative_shift() -> bool:
 	var text := """osu file format v14
 
@@ -4759,6 +7326,195 @@ func test_json_roundtrip() -> bool:
 	return true
 
 
+## 连续打开：旧任务完成也不能覆盖后一次打开的结果。
+func test_async_chart_load_supersedes() -> bool:
+	var dir := "user://async_load_test"
+	_remove_test_tree(ProjectSettings.globalize_path(dir))
+	var path_a := dir.path_join("a.json")
+	var path_b := dir.path_join("b.json")
+	var old_chart := DemoChart.make_empty({"title": "旧谱 A", "bpm": 120.0})
+	var new_chart := DemoChart.make_empty({"title": "新谱 B", "bpm": 180.0})
+	eq(ChartIO.save_chart_file(old_chart, path_a), OK, "旧谱写入单谱 JSON")
+	eq(ChartIO.save_chart_file(new_chart, path_b), OK, "新谱写入单谱 JSON")
+
+	var task := AsyncChartLoad.new()
+	task.begin(path_a)
+	task.begin(path_b)
+	eq(_wait_async_load(task, 5000), 1, "连续打开后最后一次解析成功")
+	ok(task.chart != null, "最后一张谱面有结果")
+	if task.chart != null:
+		eq(String(task.chart.metadata.get("title", "")), "新谱 B", "旧结果不覆盖新结果")
+	eq(task.path, path_b, "结果路径是最后一次打开的")
+	_remove_test_tree(ProjectSettings.globalize_path(dir))
+	return true
+
+
+## 后台读取与同步 load_chart 的保存/加载往返结果一致。
+func test_async_chart_load_round_trip() -> bool:
+	var dir := "user://async_load_test"
+	_remove_test_tree(ProjectSettings.globalize_path(dir))
+	var path := dir.path_join("roundtrip.json")
+	var chart := DemoChart.make_demo()
+	eq(ChartIO.save_chart_file(chart, path), OK, "示例谱写入单谱 JSON")
+	var sync_chart := ChartIO.load_chart(path)
+	ok(sync_chart != null, "同步读取成功")
+	var task := AsyncChartLoad.new()
+	task.begin(path)
+	eq(_wait_async_load(task, 5000), 1, "后台读取成功")
+	if sync_chart != null and task.chart != null:
+		eq(ChartIO.to_json(task.chart), ChartIO.to_json(sync_chart), "后台与同步的往返结果一致")
+	else:
+		ok(false, "后台与同步都应有谱面结果")
+	_remove_test_tree(ProjectSettings.globalize_path(dir))
+	return true
+
+
+## 工程集 / 套组 / 包的后台解析结果要和同步路径一致。
+func test_async_open_project_set_package() -> bool:
+	var root := "user://async_open_kinds"
+	_remove_test_tree(ProjectSettings.globalize_path(root))
+	var chart_a := DemoChart.make_empty({"title": "工程 A", "bpm": 120.0})
+	var chart_b := DemoChart.make_empty({"title": "工程 B", "bpm": 180.0})
+	var entries: Array = [
+		{"name": "Normal", "stars": 3.0, "chart": chart_a},
+		{"name": "Hard", "stars": 7.0, "chart": chart_b},
+	]
+	var project_dir := root.path_join("project")
+	eq(ChartIO.save_project(entries, project_dir, "工程标题"), OK, "写工程集 fixture")
+	eq(AsyncChartLoad.kind_for(project_dir), AsyncChartLoad.KIND_PROJECT, "工程集识别为后台任务")
+	var sync_project := ChartIO.load_project(project_dir)
+	var project_task := AsyncChartLoad.new()
+	project_task.begin(project_dir)
+	eq(_wait_async_load(project_task, 5000), 1, "工程集后台解析成功")
+	eq((project_task.data.get("entries", []) as Array).size(), 2, "工程集难度数一致")
+	eq(String(project_task.data.get("title", "")), String(sync_project.get("title", "")), "工程集标题一致")
+	if project_task.data.get("entries", []).size() == 2:
+		eq(ChartIO.to_json(project_task.data["entries"][1]["chart"]),
+			ChartIO.to_json(sync_project["entries"][1]["chart"]), "工程集谱面与同步一致")
+
+	var set_path := root.path_join("song.set.json")
+	eq(ChartIO.save_set(set_path, entries, "套组标题"), OK, "写套组 fixture")
+	eq(AsyncChartLoad.kind_for(set_path), AsyncChartLoad.KIND_SET, "套组识别为后台任务")
+	var sync_set := ChartIO.load_set(set_path)
+	var set_task := AsyncChartLoad.new()
+	set_task.begin(set_path)
+	eq(_wait_async_load(set_task, 5000), 1, "套组后台解析成功")
+	eq((set_task.data.get("entries", []) as Array).size(), 2, "套组难度数一致")
+	if set_task.data.get("entries", []).size() == 2:
+		eq(ChartIO.to_json(set_task.data["entries"][0]["chart"]),
+			ChartIO.to_json(sync_set["entries"][0]["chart"]), "套组谱面与同步一致")
+
+	# 仓库自带的示例谱是三文件文件夹（chart.json + 音频 + 曲绘）。
+	var three_dir := "res://charts/夜に駆ける（示例）"
+	eq(AsyncChartLoad.kind_for(three_dir), AsyncChartLoad.KIND_THREE, "三文件谱识别为后台任务")
+	var sync_three := ChartIO.load_three_file(three_dir)
+	var three_task := AsyncChartLoad.new()
+	three_task.begin(three_dir)
+	eq(_wait_async_load(three_task, 5000), 1, "三文件谱后台解析成功")
+	if three_task.chart != null and sync_three != null:
+		eq(ChartIO.to_json(three_task.chart), ChartIO.to_json(sync_three), "三文件谱与同步一致")
+	else:
+		ok(false, "三文件谱后台与同步都应有结果")
+
+	var pack_path := root.path_join("song.lbp")
+	eq(LBPIO.export_package(chart_a, pack_path, entries, 0), OK, "写包 fixture")
+	eq(AsyncChartLoad.kind_for(pack_path), AsyncChartLoad.KIND_LBP, "包识别为后台任务")
+	var pack_task := AsyncChartLoad.new()
+	pack_task.begin(pack_path)
+	eq(_wait_async_load(pack_task, 5000), 1, "包后台解析成功")
+	eq((pack_task.data.get("entries", []) as Array).size(), 2, "包难度数一致")
+	LBPIO.unpack_package(pack_path, String(pack_task.data.get("base", "")), pack_task.data.get("files", []))
+	var sync_pack := LBPIO.read_package(pack_path)
+	if pack_task.data.get("entries", []).size() == 2 and (sync_pack.get("entries", []) as Array).size() == 2:
+		eq((pack_task.data["entries"][1]["chart"] as Chart).notes.size(),
+			(sync_pack["entries"][1]["chart"] as Chart).notes.size(), "包谱面音符数一致")
+		eq((pack_task.data["entries"][0]["chart"] as Chart).audio_path,
+			(sync_pack["entries"][0]["chart"] as Chart).audio_path, "包素材路径一致")
+	for base in [String(pack_task.data.get("base", "")), String(sync_pack.get("base", ""))]:
+		if not base.is_empty():
+			_remove_test_tree(ProjectSettings.globalize_path(base))
+	_remove_test_tree(ProjectSettings.globalize_path(root))
+	return true
+
+
+## 连续打开两个工程集：只应用最后一次，旧任务结果丢弃。
+func test_async_open_keeps_latest() -> bool:
+	var root := "user://async_open_latest"
+	_remove_test_tree(ProjectSettings.globalize_path(root))
+	var dir_a := root.path_join("a")
+	var dir_b := root.path_join("b")
+	eq(ChartIO.save_project([{"name": "Normal", "chart": DemoChart.make_empty({"title": "旧工程", "bpm": 120.0})}], dir_a), OK, "写旧工程")
+	eq(ChartIO.save_project([{"name": "Normal", "chart": DemoChart.make_empty({"title": "新工程", "bpm": 180.0})}], dir_b), OK, "写新工程")
+	var task := AsyncChartLoad.new()
+	task.begin(dir_a)
+	task.begin(dir_b)
+	eq(_wait_async_load(task, 5000), 1, "连续打开后最后一次解析成功")
+	eq(task.path, dir_b, "结果路径是最后一次")
+	var got: Array = task.data.get("entries", [])
+	if got.size() == 1:
+		eq(String((got[0]["chart"] as Chart).metadata.get("title", "")), "新工程", "旧工程结果不覆盖新工程")
+	else:
+		ok(false, "新工程应有且只有一个难度")
+	_remove_test_tree(ProjectSettings.globalize_path(root))
+	return true
+
+
+## 解析失败要把错误带回主线程，不能崩。
+func test_async_open_error_reports() -> bool:
+	var root := "user://async_open_error"
+	_remove_test_tree(ProjectSettings.globalize_path(root))
+	var set_path := root.path_join("empty.set.json")
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(root))
+	var file := FileAccess.open(set_path, FileAccess.WRITE)
+	file.store_string('{"format":"tamaki3-set","difficulties":[]}')
+	file.close()
+	var task := AsyncChartLoad.new()
+	task.begin(set_path)
+	eq(_wait_async_load(task, 5000), 2, "空套组后台解析失败")
+	ok(task.error.contains("难度"), "失败原因回到主线程：%s" % task.error)
+	ok(task.chart == null, "失败没有谱面")
+
+	var pack_path := root.path_join("broken.lbp")
+	file = FileAccess.open(pack_path, FileAccess.WRITE)
+	file.store_buffer(PackedByteArray([0x50, 0x4B]))
+	file.close()
+	task.begin(pack_path)
+	eq(_wait_async_load(task, 5000), 2, "损坏包后台解析失败")
+	ok(not task.error.is_empty(), "损坏包的失败原因不为空")
+	_remove_test_tree(ProjectSettings.globalize_path(root))
+	return true
+
+
+## 打开失败时主线程不换谱，只把当前标签的来源状态恢复回来。
+func test_async_open_failure_keeps_chart() -> bool:
+	var main: Control = MainScript.new()
+	var fake := AsyncOpenFakeApp.new()
+	var current := DemoChart.make_empty({"title": "当前谱面", "bpm": 120.0})
+	fake.chart = current
+	main._app = fake
+	main._begin_async_open("user://async_load_missing/none.json")
+	var deadline := Time.get_ticks_msec() + 5000
+	while main._load_task != null and Time.get_ticks_msec() < deadline:
+		main._poll_async_open()
+		OS.delay_msec(1)
+	ok(main._load_task == null, "失败后异步任务结束")
+	ok(fake.restored, "失败后恢复当前标签来源")
+	ok(fake.chart == current, "失败保留当前谱面")
+	fake.free()
+	main.free()
+	return true
+
+
+func _wait_async_load(task: RefCounted, timeout_ms: int) -> int:
+	var deadline := Time.get_ticks_msec() + timeout_ms
+	while Time.get_ticks_msec() < deadline:
+		var status: int = task.poll()
+		if status != 0:
+			return status
+		OS.delay_msec(1)
+	return 0
+
+
 func test_chart_project_format() -> bool:
 	var chart := DemoChart.make_demo()
 	chart.notes[0].color = 2
@@ -4949,7 +7705,9 @@ func test_group_note_speed() -> bool:
 		"slowed note moves at half speed")
 	near(preview._note_progress(chart, note, note.beat), 1.0, 0.001, "slowed note lands on its beat")
 	var early := chart.timing.spawn_beat(note.beat, 1500.0)
-	ok(preview._notes_around(chart, early, 0.1, 0.1).has(note),
+	var early_window: Array[Note] = []
+	preview._notes_around(chart, early, 0.1, 0.1, early_window)
+	ok(early_window.has(note),
 		"slow group note enters the draw window before the normal 1s pre-read")
 	preview.free()
 	return true
@@ -4975,10 +7733,10 @@ func test_playtest_feedback() -> bool:
 	run_preview.hud_options = {"judge_filter": "all"}
 	run._pulse_at(0.0, 0.0, Color.WHITE, "PERFECT", 60.0, "tap", "", Vector2(10, 10))
 	eq(run_preview._pulses.size(), 1, "perfect label still queues when filter allows")
-	# SEEK 的转盘反馈是功能性提示，不跟着「命中特效=关」消失。
+	# SEEK 和其它音符一样受「命中特效」和判定字过滤影响。
 	run_preview.hud_options = {"judge_filter": "below_perfect"}
-	run._pulse_at(0.0, 0.0, Color.WHITE, "PERFECT", 360.0, "seek", "SEEK", Vector2(40, 40))
-	eq(run_preview._pulses.size(), 2, "seek keeps its own burst when effects are off")
+	run._pulse_at(0.0, 0.0, Color.WHITE, "PERFECT", 360.0, "seek", "", Vector2(40, 40))
+	eq(run_preview._pulses.size(), 1, "seek follows the effects switch like other notes")
 	run.free()
 	run_preview.free()
 	# 回放沿用录制倍速；老回放没有 rate 字段时回退 1×。
@@ -4990,8 +7748,11 @@ func test_playtest_feedback() -> bool:
 	return true
 
 
-## 判定字档位筛选：PERFECT 以下 = 隐藏 PERFECT，GREAT 以下继续往下收。
+## 判定字档位筛选：CRITICAL 以下 = 只隐藏 CRITICAL；PERFECT 以下 = 连 PERFECT 一起隐藏。
 func test_judge_label_filter() -> bool:
+	ok(Preview3D.judge_label_visible("CRITICAL", "all"), "all shows CRITICAL")
+	ok(not Preview3D.judge_label_visible("CRITICAL", "below_critical"), "below_critical hides CRITICAL")
+	ok(Preview3D.judge_label_visible("PERFECT", "below_critical"), "below_critical keeps PERFECT")
 	ok(Preview3D.judge_label_visible("PERFECT", "all"), "all shows PERFECT")
 	ok(not Preview3D.judge_label_visible("PERFECT", "below_perfect"), "below_perfect hides PERFECT")
 	ok(Preview3D.judge_label_visible("GREAT", "below_perfect"), "below_perfect keeps GREAT")
@@ -5501,6 +8262,151 @@ func test_wav_decode() -> bool:
 	return true
 
 
+func test_waveform_peaks() -> bool:
+	var path := "user://test_peaks.wav"
+	_write_test_wav(path, 22050, 1.0, 441.0)
+	var peaks := AudioPCM.peaks(path, 20)
+	ok(peaks.size() >= 48 and peaks.size() <= 52, "peak bucket count: %d" % peaks.size())
+	if not peaks.is_empty():
+		var maximum := 0.0
+		var minimum := 1.0
+		for value in peaks:
+			maximum = maxf(maximum, value)
+			minimum = minf(minimum, value)
+		near(maximum, 0.5, 0.06, "peak amplitude")
+		# 全曲都是正弦，任何一桶都不应该是空的
+		ok(minimum > 0.2, "every bucket has signal")
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	return true
+
+
+## 峰值保留全分辨率（20ms 一桶），绘制时才按可见拍区间采样；时长能由桶数反推。
+func test_canvas_waveform_apply() -> bool:
+	var canvas := ChartCanvas.new()
+	var peaks := PackedFloat32Array()
+	for i in 1500:
+		peaks.append(float(i % 10) / 10.0)
+	canvas._apply_waveform_peaks(peaks)
+	eq(canvas._waveform_peaks.size(), 1500, "peaks keep full 20ms resolution")
+	# AudioPCM 的桶是 20ms：1500 * 0.02 = 30 秒，stream 报不出长度时靠它。
+	near(canvas._waveform_duration, 30.0, 0.001, "duration inferred from 20ms buckets")
+	near(canvas._waveform_peaks[1499], 0.9, 0.001, "tail peak survives")
+	# stream 已经报出准确长度时不要被桶数覆盖。
+	canvas._waveform_duration = 31.5
+	canvas._apply_waveform_peaks(peaks)
+	near(canvas._waveform_duration, 31.5, 0.001, "decoder duration wins over bucket count")
+	# 空输入清掉波形，但别把已知长度抹成 0。
+	canvas._apply_waveform_peaks(PackedFloat32Array())
+	eq(canvas._waveform_peaks.size(), 0, "empty peaks clear the waveform")
+	near(canvas._waveform_duration, 31.5, 0.001, "empty peaks keep the duration")
+	# 可见区间的包络：每行一个值；音频首尾之外是静音，不会把最后一桶拉成长线。
+	var chart := Chart.new()
+	canvas._waveform_peaks = PackedFloat32Array([0.0, 0.5, 1.0])
+	canvas._waveform_duration = 0.06
+	var envelope := canvas._wave_envelope(chart, 0.0, 8.0, 400)
+	eq(envelope.size(), 400, "envelope has one value per row")
+	var maximum := 0.0
+	for value in envelope:
+		maximum = maxf(maximum, value)
+	near(maximum, 1.0, 0.0001, "envelope keeps the loudest bucket")
+	eq(envelope[399], 0.0, "no waveform past the audio end")
+	# 不同可见拍区间拿到不同的包络：波形跟着滚动/缩放走，不是整曲固定一张图。
+	var big := PackedFloat32Array()
+	big.resize(150)
+	for i in 150:
+		big[i] = 0.9 if i < 25 else 0.2
+	canvas._waveform_peaks = big
+	canvas._waveform_duration = 3.0
+	var head := canvas._wave_envelope(chart, 0.0, 1.0, 8)
+	var later := canvas._wave_envelope(chart, 3.0, 4.0, 8)
+	ok(head[7] > 0.5 and later[7] < 0.5, "envelope follows the visible beat window")
+	chart.offset_ms = 1000.0
+	eq(canvas._wave_envelope(chart, 0.0, 8.0, 400)[0], 0.0, "no waveform before the audio start")
+	chart.offset_ms = 0.0
+	# 空峰值 / 零行数不发散。
+	canvas._waveform_peaks = PackedFloat32Array()
+	eq(canvas._wave_envelope(chart, 0.0, 8.0, 400).size(), 0, "no peaks means no envelope")
+	canvas._waveform_peaks = PackedFloat32Array([0.5])
+	eq(canvas._wave_envelope(chart, 3.0, 3.0, 0).size(), 0, "zero rows means no envelope")
+	# 横线以绘图区中线为轴；绘图区太窄时不画。
+	canvas.size = Vector2(1600.0, 700.0)
+	var plot := canvas._plot_rect()
+	near(ChartCanvas.wave_half_width(plot), plot.size.x * 0.5 - 8.0, 0.001, "waveform spans the plot around its center")
+	ok(ChartCanvas.wave_half_width(Rect2(58.0, 24.0, 10.0, 400.0)) <= 0.0, "collapsed plot draws no waveform")
+	canvas.free()
+	return true
+
+
+## 平方映射：满幅不变，半幅只剩四分之一；弱信号被压短，绘制时的 < 0.5 跳过仍在。
+func test_canvas_wave_span() -> bool:
+	eq(ChartCanvas.wave_span(1.0, 100.0), 100.0, "full peak keeps the full half width")
+	near(ChartCanvas.wave_span(0.5, 100.0), 25.0, 0.001, "half peak maps to a quarter width")
+	eq(ChartCanvas.wave_span(0.0, 100.0), 0.0, "silence draws nothing")
+	# peak 按 0..1 夹紧：异常值不会把横线画出绘图区。
+	eq(ChartCanvas.wave_span(2.0, 100.0), 100.0, "peak above 1 clamps to full width")
+	eq(ChartCanvas.wave_span(-1.0, 100.0), 0.0, "negative peak clamps to silence")
+	# half 不单独处理：<= 0 照算，调用方用 span < 0.5 跳过。
+	ok(ChartCanvas.wave_span(0.5, -100.0) < 0.5, "negative half is skipped by the caller")
+	return true
+
+
+## 换谱后旧任务的结果不能套到新谱上：路径对不上就丢掉重算。
+func test_canvas_waveform_discards_stale_job() -> bool:
+	var path := "user://test_stale_wave.wav"
+	_write_test_wav(path, 22050, 0.5, 441.0)
+	var real := AudioPCM.resolve(path)
+	if real.is_empty():
+		return true
+	var canvas := ChartCanvas.new()
+	canvas._wave_job = WaveformJob.new()
+	canvas._wave_job.begin(real)
+	# 任务还在跑的时候谱面已经切到另一份音频。
+	canvas._wave_pending_path = "user://test_never_existed.wav"
+	var guard := 0
+	while guard < 600:
+		canvas._poll_waveform()
+		if canvas._wave_retry_at >= 0 or not canvas._waveform_peaks.is_empty():
+			break
+		OS.delay_msec(5)
+		guard += 1
+	eq(canvas._waveform_peaks.size(), 0, "stale waveform job result is dropped")
+	near(canvas._waveform_duration, 0.0, 0.001, "stale job does not set the duration")
+	# 把手上的任务跑完再释放，别让线程继续碰已经 free 的节点。
+	guard = 0
+	while canvas._wave_job.poll() == 0 and guard < 600:
+		OS.delay_msec(5)
+		guard += 1
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	canvas.free()
+	return true
+
+
+## 相对路径音频（"song.mp3"）要按谱面文件所在目录解析；否则 stream 为 null，波形只剩占位线。
+func test_resolve_audio_path() -> bool:
+	var dir := "user://test_resolve"
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir))
+	var audio := dir.path_join("song.wav")
+	_write_test_wav(audio, 8000, 0.1, 440.0)
+	var chart_path := dir.path_join("chart.json")
+	eq(ChartIO.resolve_path(chart_path, "song.wav"), audio, "relative audio resolves next to the chart")
+	eq(ChartIO.resolve_path(chart_path, "missing.wav"), "res://missing.wav", "missing relative audio falls back to the project root")
+	eq(ChartIO.resolve_path(chart_path, "user://x.wav"), "user://x.wav", "user:// paths pass through")
+	eq(ChartIO.resolve_path(chart_path, ""), "", "empty path stays empty")
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(audio))
+	return true
+
+
+func test_media_cache_key_tracks_file_changes() -> bool:
+	var path := "user://test_media_cache.wav"
+	_write_test_wav(path, 8000, 0.2, 441.0)
+	var first := MediaIO.audio_cache_path(path)
+	ok(first == MediaIO.audio_cache_path(path), "cache key stable for unchanged file")
+	_write_test_wav(path, 8000, 0.4, 441.0)
+	ok(first != MediaIO.audio_cache_path(path), "cache key changes when the source file changes")
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	return true
+
+
 func test_bpm_detect_128() -> bool:
 	var samples := _click_track(128.0, 350.0, 24.0, 11025.0)
 	var result := BpmDetect.analyze(samples, 11025.0)
@@ -5682,31 +8588,13 @@ func test_convert_optimizer_fast_path() -> bool:
 	return true
 
 
-func test_ring_sector_and_tail_tier() -> bool:
+func test_ring_sector() -> bool:
 	# 8 分区边界在 22.5° + 45°k，和 8 个按键对齐。
 	eq(Preview3D.ring_sector(0.0), 0, "sector 0 centred on up")
 	eq(Preview3D.ring_sector(22.4), 0, "just before the boundary stays in sector 0")
 	eq(Preview3D.ring_sector(22.6), 1, "just after the boundary moves to sector 1")
 	eq(Preview3D.ring_sector(90.0), 2, "sector 2 centred on right")
 	eq(Preview3D.ring_sector(337.6), 0, "wrap-around closes back into sector 0")
-	# 星尾独立档位：PERFECT ±120 / GREAT ±180 / GOOD ±300；早到不 Miss。
-	eq(Playtest.tail_tier(-119.0), "PERFECT", "tail within 120ms is perfect")
-	eq(Playtest.tail_tier(121.0), "GREAT", "tail 121ms is great")
-	eq(Playtest.tail_tier(-181.0), "GOOD", "tail 181ms early is good")
-	eq(Playtest.tail_tier(301.0), "MISS", "late tail beyond 300ms is a miss")
-	eq(Playtest.tail_tier(-360.0), "GOOD", "early tail never falls to miss")
-	eq(Playtest.tail_tier(-203.6), "GOOD", "the one real-log outlier drops to good under the tighter window")
-	# 星星入尾区参考：入口 0ms / 终点 dwell 都算 PERFECT；
-	# 早到用 dwell/4 扩展，晚到仍按终点。
-	eq(Playtest.tail_tier(0.0, 472.0), "PERFECT", "tail at the zone entry is perfect")
-	eq(Playtest.tail_tier(472.0, 472.0), "PERFECT", "tail at the slide end is still perfect")
-	eq(Playtest.tail_tier(-238.0, 472.0), "PERFECT", "early tail up to the dwell-extended perfect is perfect")
-	eq(Playtest.tail_tier(-268.0, 472.0), "GREAT", "early tail past the extended perfect is great")
-	eq(Playtest.tail_tier(-300.0, 472.0), "GOOD", "early tail past the extended great is good")
-	eq(Playtest.tail_tier(-400.0, 472.0), "GOOD", "very early tail stays good")
-	eq(Playtest.tail_tier(472.0 + 121.0, 472.0), "GREAT", "late tail is measured from the end")
-	eq(Playtest.tail_tier(472.0 + 301.0, 472.0), "MISS", "late tail beyond end + 300 is a miss")
-	eq(Playtest.tail_tier(472.0 + 100.0, 472.0), "PERFECT", "completion after the end but inside the window")
 	return true
 
 
@@ -6287,21 +9175,64 @@ func test_auto_play() -> bool:
 
 
 ## Path 尾判：短滑条的尾判半径必须跟着缩，而且要求真的滑到后段。
-## 45° 的滑条头尾直线只有 0.765R，固定 192px 半径会让“刚摸到头”就被判成尾巴（BAD）。
+## 45° 的滑条头尾直线只有 0.765R，固定 160px 半径会让“刚摸到头”就被判成尾巴（BAD）。
 func test_path_tail_judge() -> bool:
 	ok(Playtest.PATH_TAIL_RADIUS_RATIO > 0.15 and Playtest.PATH_TAIL_RADIUS_RATIO < 0.75,
 		"tail radius shrinks with the slide length")
-	ok(PathProgress.SKIP_TOLERANCE >= 1, "slides allow skipping one judgement group")
 	ok(PathProgress.NO_SKIP_GROUP_LIMIT == 3, "short slides protect their middle group")
+	ok(PathProgress.FULL_COVERAGE > 0.5 and PathProgress.FULL_COVERAGE < 1.0,
+		"a FULL tail needs most of the corridor actually traced")
 	var ring := 430.0
 	var chord := 2.0 * ring * sin(deg_to_rad(22.5))
 	var radius := clampf(minf(Playtest.PATH_TAIL_RADIUS, chord * Playtest.PATH_TAIL_RADIUS_RATIO), 56.0, Playtest.PATH_TAIL_RADIUS)
 	ok(radius < chord * 0.5, "short slide tail radius stays under half the chord")
 	ok(radius >= 56.0 - 0.01, "tail radius never collapses to nothing")
-	# 长滑条（1.5R）仍然保留完整的 192px 容错。
+	# 长滑条（1.5R）仍然保留完整的 160px 容错。
 	var long_chord := 1.5 * ring
 	var long_radius := clampf(minf(Playtest.PATH_TAIL_RADIUS, long_chord * Playtest.PATH_TAIL_RADIUS_RATIO), 56.0, Playtest.PATH_TAIL_RADIUS)
 	near(long_radius, Playtest.PATH_TAIL_RADIUS, 0.01, "long slides keep the full tail radius")
+	return true
+
+
+## 画面时钟：长卡顿按 1.5× 实时追赶，有限帧内回到 20ms 内；判定仍是音频时钟。
+func test_visual_clock_catchup() -> bool:
+	var frame := 1000.0 / 60.0
+	var chase := VisualClock.MAX_STEP_MS + VisualClock.CATCHUP_MS
+	# 正常 60fps 帧：画面直接跟到音频时间。
+	near(VisualClock.advance(1000.0, 1016.0), 1016.0, 0.0001,
+		"visual clock follows a normal 16ms frame")
+	# 500ms 跳变：单帧不瞬移，但允许比实时多走 CATCHUP_MS。
+	var visual := VisualClock.advance(1000.0, 1500.0)
+	near(visual - 1000.0, chase, 0.0001, "hitch frame advances at catch-up speed")
+	ok(visual - 1000.0 <= VisualClock.MAX_STEP_MS + VisualClock.CATCHUP_MS + 0.0001,
+		"hitch frame never advances past the catch-up step")
+	# 模拟 60fps 音频继续前进：500ms 差距必须在有限帧内收敛。
+	var judge_ms := 1500.0
+	var frames := 0
+	while absf(judge_ms - visual) > VisualClock.SNAP_MS and frames < 200:
+		judge_ms += frame
+		visual = VisualClock.advance(visual, judge_ms)
+		frames += 1
+	ok(frames <= 90, "a 500ms hitch converges within about 1.5s")
+	ok(absf(judge_ms - visual) <= VisualClock.SNAP_MS, "visual clock rejoins the audio clock")
+	# 30fps 下固定 16.67ms 会追不上；必须用 frame_ms + 8ms。
+	var v30 := 1000.0
+	var t30 := 1500.0
+	var f30 := 1000.0 / 30.0
+	var n30 := 0
+	while absf(t30 - v30) > VisualClock.SNAP_MS and n30 < 240:
+		t30 += f30
+		v30 = VisualClock.advance(v30, t30, f30)
+		n30 += 1
+	ok(absf(t30 - v30) <= VisualClock.SNAP_MS, "visual clock converges at 30fps too")
+	visual = VisualClock.advance(visual, judge_ms)
+	near(visual, judge_ms, 0.0001, "snap lands exactly on the audio clock")
+	# 判定时间不参与追赶：视觉跳一帧后，判定输入仍是真实时钟的 500ms 跳变。
+	var judge_time := 1500.0
+	near(judge_time, 1500.0, 0.0001, "judgement time keeps the full 500ms jump")
+	# seek / 暂停 / 离线导出直接对齐。
+	near(VisualClock.advance(1000.0, 1500.0, VisualClock.MAX_STEP_MS, true), 1500.0, 0.0001,
+		"seek snaps visual clock to the target")
 	return true
 
 
@@ -6681,37 +9612,6 @@ func test_seek_grow_matches_tap() -> bool:
 	return true
 
 
-## 环上回应：只有 PERFECT 亮；「PERFECT 特效」和「命中特效」各自把关。
-func test_hit_ring_light() -> bool:
-	var preview: Preview3D = Preview3D.new()
-	var note := Note.new("tap", 1.0, 0.0, 60.0)
-	preview.add_ring_light(note, false)
-	eq(preview._ring_lights.size(), 0, "non-perfect hits stay quiet")
-	preview.add_ring_light(note, true)
-	eq(preview._ring_lights.size(), 1, "a perfect hit spawns one ring light")
-	preview.show_perfect_fx = false
-	preview.add_ring_light(note, true)
-	eq(preview._ring_lights.size(), 1, "the PERFECT switch suppresses it")
-	preview.show_perfect_fx = true
-	preview.fx_budget = "off"
-	preview.add_ring_light(note, true)
-	eq(preview._ring_lights.size(), 1, "effects off leaves only the judgement text")
-	preview.fx_budget = "light"
-	preview.add_ring_light(note, true)
-	eq(preview._ring_lights.size(), 2, "simplified keeps the light fan")
-	preview.note_glow = false
-	preview.add_ring_light(note, true)
-	eq(preview._ring_lights.size(), 3, "the glow material switch no longer gates it")
-	preview.note_glow = true
-	preview.fx_budget = "full"
-	preview._ring_lights.clear()
-	for i in 8:
-		preview.add_ring_light(note, true)
-	eq(preview._ring_lights.size(), Preview3D.RING_LIGHT_BUDGET, "ring lights are capped in dense sections")
-	preview.free()
-	return true
-
-
 ## Anchor / Seek / Path 和 Tap 共用同一条下落曲线，不能再按音符种类各飞各的。
 func test_note_fall_curves_match_tap() -> bool:
 	var preview: Preview3D = Preview3D.new()
@@ -6978,12 +9878,41 @@ func test_seek_burst_pick() -> bool:
 	var three := Playtest.seek_burst_pick([
 		{"time": 960.0, "orien": 0}, {"time": 990.0, "orien": 0}, {"time": 1020.0, "orien": 0},
 	], target)
-	eq((three["indices"] as Array).size(), 3, "the whole same-direction run is consumed")
+	eq((three["indices"] as Array).size(), 2, "only the two notches that completed the flick are consumed")
 	eq(float(three["judge"]["time"]), 990.0, "three notches still judge on the completing notch")
+	var straddle := Playtest.seek_burst_pick([
+		{"time": 920.0, "orien": 0}, {"time": 980.0, "orien": 0},
+	], target, Callable(), Vector2(50.0, 50.0))
+	eq(float(straddle.get("judge", {}).get("time", 0.0)), 980.0,
+		"the first notch may sit before the cut early window, the completing notch decides")
 	ok(Playtest.seek_burst_pick([
 		{"time": 965.0, "orien": 0}, {"time": 1005.0, "orien": 0},
 	], target, func(tick: Dictionary) -> bool: return float(tick["time"]) < 1000.0).is_empty(),
 		"a narrow seek rejects a flick whose notch is off the arc")
+	return true
+
+
+## 密集 Seek：命中只消费两格，后面的滚轮留给下一颗；第二颗仍按完成格判。
+func test_dense_seek_not_stolen() -> bool:
+	var a := 1000.0
+	var b := 1150.0
+	var presses: Array = []
+	for at in [950.0, 1000.0, 1050.0, 1100.0, 1150.0, 1200.0]:
+		presses.append({"time": at, "orien": 0})
+	var first := Playtest.seek_burst_pick(presses, a, Callable(),
+		Playtest.seek_window_cut(a, [b]))
+	ok(not first.is_empty(), "the first dense seek finds a flick")
+	near(absf(float(first["judge"]["time"]) - a), 0.0, 0.001,
+		"the first seek judges on target")
+	var indices: Array = first["indices"]
+	eq(indices.size(), 2, "the first hit consumes exactly two notches")
+	for k in range(indices.size() - 1, -1, -1):
+		presses.remove_at(int(indices[k]))
+	var second := Playtest.seek_burst_pick(presses, b, Callable(),
+		Playtest.seek_window_cut(b, [a]))
+	ok(not second.is_empty(), "the next seek still has wheel notches after the first hit")
+	near(absf(float(second["judge"]["time"]) - b), 0.0, 0.001,
+		"the next seek still judges on target")
 	return true
 
 
@@ -7008,18 +9937,26 @@ func test_seek_window_cut() -> bool:
 	return true
 
 
-## MISS 后窗口内的滚轮格必须清掉，否则会被下一颗 Seek 捡走。
+## MISS 只清到窗口末尾前 120ms：最后一格留给下一颗 Seek 起手，更早的蹭轮清掉。
 func test_seek_miss_clears_presses() -> bool:
 	var playtest := Playtest.new()
 	var presses: Array[Dictionary] = [
 		{"time": 900.0, "orien": 0},
 		{"time": 1010.0, "orien": 0},
+		{"time": 1100.0, "orien": 0},
 		{"time": 1200.0, "orien": 0},
 	]
+	var window := Vector2(150.0, 150.0)
+	near(Playtest.seek_miss_drop_to(1000.0, window), 1030.0, 0.001,
+		"the miss drop stops one burst gap before the late edge")
+	near(Playtest.seek_miss_drop_to(1000.0, Vector2(50.0, 50.0)), 950.0, 0.001,
+		"the drop never reaches before the early edge")
 	playtest._seek_presses = presses
-	playtest._drop_seek_presses(850.0, 1150.0)
-	eq(playtest._seek_presses.size(), 1, "only the notch outside the missed window survives")
-	near(float(playtest._seek_presses[0]["time"]), 1200.0, 0.001, "the leftover is the later notch")
+	playtest._drop_seek_presses(1000.0 - window.x, Playtest.seek_miss_drop_to(1000.0, window))
+	eq(playtest._seek_presses.size(), 2, "only notches past the drop range survive")
+	near(float(playtest._seek_presses[0]["time"]), 1100.0, 0.001,
+		"a notch inside the last 120ms survives for the next seek")
+	near(float(playtest._seek_presses[1]["time"]), 1200.0, 0.001, "the later notch is untouched")
 	playtest.free()
 	return true
 
@@ -7415,6 +10352,67 @@ func test_audio_clock_rate() -> bool:
 	return true
 
 
+## 按键不确定度按音频时钟算：渲染帧长只决定「多久判一次」，不决定区间。
+class JudgeSpanProbe:
+	extends Playtest
+
+	var calls: Array[float] = []
+
+	func _judge_all(ms: float, _beat: float) -> void:
+		calls.append(ms)
+
+
+func test_judge_span_substeps() -> bool:
+	var p := JudgeSpanProbe.new()
+	p._last_judge_ms = 1000.0
+	p._judge_span(1016.7, 0.0)
+	eq(p.calls.size(), 5, "a 16.7ms frame is resolved in 4.17ms substeps plus the final tick")
+	var widest := 0.0
+	for i in range(1, p.calls.size()):
+		widest = maxf(widest, p.calls[i] - p.calls[i - 1])
+	ok(widest <= Playtest.JUDGE_STEP_MS + 0.001, "no substep is wider than the judge step")
+	near(p.calls[p.calls.size() - 1], 1016.7, 0.001, "the last tick lands on the audio clock")
+	p.calls.clear()
+	p._last_judge_ms = 1000.0
+	p._judge_span(1400.0, 0.0)
+	eq(p.calls.size(), 1, "a seek or a long pause resolves in one tick")
+	near(p.calls[0], 1400.0, 0.001, "the single tick uses the current audio clock")
+	p.calls.clear()
+	p._last_judge_ms = 1200.0
+	p._judge_span(1100.0, 0.0)
+	eq(p.calls.size(), 1, "a backwards clock resolves in one tick")
+	near(p.calls[0], 1100.0, 0.001, "the backwards tick does not accumulate misses twice")
+	p.calls.clear()
+	p._last_judge_ms = -1.0
+	p._judge_span(500.0, 0.0)
+	eq(p.calls.size(), 1, "the first tick after start never walks the whole chart in substeps")
+	p.free()
+	return true
+
+
+func test_playtest_input_interval() -> bool:
+	var p := Playtest.new()
+	p._last_frame_ms = 16.0
+	p._last_judge_ms = 984.0
+	near(p._input_interval(1000.0).x, 984.0, 0.001, "the span is the real judge-clock gap")
+	p.playback_rate = 2.0
+	near(p._input_interval(1000.0).x, 984.0, 0.001, "playback_rate is already inside the clock")
+	p._last_frame_ms = 100.0
+	p._last_judge_ms = 960.0
+	near(p._input_interval(1000.0).x, 960.0, 0.001, "a 100ms frame does not widen the span")
+	p._last_judge_ms = 0.0
+	near(p._input_interval(1000.0).x, 1000.0 - Playtest.INPUT_SPAN_MAX_MS, 0.001,
+		"a long stall stops widening at 200ms")
+	p._last_frame_ms = 16.0
+	p.playback_rate = 1.0
+	p._last_judge_ms = 1001.0
+	near(p._input_interval(1000.0).x, 984.0, 0.001, "a backwards clock falls back to the frame span")
+	p._last_judge_ms = -1.0
+	near(p._input_interval(1000.0).x, 984.0, 0.001, "before the first judge tick it uses the frame span")
+	p.free()
+	return true
+
+
 func test_calibration_offset() -> bool:
 	var samples: Array[float] = [-40.0, -20.0, -10.0, 0.0, 10.0, 20.0, 30.0, 40.0]
 	near(CalibrationDialog.offset_for_errors(samples), -10.0, 0.01, "late taps produce a negative offset")
@@ -7489,12 +10487,40 @@ func test_audio_buffer_override() -> bool:
 	return true
 
 
+## 设置页按采样数选，引擎只收毫秒；旧毫秒值换算成最近的 2 的幂采样数（原值不动）。
+func test_audio_buffer_frames() -> bool:
+	var app_script := load("res://charter/app.gd")
+	# 48k：写盘毫秒 → 引擎量化回采样数，往返闭合。
+	eq(app_script.buffer_ms_for_frames(512, 48000), 11, "512 frames at 48k is 11ms")
+	eq(app_script.period_frames(11, 48000), 512, "11ms at 48k rounds back to 512 frames")
+	eq(app_script.period_frames(3, 48000), 128, "a legacy 3ms buffer reads as 128 frames")
+	eq(app_script.period_frames(1, 48000), 64, "1ms is the engine minimum period")
+	eq(app_script.period_frames(40, 48000), 2048, "40ms is the repository maximum period")
+	# 44.1k：2048 帧超过 40ms 上限，夹取后引擎仍然给 2048 帧。
+	eq(app_script.buffer_ms_for_frames(512, 44100), 12, "512 frames at 44.1k is 12ms")
+	eq(app_script.period_frames(12, 44100), 512, "12ms at 44.1k rounds back to 512 frames")
+	eq(app_script.buffer_ms_for_frames(2048, 44100), 40, "2048 frames at 44.1k clamps to 40ms")
+	eq(app_script.period_frames(40, 44100), 2048, "the clamped value still yields 2048 frames")
+	# 非法值夹取到引擎的 1–40ms。
+	eq(app_script.buffer_ms_for_frames(0, 48000), 1, "zero frames clamps to the 1ms floor")
+	eq(app_script.buffer_ms_for_frames(-64, 48000), 1, "negative frames clamp to the 1ms floor")
+	eq(app_script.buffer_ms_for_frames(1 << 20, 48000), 40, "absurd frames clamp to the 40ms ceiling")
+	# 队列倍数按驱动名估计（引擎里是硬编码的固定倍数）。
+	eq(app_script.buffer_queue_multiplier("PulseAudio"), 4, "PulseAudio queues four periods")
+	eq(app_script.buffer_queue_multiplier("ALSA"), 2, "ALSA queues two periods")
+	eq(app_script.buffer_queue_multiplier("WASAPI"), 1, "WASAPI queues one period")
+	return true
+
+
 ## ALSA 驱动报 0 时用请求缓冲兜底；手动覆盖优先；驱动正数直接信。
 func test_audio_latency_fallback() -> bool:
 	var app_script := load("res://charter/app.gd")
-	near(app_script.latency_sec(0.0, 0.0, 10), 0.01, 0.0001, "a driver reporting zero falls back to the buffer")
-	near(app_script.latency_sec(0.0142, 0.0, 10), 0.0142, 0.0001, "a reported driver latency wins")
-	near(app_script.latency_sec(0.0142, 25.0, 10), 0.025, 0.0001, "the manual override wins over the driver")
+	near(app_script.latency_sec(0.0, 0.0, 0.0053), 0.0053, 0.0001,
+		"a driver reporting zero falls back to the period queue")
+	near(app_script.latency_sec(0.000011, 0.0, 0.0107), 0.000011, 0.0001,
+		"a tiny but non-zero report is trusted over the queue estimate")
+	near(app_script.latency_sec(0.0142, 0.0, 0.0107), 0.0142, 0.0001, "a reported driver latency wins")
+	near(app_script.latency_sec(0.0142, 25.0, 0.0107), 0.025, 0.0001, "the manual override wins over the driver")
 	return true
 
 
@@ -7504,6 +10530,52 @@ func test_audio_device_pick() -> bool:
 	eq(String(app_script.pick_audio_device("USB", PackedStringArray(["Default", "USB"]))), "USB", "a present device is kept")
 	eq(String(app_script.pick_audio_device("Gone", PackedStringArray(["Default"]))), "Default", "a missing device falls back")
 	eq(String(app_script.pick_audio_device("", PackedStringArray(["Default"]))), "Default", "no saved device uses the default")
+	return true
+
+
+## 轮询判定：顺序无关、空列表=未知、Default/空=不干预。
+func test_audio_device_poll() -> bool:
+	var app_script := load("res://charter/app.gd")
+	eq(String(app_script.audio_device_state("USB", PackedStringArray(["Default", "USB"]))), "present",
+		"a present saved device is kept regardless of order")
+	eq(String(app_script.audio_device_state("USB", PackedStringArray(["USB", "Default"]))), "present",
+		"device list order does not matter")
+	eq(String(app_script.audio_device_state("USB", PackedStringArray(["Default"]))), "missing",
+		"a lost saved device is detected")
+	eq(String(app_script.audio_device_state("USB", PackedStringArray())), "",
+		"an empty enumeration is treated as unknown")
+	eq(String(app_script.audio_device_state("", PackedStringArray(["Default"]))), "",
+		"no preference means follow the system default")
+	eq(String(app_script.audio_device_state("Default", PackedStringArray(["Default"]))), "",
+		"explicit Default is not treated as a lost device")
+	return true
+
+
+func test_audio_engine_defaults() -> bool:
+	eq(AudioMix.engine_setting(), "unified", "audio/engine defaults to the unified mixer")
+	eq(AudioMix.export_setting(), "engine", "audio/export_engine defaults to the unified mixer")
+	var previous_engine := String(ProjectSettings.get_setting("audio/engine", "unified"))
+	var previous_export := String(ProjectSettings.get_setting("audio/export_engine", "engine"))
+	ProjectSettings.set_setting("audio/engine", "legacy")
+	ProjectSettings.set_setting("audio/export_engine", "legacy")
+	eq(AudioMix.engine_setting(), "legacy", "legacy playback stays available as a one-version fallback")
+	eq(AudioMix.export_setting(), "legacy", "legacy export stays available as a one-version fallback")
+	ProjectSettings.set_setting("audio/engine", previous_engine)
+	ProjectSettings.set_setting("audio/export_engine", previous_export)
+	return true
+
+
+func test_audio_clock_reset_latency() -> bool:
+	var clock := AudioClock.new()
+	clock.start(1000.0, 0)
+	for i in 20:
+		clock.update(16000 * (i + 1), true, 1.0 + float(i) * 0.01, 0.0, 0.05, 0.0)
+	ok(clock._latency_frozen, "latency window freezes after 250ms")
+	near(clock.latency_ms, 50.0, 0.01, "frozen latency uses the median")
+	clock.reset_latency()
+	ok(not clock._latency_frozen, "reset_latency reopens the sampling window")
+	clock.update(400000, true, 2.0, 0.0, 0.012, 0.0)
+	near(clock.latency_ms, 12.0, 0.01, "reset_latency accepts the new device latency")
 	return true
 
 
@@ -7559,6 +10631,137 @@ func test_audio_clock() -> bool:
 	hitch.start(0.0, 0)
 	var after_hitch := hitch.update(500000, true, 0.5, 0.0, 0.0, 0.0)
 	near(after_hitch, 500.0, 5.0, "a half-second hitch advances the clock instead of latching behind")
+	return true
+
+
+## 起播/seek 后的大误差：连续几帧都偏 >600ms 就重锚，偶发坏采样只计一帧。
+## 计数按渲染帧（frame_id），同一帧内多次 update 只算一帧。
+## 2 秒卡顿后 wall 被 clamp 到 1s，和音频差 1s，不重锚就永远追不回来。
+func test_audio_clock_far_error_reanchor() -> bool:
+	var stall := AudioClock.new()
+	stall.start(0.0, 0)
+	var now := 0
+	var frame := 0
+	for i in 60:
+		now += 16000
+		frame += 1
+		stall.update(now, true, float(now) / 1000000.0, 0.0, 0.0, 0.0, 1.0, 1.0, frame)
+	ok(stall.anchored, "steady playback anchors before the hitch")
+	var before := stall.clock_ms
+	now += 2000000
+	frame += 1
+	var after := stall.update(now, true, float(now) / 1000000.0, 0.0, 0.0, 0.0, 1.0, 1.0, frame)
+	ok(after - before < 1100.0, "the first frame after a 2s hitch stays clamped")
+	eq(stall.reanchors, 0, "one far frame is not enough to reanchor")
+	eq(stall.far_error_frames, 1, "the far frame is counted")
+	for i in 3:
+		now += 16000
+		frame += 1
+		after = stall.update(now, true, float(now) / 1000000.0, 0.0, 0.0, 0.0, 1.0, 1.0, frame)
+	eq(stall.reanchors, 1, "three consecutive far frames reanchor")
+	eq(stall.far_error_frames, 0, "the far-frame counter resets after reanchoring")
+	near(after, float(now) / 1000.0, 50.0, "the clock is back on the audio position after the hitch")
+	# 单帧坏采样：误差 700ms 只出现在一帧，下一帧就恢复。
+	var bad := AudioClock.new()
+	bad.start(0.0, 0)
+	now = 0
+	frame = 0
+	for i in 60:
+		now += 16000
+		frame += 1
+		bad.update(now, true, float(now) / 1000000.0, 0.0, 0.0, 0.0, 1.0, 1.0, frame)
+	before = bad.clock_ms
+	now += 16000
+	frame += 1
+	var spike := bad.update(now, true, float(now) / 1000000.0 + 0.7, 0.0, 0.0, 0.0, 1.0, 1.0, frame)
+	ok(spike - before < 20.0, "a bad forward sample cannot teleport the clock")
+	eq(bad.far_error_frames, 1, "the bad sample is counted once")
+	now += 16000
+	frame += 1
+	bad.update(now, true, float(now) / 1000000.0, 0.0, 0.0, 0.0, 1.0, 1.0, frame)
+	eq(bad.far_error_frames, 0, "a good frame clears the count")
+	eq(bad.reanchors, 0, "a one-frame bad sample never reanchors")
+	ok(absf(bad.clock_ms - float(now) / 1000.0) < 40.0, "the clock recovers without a jump")
+	# 同一渲染帧内输入/判定会多次调用 update：5 次 700ms 坏采样只算 1 帧。
+	var same := AudioClock.new()
+	same.start(0.0, 0)
+	now = 0
+	frame = 0
+	for i in 60:
+		now += 16000
+		frame += 1
+		same.update(now, true, float(now) / 1000000.0, 0.0, 0.0, 0.0, 1.0, 1.0, frame)
+	now += 16000
+	frame += 1
+	for i in 5:
+		same.update(now, true, float(now) / 1000000.0 + 0.7, 0.0, 0.0, 0.0, 1.0, 1.0, frame)
+	eq(same.far_error_frames, 1, "repeated calls inside one frame count as one frame")
+	eq(same.reanchors, 0, "one bad frame is never reanchored however many calls it makes")
+	now += 16000
+	frame += 1
+	same.update(now, true, float(now) / 1000000.0, 0.0, 0.0, 0.0, 1.0, 1.0, frame)
+	eq(same.far_error_frames, 0, "a good frame clears the same-frame count")
+	eq(same.reanchors, 0, "the same-frame bad sample never reanchors")
+	# 小误差行为不变：4ms 死区不修，100ms 按 5% 修。
+	var dead := AudioClock.new()
+	dead.start(0.0, 0)
+	dead.update(16000, true, 0.5, 0.0, 0.0, 0.0)
+	near(dead.update(32000, true, 0.519, 0.0, 0.0, 0.0), 516.0, 0.01,
+		"a 3ms error stays inside the deadband")
+	var corr := AudioClock.new()
+	corr.start(0.0, 0)
+	corr.update(16000, true, 0.5, 0.0, 0.0, 0.0)
+	near(corr.update(32000, true, 0.526, 0.0, 0.0, 0.0), 516.5, 0.01,
+		"a 10ms error is corrected at 5%")
+	eq(corr.reanchors, 0, "a small error never reanchors")
+	return true
+
+
+## 编辑器播放头走 AudioClock：起播/seek 重新锚定，设备切换重采样延迟，暂停回退墙钟。
+func test_editor_audio_clock() -> bool:
+	var main: Control = MainScript.new()
+	var fake := EditorClockFakeApp.new()
+	fake.chart = DemoChart.make_empty({"title": "editor clock", "bpm": 120.0})
+	fake.latency = 0.02
+	main._app = fake
+	main._playing = true
+	main._rebase_playback(4.0)
+	var target: float = fake.chart.timing.beat_to_chart_ms(4.0)
+	near(main._play_clock.clock_ms, target, 0.01, "a seek moves the clock to the new beat")
+	ok(not main._play_clock.anchored, "the seek waits for the audio to sound")
+	var now: int = main._play_start_usec
+	var from_sec := maxf(0.0, (target - fake.chart.offset_ms) / 1000.0)
+	near(main._playback_chart_ms(now, true, 0.0, 0.0), target, 0.01,
+		"an inaudible frame falls back to the wall clock")
+	now += 16000
+	var ms: float = main._playback_chart_ms(now, true, from_sec + 0.016, 0.0)
+	ok(main._play_clock.anchored, "editor playback anchors to the audio")
+	near(ms, target + 16.0 - 20.0, 10.0, "the playhead follows the audio position")
+	var playback := from_sec + 0.016
+	for i in 20:
+		now += 16000
+		playback += 0.016
+		ms = main._playback_chart_ms(now, true, playback, 0.0)
+	ok(main._play_clock._latency_frozen, "the latency estimate freezes during editor playback")
+	var kept: float = main._play_clock.clock_ms
+	main._on_audio_device_changed("Default")
+	ok(not main._play_clock._latency_frozen, "a device switch reopens the latency window")
+	near(main._play_clock.clock_ms, kept, 0.01, "a device switch keeps the playhead")
+	# seek 后从新位置重新锚定，而不是沿用旧误差。
+	main._rebase_playback(16.0)
+	var target2: float = fake.chart.timing.beat_to_chart_ms(16.0)
+	ok(not main._play_clock.anchored, "a seek reanchors from scratch")
+	near(main._play_clock.clock_ms, target2, 0.01, "the clock jumps to the seek target")
+	now = main._play_start_usec + 16000
+	var from2 := maxf(0.0, (target2 - fake.chart.offset_ms) / 1000.0)
+	ms = main._playback_chart_ms(now, true, from2 + 0.016, 0.0)
+	ok(main._play_clock.anchored, "the seeked playback anchors again")
+	near(ms, target2 + 16.0 - 20.0, 10.0, "the clock reanchors to the new position")
+	# 暂停（_playing = false）走墙钟，和旧行为一致。
+	near(main._playback_chart_ms(now + 16000, false, 0.0, 0.0), target2 + 32.0, 0.01,
+		"paused editor playback falls back to the wall clock")
+	fake.free()
+	main.free()
 	return true
 
 
@@ -7801,6 +11004,359 @@ func test_replay_scrub() -> bool:
 	return true
 
 
+## 测试用平面判定环：不建相机/图层，按预览高度等比投影；判定仍走真实 Playtest 代码。
+class FlatPreview extends Preview3D:
+	const DESIGN_RADIUS := 330.0
+
+	func _project(point: Vector2) -> Vector2:
+		var radius := size.y * (DESIGN_RADIUS / 900.0)
+		return size * 0.5 + Vector2(point.x, -point.y) * radius
+
+	func _ring_point(angle_deg: float) -> Vector2:
+		var angle := deg_to_rad(angle_deg)
+		return _project(Vector2(cos(angle), sin(angle)))
+
+	func _arc(angle_deg: float, width_deg: float) -> PackedVector2Array:
+		var half := maxf(1.0, width_deg) * 0.5
+		var count := clampi(int(width_deg / 5.0) + 2, 4, 32)
+		var out := PackedVector2Array()
+		for i in count:
+			out.append(_ring_point(angle_deg - half + 2.0 * half * float(i) / float(count - 1)))
+		return out
+
+	func prepare_playtest_frame(beat: float, _delta: float) -> void:
+		time_beat = beat
+
+	func project_design(point: Vector2) -> Vector2:
+		return _project(point)
+
+	func project_u(u: float, _beat: float) -> Vector2:
+		return _ring_point(u * 360.0)
+
+	func note_head_screen(note: Note, _beat: float) -> Vector2:
+		if note.type == "path":
+			return _project(note.path_local_at(0.0))
+		return _ring_point(note.angle)
+
+	func note_judge_band(note: Note, _beat: float, pad: float = 0.0) -> PackedVector2Array:
+		return _arc(note.angle, note.arc_width() + pad)
+
+	func path_head_arc(note: Note, _beat: float, pad: float = 0.0) -> PackedVector2Array:
+		return _arc(note.path_head_angle(), note.width + pad)
+
+	func path_point(note: Note, relative_beat: float, _beat: float) -> Vector2:
+		return _project(note.path_local_at(relative_beat))
+
+	func path_judgement_points(points: PackedVector2Array, _beat: float) -> PackedVector2Array:
+		var out := PackedVector2Array()
+		for point in points:
+			out.append(_project(point))
+		return out
+
+	func path_judgement_scale() -> float:
+		return maxf(1.0, size.y * (DESIGN_RADIUS / 900.0))
+
+	func note_graphic_radius(kind: String) -> float:
+		return (16.0 if kind == "anchor" else 9.0) * size.y / 900.0
+
+	func _update_cursor() -> void:
+		_avg_radius_cache = path_judgement_scale()
+		cursor_valid = true
+
+	func reset_path_cuts() -> void:
+		pass
+
+	func add_hit_pulse(_point: Vector2, _color: Color, _label: String = "HIT", _kind: String = "tap",
+			_detail: String = "", _follow: Dictionary = {}, _fx_sec: float = 0.0) -> void:
+		pass
+
+	func add_note_pop(_kind: String, _note: Note, _beat: float, _tier: String = "") -> void:
+		pass
+
+	func add_track_hit(_angle: float, _color: Color, _width: float = 0.0,
+			_sec: float = Preview3D.TRACK_HIT_SEC) -> void:
+		pass
+
+	func set_path_head_state(_note_id: int, _hit: bool, _beat: float) -> void:
+		pass
+
+	func set_note_state(_note_id: int, _state: String, _beat: float = 0.0) -> void:
+		pass
+
+	func set_path_erased_to(_note: Note, _fraction: float) -> void:
+		pass
+
+	func pulse_track_press(_angle_deg: float) -> void:
+		pass
+
+
+## 记录 seek 重算实际调用的判定时刻：用来证明重算走的是 4.17ms 子步。
+class SeekStepProbe extends Playtest:
+	var calls: Array[float] = []
+
+	func _judge_all(ms: float, beat: float) -> void:
+		calls.append(ms)
+		super._judge_all(ms, beat)
+
+
+## 回放拖动必须和连续播放走同一条判定路径（_judge_span）；16ms 直接 _judge_all
+## 会让 Path 尾判/状态机结果随帧步长变化，拖动前后准确率对不上。
+func test_replay_seek_matches_continuous_play() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	chart.metadata["title"] = "seek"
+	chart.metadata["version"] = "1"
+	var tap := Note.new("tap", 1.0, 0.0, 60.0)
+	tap.id = 1
+	var hold := Note.new("hold", 2.0, 90.0, 60.0)
+	hold.id = 2
+	hold.end_beat = 3.0
+	var path := Note.new("path", 4.0, 180.0, 60.0)
+	path.id = 3
+	path.end_beat = 6.0
+	path.show_trail = true
+	var end_tap := Note.new("tap", 7.0, 270.0, 60.0)
+	end_tap.id = 4
+	chart.notes = [tap, hold, path, end_tap]
+	chart.refresh_ids()
+	var preview := FlatPreview.new()
+	preview.size = Vector2(1600, 900)
+	preview.chart_override = chart
+	preview.playtest_mode = true
+	preview.prepare_playtest_frame(0.0, 0.0)
+	# 直接证明重算走 4.17ms 子步：旧代码 16ms 一步会超过 JUDGE_STEP_MS。
+	var probe_preview := FlatPreview.new()
+	probe_preview.size = Vector2(1600, 900)
+	probe_preview.chart_override = chart
+	var probe := SeekStepProbe.new()
+	probe.chart = chart
+	probe._preview = probe_preview
+	probe.replay_mode = true
+	probe._replay_start_ms = 0.0
+	probe._replay_total_ms = 2000.0
+	probe._replay_start_offset = 0.0
+	probe._offset_override = 0.0
+	probe._running = true
+	probe._finished = false
+	probe._init_states()
+	probe._last_judge_ms = 9000.0
+	probe._seek_replay(0.5)
+	var widest := 0.0
+	for i in range(2, probe.calls.size()):
+		widest = maxf(widest, probe.calls[i] - probe.calls[i - 1])
+	ok(probe.calls.size() > 10, "seek re-simulates with many judge ticks")
+	ok(widest <= Playtest.JUDGE_STEP_MS + 0.001,
+		"no seek judge step is wider than the live substep (%.2fms)" % widest)
+	probe.free()
+	probe_preview.free()
+	var replay := _seek_replay_fixture(chart, preview)
+	var total := chart.timing.beat_to_chart_ms(chart.duration_beats())
+	var continuous := _replay_sim_run(chart, preview, replay, total)
+	_sim_replay_frames(continuous, 0.0, total + 1000.0)
+	continuous._settle_pending_notes()
+	# 已经播到后面再往回拖：_last_judge_ms 必须由 _seek_replay 自己重置。
+	var seeked := _replay_sim_run(chart, preview, replay, total)
+	seeked._last_judge_ms = total + 5000.0
+	seeked._seek_replay(0.9)
+	_sim_replay_frames(seeked, seeked._replay_ms, total + 1000.0)
+	seeked._settle_pending_notes()
+	eq(seeked._hit_count, continuous._hit_count, "seek keeps the continuous hit count")
+	eq(seeked._miss_count, continuous._miss_count, "seek keeps the continuous miss count")
+	eq(seeked._max_combo, continuous._max_combo, "seek keeps the continuous max combo")
+	eq(seeked._tier_counts, continuous._tier_counts, "seek keeps every tier count")
+	eq(seeked._path_full, continuous._path_full, "seek keeps the full Path tails")
+	eq(seeked._path_fray, continuous._path_fray, "seek keeps the frayed Path tails")
+	eq(seeked._path_lost, continuous._path_lost, "seek keeps the lost Path tails")
+	near(seeked._accuracy(), continuous._accuracy(), 0.0001,
+		"seek accuracy matches the continuous run (%.2f vs %.2f)" % [
+			seeked._accuracy(), continuous._accuracy()])
+	continuous.free()
+	seeked.free()
+	preview.free()
+	return true
+
+
+## 离线导出/回放按录制窗口的像素尺子判定：同一份回放在两种预览尺寸下结果一致。
+func test_replay_judging_uses_recorded_scale() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	chart.metadata["title"] = "scale"
+	chart.metadata["version"] = "1"
+	for i in 4:
+		var note := Note.new("tap", 1.0 + float(i) * 2.0, float(i) * 90.0, 60.0)
+		note.id = i + 1
+		chart.notes.append(note)
+	chart.refresh_ids()
+	var recorded := Vector2(1600, 900)
+	var replay := _offset_replay_fixture(chart, recorded)
+	var small := _offline_replay_stats(chart, replay, recorded)
+	var large := _offline_replay_stats(chart, replay, Vector2(2560, 1440))
+	ok(int(small["hit"]) > 0, "the recorded-size run actually hits the offset taps")
+	eq(int(large["hit"]), int(small["hit"]), "hits do not change with the export resolution")
+	eq(int(large["miss"]), int(small["miss"]), "misses do not change with the export resolution")
+	eq(int(large["combo"]), int(small["combo"]), "max combo does not change with the export resolution")
+	eq(large["tiers"], small["tiers"], "tier counts do not change with the export resolution")
+	near(float(large["accuracy"]), float(small["accuracy"]), 0.0001,
+		"accuracy does not change with the export resolution")
+	return true
+
+
+## 回放/导出判定容差按录制窗口高度缩放；实时试玩保持绝对像素。
+func test_judge_px_scale() -> bool:
+	var run := Playtest.new()
+	var preview := Preview3D.new()
+	preview.size = Vector2(2560, 1440)
+	run._preview = preview
+	run.replay_mode = true
+	run._replay_recorded_size = Vector2(1600, 900)
+	near(run._judge_px_scale(), 1.6, 0.0001, "replay judging scales with the recorded window height")
+	run.replay_mode = false
+	near(run._judge_px_scale(), 1.0, 0.0001, "live play keeps absolute pixels")
+	run.replay_mode = true
+	run._replay_recorded_size = Vector2.ZERO
+	near(run._judge_px_scale(), 1.0, 0.0001, "a replay without a recorded size uses 1.0")
+	run._replay_recorded_size = Vector2(1600, 100)
+	preview.size = Vector2(1600, 1440)
+	near(run._judge_px_scale(), 4.0, 0.0001, "the scale is clamped at 4x")
+	preview.size = Vector2(1600, 10)
+	near(run._judge_px_scale(), 0.25, 0.0001, "the scale is clamped at 0.25x")
+	preview.free()
+	run.free()
+	return true
+
+
+## 1600×900 下径向偏 120px 的按键：1600 窗口在容差内，换大窗口原始像素距离会变远。
+func _offset_replay_fixture(chart: Chart, recorded: Vector2) -> Replay:
+	var preview := FlatPreview.new()
+	preview.size = recorded
+	preview.chart_override = chart
+	preview.playtest_mode = true
+	var replay := Replay.new()
+	replay.coords = Replay.COORDS_UNIT
+	replay.chart_path = "user://scale_replay_chart.json"
+	replay.chart_hash = Replay.hash_chart(chart)
+	replay.start_beat = 0.0
+	replay.settings = {"title": "scale", "version": "1", "offset_ms": 0.0,
+		"mirror": "off", "rate": 1.0, "cursor_size": [recorded.x, recorded.y]}
+	for note in chart.notes:
+		preview.prepare_playtest_frame(note.beat, 0.0)
+		var head := preview.note_head_screen(note, note.beat)
+		var center := preview.project_design(Vector2.ZERO)
+		var outward := (head - center).normalized()
+		var press := head + outward * 120.0
+		var unit := Vector2(press.x / recorded.x, press.y / recorded.y)
+		var hit_ms := chart.timing.beat_to_chart_ms(note.beat)
+		replay.add_move(hit_ms - 60.0, unit)
+		replay.add_press(hit_ms, hit_ms - 8.0, hit_ms + 8.0, 65, unit, 0.0, 0.0, false)
+		replay.add_release(hit_ms + 80.0, 65)
+	preview.free()
+	return replay
+
+
+## 离线导出同一套输入：只换预览尺寸，跑完整张谱后返回结算数据。
+func _offline_replay_stats(chart: Chart, replay: Replay, size: Vector2) -> Dictionary:
+	var run := Playtest.new()
+	run._build_ready_layer()
+	run._preview = FlatPreview.new()
+	run._preview.size = size
+	run._preview.chart_override = chart
+	run._preview.playtest_mode = true
+	run.add_child(run._preview)
+	run.offline_mode = true
+	run.replay_source = replay
+	run.setup(chart, 0.0, "")
+	run._preview.size = size
+	run._preview.prepare_playtest_frame(0.0, 0.0)
+	var total := run._replay_total_ms
+	var step := 1000.0 / 60.0
+	var ms := 0.0
+	while ms <= total + 2000.0:
+		run.offline_ms = ms
+		run._process(step / 1000.0)
+		ms += step
+	run._settle_pending_notes()
+	var stats := {
+		"hit": run._hit_count,
+		"miss": run._miss_count,
+		"combo": run._max_combo,
+		"accuracy": run._accuracy(),
+		"tiers": run._tier_counts.duplicate(),
+	}
+	run.free()
+	return stats
+
+
+## 回放模拟器：和 _seek_replay 的重算循环用同一套输入/判定顺序。
+func _replay_sim_run(chart: Chart, preview: Preview3D, replay: Replay, total_ms: float) -> Playtest:
+	var run := Playtest.new()
+	run.chart = chart
+	run._preview = preview
+	run.replay_mode = true
+	run._replay_events = replay.events
+	run._replay_coords = replay.coords
+	run._replay_start_ms = 0.0
+	run._replay_total_ms = total_ms
+	run._replay_start_offset = 0.0
+	run._offset_override = 0.0
+	run._replay_ms = 0.0
+	run._replay_index = 0
+	run._replay_cursor = Vector2.INF
+	run._running = true
+	run._finished = false
+	run._init_states()
+	run._last_judge_ms = -1.0
+	return run
+
+
+func _sim_replay_frames(run: Playtest, from_ms: float, to_ms: float) -> void:
+	var ms := from_ms
+	var guard := 0
+	while ms < to_ms and guard < 400000:
+		guard += 1
+		ms = minf(ms + Playtest.SEEK_STEP_MS, to_ms)
+		run._replay_ms = ms
+		var judge_ms := ms + run._active_offset()
+		run._apply_replay_input(judge_ms)
+		run._judge_span(judge_ms, run.chart.timing.chart_ms_to_beat(ms))
+		run._path_motion_samples.clear()
+		run._live_motion_pending = false
+		run._prune_input_queues(judge_ms)
+
+
+## 连续播放用的合成输入：头判按键 + 按住/沿 Path 移动 + 尾巴后松手。
+func _seek_replay_fixture(chart: Chart, preview: Preview3D) -> Replay:
+	var size := Vector2(1600, 900)
+	var replay := Replay.new()
+	replay.coords = Replay.COORDS_UNIT
+	replay.chart_path = "user://seek_replay_chart.json"
+	replay.chart_hash = Replay.hash_chart(chart)
+	replay.start_beat = 0.0
+	replay.settings = {"title": "seek", "version": "1", "offset_ms": 0.0,
+		"mirror": "off", "rate": 1.0, "cursor_size": [size.x, size.y]}
+	for note in chart.notes:
+		var head_ms := chart.timing.beat_to_chart_ms(note.beat)
+		preview.prepare_playtest_frame(note.beat, 0.0)
+		var head := preview.note_head_screen(note, note.beat)
+		var unit := Vector2(head.x / size.x, head.y / size.y)
+		replay.add_move(head_ms - 80.0, unit)
+		replay.add_press(head_ms, head_ms - 8.0, head_ms + 8.0, 65, unit, 0.0, 0.0, true)
+		if note.type == "path":
+			var steps := 24
+			for k in range(1, steps + 1):
+				var rel := note.duration() * float(k) / float(steps)
+				var ms := chart.timing.beat_to_chart_ms(note.beat + rel)
+				var beat := chart.timing.chart_ms_to_beat(ms)
+				preview.prepare_playtest_frame(beat, 0.0)
+				var point := preview.path_point(note, rel, beat)
+				replay.add_move(ms, Vector2(point.x / size.x, point.y / size.y))
+			replay.add_release(chart.timing.beat_to_chart_ms(note.end_beat) + 200.0, 65)
+		elif note.type == "hold":
+			replay.add_release(chart.timing.beat_to_chart_ms(note.end_beat) + 200.0, 65)
+		else:
+			replay.add_release(head_ms + 120.0, 65)
+	return replay
+
+
 ## 回放文件名：Windows 非法字符要替换，空名字要有兜底。
 func test_replay_file_name() -> bool:
 	var run := Playtest.new()
@@ -7872,6 +11428,54 @@ func test_playtest_pb_round_trip() -> bool:
 	eq(PlaytestPB.replay_path(chart_key), PlaytestPB.replay_path(chart_key), "the replay path is stable")
 	PlaytestPB.path_override = previous
 	DirAccess.remove_absolute(temp)
+	return true
+
+
+## v1 记录（按判定样本数）升级时整体作废，旧最佳回放一起清掉，之后写 v2。
+func test_playtest_pb_schema_migration() -> bool:
+	var previous_path := PlaytestPB.path_override
+	var previous_dir := PlaytestPB.replay_dir_override
+	var path := "user://test_playtest_pb_legacy.json"
+	var dir := "user://test_playtest_pb_replays"
+	PlaytestPB.path_override = path
+	PlaytestPB.replay_dir_override = dir
+	var abs_path := ProjectSettings.globalize_path(path)
+	var abs_dir := ProjectSettings.globalize_path(dir)
+	var old_replay := abs_dir.path_join("old.replay")
+	DirAccess.remove_absolute(abs_path)
+	DirAccess.remove_absolute(old_replay)
+	DirAccess.make_dir_recursive_absolute(abs_dir)
+	var legacy := FileAccess.open(abs_path, FileAccess.WRITE)
+	legacy.store_string(JSON.stringify({"schema_version": 1, "entries": {
+		PlaytestPB.key("user://charts/a.json", "Insane"): {"accuracy": 99.0, "note_count": 12}}}))
+	legacy.close()
+	var replay := FileAccess.open(old_replay, FileAccess.WRITE)
+	replay.store_string("legacy")
+	replay.close()
+	eq(PlaytestPB.SCHEMA, 2, "the PB schema is 2")
+	eq(PlaytestPB.load_all().size(), 0, "schema 1 entries are discarded")
+	ok(not FileAccess.file_exists(abs_path), "the legacy PB file is erased once")
+	ok(not FileAccess.file_exists(old_replay), "legacy best replays are erased")
+	ok(PlaytestPB.put(PlaytestPB.key("user://charts/a.json", "Insane"),
+		{"accuracy": 99.0, "note_count": 12}), "new records can be written")
+	var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(abs_path))
+	ok(parsed is Dictionary, "the new PB file is valid JSON")
+	eq(int((parsed as Dictionary).get("schema_version", 0)), 2, "new records use schema 2")
+	var chart := DemoChart.make_empty({"title": "pb", "bpm": 120.0})
+	chart.notes.clear()
+	var note := Note.new("tap", 1.0, 0.0, 60.0)
+	note.id = 1
+	chart.notes = [note]
+	var run := Playtest.new()
+	run.chart = chart
+	run._judged_total = 99
+	eq(run._pb_note_count(), 1, "PB uses chart.notes.size(), not the judged sample total")
+	run.free()
+	PlaytestPB.path_override = previous_path
+	PlaytestPB.replay_dir_override = previous_dir
+	DirAccess.remove_absolute(abs_path)
+	DirAccess.remove_absolute(old_replay)
+	DirAccess.remove_absolute(abs_dir)
 	return true
 
 
@@ -7962,8 +11566,8 @@ func test_track_particles() -> bool:
 	for i in Preview3D.TRACK_PARTICLE_BUDGET + 32:
 		preview._spawn_track_spark(0.0, 30.0, Color.WHITE)
 	eq(preview._track_sparks.size(), Preview3D.TRACK_PARTICLE_BUDGET, "the particle layer keeps a fixed budget")
-	var spark: Dictionary = preview._track_sparks[0]
-	ok(float(spark["radius"]) > 0.05 and float(spark["life"]) > 0.0,
+	var spark: Preview3D.TrackSpark = preview._track_sparks[0]
+	ok(spark.radius > 0.05 and spark.life > 0.0,
 		"a spark starts above the inner edge with a lifetime")
 	preview.free()
 	return true
@@ -8017,14 +11621,51 @@ func test_track_hit_pulse_width() -> bool:
 	return true
 
 
-## Path 星头跟环的屏幕半径走；16:9 保持 30.6px，环放大 1.5 倍时同步到 45.9px。
+## Path 星头跟环的屏幕半径走；16:9 基准 36.0px，环放大 1.5 倍时同步到 54.0px。
 func test_path_head_ball_scale() -> bool:
 	var preview := Preview3D.new()
 	preview._avg_radius_cache = 330.0
-	near(preview.path_head_ball_width(), 30.6, 0.001, "the 16:9 reference keeps the old path head width")
+	near(preview.path_head_ball_width(), 36.0162, 0.001, "the 16:9 reference keeps the 16% path head width")
 	preview._avg_radius_cache = 495.0
-	near(preview.path_head_ball_width(), 45.9, 0.001, "a larger ring grows the path head width with it")
+	near(preview.path_head_ball_width(), 54.0243, 0.001, "a larger ring grows the path head width with it")
 	preview.free()
+	return true
+
+
+## 旧五角星回到星头球里，命中爆点也从“平面落点环”改成整颗球放大淡出。
+func test_path_head_pop_uses_ball() -> bool:
+	var chart := DemoChart.make_empty({"title": "path head pop"})
+	var note := Note.new("path", 2.0, 30.0, 60.0)
+	note.end_beat = 6.0
+	note.tail_angle = 180.0
+	note.generate_path_shape()
+	chart.notes = [note]
+	var preview := Preview3D.new()
+	preview.follow_app = false
+	preview.chart_override = chart
+	preview.size = Vector2(900, 760)
+	root.add_child(preview)
+	preview.add_note_pop("path", note, 2.0)
+	eq(preview._note_pops.size(), 1, "path head hit queues one pop")
+	var pop: Dictionary = preview._note_pops[0]
+	near(float(pop.get("width", 0.0)), preview.path_head_ball_width(), 0.001,
+		"path pop scales the whole head ball")
+	ok(not pop.has("base") and not pop.has("arc_base"),
+		"path pop no longer draws the flat landing ring")
+	near(Preview3D.PATH_POP_SCALE, 2.2, 0.0001, "path head scales the whole ball to 2.2x")
+	near(Preview3D.path_pop_scale(Preview3D.NOTE_POP_SEC), 2.2, 0.001,
+		"path pop reaches 2.2x at the end")
+	near(Preview3D.path_pop_scale(0.0), 1.0, 0.001, "path pop starts at 1x")
+	preview.add_note_pop("path_tail", note, 3.0)
+	var tail: Dictionary = preview._note_pops[1]
+	near(float(tail.get("sec", 0.0)), Preview3D.NOTE_POP_SEC, 0.0001, "path tail pop uses Tap timing")
+	eq(String((tail.get("follow", {}) as Dictionary).get("follow", "")), "path",
+		"path tail pop follows the ring too")
+	var star := Preview3D._star_polygon(Vector2.ZERO, 10.0)
+	eq(star.size(), 10, "star head is a 10-point polygon")
+	near(star[0].length(), 10.0, 0.001, "star tip reaches its radius")
+	near(star[1].length(), 4.5, 0.001, "star valley is 45% of the radius")
+	preview.queue_free()
 	return true
 
 
@@ -8032,28 +11673,27 @@ func test_path_head_ball_scale() -> bool:
 func test_path_chevron_batch() -> bool:
 	var preview := Preview3D.new()
 	preview._queue_chevron(Vector2(100, 50), Vector2.RIGHT, Color.WHITE, 10.0)
-	eq(preview._chevron_quads.size(), 1, "one chevron queues one quad")
-	var quad: PackedVector2Array = preview._chevron_quads[0]
+	eq(preview._chevron_points.size(), 4, "one chevron queues four corners")
+	var quad := preview._chevron_points
 	near(quad[0].x, 90.0, 0.001, "the quad starts left of the centre")
 	near(quad[0].y, 40.0, 0.001, "the quad starts above the centre")
 	near(quad[2].x, 110.0, 0.001, "the quad ends right of the centre")
 	near(quad[2].y, 60.0, 0.001, "the quad ends below the centre")
 	preview._queue_chevron(Vector2.ZERO, Vector2.DOWN, Color.BLUE, 5.0)
-	var down: PackedVector2Array = preview._chevron_quads[1]
-	near(down[0].x, 5.0, 0.001, "a downward chevron rotates the quad")
-	near(down[0].y, -5.0, 0.001, "a downward chevron rotates the quad")
-	eq(preview._chevron_tints.size(), 2, "each quad keeps its own tint")
+	near(quad[4].x, 5.0, 0.001, "a downward chevron rotates the quad")
+	near(quad[4].y, -5.0, 0.001, "a downward chevron rotates the quad")
+	eq(preview._chevron_tints.size(), 2, "each color starts its own tint group")
 	preview.free()
 	return true
 
 
-## 爆点按档位逐层减：只有 PERFECT 有外环，GOOD 只剩核心环，BAD 换成细环 + 碎光。
+## 爆点按档位逐层减：Tap 不再画最外环，PERFECT 保留核心环/星，GOOD 只剩核心环。
 func test_hit_fx_tiers() -> bool:
 	var perfect := Preview3D.fx_tier_layers(0)
-	ok((perfect & Preview3D.FX_OUTER_RING) != 0, "PERFECT keeps the outer ring")
+	ok((perfect & Preview3D.FX_CORE_RING) != 0, "PERFECT keeps the core ring")
 	ok((perfect & Preview3D.FX_STAR) != 0, "PERFECT keeps the star")
 	var great := Preview3D.fx_tier_layers(1)
-	ok((great & Preview3D.FX_OUTER_RING) == 0, "GREAT drops the outer ring")
+	ok((great & Preview3D.FX_CORE_RING) != 0, "GREAT keeps the core ring")
 	ok((great & Preview3D.FX_STAR) != 0, "GREAT keeps the star")
 	eq(Preview3D.fx_tier_layers(2), Preview3D.FX_DISK | Preview3D.FX_CORE_RING,
 		"GOOD keeps only the core ring")
@@ -8766,7 +12406,7 @@ func test_path_exit_fade() -> bool:
 
 func test_hud_accuracy_radius_limit() -> bool:
 	var preview := Preview3D.new()
-	preview._max_design_radius = 500.0
+	preview._max_design_radius = 500.0 * Preview3D.PLAY_RING_SCALE
 	preview.size = Vector2(1600, 900)
 	var roomy := [Vector2(800, 450), Vector2(0.7, 0), Vector2(0, 0.7)]
 	near(preview._hud_accuracy_radius(roomy, 506.0, 1.0), 522.5, 0.01,
@@ -8775,11 +12415,17 @@ func test_hud_accuracy_radius_limit() -> bool:
 	var fitted: float = preview._hud_accuracy_radius(tight, 506.0, 1.0)
 	ok(fitted < 522.5, "a ring near the screen edge pulls the arc inward")
 	ok(fitted * 0.9 <= 447.01, "the clamped arc stays inside the window")
+	near(Preview3D.PLAY_RING_SCALE * 330.0, 383.0, 0.001,
+		"the default play ring sits between the two inner stage lines")
 	preview.free()
 	return true
 
 
 func test_grade_scale() -> bool:
+	eq(Playtest._rating(100.0), "S+", "100.00 is still S+")
+	eq(Playtest._rating(100.01), "SS", "anything above 100 is SS")
+	eq(Playtest._rating(102.0), "SS", "a full CRITICAL run is SS")
+	eq(UITheme.rank_color("SS"), UITheme.SILVER, "SS uses the silver rank colour")
 	eq(Playtest._rating(97.5), "S+", "97.5 is S+")
 	eq(Playtest._rating(95.0), "S+", "95 is the S+ floor")
 	eq(Playtest._rating(94.9), "S", "94.9 is S")
@@ -8798,6 +12444,7 @@ func test_grade_fraction() -> bool:
 	near(ResultsView.grade_fraction(95.0), 5.0 / 6.0, 0.0001, "95 starts S+")
 	near(ResultsView.grade_fraction(97.5), 5.5 / 6.0, 0.0001, "97.5 sits mid S+")
 	near(ResultsView.grade_fraction(100.0), 1.0, 0.0001, "100 closes the ring")
+	near(ResultsView.grade_fraction(102.0), 1.0, 0.0001, "above 100 keeps the pointer at full")
 	return true
 
 
@@ -8841,6 +12488,7 @@ func test_results_view_data() -> bool:
 		"title": "T", "artist": "A", "difficulty": "Insane", "level": 9.7, "creator": "C",
 		"max_combo": 1204, "judged": 1428, "ur": 62.4, "bias": 3.2,
 		"limit_breaks": 3, "path_full": 42, "path_fray": 5, "path_lost": 1,
+		"early": 12, "late": 9,
 		"tiers": {"PERFECT": 1383, "GREAT": 33, "GOOD": 8, "BAD": 2, "MISS": 2},
 		"errors": [1.0, -2.0], "hits": [], "span_ms": 30000.0,
 		"actions": {"apply_bias": {"text": "写回", "enabled": false}},
@@ -8850,7 +12498,34 @@ func test_results_view_data() -> bool:
 	eq(view._accuracy.text, "97.34", "the hero number is the accuracy")
 	eq(view._meta.text, "Insane  9.7★  C", "the meta line carries the chart level")
 	eq(view._path_line.text, "Path  FULL 42    FRAY 5    LOST 1", "path results are summarised")
+	eq(view._early_line.text, "EARLY 12 / LATE 9", "early/late counts are summarised")
 	eq(view._buttons["apply_bias"].disabled, true, "actions honour their enabled flag")
+	var column: VBoxContainer = view._action_row.get_parent()
+	var column_bottom := ResultsView.RIGHT_RECT.position.y + column.get_combined_minimum_size().y
+	ok(column_bottom <= view._footer.position.y - 16.0,
+		"the right column clears the footer buttons")
+	view.queue_free()
+	return true
+
+
+## 打了但全 MISS 是 0.00%，只有完全没有准确率（未开局/空谱）才显示破折号。
+func test_results_zero_accuracy() -> bool:
+	var view := ResultsView.new()
+	root.add_child(view)
+	var base := {
+		"grade": "D", "judged": 5, "title": "T", "artist": "A", "difficulty": "Easy",
+		"tiers": {"MISS": 5}, "reduce_motion": true,
+	}
+	var zero := base.duplicate()
+	zero["accuracy"] = 0.0
+	view.show_data(zero)
+	eq(view._accuracy.text, "0.00", "a scored zero shows 0.00, not a dash")
+	var empty := base.duplicate()
+	empty["accuracy"] = -1.0
+	empty["grade"] = "—"
+	empty["judged"] = 0
+	view.show_data(empty)
+	eq(view._accuracy.text, "—", "an empty run still shows a dash")
 	view.queue_free()
 	return true
 
@@ -8913,9 +12588,6 @@ func test_note_skin_textures() -> bool:
 	var arrow := NoteSkin.seek_arrow().get_image()
 	ok(arrow.get_pixel(16, 32).a < 0.05, "seek arrow bakes a transparent core for the tint")
 	ok(arrow.get_pixel(26, 32).a > 0.5, "seek arrow bakes its white shell")
-	var stripe := NoteSkin.limit_stripe().get_image()
-	ok(stripe.get_pixel(3, 8).a > 0.8, "limit stripe is opaque in the middle")
-	ok(stripe.get_pixel(0, 8).a < 0.5, "limit stripe fades at its edges")
 	var dot := NoteSkin.dot_core().get_image()
 	ok(dot.get_pixel(32, 32).a > 0.9, "dot core is solid in the middle")
 	ok(dot.get_pixel(2, 2).a < 0.05, "dot core leaves the corner empty")

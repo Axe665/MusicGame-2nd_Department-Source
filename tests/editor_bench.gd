@@ -39,6 +39,7 @@ func _ready() -> void:
 	preview.show_hud = true
 	preview.time_beat = 400.0
 	await _frames(12)
+	preview.reset_bench()
 	var frames_before: int = preview._perf_frames
 	var draw_before: int = preview._perf_draw_usec
 	for i in 60:

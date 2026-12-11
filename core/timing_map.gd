@@ -5,6 +5,9 @@ const MAX_BEAT_SUBDIVISIONS := 64
 const MAX_ANGLE_DIVISIONS := 360
 
 var points: Array[TimingPoint] = []
+## Time-signature keyframes. Empty = legacy mode: use each TimingPoint's
+## `beats_per_bar` as an x/4 meter, which keeps old charts byte-stable.
+var signatures: Array[TimeSignature] = []
 var offset_ms: float = 0.0
 
 
@@ -47,7 +50,7 @@ func bpm_at(beat: float) -> float:
 	return result
 
 
-func beats_per_bar_at(beat: float) -> int:
+func _legacy_beats_per_bar_at(beat: float) -> int:
 	var result := 4
 	for point in points:
 		if point.beat <= beat + 0.0001:
@@ -57,15 +60,209 @@ func beats_per_bar_at(beat: float) -> int:
 	return maxi(result, 1)
 
 
-## 全谱拍号一致时返回每小节拍数，否则返回 0（混合拍号没法用整数小节分带）。
-func uniform_beats_per_bar() -> int:
-	if points.is_empty():
-		return 4
-	var first := maxi(1, points[0].beats_per_bar)
+## 分子（每小节多少个分母单位）。旧谱没有 signatures 时沿用 BPM 点的 x/4。
+func beats_per_bar_at(beat: float) -> int:
+	if signatures.is_empty():
+		return _legacy_beats_per_bar_at(beat)
+	return maxi(1, signature_at(beat).numerator)
+
+
+func beat_unit_at(beat: float) -> float:
+	if signatures.is_empty():
+		return 1.0
+	return signature_at(beat).unit_beats()
+
+
+## 一小节等于多少个四分音符（6/8 → 3，与 3/4 同为 3 拍，但拍线细分不同）。
+func bar_length_at(beat: float) -> float:
+	if signatures.is_empty():
+		return float(_legacy_beats_per_bar_at(beat))
+	return signature_at(beat).bar_beats()
+
+
+func is_signature_line(beat: float) -> bool:
+	if signatures.is_empty():
+		# 旧谱：拍线固定在整数拍，无需构造临时拍号数组。
+		return absf(beat - roundf(beat)) <= 0.001
+	var sig := signature_at(beat)
+	var unit := sig.unit_beats()
+	if unit <= 0.0001:
+		return false
+	return absf(beat - (sig.beat + roundf((beat - sig.beat) / unit) * unit)) <= 0.001
+
+
+func bar_start_beat(beat: float) -> float:
+	if signatures.is_empty():
+		var length := bar_length_at(beat)
+		return floorf(beat / length + 0.000001) * length
+	var rows := _effective_signatures()
+	var last := rows[0]
+	for row in rows:
+		if row.beat <= beat + 0.0001:
+			last = row
+		else:
+			break
+	var length := maxf(0.0001, last.bar_beats())
+	return last.beat + floorf((beat - last.beat) / length + 0.000001) * length
+
+
+## 第 bar_index 个小节（从 0 起）的起始拍。与 bar_index_at/beat_lines 使用同一套
+## 「拍号切换处不足一小节也算一小节」的计数，parse_beat 才能正确反推。
+func bar_start_for_index(bar_index: int) -> float:
+	var rows := _effective_signatures()
+	var bars := 0.0
+	for i in rows.size():
+		var row := rows[i]
+		var next := rows[i + 1].beat if i + 1 < rows.size() else INF
+		var length := maxf(0.0001, row.bar_beats())
+		var count := INF if next == INF else float(maxi(0, int(ceilf((next - row.beat) / length - 0.000001))))
+		if float(bar_index) < bars + count:
+			return row.beat + (float(bar_index) - bars) * length
+		bars += count
+	return rows[-1].beat + (float(bar_index) - bars) * maxf(0.0001, rows[-1].bar_beats())
+
+
+func bar_index_at(beat: float) -> int:
+	if signatures.is_empty():
+		return maxi(0, floori(beat / maxf(0.0001, bar_length_at(beat)) + 0.000001))
+	var rows := _effective_signatures()
+	var bars := 0
+	for i in rows.size():
+		var row := rows[i]
+		var next := rows[i + 1].beat if i + 1 < rows.size() else INF
+		var length := maxf(0.0001, row.bar_beats())
+		if beat + 0.0001 < next:
+			return bars + maxi(0, floori((beat - row.beat) / length + 0.000001))
+		# 拍号在下一段中途切换时，剩下不足一小节的部分也算一小节，否则
+		# 切换点会和前一段的最后小节共用同一个编号。
+		bars += maxi(0, int(ceilf((next - row.beat) / length - 0.000001)))
+	return bars
+
+
+## Time signature in effect at `beat`. Falls back to the BPM point's x/4 meter.
+func signature_at(beat: float) -> TimeSignature:
+	if signatures.is_empty():
+		return TimeSignature.new(0.0, _legacy_beats_per_bar_at(beat), 4)
+	sort_signatures()
+	if signatures[0].beat > beat + 0.0001:
+		return TimeSignature.new(0.0, _legacy_beats_per_bar_at(0.0), 4)
+	var last := signatures[0]
+	for row in signatures:
+		if row.beat <= beat + 0.0001:
+			last = row
+		else:
+			break
+	return last
+
+
+## Empty signature list with a 4/4 lead-in when the first keyframe starts late.
+func _effective_signatures() -> Array[TimeSignature]:
+	if not signatures.is_empty():
+		sort_signatures()
+		if signatures[0].beat <= 0.0001:
+			return signatures
+		var rows: Array[TimeSignature] = [TimeSignature.new(0.0, _legacy_beats_per_bar_at(0.0), 4)]
+		rows.append_array(signatures)
+		return rows
+	var rows: Array[TimeSignature] = []
+	var previous := 4
 	for point in points:
-		if maxi(1, point.beats_per_bar) != first:
-			return 0
+		var meter := maxi(1, point.beats_per_bar)
+		if rows.is_empty() and point.beat > 0.0001 and meter != 4:
+			rows.append(TimeSignature.new(0.0, 4, 4))
+		if meter != previous or rows.is_empty():
+			rows.append(TimeSignature.new(maxf(0.0, point.beat), meter, 4))
+			previous = meter
+	if rows.is_empty():
+		rows.append(TimeSignature.new(0.0, 4, 4))
+	return rows
+
+
+func _signatures_sorted() -> bool:
+	for i in range(1, signatures.size()):
+		if signatures[i].beat <= signatures[i - 1].beat:
+			return false
+	return true
+
+
+func sort_signatures() -> void:
+	if _signatures_sorted():
+		return
+	signatures.sort_custom(func(a: TimeSignature, b: TimeSignature) -> bool: return a.beat < b.beat)
+	var deduped: Array[TimeSignature] = []
+	for row in signatures:
+		if not deduped.is_empty() and absf(deduped[-1].beat - row.beat) <= 0.001:
+			deduped[-1] = row
+		else:
+			deduped.append(row)
+	signatures = deduped
+
+
+## Turn legacy per-point `beats_per_bar` values into explicit x/4 keyframes.
+func ensure_signatures() -> void:
+	if not signatures.is_empty():
+		sort_signatures()
+		return
+	signatures = _effective_signatures()
+	sort_signatures()
+
+
+func set_signature(beat: float, numerator: int, denominator: int) -> TimeSignature:
+	ensure_signatures()
+	for row in signatures:
+		if absf(row.beat - beat) <= 0.001:
+			row.beat = beat
+			row.numerator = numerator
+			row.denominator = denominator
+			sort_signatures()
+			return row
+	var row := TimeSignature.new(beat, numerator, denominator)
+	signatures.append(row)
+	sort_signatures()
+	return row
+
+
+func remove_signature_at(beat: float) -> bool:
+	if signatures.is_empty():
+		return false
+	for i in signatures.size():
+		if absf(signatures[i].beat - beat) <= 0.001:
+			signatures.remove_at(i)
+			return true
+	return false
+
+
+## 全谱小节长度一致时返回长度，否则 0（混合拍号不分带）。
+func uniform_bar_length() -> float:
+	if signatures.is_empty():
+		if points.is_empty():
+			return 4.0
+		var first := maxi(1, points[0].beats_per_bar)
+		for point in points:
+			if maxi(1, point.beats_per_bar) != first:
+				return 0.0
+		return float(first)
+	var rows := _effective_signatures()
+	var first := rows[0].bar_beats()
+	for row in rows:
+		if absf(row.bar_beats() - first) > 0.0001:
+			return 0.0
 	return first
+
+
+## 全谱拍号一致时返回分子，否则返回 0（混合拍号没法用整数小节分带）。
+func uniform_beats_per_bar() -> int:
+	if signatures.is_empty():
+		if points.is_empty():
+			return 4
+		var first := maxi(1, points[0].beats_per_bar)
+		for point in points:
+			if maxi(1, point.beats_per_bar) != first:
+				return 0
+		return first
+	if uniform_bar_length() <= 0.0:
+		return 0
+	return beats_per_bar_at(0.0)
 
 
 func beat_to_chart_ms(beat: float) -> float:
@@ -243,16 +440,15 @@ static func nearest_angle_u(u: float, divisions: int) -> float:
 	return clampf(roundf(u * float(n)) / float(n), 0.0, 1.0)
 
 
-func format_beat(beat: float, divide: int = 4) -> String:
-	var bpb := float(beats_per_bar_at(beat))
-	var bar := floori(beat / bpb)
-	var within := beat - float(bar) * bpb
-	var unit := roundi((within / bpb) * float(divide))
-	if unit >= divide:
-		bar += 1
-		unit -= divide
+func format_beat(beat: float, divide: int = 0) -> String:
+	var sig := signature_at(beat)
+	var unit := sig.unit_beats()
+	var bar := bar_index_at(beat)
+	var within := beat - bar_start_beat(beat)
+	var step := roundi(within / maxf(0.0001, unit))
+	var denominator := divide if divide > 0 else sig.denominator
 	# 小节号从 1 起，和编辑器左侧标尺一致。
-	return "%d:%d:%d" % [bar + 1, unit, divide]
+	return "%d:%d:%d" % [bar + 1, step, denominator]
 
 
 func parse_beat(text: String) -> float:
@@ -262,7 +458,44 @@ func parse_beat(text: String) -> float:
 		if parts.size() >= 2:
 			var bar := float(parts[0])
 			var numerator := float(parts[1])
-			var denominator := float(parts[2]) if parts.size() > 2 else 4.0
-			var bpb := float(beats_per_bar_at(0.0))
-			return (bar - 1.0) * bpb + (numerator / maxf(0.001, denominator)) * bpb
+			var denominator := float(parts[2]) if parts.size() > 2 else float(signature_at(0.0).denominator)
+			return bar_start_for_index(int(bar) - 1) + numerator * (4.0 / maxf(0.001, denominator))
 	return float(clean)
+
+
+## Beat lines with bar/beat classification for the canvas ruler.
+## Every denominator unit gets a line; signature changes always start a bar.
+func beat_lines(from_beat: float, to_beat: float, max_count: int = 4096) -> Array[Dictionary]:
+	var result: Array[Dictionary] = []
+	if to_beat < from_beat:
+		return result
+	var rows := _effective_signatures()
+	var bars := 0
+	for i in rows.size():
+		var row := rows[i]
+		var next := rows[i + 1].beat if i + 1 < rows.size() else INF
+		var unit := maxf(0.0001, row.unit_beats())
+		var length := maxf(0.0001, row.bar_beats())
+		if next <= from_beat + 0.0001:
+			bars += maxi(0, int(ceilf((next - row.beat) / length - 0.000001)))
+			continue
+		if row.beat > to_beat + 0.0001:
+			break
+		var start := maxf(from_beat, row.beat)
+		var index := ceilf((start - row.beat) / unit - 0.000001)
+		var beat := row.beat + index * unit
+		while beat <= to_beat + 0.0001 and beat < next - 0.000001:
+			var within := beat - row.beat
+			var bar_offset := floorf(within / length + 0.000001) * length
+			result.append({
+				"beat": snappedf(beat, 0.000001),
+				"bar": bars + int(roundf(bar_offset / length)),
+				"unit": int(roundf((within - bar_offset) / unit)) + 1,
+				"denominator": row.denominator,
+				"bar_line": absf(within - bar_offset) <= 0.0001,
+			})
+			if result.size() >= max_count:
+				return result
+			beat += unit
+		bars += maxi(0, int(ceilf((minf(next, to_beat + unit) - row.beat) / length - 0.000001)))
+	return result
