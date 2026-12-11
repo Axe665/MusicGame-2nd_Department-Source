@@ -6064,7 +6064,8 @@ func path_judgement_debug(note: Note, beat: float) -> Dictionary:
 		"progress": tracker.progress, "covered": tracker.covered, "gates": tracker.gates,
 		"gate_radii": tracker.gate_radii, "next_gate": tracker.next_gate,
 		"cleared": tracker.cleared, "group_count": tracker.group_count,
-		"tolerance": tracker.tolerance, "remaining": tracker.remaining_groups(),
+		"on": tracker.group_on, "off": tracker.group_off,
+		"remaining": tracker.remaining_groups(),
 		"tail_radius": float(state.get("path_tail_radius", 0.0)),
 		"missed": bool(state.get("tail_judged", false)) and not bool(state.get("tail_hit", false))}
 
@@ -6126,13 +6127,19 @@ func _draw_path_judgement(canvas: Control, chart: Chart, beat: float, pre: float
 			canvas.draw_string_outline(font, point + offset, label, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, 3, Color(0, 0, 0, 0.9))
 			canvas.draw_string(font, point + offset, label, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, color)
 		if not points.is_empty() and _valid_point(points[0]):
-			var label := "#%d  组%d/%d  容差%d  剩余%d" % [note.id, mini(next, int(data["group_count"])), int(data["group_count"]), int(data["tolerance"]), int(data["remaining"])]
+			# On/Off 是两组窗口的输入：On=光标在组内，Off=进入过又离开。
+			var on: PackedByteArray = data["on"]
+			var off: PackedByteArray = data["off"]
+			var window := "-"
+			if next >= 0 and next < on.size():
+				window = "%s%s" % ["进" if on[next] != 0 else "-", "出" if off[next] != 0 else "-"]
+			var label := "#%d  组%d/%d  窗%s  剩%d" % [note.id, mini(next, int(data["group_count"])), int(data["group_count"]), window, int(data["remaining"])]
 			var position := points[0] + Vector2(12, -radius - 12)
 			canvas.draw_string_outline(UITheme.FONT_REGULAR, position, label, HORIZONTAL_ALIGNMENT_LEFT, -1, 13, 4, Color(0, 0, 0, 0.9))
 			canvas.draw_string(UITheme.FONT_REGULAR, position, label, HORIZONTAL_ALIGNMENT_LEFT, -1, 13, Color.WHITE)
 		if not points.is_empty() and _valid_point(points[-1]) and float(data["tail_radius"]) > 0.0:
 			canvas.draw_arc(points[-1], float(data["tail_radius"]), 0.0, TAU, 48, Color(1, 1, 1, 0.35), 1.0, true)
-	var legend := "F10：绿=已消组 / 蓝=未消组 / 橙=下一组 / 白圈=尾区，容差=可跳组数"
+	var legend := "F10：绿=已消组 / 蓝=未消组 / 橙=下一组 / 白圈=尾区，窗=当前组是否已进/已出"
 	canvas.draw_string_outline(UITheme.FONT_REGULAR, Vector2(24, 72), legend, HORIZONTAL_ALIGNMENT_LEFT, -1, 14, 4, Color.BLACK)
 	canvas.draw_string(UITheme.FONT_REGULAR, Vector2(24, 72), legend, HORIZONTAL_ALIGNMENT_LEFT, -1, 14, Color.WHITE)
 

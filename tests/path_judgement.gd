@@ -216,7 +216,7 @@ func _test_tracker() -> void:
 	check(zero.points.is_empty(), "zero-length paths cannot auto-complete")
 	var short_path := _tracker([Vector2.ZERO, Vector2(0.1, 0)])
 	short_path.feed(Vector2.ZERO, 0.0, short_path.points, short_path.contact_radius, 0.0)
-	check(short_path.coverage < 0.2, "short-path tolerance cannot swallow most of its body")
+	check(short_path.coverage < 0.2, "parking at the head cannot swallow the short body")
 	short_path.feed(Vector2(0.1, 0), 100.0, short_path.points, short_path.contact_radius, 0.0)
 	check(short_path.coverage > 0.99, "short paths still accept a fast ordered movement")
 	check(Tracker.circle_interval(Vector2(-1, 1), Vector2(1, 1), Vector2.ZERO, 1.0).x == 0.5, "tangent contact is accepted")
@@ -255,9 +255,9 @@ func _wide_feed(tracker: PathProgress, point: Vector2, ms: float, start_ms := 0.
 
 func _test_scan_model() -> void:
 	var long_path := _tracker([Vector2.ZERO, Vector2(4, 0)])
-	check(long_path.tolerance == Tracker.SKIP_TOLERANCE, "long slides allow one skipped group")
+	check(long_path.group_count > Tracker.NO_SKIP_GROUP_LIMIT, "long slides open the two-group window")
 	var short_path := _tracker([Vector2.ZERO, Vector2.RIGHT])
-	check(short_path.tolerance == 0, "three-group slides protect every group")
+	check(short_path.group_count <= Tracker.NO_SKIP_GROUP_LIMIT, "short slides never allow skipping")
 	var u_turn := _tracker([Vector2.ZERO, Vector2(0, 1), Vector2.ONE, Vector2.RIGHT])
 	_wide_feed(u_turn, Vector2.ZERO, 0.0)
 	_wide_feed(u_turn, Vector2.RIGHT, 100.0)
@@ -268,6 +268,49 @@ func _test_scan_model() -> void:
 	_wide_feed(straight, Vector2(4, 0), 1000.0)
 	check(straight.body_ready(), "a continuous sweep clears every group")
 	check(straight.coverage > 0.99, "a continuous sweep keeps full corridor coverage")
+	# 停在两组的交界点：只是擦到下一组的入口，零位移不会把任何东西清掉。
+	# 长滑条允许跳组也照样不推进——跳组要求光标真的落到下一组里面。
+	var parked := _tracker([Vector2.ZERO, Vector2(3, 0)])
+	var boundary := parked.points[int(parked.gates[1])]
+	for i in 6:
+		parked.feed(boundary, 100.0 + float(i * 16), parked.points, parked.contact_radius, 0.0)
+	check(parked.next_gate == 0 and parked.cleared[0] == 0,
+		"parking on a group boundary clears nothing")
+	# 长滑条跳组：越过一组落到最后一组上，被跳过的那组不算覆盖率。
+	var hop := _tracker([Vector2.ZERO, Vector2(3, 0)])
+	hop.confirm_head()
+	_wide_feed(hop, Vector2(1.2, 0), 100.0)
+	hop.reset_motion()
+	_wide_feed(hop, Vector2(2.9, 0), 200.0)
+	check(hop.next_gate == 2 and hop.cleared[1] != 0, "leaving into the next group clears the first one")
+	_wide_feed(hop, Vector2(2.9, 0), 300.0)
+	check(hop.body_ready() and hop.cleared[2] != 0 and hop.group_on[2] == 0,
+		"a long slide skips one group through the window")
+	check(hop.coverage < Tracker.FULL_COVERAGE,
+		"a skipped group stays uncovered instead of backfilling the corridor")
+	# 反向小抖动：已经进入的短组不因后退被判离开，也不会点亮前方组。
+	var wiggle := _tracker([Vector2.ZERO, Vector2.RIGHT])
+	wiggle.confirm_head()
+	_wide_feed(wiggle, Vector2(0.34, 0), 100.0)
+	_wide_feed(wiggle, Vector2(0.45, 0), 160.0)
+	_wide_feed(wiggle, Vector2(0.36, 0), 220.0)
+	_wide_feed(wiggle, Vector2(0.44, 0), 280.0)
+	check(wiggle.next_gate == 1 and wiggle.cleared[1] == 0,
+		"a reverse wiggle inside a short group does not clear it")
+	check(wiggle.group_on[1] != 0 and wiggle.group_off[1] == 0,
+		"the entered group stays On through the wiggle")
+	check(wiggle.group_on[2] == 0, "backward movement does not enter the group ahead")
+	# 短滑条不能跳过没进过的组：光标只在第二组里也不推进。
+	var blocked := _tracker([Vector2.ZERO, Vector2.RIGHT])
+	blocked.confirm_head()
+	blocked.reset_motion()
+	_wide_feed(blocked, Vector2(0.9, 0), 100.0)
+	check(blocked.next_gate == 1 and blocked.cleared[1] == 0,
+		"a short slide cannot skip a group it never entered")
+	blocked.reset_motion()
+	_wide_feed(blocked, Vector2(0.34, 0), 200.0)
+	_wide_feed(blocked, Vector2(0.9, 0), 260.0)
+	check(blocked.next_gate >= 2, "entering the first group still unlocks the next one")
 
 
 func _test_forgiving_corridor() -> void:
@@ -370,8 +413,8 @@ func _test_playtest() -> void:
 	check(debug["points"] == run._preview.path_judgement_points(live.points, 2.0), "visible regions use the exact live judgement coordinates")
 	check(absf(float(debug["radius"]) - live.contact_radius * run._preview.path_judgement_scale()) < 0.001, "visible radii match actual contact tolerance")
 	check(debug["mandatory"] == live.mandatory and int(debug["required"]) == live.required_index, "overlay marks the live mandatory and completion checkpoints")
-	check(int(debug["group_count"]) == live.group_count and int(debug["tolerance"]) == live.tolerance,
-		"overlay reads the live group count and skip tolerance")
+	check(int(debug["group_count"]) == live.group_count and debug["on"] == live.group_on,
+		"overlay reads the live group count and window state")
 	run._path_judgement_toggle.button_pressed = false
 	check(not run._preview.show_path_judgement, "pause switch can disable judgement regions")
 	run._set_paused(true)
@@ -504,6 +547,15 @@ func _test_playtest() -> void:
 	tracker = run._states[1]["path_tracker"]
 	check(tracker.coverage == 0.0 and run._preview.path_cuts.is_empty(), "restart resets judgement and visual progress")
 	check(not run._preview.is_processing(), "preview geometry is advanced by the playtest once per frame")
+	# 身体走完但覆盖率不到 9 成（跳过太多组）：尾判只能是 FRAY，不是 FULL。
+	tracker.next_gate = tracker.group_count
+	tracker.coverage = PathProgress.FULL_COVERAGE - 0.05
+	run._states[1]["path_finish_ms"] = 2000.0
+	check(run._path_tail_state(run._states[1], tracker) == "FRAY",
+		"a finished body with low coverage is FRAY")
+	tracker.coverage = 1.0
+	check(run._path_tail_state(run._states[1], tracker) == "FULL",
+		"a finished body with real coverage is FULL")
 	var short_chart := _chart()
 	var short_note := short_chart.notes[0]
 	short_note.end_beat = 2.4

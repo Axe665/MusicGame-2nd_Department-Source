@@ -2944,17 +2944,31 @@ func test_accuracy_closes_on_finish() -> bool:
 	eq(bool(run._states[1]["done"]), true, "the note is closed")
 	run.free()
 	# 身体走完且进过尾区：补账按 FULL，不能因为我们提前结算降成 FRAY。
+	# 覆盖率仍是硬条件：跳组太多、覆盖率不足的同一状态只能补 FRAY。
 	var full_run := Playtest.new()
 	full_run._ordered_notes.append(path)
 	var done_tracker := PathProgress.new()
 	done_tracker.group_count = 1
 	done_tracker.next_gate = 1
+	done_tracker.coverage = 1.0
 	full_run._states[1] = {"done": false, "head_judged": true, "head_tier": "CRITICAL",
 		"tail_judged": false, "path_tail_touched": true, "path_tracker": done_tracker}
 	full_run._accuracy_sum = 0.51
 	full_run._settle_pending_notes()
 	near(full_run._accuracy(), 102.0, 0.001, "a finished body that touched the tail closes as FULL")
 	full_run.free()
+	var low_run := Playtest.new()
+	low_run._ordered_notes.append(path)
+	var low_tracker := PathProgress.new()
+	low_tracker.group_count = 1
+	low_tracker.next_gate = 1
+	low_tracker.coverage = 0.5
+	low_run._states[1] = {"done": false, "head_judged": true, "head_tier": "CRITICAL",
+		"tail_judged": false, "path_tail_touched": true, "path_tracker": low_tracker}
+	low_run._accuracy_sum = 0.51
+	low_run._settle_pending_notes()
+	near(low_run._accuracy(), 81.0, 0.001, "a skipped body closes as FRAY even with tail contact")
+	low_run.free()
 	return true
 
 
@@ -9111,8 +9125,9 @@ func test_auto_play() -> bool:
 func test_path_tail_judge() -> bool:
 	ok(Playtest.PATH_TAIL_RADIUS_RATIO > 0.15 and Playtest.PATH_TAIL_RADIUS_RATIO < 0.75,
 		"tail radius shrinks with the slide length")
-	ok(PathProgress.SKIP_TOLERANCE >= 1, "slides allow skipping one judgement group")
 	ok(PathProgress.NO_SKIP_GROUP_LIMIT == 3, "short slides protect their middle group")
+	ok(PathProgress.FULL_COVERAGE > 0.5 and PathProgress.FULL_COVERAGE < 1.0,
+		"a FULL tail needs most of the corridor actually traced")
 	var ring := 430.0
 	var chord := 2.0 * ring * sin(deg_to_rad(22.5))
 	var radius := clampf(minf(Playtest.PATH_TAIL_RADIUS, chord * Playtest.PATH_TAIL_RADIUS_RATIO), 56.0, Playtest.PATH_TAIL_RADIUS)

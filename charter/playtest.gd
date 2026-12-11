@@ -2981,9 +2981,12 @@ func _judge_tap_path(note: Note, ms: float, beat: float) -> void:
 	_add_log("PATH #%d TAP-LIKE %s" % [note.id, tier])
 
 
-## 星尾三态只看身体：身体走完且踩进尾区 = FULL；有部分推进 = FRAY；完全没动 = LOST。
+## 星尾三态只看身体：身体走完、覆盖率够高且踩进尾区 = FULL；
+## 有部分推进 = FRAY；完全没动 = LOST。跳过的组不算覆盖率，所以“跳完身体”
+## 只能拿 FRAY。
 func _path_tail_state(state: Dictionary, tracker: PathProgress) -> String:
-	if tracker.body_ready() and is_finite(float(state.get("path_finish_ms", INF))):
+	if tracker.body_ready() and tracker.coverage >= PathProgress.FULL_COVERAGE \
+			and is_finite(float(state.get("path_finish_ms", INF))):
 		return "FULL"
 	if tracker.next_gate > 1 or tracker.coverage > 0.0 \
 			or bool(state.get("path_tail_touched", false)):
@@ -3362,7 +3365,7 @@ func _record_path_input_frame(note: Note, state: Dictionary, tracker: PathProgre
 		"head_hit": state["head_hit"], "coverage": tracker.coverage, "progress": tracker.progress,
 		"erase": snappedf(tracker.fraction, 0.0001), "visual": snappedf(tracker.visual_fraction, 0.0001),
 		"next": tracker.next_index, "next_gate": tracker.next_gate, "gate_count": tracker.group_count,
-		"tolerance": tracker.tolerance, "remaining": tracker.remaining_groups(), "body_ready": tracker.body_ready(),
+		"remaining": tracker.remaining_groups(), "body_ready": tracker.body_ready(),
 		"count": projected.size(), "cursor": _path_log_point(mouse), "target": _path_log_point(target),
 		"distance": snappedf(distance, 0.01) if is_finite(distance) else -1.0,
 		"radius": radius, "target_radius": target_radius, "target_index": next,
@@ -4540,8 +4543,9 @@ func _settle_pending_notes() -> void:
 			if not bool(state.get("tail_judged", false)):
 				var tail_state := _path_tail_state(state, tracker)
 				# 结账这一刻光标可能刚离开尾区：身体走完且进过尾区就算 FULL，
-				# 不能因为我们提前结算把它降成 FRAY。
+				# 不能因为我们提前结算把它降成 FRAY。覆盖率仍是硬条件。
 				if tail_state != "FULL" and tracker.body_ready() \
+						and tracker.coverage >= PathProgress.FULL_COVERAGE \
 						and bool(state.get("path_tail_touched", false)):
 					tail_state = "FULL"
 				state["path_tail_state"] = tail_state
