@@ -2778,11 +2778,15 @@ func _judge_seek(note: Note, ms: float, beat: float) -> void:
 	else:
 		candidate = seek_burst_pick(_seek_presses, target, Callable(), window)
 	if not candidate.is_empty():
+		var judge: Dictionary = candidate.get("judge", {})
+		var press_time := float(judge.get("time", target))
+		# 早 flick 先攒着：等到 target 再判，后到的滚轮格也在队列里，
+		# 这时挑的才是离 target 最近的一组，而不是早窗里最靠前的一组。
+		if ms < target and press_time < target:
+			return
 		var indices: Array = candidate["indices"]
 		for k in range(indices.size() - 1, -1, -1):
 			_seek_presses.remove_at(int(indices[k]))
-		var judge: Dictionary = candidate.get("judge", {})
-		var press_time := float(judge.get("time", target))
 		var error := press_error(judge, target)
 		var tier := _seek_tier(error)
 		_preview.set_note_state(note.id, "hit", beat)
@@ -2806,7 +2810,13 @@ func _judge_seek(note: Note, ms: float, beat: float) -> void:
 			note.seek_width() if narrow else 360.0, "seek", "", miss_point)
 		_add_log("MISS Seek #%d @ %.0fms" % [note.id, target])
 		# 这颗已经结束：窗口内的滚轮格不能再留给下一颗（蹭键的另一条路径）。
-		_drop_seek_presses(target - window.x, target + window.y)
+		# 但最后 120ms 里可能是下一颗的起手格，留着。
+		_drop_seek_presses(target - window.x, seek_miss_drop_to(target, window))
+
+
+## MISS 清窗的上界：保留窗口末尾一个 burst 间隔（120ms）的滚轮格给下一颗。
+static func seek_miss_drop_to(target: float, window: Vector2) -> float:
+	return maxf(target - window.x, target + window.y - SEEK_BURST_GAP_MS)
 
 
 func _drop_seek_presses(from_ms: float, to_ms: float) -> void:

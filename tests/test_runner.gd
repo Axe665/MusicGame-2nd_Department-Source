@@ -109,6 +109,7 @@ func _initialize() -> void:
 		"test_bell_samples",
 		"test_hold_head_and_timing_samples",
 		"test_seek_tiering",
+		"test_seek_waits_for_target",
 		"test_hold_tail_bands",
 		"test_unknown_note_not_counted",
 		"test_primed_decoder_kept",
@@ -3250,6 +3251,8 @@ func test_hold_head_and_timing_samples() -> bool:
 		seek_run._seek_presses.append({"time": seek_target - 100.0, "lo": seek_target - 100.0,
 			"hi": seek_target - 100.0, "orien": 0, "mouse": Vector2(450, 300)})
 	seek_run._judge_seek(seek, seek_target - 100.0, 4.0)
+	eq(bool(seek_run._states[1]["done"]), false, "an early flick waits for the target time")
+	seek_run._judge_seek(seek, seek_target, 4.0)
 	eq(int(seek_run._tier_counts["GOOD"]), 1, "an early seek flick is graded GOOD")
 	eq(seek_run._errors.size(), 1, "a seek feeds one timing sample")
 	near(seek_run._errors[0], -100.0, 0.001, "the seek sample is the completing notch time")
@@ -3289,6 +3292,58 @@ func test_seek_tiering() -> bool:
 		near(run._errors[0], offset, 0.001, "the seek sample is the completing notch time")
 		run._preview.free()
 		run.free()
+	return true
+
+
+## 第一颗 Seek 的早窗里先攒着不判：到 target 才挑离 target 最近的那组 flick。
+## 早 flick 之后停手也照样在 target 用原组结算，不会漏。
+func test_seek_waits_for_target() -> bool:
+	var chart := DemoChart.make_empty({"title": "seek-wait", "bpm": 120.0})
+	chart.notes.clear()
+	var seek := Note.new("seek", 4.0, 0.0, 360.0)
+	seek.id = 1
+	chart.notes.append(seek)
+	var make_run := func() -> Playtest:
+		var run := Playtest.new()
+		run.chart = chart
+		run._preview = Preview3D.new()
+		run._preview.chart_override = chart
+		run._preview.follow_app = false
+		run._preview.playtest_mode = true
+		run._preview.size = Vector2(900, 600)
+		run._preview.time_beat = 4.0
+		run._init_states()
+		return run
+	var tick := func(at: float) -> Dictionary:
+		return {"time": at, "lo": at, "hi": at, "orien": 0, "mouse": Vector2(450, 300)}
+	var run: Playtest = make_run.call()
+	var target := float(run._states[1]["target_ms"])
+	# 连续滚动：t-80 / t-40 到的时候不判，t 的格到了才判，且用 (t-40, t) 这组。
+	for at in [target - 80.0, target - 40.0]:
+		run._seek_presses.append(tick.call(at))
+		run._judge_seek(seek, at, 4.0)
+	eq(bool(run._states[1]["done"]), false, "an early flick does not judge before the target")
+	eq(run._seek_presses.size(), 2, "waiting keeps the early notches in the queue")
+	run._seek_presses.append(tick.call(target))
+	run._judge_seek(seek, target, 4.0)
+	eq(bool(run._states[1]["done"]), true, "the waiting seek resolves at the target")
+	eq(int(run._tier_counts["CRITICAL"]), 1, "the pair nearest the target is the one judged")
+	near(run._errors[0], 0.0, 0.001, "the judged pair completes on target, not 40-80ms early")
+	eq(run._seek_presses.size(), 1, "only the two notches that completed the flick are consumed")
+	near(float(run._seek_presses[0]["time"]), target - 80.0, 0.001, "the unpaired early notch is left over")
+	run._preview.free()
+	run.free()
+	# 早 flick 之后停手：target 时仍用原组判，误差保留。
+	var stop: Playtest = make_run.call()
+	for at in [target - 80.0, target - 40.0]:
+		stop._seek_presses.append(tick.call(at))
+	stop._judge_seek(seek, target - 40.0, 4.0)
+	eq(bool(stop._states[1]["done"]), false, "an early-only flick is held, not missed")
+	stop._judge_seek(seek, target, 4.0)
+	eq(bool(stop._states[1]["done"]), true, "an early-only flick still hits at the target")
+	near(stop._errors[0], -40.0, 0.001, "the early-only flick keeps its original error")
+	stop._preview.free()
+	stop.free()
 	return true
 
 
@@ -9765,18 +9820,26 @@ func test_seek_window_cut() -> bool:
 	return true
 
 
-## MISS 后窗口内的滚轮格必须清掉，否则会被下一颗 Seek 捡走。
+## MISS 只清到窗口末尾前 120ms：最后一格留给下一颗 Seek 起手，更早的蹭轮清掉。
 func test_seek_miss_clears_presses() -> bool:
 	var playtest := Playtest.new()
 	var presses: Array[Dictionary] = [
 		{"time": 900.0, "orien": 0},
 		{"time": 1010.0, "orien": 0},
+		{"time": 1100.0, "orien": 0},
 		{"time": 1200.0, "orien": 0},
 	]
+	var window := Vector2(150.0, 150.0)
+	near(Playtest.seek_miss_drop_to(1000.0, window), 1030.0, 0.001,
+		"the miss drop stops one burst gap before the late edge")
+	near(Playtest.seek_miss_drop_to(1000.0, Vector2(50.0, 50.0)), 950.0, 0.001,
+		"the drop never reaches before the early edge")
 	playtest._seek_presses = presses
-	playtest._drop_seek_presses(850.0, 1150.0)
-	eq(playtest._seek_presses.size(), 1, "only the notch outside the missed window survives")
-	near(float(playtest._seek_presses[0]["time"]), 1200.0, 0.001, "the leftover is the later notch")
+	playtest._drop_seek_presses(1000.0 - window.x, Playtest.seek_miss_drop_to(1000.0, window))
+	eq(playtest._seek_presses.size(), 2, "only notches past the drop range survive")
+	near(float(playtest._seek_presses[0]["time"]), 1100.0, 0.001,
+		"a notch inside the last 120ms survives for the next seek")
+	near(float(playtest._seek_presses[1]["time"]), 1200.0, 0.001, "the later notch is untouched")
 	playtest.free()
 	return true
 
