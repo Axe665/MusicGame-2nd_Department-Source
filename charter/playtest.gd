@@ -229,8 +229,11 @@ var _auto_key_phase: int = 0
 ## One bounded batch is shared by all active paths; consuming one never steals
 ## a real movement from another path that overlaps it.
 var _path_motion_samples: Array[Dictionary] = []
-## 高频鼠标帧内合并：最后一条样本还是“本帧实时移动”时，下一条直接覆盖它。
+## 本帧是否已经有实时 motion；录制仍然只记帧内最后一点。
 var _live_motion_pending := false
+## 一帧内最多保留 16 个实时 motion；1000Hz 鼠标在 60Hz 下约 16 个。
+const LIVE_MOTION_PER_FRAME := 16
+var _live_motion_count: int = 0
 ## Diagnostic capture for the current input investigation; F9 toggles capture.
 var path_input_logging := false
 var _path_input_log: FileAccess
@@ -1317,8 +1320,7 @@ func _init_states() -> void:
 	_auto_index = _judge_from
 	_auto_cursor = Vector2.ZERO
 	_auto_hold_keys.clear()
-	_path_motion_samples.clear()
-	_live_motion_pending = false
+	_clear_path_motion_samples()
 	# 扫键串：连续 Bell（≤45ms、角度在动）共用整条链的提前量。一次扫过去时
 	# 先经过的铃能提前锁上，到各自判定线再结算，不会因为“扫得太快”漏掉后半段。
 	var previous_bell: Note = null
@@ -1908,8 +1910,7 @@ func _process(delta: float) -> void:
 	_judge_span(judge_ms, beat)
 	if hitch_active:
 		phases["judge"] = Time.get_ticks_usec() - phase_t
-	_path_motion_samples.clear()
-	_live_motion_pending = false
+	_clear_path_motion_samples()
 	if bench_mode:
 		_bench_tick(judge_ms, visual_beat)
 		_bench_mouse(beat)
@@ -2002,8 +2003,7 @@ func _enter_replay(data: Replay) -> void:
 	_last_press_ms.clear()
 	_key_presses.clear()
 	_seek_presses.clear()
-	_path_motion_samples.clear()
-	_live_motion_pending = false
+	_clear_path_motion_samples()
 	_seek_scroll_dir = -1
 	_seek_scroll = 0.0
 	_seek_scroll_ms = -INF
@@ -2159,8 +2159,7 @@ func _seek_replay(fraction: float) -> void:
 		_apply_replay_input(judge_ms)
 		# 和实时播放同一条路径：4.17ms 子步结算，帧步长/平台不再改变 Path 尾判。
 		_judge_span(judge_ms, chart.timing.chart_ms_to_beat(_replay_ms))
-		_path_motion_samples.clear()
-		_live_motion_pending = false
+		_clear_path_motion_samples()
 		_prune_input_queues(judge_ms)
 	_sim_silent = false
 	# 先重锚时钟，再刷新 HUD/画面：_update_hud_state() 会经过 _chart_ms()，
@@ -3084,6 +3083,10 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 		var end_sample := float(state.get("path_tail_end_ms", tail_ms))
 		var finish_ms := float(state["path_finish_ms"])
 		var tail_state := _path_tail_state(state, tracker)
+		var tail_contact := bool(state.get("path_tail_contact", false))
+		var tail_ref_ms := float(state.get("path_tail_ref_ms", tail_ms))
+		# 身体没清完但已经在参考时刻后踩进尾区：立即落 FRAY，不再等到 +320ms。
+		var settle_now := tail_contact and ms >= tail_ref_ms and tail_state != "FULL"
 		if tail_state == "FULL":
 			var tail_error := finish_ms - entry_chart
 			state["tail_hit"] = true
@@ -3100,8 +3103,9 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 			_write_path_input_log({"kind": "tail", "note": note.id, "state": "FULL",
 				"error_ms": tail_error, "end_error_ms": finish_ms - tail_ms,
 				"dwell_ms": dwell, "coverage": tracker.coverage})
-		elif ms > end_sample + TAIL_BAD_MS:
-			# 时间窗内没踩进尾区：按身体进度分 FRAY / LOST，不再给时间档位。
+		elif settle_now or ms > end_sample + TAIL_BAD_MS:
+			# 时间窗内没踩进尾区，或已经在参考时刻后进了尾区但身体没清完：
+			# 按身体进度分 FRAY / LOST，不再给时间档位。
 			var remaining := tracker.remaining_groups()
 			state["tail_hit"] = false
 			state["path_tail_state"] = tail_state
@@ -3138,6 +3142,7 @@ func _update_path_progress(note: Note, state: Dictionary, tracker: PathProgress,
 	var tail_ms := float(state["end_ms"])
 	if ms < start_ms - HIT_WINDOW_MS or tracker.points.size() < 2:
 		return
+	state["path_tail_contact"] = false
 	var projected := _preview.path_judgement_points(tracker.points, beat)
 	var radius := tracker.contact_radius * _preview.path_judgement_scale()
 	# maimai 的尾判参考：星星进入尾区的那一刻，而不是 Slide 结束。
@@ -3167,12 +3172,17 @@ func _update_path_progress(note: Note, state: Dictionary, tracker: PathProgress,
 			index += 1
 		state["path_auto_index"] = index
 	else:
-		for sample in _path_motion_samples:
+		var seen := int(state.get("path_motion_seen", 0))
+		while seen < _path_motion_samples.size():
+			var sample: Dictionary = _path_motion_samples[seen]
+			var sample_ms := float(sample["time"])
+			if sample_ms > ms:
+				break
 			if bool(sample.get("break", false)):
 				tracker.reset_motion()
-			var sample_ms := float(sample["time"])
-			if sample_ms <= ms:
-				_feed_path_sample(state, tracker, sample["point"], sample_ms, projected, radius, start_ms, tail_radius)
+			_feed_path_sample(state, tracker, sample["point"], sample_ms, projected, radius, start_ms, tail_radius)
+			seen += 1
+		state["path_motion_seen"] = seen
 		# A stationary cursor supplies contact without skipping unchecked regions.
 		_feed_path_sample(state, tracker, mouse, ms, projected, radius, start_ms, tail_radius)
 	_record_path_input_frame(note, state, tracker, ms, beat, mouse, start_ms, projected, radius)
@@ -3185,19 +3195,31 @@ func _feed_path_sample(state: Dictionary, tracker: PathProgress, point: Vector2,
 			and projected[projected.size() - 1].is_finite() \
 			and point.distance_to(projected[projected.size() - 1]) <= tail_radius:
 		state["path_tail_touched"] = true
+		state["path_tail_contact"] = true
 	if is_finite(float(state["path_finish_ms"])):
 		return
 	var ref := float(state.get("path_tail_ref_ms", float(state["end_ms"])))
 	var end_sample := float(state.get("path_tail_end_ms", float(state["end_ms"])))
 	var perfect := float(state.get("path_tail_perfect_early_ms", TAIL_PERFECT_MS))
-	state["path_finish_ms"] = tracker.finish_contact(ref - maxf(PATH_TAIL_SWEEP_EARLY_MS, perfect),
+	var finish := tracker.finish_contact(ref - maxf(PATH_TAIL_SWEEP_EARLY_MS, perfect),
 		end_sample + TAIL_BAD_MS, tail_radius, ref, perfect)
+	# 尾区接触只补最后一组里没划到的弧长；前面跳过的组仍然不算 coverage。
+	if is_finite(finish) and tracker.body_ready():
+		tracker.cover_tail_gap()
+	state["path_finish_ms"] = finish
+
+
+func _clear_path_motion_samples() -> void:
+	_path_motion_samples.clear()
+	_live_motion_pending = false
+	_live_motion_count = 0
+	for state in _states.values():
+		state["path_motion_seen"] = 0
 
 
 func _reset_path_motion() -> void:
 	_write_path_input_log({"kind": "motion_reset", "paused": _paused, "auto": auto_play})
-	_path_motion_samples.clear()
-	_live_motion_pending = false
+	_clear_path_motion_samples()
 	for state in _states.values():
 		var tracker: PathProgress = state.get("path_tracker")
 		if tracker != null:
@@ -3209,20 +3231,22 @@ func _queue_path_motion(point: Vector2, ms: float) -> void:
 	var discontinuity := _path_motion_samples.size() >= PATH_INPUT_CAPACITY
 	if discontinuity:
 		# Bound stalled-frame memory without joining across discarded movements.
-		_path_motion_samples.clear()
+		_clear_path_motion_samples()
 	_path_motion_samples.append({"point": point, "time": ms, "break": discontinuity})
 
 
-## 实时鼠标的帧内合并：1000Hz 鼠标一帧能来十几个 motion，判定只需要最后一个
-## 位置（Estella 同样只保留帧内最后的采样）。按键/滚轮/回放仍走 _queue_path_motion，
-## 顺序和位置都不动。
+## 实时鼠标一帧能来十几个 motion。判定保留前 16 个并按顺序喂给 Path，
+## 快速曲线/切角不会只剩最后一个点；录制仍然只记帧内最后一点。
 func _queue_live_motion(point: Vector2, ms: float) -> void:
-	if _live_motion_pending and not _path_motion_samples.is_empty():
-		var last: Dictionary = _path_motion_samples[-1]
-		last["point"] = point
-		last["time"] = ms
-		return
+	if _live_motion_count >= LIVE_MOTION_PER_FRAME:
+		for i in range(_path_motion_samples.size() - 1, -1, -1):
+			if bool(_path_motion_samples[i].get("live", false)):
+				_path_motion_samples[i]["point"] = point
+				_path_motion_samples[i]["time"] = ms
+				return
 	_queue_path_motion(point, ms)
+	_path_motion_samples[-1]["live"] = true
+	_live_motion_count += 1
 	_live_motion_pending = true
 
 

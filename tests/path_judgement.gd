@@ -24,6 +24,8 @@ func _run() -> void:
 	_test_erase_overlap()
 	_test_tail_entry()
 	_test_scan_model()
+	_test_folded_path_coverage()
+	_test_tail_gap_fill()
 	_test_forgiving_corridor()
 	root.size = Vector2i(1600, 900)
 	var app := root.get_node_or_null("App")
@@ -313,6 +315,57 @@ func _test_scan_model() -> void:
 	check(blocked.next_gate >= 2, "entering the first group still unlocks the next one")
 
 
+## 折返路径（V / 手绘回环）：两条臂在顶点附近互相进入判定走廊。前面的臂
+## 还没进组时，不能因为“离后一条臂很近”就把前面的组当跳组清掉。
+func _test_folded_path_coverage() -> void:
+	var note := Note.new("path", 0.0, 0.0, 60.0)
+	note.end_beat = 1.0
+	note.wait_beat = 0.5
+	note.trace_pts = [
+		{"x": -0.9239, "y": 0.3827, "db": 0.0},
+		{"x": -0.8084, "y": 0.3348, "db": 0.0625},
+		{"x": -0.6929, "y": 0.2870, "db": 0.125},
+		{"x": -0.4619, "y": 0.1913, "db": 0.25},
+		{"x": -0.2310, "y": 0.0957, "db": 0.375},
+		{"x": 0.0, "y": 0.0, "db": 0.5},
+		{"x": -0.0478, "y": 0.1155, "db": 0.5625},
+		{"x": -0.0957, "y": 0.2310, "db": 0.625},
+		{"x": -0.1913, "y": 0.4619, "db": 0.75},
+		{"x": -0.2870, "y": 0.6929, "db": 0.875},
+		{"x": -0.3348, "y": 0.8084, "db": 0.9375},
+		{"x": -0.3827, "y": 0.9239, "db": 1.0},
+	]
+	var folded := Tracker.for_note(note)
+	folded.confirm_head()
+	for i in folded.points.size():
+		var ms := (0.5 + 0.5 * float(folded.parameters[i])) * 1000.0
+		folded.feed(folded.points[i], ms, folded.points, folded.contact_radius, 500.0)
+	check(folded.body_ready(), "an exact folded stroke clears every group")
+	check(folded.coverage >= Tracker.FULL_COVERAGE,
+		"an exact folded stroke keeps enough coverage for FULL")
+
+
+## 尾区白圈和 coverage 口径对齐：只补最后一组里没划到的弧长，前面跳过的组不补。
+func _test_tail_gap_fill() -> void:
+	var straight := _tracker([Vector2.ZERO, Vector2(4, 0)])
+	straight.confirm_head()
+	for x in [0.5, 1.2, 2.0, 2.8, 3.5]:
+		_wide_feed(straight, Vector2(x, 0), 100.0 + x * 10.0)
+	check(straight.body_ready(), "the final group is entered before the stop point")
+	check(straight.coverage < Tracker.FULL_COVERAGE,
+		"the untraced tail gap keeps coverage below FULL")
+	straight.cover_tail_gap()
+	check(straight.coverage >= 0.99, "tail contact fills the final group's gap")
+	var hop := _tracker([Vector2.ZERO, Vector2(3, 0)])
+	hop.confirm_head()
+	_wide_feed(hop, Vector2(1.2, 0), 100.0)
+	hop.reset_motion()
+	_wide_feed(hop, Vector2(2.9, 0), 200.0)
+	hop.cover_tail_gap()
+	check(hop.coverage < Tracker.FULL_COVERAGE,
+		"a skipped group stays uncovered after the tail fill")
+
+
 func _test_forgiving_corridor() -> void:
 	var wide := _tracker([Vector2.ZERO, Vector2(2, 0)])
 	for i in 21:
@@ -431,8 +484,10 @@ func _test_playtest() -> void:
 	check(not run._preview.path_erased(note, 2.0), "music time alone does not erase the middle")
 	_at(run, 3000.0, tail)
 	check(not bool(run._states[1]["tail_hit"]), "playtest rejects jumping directly to the tail")
-	_at(run, 3351.0, tail)
-	check(bool(run._states[1]["tail_judged"]) and run._miss_count == 1, "incomplete path misses after its deadline")
+	var tail_ref := float(run._states[1].get("path_tail_ref_ms", 3351.0))
+	_at(run, tail_ref + 1.0, tail)
+	check(bool(run._states[1]["tail_judged"]) and int(run._path_fray) == 1 and run._miss_count == 1,
+		"tail contact after the reference settles FRAY immediately")
 
 	_reset(run, chart)
 	_at(run, 1000.0, head)
@@ -617,7 +672,7 @@ func _test_playtest() -> void:
 	await process_frame
 
 
-## 高频鼠标：同一帧的 motion 只保留最后一个位置；按键事件不被合并、顺序不变。
+## 高频鼠标：一帧最多保留 16 个 motion，按顺序喂给 Path；按键事件不被合并、顺序不变。
 func _test_input_coalescing() -> void:
 	var chart := _chart()
 	var run := Playtest.new()
@@ -631,15 +686,14 @@ func _test_input_coalescing() -> void:
 		var motion := InputEventMouseMotion.new()
 		motion.position = to_screen * (wanted + Vector2(float(i), 0.0))
 		run._input(motion)
-	check(run._path_motion_samples.size() == 1,
-		"100 same-frame motions collapse to one path sample (got %d)" % run._path_motion_samples.size())
-	var merged: Vector2 = run._path_motion_samples[0]["point"]
+	check(run._path_motion_samples.size() == Playtest.LIVE_MOTION_PER_FRAME,
+		"100 same-frame motions keep the capped 16 path samples (got %d)" % run._path_motion_samples.size())
 	var last := wanted + Vector2(99, 0)
-	check(merged.distance_to(last) < 0.01, "coalescing keeps the last position")
+	check((run._path_motion_samples[-1]["point"] as Vector2).distance_to(last) < 0.01,
+		"the capped sample keeps the latest position")
 
 	# 中间夹按键：按键样本用它自己的位置，后面的移动不能覆盖它。
-	run._path_motion_samples.clear()
-	run._live_motion_pending = false
+	run._clear_path_motion_samples()
 	var app := root.get_node_or_null("App")
 	var mouse_keys_before := bool(app.mouse_keys) if app != null else true
 	if app != null:
@@ -659,18 +713,21 @@ func _test_input_coalescing() -> void:
 	var tail_move := InputEventMouseMotion.new()
 	tail_move.position = to_screen * after
 	run._input(tail_move)
-	check(run._path_motion_samples.size() == 3,
-		"a press splits the merged motion (got %d)" % run._path_motion_samples.size())
-	check((run._path_motion_samples[0]["point"] as Vector2).distance_to(before + Vector2(4, 0)) < 0.01,
-		"motion before the press keeps its last position")
-	check((run._path_motion_samples[1]["point"] as Vector2).distance_to(press_at) < 0.01,
+	check(run._path_motion_samples.size() == 4,
+		"two motions, a press and a tail motion keep four samples (got %d)" % run._path_motion_samples.size())
+	check((run._path_motion_samples[0]["point"] as Vector2).distance_to(before) < 0.01,
+		"the first motion keeps its own position")
+	check((run._path_motion_samples[1]["point"] as Vector2).distance_to(before + Vector2(4, 0)) < 0.01,
+		"the second motion keeps its own position")
+	check((run._path_motion_samples[2]["point"] as Vector2).distance_to(press_at) < 0.01,
 		"the press sample keeps the click position")
-	check((run._path_motion_samples[2]["point"] as Vector2).distance_to(after) < 0.01,
+	check((run._path_motion_samples[3]["point"] as Vector2).distance_to(after) < 0.01,
 		"motion after the press is not merged backwards")
 	var presses: Array = run._key_presses
 	check(not presses.is_empty() and (presses[-1]["mouse"] as Vector2).distance_to(press_at) < 0.01,
 		"press judgement uses the click-time position")
-	check(merged.is_equal_approx(last), "merged final path position matches the raw event stream")
+	check((run._path_motion_samples[-1]["point"] as Vector2).distance_to(after) < 0.01,
+		"the final path position matches the raw event stream")
 	if app != null:
 		app.mouse_keys = mouse_keys_before
 	run.queue_free()

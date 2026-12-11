@@ -230,6 +230,20 @@ func mark_complete() -> void:
 	progress = 1.0
 
 
+## Tail contact fills only the untraced part of the final group, so stopping on
+## the visible tail ring can still reach FULL. Earlier groups skipped by the
+## player stay uncovered; this must not backfill the whole path.
+func cover_tail_gap() -> void:
+	if length <= 0.0 or group_count <= 0:
+		return
+	if _covered_to < _group_start(group_count - 1) - 0.000001:
+		return
+	if _covered_to < length:
+		_covered_length = minf(length, _covered_length + length - _covered_to)
+		_covered_to = length
+	coverage = minf(1.0, _covered_length / length)
+
+
 ## Path parameter where the guide star first enters the tail circle. This is
 ## maimai's "star enters the last zone" reference, measured on the same
 ## projected geometry the player sees.
@@ -399,7 +413,17 @@ func _scan_groups(point: Vector2, projected: PackedVector2Array, radius: float,
 	_check_group(first, point, projected, radius, direction, moving)
 	if first + 1 < group_count and (_skippable() or group_on[first] != 0):
 		var second := first + 1
-		_check_group(second, point, projected, radius, direction, moving)
+		# A folded/self-intersecting trace can put a later group's corridor within
+		# reach of the current branch. Only accept that contact when the cursor's
+		# nearest forward point is actually there; otherwise the current group
+		# would be skipped and its corridor rolled out of coverage.
+		var guard := INF
+		if group_on[first] == 0:
+			var ahead := _group_closest(second, point, projected)
+			if float(ahead["distance"]) <= _group_radius(second, radius) \
+					and float(ahead["path_distance"]) > _furthest + radius:
+				guard = float(_forward_closest(point, projected)["path_distance"])
+		_check_group(second, point, projected, radius, direction, moving, guard)
 		if _group_finished(second):
 			_advance(2)
 			return
@@ -417,20 +441,37 @@ func _scan_groups(point: Vector2, projected: PackedVector2Array, radius: float,
 ## already-On group stays On until it is actually left, so a reverse wiggle inside
 ## it never clears it.
 func _check_group(index: int, point: Vector2, projected: PackedVector2Array, radius: float,
-		direction: Vector2, moving: bool) -> void:
+		direction: Vector2, moving: bool, guard_distance := INF) -> void:
 	var closest := _group_closest(index, point, projected)
-	var inside := float(closest["distance"]) <= radius
+	var use_radius := _group_radius(index, radius)
+	var inside := float(closest["distance"]) <= use_radius
 	if inside and group_on[index] == 0 and index + 1 < group_count:
 		var tangent: Vector2 = closest.get("tangent", Vector2.ZERO)
 		if moving and tangent != Vector2.ZERO and direction.dot(tangent) < REVERSE_DOT:
 			inside = false
 		elif float(closest.get("path_distance", 0.0)) <= _group_start(index) + 0.000001:
 			inside = false
+		elif is_finite(guard_distance) \
+				and float(closest.get("path_distance", 0.0)) > guard_distance + use_radius:
+			inside = false
 	if inside:
 		group_on[index] = 1
 		_touch(closest)
 	elif group_on[index] != 0:
 		group_off[index] = 1
+
+
+## Corner groups get the wider CORNER_RADIUS the docs promise; the caller passes
+## a screen-scaled radius, so scale the design-space ratio instead of using it raw.
+func _group_radius(index: int, radius: float) -> float:
+	if contact_radius <= 0.000001:
+		return radius
+	var design := contact_radius
+	if index >= 0 and index < gate_radii.size():
+		design = maxf(design, float(gate_radii[index]))
+	if index + 1 >= 0 and index + 1 < gate_radii.size():
+		design = maxf(design, float(gate_radii[index + 1]))
+	return radius * (design / contact_radius)
 
 
 func _skippable() -> bool:
@@ -504,6 +545,28 @@ func _uncover_group(index: int) -> void:
 		if covered[edge] != 0:
 			covered[edge] = 0
 			_covered_length = maxf(0.0, _covered_length - float(distances[edge + 1] - distances[edge]))
+
+
+## Nearest point on the not-yet-cleared part of the path. Used only to tell a
+## genuine forward contact from a later branch that happens to pass nearby.
+func _forward_closest(point: Vector2, projected: PackedVector2Array) -> Dictionary:
+	var result := {"distance": INF, "path_distance": 0.0}
+	var start := int(gates[clampi(next_gate, 0, maxi(0, gates.size() - 1))]) if gates.size() > 0 else 0
+	for i in range(start, projected.size() - 1):
+		if not _valid(projected, i) or not _valid(projected, i + 1):
+			continue
+		var closest := Geometry2D.get_closest_point_to_segment(point, projected[i], projected[i + 1])
+		var distance := point.distance_to(closest)
+		if distance >= float(result["distance"]):
+			continue
+		var a := projected[i]
+		var b := projected[i + 1]
+		var ab := b - a
+		var t := 0.0 if ab.length_squared() <= 0.000001 \
+			else clampf((closest - a).dot(ab) / ab.length_squared(), 0.0, 1.0)
+		result["distance"] = distance
+		result["path_distance"] = lerpf(float(distances[i]), float(distances[i + 1]), t)
+	return result
 
 
 func _group_closest(index: int, point: Vector2, projected: PackedVector2Array) -> Dictionary:
