@@ -86,6 +86,7 @@ func _initialize() -> void:
 		"test_validation_popup_width",
 		"test_path_stroke_cache",
 		"test_path_static_cache",
+		"test_path_adaptive_sampling",
 		"test_path_erase_overlap",
 		"test_path_erase_merge",
 		"test_path_run_split",
@@ -2546,6 +2547,41 @@ func test_path_static_cache() -> bool:
 		var across := Vector2(-dir.y, dir.x) * 10.0
 		eq(quads[0], samples[0].point - along - across, "baked quad starts at the same corner")
 		eq(quads[2], samples[0].point + along + across, "baked quad ends at the opposite corner")
+	preview.free()
+	return true
+
+
+## Path 曲率自适应采样：直线保持均匀；有拐角时把采样点挪向弯处，端点不变。
+func test_path_adaptive_sampling() -> bool:
+	var preview := PathStrokeProbe.new()
+	var straight := Note.new("path", 0.0, 0.0)
+	straight.end_beat = 2.0
+	straight.trace_pts = [
+		{"x": 0.0, "y": 0.0, "db": 0.0},
+		{"x": 1.0, "y": 0.0, "db": 2.0},
+	]
+	var uniform := preview._path_sample_rels(straight, 2.0, 10)
+	eq(uniform.size(), 11, "a straight path keeps the full sample budget")
+	for i in 11:
+		near(uniform[i], 2.0 * float(i) / 10.0, 0.0001, "a straight path stays uniformly sampled")
+	var bent := Note.new("path", 0.0, 0.0)
+	bent.end_beat = 2.0
+	bent.trace_pts = [
+		{"x": 0.0, "y": 0.0, "db": 0.0},
+		{"x": 0.5, "y": 0.0, "db": 1.0},
+		{"x": 0.5, "y": 0.5, "db": 2.0},
+	]
+	var adaptive := preview._path_sample_rels(bent, 2.0, 10)
+	eq(adaptive.size(), 11, "adaptive sampling keeps the same point budget")
+	near(adaptive[0], 0.0, 0.0001, "adaptive sampling keeps the start point")
+	near(adaptive[10], 2.0, 0.0001, "adaptive sampling keeps the end point")
+	var shortest := INF
+	var longest := 0.0
+	for i in 10:
+		shortest = minf(shortest, adaptive[i + 1] - adaptive[i])
+		longest = maxf(longest, adaptive[i + 1] - adaptive[i])
+		ok(adaptive[i + 1] > adaptive[i], "adaptive samples stay ordered")
+	ok(shortest < longest * 0.85, "a right angle pulls more samples than a straight run")
 	preview.free()
 	return true
 

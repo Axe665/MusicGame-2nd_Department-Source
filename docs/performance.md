@@ -193,6 +193,22 @@ path、hold、notes 全开，关闭鼠标倾斜与 HUD 动画）。示例谱同�
 Polygon 批次，后者在 4 个可见 Path 的实测里因为 GDScript 逐顶点拼接比原绘制更慢。
 装饰层的 `draw_arc`/`draw_circle` 也没有换成三角形：几何能省，但 AA 边缘会变，达不到逐像素一致。
 
+## Path 可读性预算（2026-12）
+
+- 采样：`_path_sample_rels` 在原有 28/40–64/96 点数预算内，按本地设计坐标的转弯角把
+  采样点挪向弯处、直段留稀；直线与等曲率圆弧保持均匀。结果缓存在 `PathStroke.sample_rel`，
+  只有 `count`/时长变化才重算；裁切按这份采样二分求精确切口，几何与判定不变。
+- 密集方向提示：`visible_count > 24` 不再整条关掉箭头；活跃 Path 保持密间距，其余把
+  箭头间距放大到 3–7×，履带纹理仍只在非密集时画，箭头仍按 Path 合批提交。
+- 重叠：每条 Path 在 `PathStroke` 上缓存 8 档稳定明度，按叠放顺序单调加深；活跃 Path
+  固定最亮、最后绘制并加亮白描边，非活跃再压到 `0.82 × PATH_RELAY_DIM`。
+- 擦除前沿：`set_path_erased_to` 的量化从 1/128 提到 1/256，`path_cuts` 版本号和
+  `visual_fraction` 缓动不变。
+- 真机回归（Vulkan - Forward Mobile - RADV NAVI33，`playtest_fx --notes=1000 --keys=200
+  --warmup=600`，重复运行）：`path` 层 1.16/0.90（中位 1.03ms）→ 0.96/0.95/0.97
+  （中位 0.96ms）；帧 p50 11.1–12.8 → 11.3ms，p95 12.7–15.0 → 12.4–12.8ms；
+  2D draw calls 全层 421–467 → 448–461。路径层没有超过 15% 的回归。
+
 
 ## 2026-12-06：边界缓存 + 原生 FX 合批
 

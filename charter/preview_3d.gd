@@ -38,6 +38,12 @@ const PATH_SMOOTH_STEP := 0.008
 const PATH_SMOOTH_MAX_POINTS := 96
 ## 接力高亮：等待处理的星在重叠时压到这个亮度。
 const PATH_RELAY_DIM := 0.45
+## 重叠明度：按叠放顺序分 8 档单调加深（稳定在每条 Path 的 PathStroke 上），
+## 不再用 i%4 循环，6 条以上重叠也能分出层次。
+const PATH_OVERLAP_LEVELS := 8
+const PATH_OVERLAP_DARKEN := 0.09
+## 曲率自适应采样：某个采样点转弯 π 时，该处的采样密度提高这么多倍。
+const PATH_CURVE_GAIN := 5.0
 const PATH_STYLES: Array[String] = ["tread", "ribbon"]
 const CURSOR_MAIN_RADIUS := 14.0
 const CURSOR_MAIN_STROKE := 2.6
@@ -402,6 +408,11 @@ class PathStroke:
 	## 每条 run 在整条轨迹上的弧长起点 / 整条弧长：只在重投影或裁切时重建。
 	var run_offsets := PackedFloat64Array()
 	var run_total := 0.0
+	## 曲率自适应采样的相对拍（count+1 个），投影与裁切共用。
+	var sample_rel := PackedFloat32Array()
+	var sample_total := -1.0
+	## 重叠明度档：进入重叠集合时分配一次并保持，避免按帧序 i%4 闪。
+	var overlap_shade := -1.0
 
 	func build_run_grid() -> void:
 		if distances.is_empty():
@@ -5182,7 +5193,8 @@ func _visible_paths(chart: Chart, beat: float) -> Array[Note]:
 
 
 func _draw_path_trail(canvas: Control, chart: Chart, note: Note, t: float, projection_key: String,
-		visible_count: int, trail_accent: Color, count: int, progress: float, trail_dim: float) -> void:
+		visible_count: int, trail_accent: Color, count: int, progress: float, trail_dim: float,
+		active: bool) -> void:
 	var stroke: PathStroke = _path_strokes.get(note)
 	if stroke == null:
 		return
@@ -5196,6 +5208,13 @@ func _draw_path_trail(canvas: Control, chart: Chart, note: Note, t: float, proje
 	var chevron_spacing := maxf(36.0, chevron_size * 2.3)
 	if path_style == "tread":
 		chevron_spacing *= 2.2
+	# 密集时不再关掉方向提示：活跃 Path 保持密间距，其余按重叠数量放大间距，
+	# 每条的四边形数量有界，合批路径不变。
+	if dense_paths:
+		if active:
+			chevron_spacing *= 1.6
+		else:
+			chevron_spacing *= 3.0 + clampf(float(visible_count - 24) * 0.08, 0.0, 4.0)
 	var future := Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.98 * trail_dim)
 	var passed := Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.14 * trail_dim)
 	for i in runs.size():
@@ -5204,7 +5223,14 @@ func _draw_path_trail(canvas: Control, chart: Chart, note: Note, t: float, proje
 			continue
 		var run_offset: float = run_offsets[i] if i < run_offsets.size() else 0.0
 		if visible_count > 1:
-			canvas.draw_polyline(piece, Color(1, 1, 1, 0.34 * trail_dim), band_width * 1.7 + 8.0, false)
+			# 活跃 Path 的白描边更亮更宽，重叠时始终压在其它轨迹上面。
+			var outline_alpha := 0.34
+			var outline_pad := 8.0
+			if active:
+				outline_alpha = 0.72
+				outline_pad = 10.0
+			canvas.draw_polyline(piece, Color(1, 1, 1, outline_alpha * trail_dim),
+				band_width * 1.7 + outline_pad, true)
 		var edge_width := band_width * 1.7 + 4.0
 		NoteBand.draw_strip(canvas, _path_band(stroke, i, piece, edge_width),
 			NoteSkin.path_edge(edge_width), Color(1, 1, 1, trail_dim))
@@ -5219,8 +5245,6 @@ func _draw_path_trail(canvas: Control, chart: Chart, note: Note, t: float, proje
 			if not dense_paths:
 				_draw_tread_marks(stroke, i, piece, band_width * 1.7,
 					Color(0.04, 0.05, 0.08, 0.45 * trail_dim), run_offset, stroke_total)
-		if dense_paths:
-			continue
 		var chevron_list := _path_chevron_samples(stroke, i, piece, chevron_spacing,
 			chevron_size * 1.9, run_offset, stroke_total, chevron_size)
 		if chevron_list.is_empty():
@@ -5258,6 +5282,9 @@ func _draw_paths(canvas: Control, chart: Chart, t: float, _pre: float) -> void:
 	if visible != _overlap_paths:
 		_overlap_paths = visible.duplicate()
 		_overlap_any = _has_path_overlap(visible)
+		if not _overlap_any:
+			for stroke: PathStroke in _path_strokes.values():
+				stroke.overlap_shade = -1.0
 		for note: Note in _path_strokes.keys():
 			if not visible.has(note):
 				_path_strokes.erase(note)
@@ -5276,6 +5303,8 @@ func _draw_paths(canvas: Control, chart: Chart, t: float, _pre: float) -> void:
 	_path_now_ms = chart.timing.beat_to_chart_ms(t)
 	# 环心一帧只投一次；以前每条 Path 在自己的分支里各算一遍。
 	var screen_center := project_design(Vector2.ZERO)
+	# 重叠明度档按叠放顺序分配；活跃 Path 永远 0 档（最亮）并最后绘制。
+	var overlap_rank := 0
 	# Draw the active paths last while retaining their relative order and colors.
 	for active_pass: bool in [false, true]:
 		for i in visible.size():
@@ -5286,9 +5315,18 @@ func _draw_paths(canvas: Control, chart: Chart, t: float, _pre: float) -> void:
 			var tint: Color = _note_tint(note, Note.DEFAULT_PATH_COLOR)
 			var trail_tint: Color = note.resolved_trail_color(chart, Note.DEFAULT_PATH_COLOR)
 			if _overlap_any:
-				tint = tint.darkened(0.18 * float(i % 4))
-				trail_tint = trail_tint.darkened(0.18 * float(i % 4))
+				var stroke: PathStroke = _path_strokes.get(note)
+				if stroke != null:
+					if not active and stroke.overlap_shade < 0.0:
+						stroke.overlap_shade = PATH_OVERLAP_DARKEN * float(overlap_rank % PATH_OVERLAP_LEVELS)
+						overlap_rank += 1
+					var shade: float = 0.0 if active else maxf(0.0, stroke.overlap_shade)
+					tint = tint.darkened(shade)
+					trail_tint = trail_tint.darkened(shade)
 			var dim: float = 1.0 if active else PATH_RELAY_DIM
+			if not active and _overlap_any:
+				# 重叠时非活跃轨迹再压暗一点，活跃那条才不会和等待星糊成一片。
+				dim *= 0.82
 			var selected: bool = selected_note != null and selected_note.id == note.id
 			_draw_one_path(canvas, chart, note, t, projection_key, visible.size(), tint, trail_tint,
 				dim, active, selected, screen_center)
@@ -5505,13 +5543,19 @@ func _trim_run_head_to_cut(stroke: PathStroke, note: Note, count: int) -> void:
 	var cut := clampf(float(cuts[0].get("to", 0.0)), 0.0, 1.0)
 	if cut <= 0.0005 or cut >= 0.9995 or count <= 0:
 		return
+	var total := maxf(0.000001, note.duration())
 	var idx := mini(count - 1, int(floor(cut * float(count))))
+	var f0 := float(idx) / float(count)
+	var f1 := float(idx + 1) / float(count)
+	if stroke.sample_rel.size() >= count + 1:
+		# 非均匀采样：二分找出切口落在哪两个采样点之间。
+		idx = clampi(int(stroke.sample_rel.bsearch(cut * total, false)) - 1, 0, count - 1)
+		f0 = float(stroke.sample_rel[idx]) / total
+		f1 = float(stroke.sample_rel[idx + 1]) / total
 	var a := stroke.points[idx]
 	var b := stroke.points[idx + 1]
 	if not is_finite(a.x) or not is_finite(b.x) or a.x > 1.0e9 or b.x > 1.0e9:
 		return
-	var f0 := float(idx) / float(count)
-	var f1 := float(idx + 1) / float(count)
 	var k := clampf((cut - f0) / maxf(0.0001, f1 - f0), 0.0, 1.0)
 	var head := a.lerp(b, k)
 	for i in stroke.runs.size():
@@ -5547,6 +5591,55 @@ static func split_path_runs(points: PackedVector2Array, erased: Array, starts: A
 	return result
 
 
+## 曲率自适应采样：在本地设计坐标里按转弯角提高弯处的采样密度，再用等密度
+## 积分把 count+1 个采样点重新分配到相对拍上（一次投影即用新采样，不额外投影）。
+## 直线 / 等曲率（圆弧）保持均匀，几何和裁切结果与旧版逐点一致。
+func _path_sample_rels(note: Note, total: float, count: int) -> PackedFloat32Array:
+	var rels := PackedFloat32Array()
+	rels.resize(count + 1)
+	for i in count + 1:
+		rels[i] = total * float(i) / float(count)
+	if count < 4:
+		return rels
+	var probe := PackedVector2Array()
+	probe.resize(count + 1)
+	for i in count + 1:
+		probe[i] = _path_local_at_cached(note, rels[i])
+	var density := PackedFloat64Array()
+	density.resize(count + 1)
+	var bent := false
+	for i in count + 1:
+		var d := 1.0
+		if i > 0 and i < count:
+			var a: Vector2 = probe[i] - probe[i - 1]
+			var b: Vector2 = probe[i + 1] - probe[i]
+			if a.length_squared() > 0.000001 and b.length_squared() > 0.000001:
+				var turn := absf(a.normalized().angle_to(b.normalized()))
+				if turn > 0.01:
+					bent = true
+					d += PATH_CURVE_GAIN * turn / PI
+		density[i] = d
+	if not bent:
+		return rels
+	var cum := PackedFloat64Array()
+	cum.resize(count + 1)
+	for i in count:
+		cum[i + 1] = cum[i] + 0.5 * (density[i] + density[i + 1])
+	var span := cum[count]
+	if span <= 0.000001:
+		return rels
+	rels[0] = 0.0
+	rels[count] = total
+	var at := 1
+	for k in range(1, count):
+		var want := span * float(k) / float(count)
+		while at < count and cum[at] < want:
+			at += 1
+		var local := clampf((want - cum[at - 1]) / maxf(0.000001, cum[at] - cum[at - 1]), 0.0, 1.0)
+		rels[k] = total * (float(at - 1) + local) / float(count)
+	return rels
+
+
 func _path_stroke_runs(chart: Chart, note: Note, beat: float, projection_key: String, count: int) -> Array[PackedVector2Array]:
 	var stroke: PathStroke = _path_strokes.get(note)
 	if stroke == null:
@@ -5559,10 +5652,11 @@ func _path_stroke_runs(chart: Chart, note: Note, beat: float, projection_key: St
 	var total: float = note.duration()
 	if reproject:
 		stroke.points.resize(count + 1)
-		var rels := PackedFloat32Array()
-		rels.resize(count + 1)
-		for i in count + 1:
-			rels[i] = total * float(i) / float(count)
+		var rels := stroke.sample_rel
+		if rels.size() != count + 1 or not is_equal_approx(stroke.sample_total, total):
+			rels = _path_sample_rels(note, total, count)
+			stroke.sample_rel = rels
+			stroke.sample_total = total
 		var screen := _path_screen_points(chart, note, rels, beat)
 		for i in count + 1:
 			stroke.points[i] = screen[i] if i < screen.size() else Vector2.INF
@@ -5573,7 +5667,7 @@ func _path_stroke_runs(chart: Chart, note: Note, beat: float, projection_key: St
 	if recut:
 		stroke.erased.resize(count + 1)
 		for i in count + 1:
-			var rel: float = total * float(i) / float(count)
+			var rel: float = stroke.sample_rel[i] if i < stroke.sample_rel.size() else total * float(i) / float(count)
 			stroke.erased[i] = path_erased(note, rel)
 		stroke.cut_version = cut_version
 	if reproject or recut:
@@ -5733,7 +5827,7 @@ func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, project
 	if trail_fade > 0.001 and end_fade > 0.0:
 		var count: int = clampi(int(total * 12.0), 28, 64) if visible_count >= 4 else clampi(int(total * 18.0), 40, 96)
 		_draw_path_trail(canvas, chart, note, t, projection_key, visible_count, trail_accent,
-			count, progress, trail_dim)
+			count, progress, trail_dim, active)
 	if selected and trail_on:
 		# 中间判定点只在选中时绘制，避免多星星铺满采样点拖慢编辑器。
 		for sample_beat in note.path_sample_beats():
@@ -6158,8 +6252,8 @@ func _draw_path_corridor_run(canvas: Control, run: PackedVector2Array, radius: f
 
 func set_path_erased_to(note: Note, fraction: float) -> void:
 	# 试玩时只保留一个连续缺口：从头部到当前进度，轨迹始终是连续的一段。
-	# 量化到 1/128：擦除边缘肉眼看不出差别，但采样缓存从「每帧失效」变成「每 1% 失效」。
-	var target := clampf(snappedf(fraction, 1.0 / 128.0), 0.0, 1.0)
+	# 量化到 1/256：切口移动更细，采样缓存只在跨档时失效。
+	var target := clampf(snappedf(fraction, 1.0 / 256.0), 0.0, 1.0)
 	if target <= 0.004:
 		return
 	var current: Array = path_cuts.get(note.id, [])
