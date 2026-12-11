@@ -92,6 +92,7 @@ func _initialize() -> void:
 		"test_path_run_split",
 		"test_style_presets",
 		"test_hud_visible_persists",
+		"test_hud_label_clip",
 		"test_position_judgement",
 		"test_press_assignment",
 		"test_press_space_priority",
@@ -2673,6 +2674,23 @@ func test_hud_visible_persists() -> bool:
 		file.close()
 	app.free()
 	reread.free()
+	return true
+
+
+## 长曲名/难度名统一走 TextLine 省略；曲名右对齐到列右边界。
+func test_hud_label_clip() -> bool:
+	var preview := Preview3D.new()
+	var font := UITheme.bold_font()
+	var long := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	var line := preview._hud_fit_line(long, font, 19, 120.0, HORIZONTAL_ALIGNMENT_RIGHT)
+	ok(line != null, "a long HUD label builds a TextLine")
+	eq(line.width, 120.0, "the label line takes the column width")
+	eq(line.alignment, HORIZONTAL_ALIGNMENT_RIGHT, "the title is right aligned")
+	eq(line.text_overrun_behavior, TextServer.OVERRUN_TRIM_ELLIPSIS,
+		"the label trims with an ellipsis instead of re-shaping prefixes")
+	eq(preview._hud_fit_line(long, font, 19, 120.0, HORIZONTAL_ALIGNMENT_RIGHT), line,
+		"the label line is cached")
+	preview.free()
 	return true
 
 

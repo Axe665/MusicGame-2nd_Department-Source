@@ -3384,6 +3384,7 @@ var _warmup_finished: bool = false
 func prewarm_visuals(chart: Chart) -> void:
 	_prewarm_skins(chart)
 	_prewarm_text()
+	warm_hud_labels()
 
 
 func _prewarm_skins(chart: Chart) -> void:
@@ -3463,6 +3464,19 @@ func _draw_text_warmup(canvas: Control) -> void:
 		for detail in ["FAST", "LATE"]:
 			canvas.draw_string(regular, Vector2(12.0, 112.0), detail,
 				HORIZONTAL_ALIGNMENT_LEFT, -1, 12, Color(1, 1, 1, 0.01))
+	# 曲名/难度的 shaping 已由 warm_hud_labels 做掉；这里把缺字回退字形也栅格化。
+	var metrics := _hud_column_metrics()
+	if not metrics.is_empty():
+		var s: float = metrics["s"]
+		var col_w: float = metrics["col_w"]
+		if not hud_title.is_empty():
+			_hud_fit_line(hud_title, bold, int(round(19.0 * s)), col_w,
+				HORIZONTAL_ALIGNMENT_RIGHT).draw(canvas.get_canvas_item(),
+				Vector2(12.0, 20.0), Color(1, 1, 1, 0.01))
+		if bool(hud_options.get("show_difficulty", true)) and not hud_difficulty.is_empty():
+			var fs := maxi(10, int(round(11.0 * s)))
+			_hud_fit_line(hud_difficulty, UITheme.mono_font(), fs, col_w - 14.0 * s).draw(
+				canvas.get_canvas_item(), Vector2(12.0, 60.0), Color(1, 1, 1, 0.01))
 
 
 func begin_shader_warmup() -> void:
@@ -8303,22 +8317,19 @@ func _draw_play_hud_columns(canvas: Control, chart: Chart, t: float) -> void:
 	if bounds.x < 320.0 or bounds.y < 240.0:
 		return
 	var op := clampf(float(hud_options.get("opacity", 100)) / 100.0, 0.3, 1.0)
-	var hs := clampf(bounds.y / 900.0, 0.8, 1.8)
-	var s := hs * clampf(float(hud_options.get("scale", 100)) / 100.0, 0.5, 2.0)
-	var margin := 14.0 * s
+	var metrics := _hud_column_metrics()
+	if metrics.is_empty():
+		return
+	var s: float = metrics["s"]
+	var margin: float = metrics["margin"]
 	var bold := UITheme.bold_font()
 	var mono := UITheme.mono_font()
-	var layout := _hud_layout()
-	var center: Vector2 = layout["center"]
+	var center: Vector2 = metrics["center"]
 	var accuracy := hud_accuracy
 	var progress := clampf(t / maxf(1.0, chart.duration_beats()), 0.0, 1.0)
-	# 舞台外圈刻度大约在判定环的 1.19×；HUD 再退到 1.2×，避免压到装饰环。
-	var ring_r: float = float(layout["ring"]) * 1.2
-	var gap := 20.0 * s
-	var side := minf(center.x, bounds.x - center.x) - ring_r - margin - gap
-	var col_w := clampf(side, 90.0 * s, 320.0 * s)
-	var left_x := center.x - ring_r - gap - col_w
-	var right_x := center.x + ring_r + gap
+	var col_w: float = metrics["col_w"]
+	var left_x: float = metrics["left_x"]
+	var right_x: float = metrics["right_x"]
 	_draw_hud_track_column(canvas, left_x + col_w, col_w, center.y, s, op, progress, bold, mono)
 	_draw_hud_score_column(canvas, right_x, col_w, center.y, s, op, accuracy, bold, mono)
 	# AUTO 必须一直看得见：连击位置改成「角落」时，之前完全没有 AUTO 标记，
@@ -8328,6 +8339,43 @@ func _draw_play_hud_columns(canvas: Control, chart: Chart, t: float) -> void:
 			_hud_small(s), _hud_tint(UITheme.AMBER, op), 2)
 	if bool(hud_options.get("show_watermark", false)):
 		_draw_hud_text(canvas, "p_watermark", mono, Vector2(margin, bounds.y - margin), "试玩预览 / 非正式", _hud_small(s), _hud_tint(UITheme.MUTED, op))
+
+
+## HUD 两侧列的几何只算一次：绘制和标签预排版共用，避免两套公式漂移。
+func _hud_column_metrics() -> Dictionary:
+	var bounds := size
+	if bounds.x < 320.0 or bounds.y < 240.0:
+		return {}
+	var hs := clampf(bounds.y / 900.0, 0.8, 1.8)
+	var s := hs * clampf(float(hud_options.get("scale", 100)) / 100.0, 0.5, 2.0)
+	var margin := 14.0 * s
+	var layout := _hud_layout()
+	var center: Vector2 = layout["center"]
+	# 舞台外圈刻度大约在判定环的 1.19×；HUD 再退到 1.2×，避免压到装饰环。
+	var ring_r: float = float(layout["ring"]) * 1.2
+	var gap := 20.0 * s
+	var side := minf(center.x, bounds.x - center.x) - ring_r - margin - gap
+	var col_w := clampf(side, 90.0 * s, 320.0 * s)
+	return {
+		"s": s, "center": center, "margin": margin, "col_w": col_w,
+		"left_x": center.x - ring_r - gap - col_w,
+		"right_x": center.x + ring_r + gap,
+	}
+
+
+## 首帧前在 READY 层后面把曲名和难度排版一次；缺字回退和 shaping 很贵。
+func warm_hud_labels() -> void:
+	var metrics := _hud_column_metrics()
+	if metrics.is_empty():
+		return
+	var s: float = metrics["s"]
+	var col_w: float = metrics["col_w"]
+	if not hud_title.is_empty():
+		_hud_fit_line(hud_title, UITheme.bold_font(), int(round(19.0 * s)), col_w,
+			HORIZONTAL_ALIGNMENT_RIGHT)
+	if bool(hud_options.get("show_difficulty", true)) and not hud_difficulty.is_empty():
+		_hud_fit_line(hud_difficulty, UITheme.mono_font(), maxi(10, int(round(11.0 * s))),
+			col_w - 14.0 * s)
 
 
 ## 左列：垂直居中，宽度随窗口收窄；长曲名截断成省略号。
@@ -8352,11 +8400,12 @@ func _draw_hud_track_column(canvas: Control, right_x: float, col_w: float, cente
 		_draw_hud_text(canvas, "p_track", mono, Vector2(right_x, y), "TRACK", _hud_small(s), _hud_tint(UITheme.MUTED, 0.85 * op), 1)
 		y += 15.0 * s
 		if not hud_title.is_empty():
-			var title := _hud_fit_text(hud_title, bold, int(round(19.0 * s)), col_w)
-			_draw_hud_text(canvas, "p_title", bold, Vector2(right_x, y), title, int(round(19.0 * s)), _hud_tint(UITheme.INK, op), 1)
+			var title_size := int(round(19.0 * s))
+			var title_line := _hud_fit_line(hud_title, bold, title_size, col_w, HORIZONTAL_ALIGNMENT_RIGHT)
+			title_line.draw(canvas.get_canvas_item(), Vector2(right_x - col_w, y), _hud_tint(UITheme.INK, op))
 			y += 25.0 * s
 	if show_diff:
-		_draw_chip(canvas, Vector2(right_x, y), hud_difficulty, s, op, UITheme.CYAN, 1)
+		_draw_chip(canvas, Vector2(right_x, y), hud_difficulty, s, op, UITheme.CYAN, 1, col_w)
 		y += 27.0 * s
 	if show_pct:
 		_draw_hud_text(canvas, "p_percent", mono, Vector2(right_x, y), "进度 %d%%" % roundi(progress * 100.0), _hud_small(s), _hud_tint(UITheme.MUTED, op), 1)
@@ -8426,24 +8475,22 @@ func _hud_ring_radius(t: float) -> float:
 	return radius
 
 
-## 曲名太长时截成“前缀…”；按文字/字号/宽度缓存，避免每帧重排。
-var _hud_fit_cache: Dictionary = {}
+## 过长文本统一用 TextLine 省略：全文 shaping 一次，宽度变化不再逐字重排。
+var _hud_fit_lines: Dictionary = {}
 
-func _hud_fit_text(text: String, font: Font, font_size: int, max_width: float) -> String:
-	var key := "%s|%d|%d" % [text, font_size, int(max_width)]
-	if _hud_fit_cache.has(key):
-		return String(_hud_fit_cache[key])
-	var result := text
-	if font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x > max_width:
-		var cut := text
-		result = "…"
-		while cut.length() > 1:
-			cut = cut.substr(0, cut.length() - 1)
-			if font.get_string_size(cut + "…", HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x <= max_width:
-				result = cut + "…"
-				break
-	_hud_fit_cache[key] = result
-	return result
+
+func _hud_fit_line(text: String, font: Font, font_size: int, max_width: float,
+		align: int = HORIZONTAL_ALIGNMENT_LEFT) -> TextLine:
+	var key := "%s|%d|%d|%d" % [text, font_size, int(max_width), align]
+	var line: TextLine = _hud_fit_lines.get(key)
+	if line == null:
+		line = TextLine.new()
+		line.add_string(text, font, font_size)
+		_hud_fit_lines[key] = line
+	line.width = maxf(1.0, max_width)
+	line.alignment = align
+	line.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	return line
 
 
 func _hud_small(s: float) -> int:
@@ -8496,17 +8543,25 @@ func _hud_accuracy_radius(affine: Array, band_r: float, s: float) -> float:
 
 
 ## 难度胶囊：细边框 + 半透明底，比裸文字更像街机标签。
-func _draw_chip(canvas: Control, pos: Vector2, text: String, s: float, op: float, color: Color, align: int = 0) -> void:
+func _draw_chip(canvas: Control, pos: Vector2, text: String, s: float, op: float, color: Color,
+		align: int = 0, max_w: float = 0.0) -> void:
 	var font := UITheme.mono_font()
 	var size := maxi(10, int(round(11.0 * s)))
 	var w := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, size).x + 14.0 * s
+	if max_w > 0.0:
+		w = minf(w, max_w)
 	var h := 19.0 * s
 	var at := pos
 	if align == 1:
 		at.x -= w
 	canvas.draw_rect(Rect2(at.x, at.y, w, h), _hud_tint(color, 0.14 * op))
 	canvas.draw_rect(Rect2(at.x, at.y, w, h), _hud_tint(color, 0.55 * op), false, 1.0)
-	_draw_hud_text(canvas, "p_chip", font, at + Vector2(7.0 * s, 2.0 * s), text, size, _hud_tint(UITheme.INK, op))
+	var text_pos := at + Vector2(7.0 * s, 2.0 * s)
+	if max_w > 0.0:
+		_hud_fit_line(text, font, size, maxf(1.0, w - 14.0 * s)).draw(
+			canvas.get_canvas_item(), text_pos, _hud_tint(UITheme.INK, op))
+	else:
+		_draw_hud_text(canvas, "p_chip", font, text_pos, text, size, _hud_tint(UITheme.INK, op))
 
 
 func _draw_rank_chip(canvas: Control, right_x: float, top_y: float, rank: String, s: float, op: float) -> void:
