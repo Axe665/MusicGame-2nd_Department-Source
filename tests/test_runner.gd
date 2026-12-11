@@ -258,6 +258,9 @@ func _initialize() -> void:
 		"test_osu_std_import",
 		"test_osu_std_curves",
 		"test_osu_std_slider_kinds",
+		"test_osu_lazy_slider_event_rule",
+		"test_osu_lazy_slider_tail_beyond_cutoff",
+		"test_osu_slide_validator",
 		"test_osu_std_negative_shift",
 		"test_osu_std_readability",
 		"test_osu_std_chain_no_conflict",
@@ -6859,6 +6862,51 @@ SliderMultiplier: 1.4
 	eq(chart.notes[2].type, "path", "long slider -> plane path")
 	eq(chart.notes[2].space, "plane", "long slider stays planar")
 	ok(chart.notes[2].end_beat > chart.notes[2].beat, "long slider slide has duration")
+	return true
+
+
+func test_osu_lazy_slider_event_rule() -> bool:
+	# Sentakki 只看 tick / repeat / 尾判这些事件点；事件之间弧线鼓出 cutoff 不算。
+	var bowed: Array[Vector2] = [Vector2.ZERO, Vector2(10.0, 30.0), Vector2(20.0, 0.0)]
+	ok(bowed[1].distance_to(Vector2.ZERO) > 10.0 * 2.4, "the bow leaves the cutoff")
+	var tail_only: Array[float] = [1.0]
+	ok(OsuIO._std_is_lazy(bowed, Vector2.ZERO, 10.0, tail_only), "only the tail event decides laziness")
+	var with_mid: Array[float] = [0.5, 1.0]
+	ok(not OsuIO._std_is_lazy(bowed, Vector2.ZERO, 10.0, with_mid), "an event on the bow is not lazy")
+	# 事件进度公式：tick 只取路径终点之前的 k×tickDistance，repeat/尾判落在 1.0。
+	var progress := OsuIO._std_lazy_event_progress(200.0, 140.0, 2)
+	eq(progress.size(), 2, "one tick plus the tail for a 200px path")
+	near(progress[0], 0.7, 0.0001, "tick progress is k*tickDistance/pathDistance")
+	near(progress[-1], 1.0, 0.0001, "repeat and tail sit at the path end")
+	ok(OsuIO._std_lazy_event_progress(0.0, 140.0, 1).is_empty(), "zero path length yields no events")
+	return true
+
+
+func test_osu_lazy_slider_tail_beyond_cutoff() -> bool:
+	var raw: Array[Vector2] = [Vector2.ZERO, Vector2(40.0, 0.0)]
+	var events: Array[float] = [1.0]
+	ok(not OsuIO._std_is_lazy(raw, Vector2.ZERO, 10.0, events), "a tail outside the cutoff is not lazy")
+	return true
+
+
+func test_osu_slide_validator() -> bool:
+	# trace_pts 是单位圆坐标：起点 (1,0)，终点 (0,1) 即 tail_u = 90°。
+	var parts: Array = [{"min_ms": 100.0}]
+	var valid: Array[Dictionary] = [
+		{"x": 1.0, "y": 0.0, "db": 0.0},
+		{"x": 0.70710678, "y": 0.70710678, "db": 0.5},
+		{"x": 0.0, "y": 1.0, "db": 1.0},
+	]
+	ok(OsuIO._std_slide_valid(valid, 90.0, parts, 500.0, 1.4), "well-formed slide passes")
+	ok(not OsuIO._std_slide_valid([], 90.0, parts, 500.0, 1.4), "empty trace fails")
+	var zero: Array[Dictionary] = [
+		{"x": 0.0, "y": 0.0, "db": 0.0},
+		{"x": 0.0, "y": 0.0, "db": 0.1},
+	]
+	ok(not OsuIO._std_slide_valid(zero, 0.0, parts, 500.0, 1.4), "degenerate trace fails")
+	ok(not OsuIO._std_slide_valid(valid, 270.0, parts, 500.0, 1.4), "wrong tail fails")
+	ok(not OsuIO._std_slide_valid(valid, 90.0, [{"min_ms": 0.0}], 500.0, 1.4), "zero part duration fails")
+	ok(not OsuIO._std_slide_valid(valid, 90.0, parts, 50.0, 1.4), "parts longer than the slide fail")
 	return true
 
 

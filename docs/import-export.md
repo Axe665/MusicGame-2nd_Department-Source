@@ -20,7 +20,7 @@
 ### 基本映射
 
 - **circle** → 环上的 Tap，角度为连续的 u。
-- **slider** → 环内平面 Path：头部是星头按键，之后沿轨迹移动，尾部进入尾区后按判定偏移结算。lazy 或过短的滑条 → Hold。
+- **slider** → 环内平面 Path：头部是星头按键，之后沿轨迹移动，尾部进入尾区后按判定偏移结算。事件点都不需要移动光标的 lazy 滑条、以及过短的滑条 → Hold。
 - **spinner** 跳过。
 - 不做 8 轨吸附，也没有全平面模式。
 - 同时解析 offset、BPM 和 B / L / C / P 曲线采样。
@@ -42,12 +42,7 @@
 - 带 Sentakki 式的 wait 阶段：wait 从 1 拍开始减半，低于 0.5 拍时退回 Hold。
 - 轨迹按弧长匀速采样。
 - 生成的轨迹不是原图逐点复刻。
-
-### 宽度补偿
-
-Tap 和 Path 头的宽度按相邻音符的角度差和时间差自动加宽，密集流加宽，jump 收窄。无轨的环主要靠这一点来吸收 osu! 里在环上不可打的配置。
-
-> 待核实：旧版文档先后记录过 45–75° 和 52–110° 两个宽度范围，`core/osu_io.gd` 中没有找到对应的常量。
+- lazy 判定照 Sentakki：按 `tickDistance = 100 × SliderMultiplier × SV ÷ SliderTickRate` 生成 tick，外加每个 repeat 和尾判；只要有一个事件点离起点超过 `circleRadius × 2.4` 就不是 lazy，事件点之间弧线鼓出去不算。非 lazy 才转 Path。
 
 ### 鼠标保护
 
