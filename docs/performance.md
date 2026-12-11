@@ -201,7 +201,7 @@ Polygon 批次，后者在 4 个可见 Path 的实测里因为 GDScript 逐顶�
 - 密集方向提示：`visible_count > 24` 不再整条关掉箭头；活跃 Path 保持密间距，其余把
   箭头间距放大到 3–7×，履带纹理仍只在非密集时画，箭头仍按 Path 合批提交。
 - 重叠：每条 Path 在 `PathStroke` 上缓存 8 档稳定明度，按叠放顺序单调加深；活跃 Path
-  固定最亮、最后绘制并加亮白描边，非活跃再压到 `0.82 × PATH_RELAY_DIM`。
+  固定最亮、最后绘制；非活跃再压到 `0.82 × PATH_RELAY_DIM`。
 - 擦除前沿：`set_path_erased_to` 的量化从 1/128 提到 1/256，`path_cuts` 版本号和
   `visual_fraction` 缓动不变。
 - 真机回归（Vulkan - Forward Mobile - RADV NAVI33，`playtest_fx --notes=1000 --keys=200

@@ -5223,14 +5223,9 @@ func _draw_path_trail(canvas: Control, chart: Chart, note: Note, t: float, proje
 			continue
 		var run_offset: float = run_offsets[i] if i < run_offsets.size() else 0.0
 		if visible_count > 1:
-			# 活跃 Path 的白描边更亮更宽，重叠时始终压在其它轨迹上面。
-			var outline_alpha := 0.34
-			var outline_pad := 8.0
-			if active:
-				outline_alpha = 0.72
-				outline_pad = 10.0
-			canvas.draw_polyline(piece, Color(1, 1, 1, outline_alpha * trail_dim),
-				band_width * 1.7 + outline_pad, true)
+			# 重叠时统一加一圈白描边；活跃 Path 不再额外加亮加宽。
+			canvas.draw_polyline(piece, Color(1, 1, 1, 0.34 * trail_dim),
+				band_width * 1.7 + 8.0, true)
 		var edge_width := band_width * 1.7 + 4.0
 		NoteBand.draw_strip(canvas, _path_band(stroke, i, piece, edge_width),
 			NoteSkin.path_edge(edge_width), Color(1, 1, 1, trail_dim))
