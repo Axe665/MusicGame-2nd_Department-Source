@@ -74,6 +74,8 @@ func _initialize() -> void:
 		"test_native_path_geometry_diff",
 		"test_native_fx_geometry_diff",
 		"test_native_render_geometry_diff",
+		"test_native_aa_batch_diff",
+		"test_native_band_merge",
 		"test_native_rects",
 		"test_audio_duck_sources",
 		"test_prewarm_visuals",
@@ -2043,6 +2045,292 @@ func test_native_fx_geometry_diff() -> bool:
 	preview.free()
 	return true
 
+
+
+## ── 抗锯齿折线合批 ────────────────────────────────────────────────
+## 引擎 RendererCanvasCull::canvas_item_add_polyline 的 GDScript 移植，只用于对照测试。
+const AA_FEATHER := 1.25
+
+
+func _aa_ref_width(width: float) -> float:
+	if width > 0.0:
+		if width <= AA_FEATHER * 2.0 + 0.00001:
+			return width * 0.5
+		if width <= AA_FEATHER * 4.0 + 0.00001:
+			return lerpf(width * 0.5, width - AA_FEATHER * 0.5,
+				(width - AA_FEATHER * 2.0) / (AA_FEATHER * 2.0))
+		return width - AA_FEATHER * 0.5
+	return width
+
+
+func _aa_ref_edge_offset(segment: Vector2, previous: Vector2) -> Vector2:
+	var bisector := (previous * segment.length() - segment * previous.length()).normalized()
+	var length := 1.0
+	var angle := atan2(bisector.cross(previous), bisector.dot(previous))
+	var sin_angle := sin(angle)
+	if absf(sin_angle) >= 0.00001 and not segment.is_equal_approx(previous):
+		length = clampf(1.0 / sin_angle, -3.0, 3.0)
+	else:
+		bisector = segment.orthogonal()
+	if bisector.is_zero_approx():
+		bisector = segment.orthogonal()
+	return bisector * length
+
+
+func _aa_ref_segment_dir(points: PackedVector2Array, index: int, previous: Vector2) -> Vector2:
+	if index == points.size() - 1:
+		return previous
+	var direction := (points[index + 1] - points[index]).normalized()
+	return previous if direction.is_zero_approx() else direction
+
+
+## 一条 AA 折线的三个 triangle strip，直接展开成 (points, colors, indices)。
+func _aa_ref_stroke(points: PackedVector2Array, width: float, color: Color) -> Dictionary:
+	var count := points.size()
+	var out_points := PackedVector2Array()
+	var out_colors := PackedColorArray()
+	var indices := PackedInt32Array()
+	if count < 2:
+		return {"points": out_points, "colors": out_colors, "indices": indices}
+	width = _aa_ref_width(width)
+	var loop := points[0].is_equal_approx(points[count - 1])
+	var first_dir := Vector2.ZERO
+	var last_dir := Vector2.ZERO
+	for i in range(1, count):
+		first_dir = (points[i] - points[i - 1]).normalized()
+		if not first_dir.is_zero_approx():
+			break
+	for i in range(count - 1, 0, -1):
+		last_dir = (points[i] - points[i - 1]).normalized()
+		if not last_dir.is_zero_approx():
+			break
+	var mid_count := count * 2 if loop else count * 2 + 4
+	var side_count := count * 2 if loop else count * 2 + 5
+	var mid := PackedVector2Array()
+	var left := PackedVector2Array()
+	var right := PackedVector2Array()
+	var mid_colors := PackedColorArray()
+	var left_colors := PackedColorArray()
+	var right_colors := PackedColorArray()
+	mid.resize(mid_count)
+	left.resize(side_count)
+	right.resize(side_count)
+	mid_colors.resize(mid_count)
+	left_colors.resize(side_count)
+	right_colors.resize(side_count)
+	var border_size := AA_FEATHER * width if width < 1.0 else AA_FEATHER
+	var fade := Color(color.r, color.g, color.b, 0.0)
+	var previous := Vector2.ZERO
+	for i in count:
+		var is_first := i == 0
+		var is_last := i == count - 1
+		var segment := _aa_ref_segment_dir(points, i, previous)
+		if is_first and loop:
+			previous = last_dir
+		elif is_last and loop:
+			previous = first_dir
+		var edge_base: Vector2
+		if is_first and not loop:
+			edge_base = first_dir.orthogonal()
+		elif is_last and not loop:
+			edge_base = last_dir.orthogonal()
+		else:
+			edge_base = _aa_ref_edge_offset(segment, previous)
+		var edge := edge_base * (width * 0.5)
+		var border := edge_base * border_size
+		var pos := points[i]
+		var j := i * 2 + (0 if loop else 2)
+		mid[j] = pos + edge
+		mid[j + 1] = pos - edge
+		left[j] = pos + edge
+		left[j + 1] = pos + edge + border
+		right[j] = pos - edge
+		right[j + 1] = pos - edge - border
+		mid_colors[j] = color
+		mid_colors[j + 1] = color
+		left_colors[j] = color
+		left_colors[j + 1] = fade
+		right_colors[j] = color
+		right_colors[j + 1] = fade
+		if is_first and not loop:
+			var begin := -segment * border_size
+			mid[0] = pos + edge + begin
+			mid[1] = pos - edge + begin
+			mid_colors[0] = fade
+			mid_colors[1] = fade
+			left[0] = pos + edge + begin
+			left[1] = pos + edge + begin + border
+			left_colors[0] = fade
+			left_colors[1] = fade
+			right[0] = pos - edge + begin
+			right[1] = pos - edge + begin - border
+			right_colors[0] = fade
+			right_colors[1] = fade
+		if is_last and not loop:
+			var end := previous * border_size
+			var at := count * 2 + 2
+			mid[at] = pos + edge + end
+			mid[at + 1] = pos - edge + end
+			mid_colors[at] = fade
+			mid_colors[at + 1] = fade
+			left[at] = pos + edge
+			left[at + 1] = pos + edge + end + border
+			left[at + 2] = pos + edge + end
+			left_colors[at] = color
+			left_colors[at + 1] = fade
+			left_colors[at + 2] = fade
+			right[at] = pos - edge
+			right[at + 1] = pos - edge + end - border
+			right[at + 2] = pos - edge + end
+			right_colors[at] = color
+			right_colors[at + 1] = fade
+			right_colors[at + 2] = fade
+		previous = segment
+	for strip in [[mid, mid_colors], [left, left_colors], [right, right_colors]]:
+		var strip_points: PackedVector2Array = strip[0]
+		var strip_colors: PackedColorArray = strip[1]
+		var base := out_points.size()
+		out_points.append_array(strip_points)
+		out_colors.append_array(strip_colors)
+		for i in range(strip_points.size() - 2):
+			if i % 2 == 0:
+				indices.append_array(PackedInt32Array([base + i, base + i + 1, base + i + 2]))
+			else:
+				indices.append_array(PackedInt32Array([base + i + 1, base + i, base + i + 2]))
+	return {"points": out_points, "colors": out_colors, "indices": indices}
+
+
+## aa_stack / aa_batch 的几何必须和引擎的抗锯齿三带一致（顶点、颜色、三角形顺序）。
+func test_native_aa_batch_diff() -> bool:
+	ok(NativeDraw.aa_batch_available(), "native draw extension exposes aa_batch")
+	var arc := PackedVector2Array()
+	for i in 9:
+		var a := -0.8 + float(i) * 0.21
+		arc.append(Vector2(cos(a), sin(a)) * 240.0 + Vector2(800, 450))
+	# 重复点：退化段回退到上一段方向。
+	var zig := PackedVector2Array([Vector2(10, 10), Vector2(60, 30), Vector2(60, 30),
+		Vector2(90, 120), Vector2(140, 40)])
+	# 闭合环：首尾相等时走 loop 分支（没有端头补点）。
+	var loop := PackedVector2Array()
+	for i in 9:
+		var a := TAU * float(i) / 8.0
+		loop.append(Vector2(cos(a), sin(a)) * 60.0 + Vector2(400, 400))
+	var line := PackedVector2Array([Vector2(0, 0), Vector2(120, 0)])
+	var strokes := [arc, zig, loop, line]
+	var widths := PackedFloat64Array([1.0, 2.0, 3.2, 6.0])
+	var colors := PackedColorArray([Color(1, 1, 1, 1), Color(1, 0.4, 0.2, 0.5),
+		Color(0.2, 0.6, 1, 0.9), Color(0, 0, 0, 0.3)])
+	var points := PackedVector2Array()
+	var offsets := PackedInt32Array()
+	for stroke in strokes:
+		offsets.append(points.size())
+		offsets.append(points.size() + (stroke as PackedVector2Array).size())
+		points.append_array(stroke)
+	var native := NativeDraw.aa_batch(points, offsets, widths, colors)
+	var want_points := PackedVector2Array()
+	var want_colors := PackedColorArray()
+	var want_indices := PackedInt32Array()
+	for s in strokes.size():
+		var one := _aa_ref_stroke(strokes[s], widths[s], colors[s])
+		var shift := want_points.size()
+		want_points.append_array(one["points"])
+		want_colors.append_array(one["colors"])
+		for index in (one["indices"] as PackedInt32Array):
+			want_indices.append(index + shift)
+	var got_points: PackedVector2Array = native.get("points", PackedVector2Array())
+	var got_colors: PackedColorArray = native.get("colors", PackedColorArray())
+	var got_indices: PackedInt32Array = native.get("indices", PackedInt32Array())
+	eq(got_points.size(), want_points.size(), "aa_batch vertex count")
+	eq(got_indices.size(), want_indices.size(), "aa_batch index count")
+	var worst := 0.0
+	for i in mini(got_points.size(), want_points.size()):
+		worst = maxf(worst, got_points[i].distance_to(want_points[i]))
+	ok(worst < 0.001, "aa_batch vertices match the engine formula (worst %.6f px)" % worst)
+	var color_ok := got_colors.size() == want_colors.size()
+	if color_ok:
+		for i in got_colors.size():
+			if got_colors[i] != want_colors[i]:
+				color_ok = false
+				break
+	ok(color_ok, "aa_batch vertex colors match the engine formula")
+	var index_ok := got_indices.size() == want_indices.size()
+	if index_ok:
+		for i in got_indices.size():
+			if got_indices[i] != want_indices[i]:
+				index_ok = false
+				break
+	ok(index_ok, "aa_batch triangles keep the engine order (middle, left, right)")
+	# 同一条折线叠几条描边：等价于把同一条折线重复放进 aa_batch。
+	var stack := NativeDraw.aa_stack(arc, PackedFloat64Array([1.0, 2.0, 3.2]),
+		PackedColorArray([Color(1, 1, 1, 1), Color(1, 0, 0, 0.5), Color(0, 0, 1, 0.25)]))
+	var stack_wanted := _aa_ref_stroke(arc, 1.0, Color(1, 1, 1, 1))
+	var stack_points: PackedVector2Array = stack_wanted["points"]
+	for pair in [[2.0, Color(1, 0, 0, 0.5)], [3.2, Color(0, 0, 1, 0.25)]]:
+		var extra := _aa_ref_stroke(arc, pair[0], pair[1])
+		stack_points.append_array(extra["points"])
+	eq((stack["points"] as PackedVector2Array).size(), stack_points.size(), "aa_stack vertex count")
+	var stack_worst := 0.0
+	for i in mini((stack["points"] as PackedVector2Array).size(), stack_points.size()):
+		stack_worst = maxf(stack_worst, (stack["points"] as PackedVector2Array)[i].distance_to(stack_points[i]))
+	ok(stack_worst < 0.001, "aa_stack vertices match the engine formula (worst %.6f px)" % stack_worst)
+	return true
+
+
+## 音符条带合批：色芯/白边的顶点必须和 strip() 逐位相同，只有 u 换成图集列。
+func test_native_band_merge() -> bool:
+	ok(NativeDraw.band_merge_available(), "native draw extension exposes band_merge")
+	var points := PackedVector2Array()
+	for i in 7:
+		var a := -0.5 + float(i) * 0.18
+		points.append(Vector2(cos(a) * 300.0, sin(a) * 180.0) + Vector2(800, 450))
+	var core_u := 1.5 / 8.0
+	var edge_u := 5.5 / 8.0
+	var core_color := Color(1, 0.2, 0.3, 0.94)
+	var edge_color := Color(1, 1, 1, 0.8)
+	var glow_color := Color(1, 0.2, 0.3, 0.3)
+	var batch := NativeDraw.band_merge(points, 5.0, 8.0, core_color, edge_color, core_u, edge_u,
+		26.0, glow_color)
+	var verts: PackedVector2Array = batch.get("points", PackedVector2Array())
+	var batch_colors: PackedColorArray = batch.get("colors", PackedColorArray())
+	var uvs: PackedVector2Array = batch.get("uvs", PackedVector2Array())
+	var indices: PackedInt32Array = batch.get("indices", PackedInt32Array())
+	var count := points.size() * 2
+	eq(verts.size(), count * 3, "band_merge: glow + core + edge strips")
+	eq(uvs.size(), verts.size(), "band_merge: one uv per vertex")
+	eq(indices.size(), (points.size() - 1) * 6 * 3, "band_merge: three quad strips")
+	# 底光是不带抗锯齿的单带，采样纯白列。
+	var glow_ok := true
+	for i in count:
+		if uvs[i] != Vector2(core_u, 0.5) or batch_colors[i] != glow_color:
+			glow_ok = false
+			break
+	ok(glow_ok, "band_merge: glow strip samples the white column")
+	# 色芯/白边的顶点与 strip() 逐位相同；白边的 v 保持 0..1（列图集不改行）。
+	var core_ref := NativeDraw.strip(points, 5.0)
+	var edge_ref := NativeDraw.strip(points, 8.0)
+	var core_points: PackedVector2Array = core_ref["points"]
+	var edge_points: PackedVector2Array = edge_ref["points"]
+	var same := true
+	var uv_ok := true
+	for i in count:
+		if verts[count + i] != core_points[i] or verts[count * 2 + i] != edge_points[i]:
+			same = false
+			break
+		if batch_colors[count + i] != core_color or batch_colors[count * 2 + i] != edge_color:
+			same = false
+			break
+		if uvs[count + i] != Vector2(core_u, 0.5):
+			uv_ok = false
+			break
+		if uvs[count * 2 + i] != Vector2(edge_u, (edge_ref["uvs"] as PackedVector2Array)[i].y):
+			uv_ok = false
+			break
+	ok(same, "band_merge: core and edge vertices match strip()")
+	ok(uv_ok, "band_merge: uvs pick the white column for the core and keep 0..1 for the edge")
+	var glow_indices := (points.size() - 1) * 6
+	ok(indices[glow_indices] == count and indices[glow_indices + 5] == count + 2,
+		"band_merge: core strip follows the glow strip in the index buffer")
+	return true
 
 
 ## 新增原生几何（弧采样/Path 本地点/成对条带/星形/箭头/轨迹分段）与 GDScript 逐元素一致。

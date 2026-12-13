@@ -214,6 +214,59 @@ static func sparks(ring: PackedVector2Array, gaps: PackedByteArray,
 		octagon, ring_transform, camera_transform, projection, viewport_size)
 
 
+## 抗锯齿折线合批：offsets 每两条一组，第 s 条折线是 points[offsets[2s] .. offsets[2s+1])。
+## 折线之间可以共用点（同一段弧上叠几条不同宽度的描边），不必复制点。
+## 返回 {points, colors, uvs, indices}，UV 落在 v=0（默认白色贴图行）。
+## 几何和引擎抗锯齿三带逐顶点相同（见 addons/tamaki_draw/README.md）。
+static func aa_batch_available() -> bool:
+	return available() and _backend.has_method("aa_batch")
+
+
+static func aa_batch(points: PackedVector2Array, offsets: PackedInt32Array,
+		widths: PackedFloat64Array, colors: PackedColorArray) -> Dictionary:
+	if not aa_batch_available():
+		return {}
+	return _backend.aa_batch(points, offsets, widths, colors)
+
+
+## 同一条折线上的多条描边（描边/填充/高光）合成一批：widths/colors 一一对应。
+static func aa_stack_available() -> bool:
+	return available() and _backend.has_method("aa_stack")
+
+
+static func aa_stack(points: PackedVector2Array, widths: PackedFloat64Array,
+		colors: PackedColorArray) -> Dictionary:
+	if not aa_stack_available():
+		return {}
+	return _backend.aa_stack(points, widths, colors)
+
+
+## 轨道光带整批 AA：和 glow_lines 同样的几何/颜色，但直接输出一个 triangle array。
+static func glow_lines_aa(projected: PackedVector2Array, steps: int,
+		light_alpha: PackedFloat64Array, light_colors: PackedColorArray,
+		band_lighten: PackedFloat64Array, band_alpha: PackedFloat64Array,
+		band_widths: PackedFloat64Array) -> Dictionary:
+	if not available() or not _backend.has_method("glow_lines_aa"):
+		return {}
+	return _backend.glow_lines_aa(projected, steps, light_alpha, light_colors, band_lighten,
+		band_alpha, band_widths)
+
+
+## 音符条带合批：底光（glow_width<=0 时不画）+ 色芯 + 白边，一张按列拼的图集一次提交。
+## core_u/edge_u 是图集里纯白列和横截面列的采样位置。返回 {points, colors, uvs, indices}。
+static func band_merge_available() -> bool:
+	return available() and _backend.has_method("band_merge")
+
+
+static func band_merge(points: PackedVector2Array, core_half: float, edge_half: float,
+		core_color: Color, edge_color: Color, core_u: float, edge_u: float,
+		glow_width: float, glow_color: Color) -> Dictionary:
+	if not band_merge_available():
+		return {}
+	return _backend.band_merge(points, core_half, edge_half, core_color, edge_color, core_u,
+		edge_u, glow_width, glow_color)
+
+
 ## storyboard 逐帧状态求值器（TamakiStoryboardSampler）。旧库没有这个类时返回 null，
 ## 调用方回退到 GDScript 的 sample_flat()。
 static func storyboard_sampler() -> Object:

@@ -69,6 +69,26 @@ static func draw_strip(canvas: CanvasItem, strip: Dictionary, texture: Texture2D
 	_submit(canvas, strip, texture, color)
 
 
+## 一条音符的色芯 + 白边（+ 可选底光）合成一次提交。
+## atlas 是 NoteSkin.band_atlas() 的返回值 [texture, core_u, edge_u]：
+## 两个横截面共用这张按列拼的图集，色芯采样纯白列，所以只需一次 canvas_item_add_triangle_array。
+## 原生后端不可用时返回 false，调用方按原来的三次提交逐条画（顺序与画面不变）。
+static func draw_merged(canvas: CanvasItem, points: PackedVector2Array, core_width: float,
+		edge_width: float, atlas: Array, core_color: Color, edge_color: Color,
+		glow_width: float = 0.0, glow_color: Color = Color(0, 0, 0, 0)) -> bool:
+	if points.size() < 2:
+		return false
+	if not NativeDraw.band_merge_available():
+		return false
+	var batch := NativeDraw.band_merge(points, core_width * 0.5, edge_width * 0.5,
+		core_color, edge_color, atlas[1], atlas[2], glow_width, glow_color)
+	if batch.is_empty() or (batch["points"] as PackedVector2Array).is_empty():
+		return false
+	RenderingServer.canvas_item_add_triangle_array(canvas.get_canvas_item(), batch["indices"],
+		batch["points"], batch["colors"], batch["uvs"], [], [], (atlas[0] as Texture2D).get_rid())
+	return true
+
+
 ## 内外两条边已知的带（Hold 身体、Limit 墙）：inner/outer 一一对应，v=0 在 inner。
 static func draw_pairs(canvas: CanvasItem, inner: PackedVector2Array, outer: PackedVector2Array, texture: Texture2D, color: Color) -> void:
 	var count := mini(inner.size(), outer.size())
