@@ -156,6 +156,8 @@ godot --headless --path . res://tests/perf_harness.tscn -- \
 `--scenario=playtest_fx` 测特效全开：PERFECT 光扇 + 命中脉冲 + 粒子，每帧都有命中（各项预算打满）。
 
 每个场景还会输出 `PERF <scenario>.pipeline_compilations=canvas,mesh,surface,draw,specialization` 以及 `vram_mb`、`tex_mb`，是该场景 warmup 前到采样后的增量；headless 没有光栅化，这五个数都是 0，但照常输出。同样的 `--notes/--keys/--frames` 重跑，`sections` 与这组增量应当一致（帧时间 p50/p95 允许抖动）。
+每个场景还打印采样窗口最后一帧的 `draw_calls`、`primitives`（`Performance.RENDER_*`）与 `rs_draw_calls`、`rs_primitives`（`RenderingServer.RENDERING_INFO_*` 的同一量，两边并排方便核对）、`video_mem_mb`；headless 下这些都读作 0，要判断绘制压力必须在有渲染器时跑。
+`--gpu` 配真机（不要加 `--headless`）额外打印 `gpu_busy_pct`，即 `/sys/class/drm/card1/device/gpu_busy_percent` 的 amdgpu 占用率；读不到（非 Linux、非 amdgpu）就是 `n/a`。
 `--probe-clock` 把时间推进换成固定毫秒步长（默认 1000/60 ms，可用 `--probe-step-ms=` 调整），按谱面 BPM 换算成拍；试玩场景本来就由测试直接写 `time_beat`，这个开关只是让「每帧前进多少拍」显式化，默认关闭时行为不变。合成谱是 120 BPM，旧的每帧 1/60 拍等于 8.333 ms，用 `--probe-step-ms=8.333` 可复现旧节奏。
 
 `tests/` 下还有这些工具：

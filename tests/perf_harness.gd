@@ -13,6 +13,8 @@ extends Control
 ##   --budget-ms=16.7                 交互场景 frame_p95 的绝对预算
 ##   --probe-clock                    按固定毫秒推进时间，而不是每帧固定 1/60 拍
 ##   --probe-step-ms=16.7             --probe-clock 的步长（默认 1000/60）
+##   --gpu                            真机模式：不要加 --headless，每个场景额外打印
+##                                    gpu_busy_pct（amdgpu 占用率，读不到就是 n/a）
 ##
 ## 输出稳定、可 grep：`PERF <scenario>.<metric>=<number>`，末尾 `PERF_TOTAL ok=`。
 ## 每个场景额外输出 pipeline_compilations / vram_mb / tex_mb 的增量（warmup 前 → 采样后）。
@@ -89,6 +91,7 @@ var _probe_clock := false
 var _probe_step_ms := 1000.0 / 60.0
 ## --preset=high|mid|low|ultra 和重复的 --set=key=value，用来模拟用户画质选择。
 var _preset := ""
+var _gpu := false
 var _overrides: Dictionary = {}
 var _main: Control = null
 var _failures: Array[String] = []
@@ -171,6 +174,8 @@ func _parse_args() -> void:
 				_probe_step_ms = float(value)
 			"preset":
 				_preset = value
+			"gpu":
+				_gpu = true
 			"set":
 				var kv := value.split("=", true, 1)
 				if kv.size() == 2:
@@ -257,6 +262,8 @@ func _run(scenario: String) -> void:
 		_:
 			print("PERF_SKIP unknown scenario %s" % scenario)
 	_print_render_delta(scenario, before)
+	if _gpu:
+		_print_gpu_busy(scenario)
 
 
 ## 渲染侧只读计数：5 类管线编译 + 显存/纹理内存。
@@ -281,6 +288,26 @@ func _print_render_delta(scenario: String, before: Dictionary) -> void:
 	print("PERF %s.pipeline_compilations=%s" % [scenario, ",".join(parts)])
 	print("PERF %s.vram_mb=%.2f" % [scenario, float(int(after["vram"]) - int(before["vram"])) / 1048576.0])
 	print("PERF %s.tex_mb=%.2f" % [scenario, float(int(after["tex"]) - int(before["tex"])) / 1048576.0])
+
+
+## --gpu：读 amdgpu 的占用率（驱动按窗口统计，一个场景一次就够）。
+## 双显卡机器上真正干活的不一定是 card0，取所有 amdgpu 里最忙的那个。
+## 用 get_line 而不是 FileAccess.get_file_as_string：sysfs 文件 get_length() 报 4096，
+## 整读会报 `r != len` 并返回空串。
+func _print_gpu_busy(scenario: String) -> void:
+	var busy := -1
+	if OS.get_name() == "Linux":
+		for i in 8:
+			var file := FileAccess.open("/sys/class/drm/card%d/device/gpu_busy_percent" % i, FileAccess.READ)
+			if file == null:
+				continue
+			var text := file.get_line().strip_edges()
+			if text.is_valid_int():
+				busy = maxi(busy, int(text))
+	if busy < 0:
+		print("PERF %s.gpu_busy_pct=n/a" % scenario)
+		return
+	print("PERF %s.gpu_busy_pct=%d" % [scenario, busy])
 
 
 ## 第 count 帧应处的拍偏移。默认沿用每帧 1/60 拍；--probe-clock 时按固定
@@ -650,6 +677,16 @@ func _sample(tag: String, step: Callable = Callable()) -> void:
 	for key in rows:
 		_metrics["%s.%s" % [tag, key]] = rows[key]
 		print("PERF %s.%s=%s" % [tag, key, _fmt(rows[key])])
+	# 渲染侧单帧读数（不是增量，采样窗口最后一帧）。Performance 与 RenderingServer
+	# 两套都打：headless 没有光栅化，通常两边都是 0，真机上才需要它们来判断绘制压力。
+	for pair in [
+		["draw_calls", Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME)],
+		["rs_draw_calls", RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_DRAW_CALLS_IN_FRAME)],
+		["primitives", Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME)],
+		["rs_primitives", RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_PRIMITIVES_IN_FRAME)],
+	]:
+		print("PERF %s.%s=%d" % [tag, pair[0], int(pair[1])])
+	print("PERF %s.video_mem_mb=%.2f" % [tag, Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED) / 1048576.0])
 	if not _seen_tags.has(tag):
 		_seen_tags.append(tag)
 	if _budget_ms > 0.0 and frame_p95 > _budget_ms:
