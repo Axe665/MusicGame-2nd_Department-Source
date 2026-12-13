@@ -1534,6 +1534,10 @@ func _update_transform(beat: float) -> bool:
 		tilt_y = 0.0
 		ellipse = 1.0
 	var key := "%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f" % [rotation, tilt_x, tilt_y, zoom, ellipse, dolly, _tilt.x, _tilt.y]
+	# HUD 布局用不含鼠标倾斜的变换：倾斜每帧都在变，跟着它重排会让长曲名
+	# 每帧重建 TextLine（这首日文长曲名实测 ~50ms/次）。
+	_hud_view_key = "%.3f|%.3f|%.3f|%.3f|%.3f|%.3f" % [rotation, tilt_x, tilt_y, zoom, ellipse, dolly]
+	_hud_transform = ring_transform(rotation, tilt_x, tilt_y, zoom * PLAY_RING_SCALE, ellipse, Vector2.ZERO)
 	if key == _last_view_key:
 		return false
 	_last_view_key = key
@@ -8297,14 +8301,15 @@ func _draw_play_combo_layer(canvas: Control) -> void:
 		_draw_combo(canvas, UITheme.bold_font(), center, s, 78.0 * s, 2, op)
 		return
 	# 右侧：和 _draw_hud_score_column 同一套列起点与纵向排布。
-	var margin := 14.0 * s
-	var ring_r := _hud_ring_radius(get_time_beat()) * 1.2
-	var gap := 20.0 * s
-	var right_x := center.x + ring_r + gap
+	# 列布局不跟鼠标倾斜走（见 _hud_layout），连击也要用同一份，否则差几像素。
+	var metrics := _hud_column_metrics()
+	if metrics.is_empty():
+		return
+	var right_x: float = metrics["right_x"]
 	var acc_size := int(round(38.0 * s))
 	var label_row := 24.0 * s
 	var height := label_row + float(acc_size) + 8.0 * s + 50.0 * s
-	var top_y := center.y - height * 0.5
+	var top_y: float = float(metrics["center"].y) - height * 0.5
 	var combo_y := top_y + label_row + float(acc_size) + 8.0 * s + 34.0 * s
 	_draw_combo(canvas, UITheme.bold_font(), Vector2(right_x, combo_y), s, 34.0 * s, 0, op)
 
@@ -8443,16 +8448,29 @@ func _draw_hud_score_column(canvas: Control, x: float, col_w: float, center_y: f
 ## 直接用当帧投影会让「曲名省略成几个字」跟着鼠标来回跳。
 ## 按「设计半径 + 视口尺寸」缓存一次布局：尺寸不变就不重算。
 var _hud_layout_cache: Dictionary = {}
+## HUD 布局用的「无鼠标倾斜」变换与视图键：鼠标一动就让列宽变 1px 会重排长曲名。
+var _hud_transform: Transform3D = Transform3D.IDENTITY
+var _hud_view_key: String = ""
 
 
 func _hud_layout() -> Dictionary:
-	var key := "%d|%dx%d|%s" % [int(_max_design_radius), roundi(size.x), roundi(size.y), _last_view_key]
+	_ensure_design_radius(get_chart())
+	var key := "%d|%dx%d|%s" % [int(_max_design_radius), roundi(size.x), roundi(size.y), _hud_view_key]
 	if _hud_layout_cache.has(key):
 		return _hud_layout_cache[key]
-	var center := project_design(Vector2.ZERO)
+	var center := size * 0.5
+	var ring := minf(size.x, size.y) * 0.44
+	if _camera != null and _camera.is_inside_tree() and _max_design_radius > 0.0:
+		if _hud_view_key.is_empty():
+			center = project_design(Vector2.ZERO)
+			ring = _hud_ring_radius(0.0)
+		else:
+			var design_radius := _max_design_radius / PLAY_RING_SCALE
+			center = _camera.unproject_position(_hud_transform * Vector3.ZERO)
+			var edge := _camera.unproject_position(_hud_transform * Vector3(design_radius, 0.0, 0.0))
+			ring = center.distance_to(edge)
 	if not _valid_point(center):
 		center = size * 0.5
-	var ring := _hud_ring_radius(0.0)
 	if ring <= 1.0:
 		ring = minf(size.x, size.y) * 0.44
 	var layout := {"center": center, "ring": ring}
