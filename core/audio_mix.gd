@@ -28,8 +28,8 @@ class StreamDecoder:
 	var _pid: int = -1
 	var _stream: Object = null
 	var _stopped := true
-	## 已经推进原生环的源帧数（解码线程写、主线程只读）。起播前用它等环读够，
-	## 否则 ffmpeg 启动的几十毫秒会被听成音画偏移，倍速下还会被放大。
+	## 自上次清环以来推进原生环的源帧数（解码线程写、主线程只读）。
+	## 播放中只是环占用的上界（这里不跟踪消费）；起播前用它当预读的兜底判据。
 	var pushed_frames: int = 0
 
 	## 重新起一条解码流；先停掉上一条（seek 也走这里）。
@@ -83,6 +83,18 @@ class StreamDecoder:
 			if _stopped:
 				return
 		stream.call("end_music_stream", generation)
+
+	## 环被清空/换流时清零，让 pushed_frames 表示「自上次清环以来」。
+	## 原生 reset_music_stream() 只动环，不会通知这里，所以清环的调用方必须调这个。
+	func reset() -> void:
+		pushed_frames = 0
+
+	## 环里还有多少帧没被音频线程消费。原生 getter 优先；没有它（旧库/无扩展）时退回
+	## pushed_frames——那是上界（播放中不跟踪消费），只在起播前当预读判据用。
+	func buffered_frames() -> int:
+		if _stream != null and _stream.has_method("get_music_buffered_frames"):
+			return int(_stream.call("get_music_buffered_frames"))
+		return pushed_frames
 
 	## 杀掉 ffmpeg（管道 EOF），等线程退出。seek/重开/退出都先调它。
 	func stop() -> void:

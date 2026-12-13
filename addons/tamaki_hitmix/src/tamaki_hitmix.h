@@ -304,6 +304,8 @@ public:
 	void clear_music_stream();
 	int64_t get_music_stream_generation() const;
 	int get_music_resident_bytes() const;
+	// 环里尚未被音频线程消费的帧数（head - tail）；起播前预读的判据。
+	int get_music_buffered_frames() const;
 };
 
 } // namespace godot
