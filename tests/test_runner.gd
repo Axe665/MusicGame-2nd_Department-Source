@@ -3515,6 +3515,11 @@ func test_music_prefill_gate() -> bool:
 	run._loaded_audio = wav
 	run._music_decoder.pushed_frames = 0
 	ok(not run._wait_music_prefill(0.0), "a timed-out prefill reports failure")
+	# 没有原生 getter 时（Windows 旧库/无扩展）读的是「自上次清环以来推送的帧数」。
+	run._music_decoder.pushed_frames = 4800
+	eq(run._music_decoder.buffered_frames(), 4800, "fallback counts frames since the last reset")
+	run._music_decoder.reset()
+	eq(run._music_decoder.buffered_frames(), 0, "a ring reset clears the fallback counter")
 	run._music_decoder.pushed_frames = roundi(Playtest.UNIFIED_PREFILL_SEC * AudioServer.get_mix_rate()) + 64
 	ok(run._wait_music_prefill(0.0), "a full ring reports success")
 	ok(run._wait_music_prefill(10.0), "starting past the source end needs no prefill")

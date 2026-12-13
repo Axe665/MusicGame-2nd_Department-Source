@@ -162,6 +162,7 @@ void TamakiHitStream::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("clear_music_stream"), &TamakiHitStream::clear_music_stream);
 	ClassDB::bind_method(D_METHOD("get_music_stream_generation"), &TamakiHitStream::get_music_stream_generation);
 	ClassDB::bind_method(D_METHOD("get_music_resident_bytes"), &TamakiHitStream::get_music_resident_bytes);
+	ClassDB::bind_method(D_METHOD("get_music_buffered_frames"), &TamakiHitStream::get_music_buffered_frames);
 }
 
 void TamakiHitPlayback::_bind_methods() {
@@ -1436,6 +1437,18 @@ int TamakiHitStream::get_music_resident_bytes() const {
 		bytes += (int)(layer->music->pcm.size() * sizeof(int16_t));
 	}
 	return bytes;
+}
+
+// 环里还有多少帧没被音频线程消费：起播前的「垫满」判据。
+// 不能用生产者的累计推送数——reset_music_stream() 会把 tail 追到 head 清空环，累计数却不动。
+int TamakiHitStream::get_music_buffered_frames() const {
+	hitmix::MusicRing *r = layer->stream.load(std::memory_order_acquire);
+	if (r == nullptr) {
+		return 0;
+	}
+	const uint64_t head = r->head.load(std::memory_order_acquire);
+	const uint64_t tail = r->tail.load(std::memory_order_acquire);
+	return head > tail ? (int)(head - tail) : 0;
 }
 
 void TamakiHitStream::reset_at(double p_sec) {
