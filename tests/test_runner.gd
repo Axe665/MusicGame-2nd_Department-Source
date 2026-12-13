@@ -12641,8 +12641,8 @@ func test_note_skin_textures() -> bool:
 	var cap_img := cap.get_image()
 	ok(cap_img.get_pixel(0, NoteSkin.BAND_H / 2).a < 0.01, "hold cap keeps its core transparent")
 	ok(cap_img.get_pixel(0, 0).a > 0.0 and cap_img.get_pixel(0, 0).r > 0.8, "hold cap rim is white, not black")
-	ok(Preview3D.HOLD_HEAD_STROKE > 0.1 and Preview3D.HOLD_HEAD_STROKE < 1.5,
-		"the hold head carries one extra stroke that the tail lacks")
+	ok(Preview3D.HOLD_TAIL_CAP_STRENGTH > 0.2 and Preview3D.HOLD_TAIL_CAP_STRENGTH < 1.0,
+		"the hold tail reuses the head cap at a dimmer strength")
 	var ball := NoteSkin.path_ball_base().get_image()
 	ok(ball.get_pixel(32, 32).a < 0.05, "path ball base leaves the core empty")
 	ok(ball.get_pixel(32, 2).a > 0.5, "path ball base keeps its dark ring")
