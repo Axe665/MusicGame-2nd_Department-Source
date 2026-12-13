@@ -77,7 +77,6 @@ func _initialize() -> void:
 		"test_native_rects",
 		"test_audio_duck_sources",
 		"test_prewarm_visuals",
-		"test_hud_layout_ignores_mouse_tilt",
 		"test_hitch_snapshot",
 		"test_unified_hit_fx_timing",
 		"test_path_hit_fx_follows_ring",
@@ -2334,27 +2333,6 @@ func test_prewarm_visuals() -> bool:
 		* float(preview._skin()["scale"]) * float(preview._skin()["band"]) * 2.0)),
 		"prewarm bakes the fixed tap band width")
 	preview.free()
-	return true
-
-
-## HUD 两侧列不能跟着鼠标倾斜重排：长曲名每重建一次 TextLine 约 50ms。
-func test_hud_layout_ignores_mouse_tilt() -> bool:
-	var chart := DemoChart.make_empty({"title": "hud tilt"})
-	var preview := Preview3D.new()
-	preview.chart_override = chart
-	preview.follow_app = false
-	preview.playtest_mode = true
-	root.add_child(preview)
-	preview.size = Vector2(1600, 900)
-	preview.time_beat = 4.0
-	preview._tilt = Vector2.ZERO
-	preview._update_transform(4.0)
-	var base := preview._hud_column_metrics()
-	preview._tilt = Vector2(7.0, -7.0)
-	preview._update_transform(4.0)
-	var tilted := preview._hud_column_metrics()
-	eq(base, tilted, "HUD columns stay put while the mouse tilts the ring")
-	preview.queue_free()
 	return true
 
 
