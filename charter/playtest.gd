@@ -190,6 +190,9 @@ var _auto_index: int = 0
 var _auto_cursor: Vector2 = Vector2.ZERO
 var _auto_hold_keys: Dictionary = {}   # note_id -> {"key": int, "end_ms": float}
 var _auto_key_phase: int = 0
+## 本帧的 AUTO 光标目标是「要滑过去」还是「直接贴上去」：Path/Bell/Seek 必须精确贴住，
+## Tap/Hold/待机只是演示位，用匀速滑过去才不会瞬移。
+var _auto_glide: bool = false
 ## One bounded batch is shared by all active paths; consuming one never steals
 ## a real movement from another path that overlaps it.
 var _path_motion_samples: Array[Dictionary] = []
@@ -234,6 +237,9 @@ var _replay_time_label: Label = null
 const AUTO_LEAD_MS := 8.0              # 比判定时间早这么多就按下（吃掉帧量化误差）
 const AUTO_RELEASE_MS := 60.0          # Hold 尾判之后再松手，避免被判成提前松开
 const AUTO_PREVIEW_MS := 900.0         # 光标提前多久开始预判下一个要点
+const AUTO_TAP_LEAD_MS := 300.0        # Tap/Hold 的光标提前多久从待机位靠过去
+const AUTO_TAP_TAIL_MS := 90.0         # 判定之后再停留多久，看起来像真的按了一下
+const AUTO_GLIDE_PX_PER_S := 3600.0    # Tap/Hold 与待机之间的匀速上限：演示要能看清位移
 const AUTO_KEY_A := 65                 # 'A'
 const AUTO_KEY_B := 66                 # 'B'
 var _judge_from: int = 0
@@ -1793,10 +1799,15 @@ static func hold_release_grace_alive(released_ms: float, now_ms: float) -> bool:
 	return now_ms - released_ms < HOLD_RELEASE_GRACE_MS
 
 
-func _auto_step(ms: float, beat: float, _delta: float) -> void:
+func _auto_step(ms: float, beat: float, delta: float) -> void:
 	if chart == null or _preview == null:
 		return
-	_auto_cursor = _auto_cursor_target(ms, beat)
+	var target := _auto_cursor_target(ms, beat)
+	if _auto_glide and delta > 0.0 and not _auto_cursor.is_zero_approx():
+		_auto_cursor = _auto_cursor.move_toward(target, AUTO_GLIDE_PX_PER_S * delta)
+	else:
+		# 精确目标（或刚开局还没有起点）：直接贴上去。
+		_auto_cursor = target
 	_preview.auto_cursor = _auto_cursor
 	if _record != null:
 		_record.add_move(ms, _unit_point(_auto_cursor))
@@ -1865,14 +1876,18 @@ func _auto_release_holds(ms: float) -> void:
 		_auto_hold_keys.erase(note_id)
 
 
-## AUTO 光标往哪放：Bell 的窗口很短先满足它，其次 Path 的身体期，否则待机。
+## AUTO 光标往哪放：窄 Seek 与 Bell 必须精确贴住（判定要位置），Path 贴着身体走，
+## Tap/Hold 只是演示位（判定只认按键时刻和角度），其余时间回待机位。
 func _auto_cursor_target(ms: float, beat: float) -> Vector2:
+	_auto_glide = false
 	var center: Vector2 = _preview.project_design(Vector2.ZERO)
 	if not center.is_finite():
 		center = Vector2.ZERO
 	var body := Vector2.INF
 	var bell_point := Vector2.INF
 	var seek_point := Vector2.INF
+	var tap_note: Note = null
+	var tap_gap := INF
 	var last := mini(_ordered_notes.size(), _judge_from + 64)
 	for i in range(maxi(0, _judge_from - 4), last):
 		var note := _ordered_notes[i]
@@ -1901,13 +1916,30 @@ func _auto_cursor_target(ms: float, beat: float) -> Vector2:
 			"path":
 				if not body.is_finite() and ms >= target - AUTO_PREVIEW_MS and ms <= end_ms + 120.0:
 					body = _auto_body_point(note, ms, beat, end_ms)
+			"tap", "hold":
+				# 判定不依赖光标位置（按键事件自带角度），但演示要看得见「手」落上去：
+				# 在窗口内挑离当前最近的一颗；Hold 判定之后还要按住到尾巴。
+				var hold_end := maxf(end_ms, target) if note.type == "hold" else target
+				if ms >= target - AUTO_TAP_LEAD_MS and ms <= hold_end + AUTO_TAP_TAIL_MS:
+					var gap := absf(ms - target)
+					if note.type == "hold" and ms >= target and ms <= hold_end:
+						gap = 0.0
+					if gap < tap_gap:
+						tap_gap = gap
+						tap_note = note
 	if seek_point.is_finite():
 		return _auto_avoid_red(seek_point, beat, center)
 	if bell_point.is_finite():
 		return _auto_avoid_red(bell_point, beat, center)
 	if body.is_finite():
 		return _auto_avoid_red(body, beat, center)
+	if tap_note != null:
+		var tap_point: Vector2 = _preview.note_head_screen(tap_note, beat)
+		if tap_point.is_finite():
+			_auto_glide = true
+			return _auto_avoid_red(tap_point, beat, center)
 	# 待机：圆心稍微偏一点，别挡住判定环上的东西。
+	_auto_glide = true
 	var idle := center
 	var rim: Vector2 = _preview.project_u(0.0, beat)
 	if rim.is_finite():
