@@ -100,6 +100,22 @@ public:
 	Dictionary circles(const PackedVector2Array &p_centers, const PackedFloat64Array &p_radii,
 			const PackedColorArray &p_colors) const;
 
+	Dictionary aa_batch(const PackedVector2Array &p_points, const PackedInt32Array &p_offsets,
+			const PackedFloat64Array &p_widths, const PackedColorArray &p_colors) const;
+
+	Dictionary aa_stack(const PackedVector2Array &p_points, const PackedFloat64Array &p_widths,
+			const PackedColorArray &p_colors) const;
+
+	Dictionary glow_lines_aa(const PackedVector2Array &p_projected, int p_steps,
+			const PackedFloat64Array &p_light_alpha, const PackedColorArray &p_light_colors,
+			const PackedFloat64Array &p_band_lighten, const PackedFloat64Array &p_band_alpha,
+			const PackedFloat64Array &p_band_widths) const;
+
+	Dictionary band_merge(const PackedVector2Array &p_points, double p_core_half,
+			double p_edge_half, const Color &p_core_color, const Color &p_edge_color,
+			double p_core_u, double p_edge_u, double p_glow_width,
+			const Color &p_glow_color) const;
+
 	Dictionary sparks(const PackedVector2Array &p_ring, const PackedByteArray &p_gaps,
 			const PackedFloat64Array &p_angles, const PackedFloat64Array &p_radii,
 			const PackedFloat64Array &p_sizes, const PackedFloat64Array &p_ages,

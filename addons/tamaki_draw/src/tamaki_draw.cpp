@@ -1,6 +1,8 @@
 #include "tamaki_draw.h"
 
 #include <cmath>
+#include <cstring>
+#include <vector>
 
 #include <godot_cpp/core/math.hpp>
 
@@ -44,6 +46,352 @@ inline bool sample_ring(const PackedVector2Array &p_ring, const PackedByteArray 
 	const real_t q = (real_t)(u - Math::floor(u));
 	r_point = p_ring[index].lerp(p_ring[(index + 1) % count], q) * (real_t)p_scale;
 	return true;
+}
+
+// ── 抗锯齿折线批 ──────────────────────────────────────────────────
+// 下面是 RendererCanvasCull::canvas_item_add_polyline 的逐行移植：一条 AA 折线在引擎里
+// 是「中间带 + 左羽化 + 右羽化」三个 triangle strip（三个 draw）。这里把三个 strip 展开成
+// 索引三角形，一帧里几十条折线合成一个 triangle array。顶点值、颜色、三角形顺序都不变，
+// 所以像素不变（tests/test_runner.gd 的 test_native_aa_batch_diff 守住这条）。
+const float AA_FEATHER = 1.25f;
+
+// 与 RendererCanvasCull::canvas_item_get_compensated_antialiasing_width 逐位相同
+// （引擎里这条 remap 走 float 重载，所以全程用 float）。
+inline float compensated_aa_width(float p_width) {
+	if (p_width > 0.0f) {
+		if (p_width <= (AA_FEATHER * 2.0f + CMP_EPSILON)) {
+			return p_width * 0.5f;
+		} else if (p_width <= (AA_FEATHER * 4.0f + CMP_EPSILON)) {
+			const float from = AA_FEATHER * 2.0f;
+			const float to = AA_FEATHER * 4.0f;
+			const float low = p_width * 0.5f;
+			const float high = p_width - AA_FEATHER * 0.5f;
+			const float weight = (p_width - from) / (to - from);
+			return low + (high - low) * weight;
+		}
+		return p_width - AA_FEATHER * 0.5f;
+	}
+	return p_width;
+}
+
+struct StripBuf {
+	std::vector<Vector2> pts;
+	std::vector<Color> cols;
+	std::vector<Vector2> uvs;
+
+	void clear() {
+		pts.clear();
+		cols.clear();
+		uvs.clear();
+	}
+};
+
+struct DrawBatch {
+	std::vector<Vector2> pts;
+	std::vector<Color> cols;
+	std::vector<Vector2> uvs;
+	std::vector<int32_t> idx;
+	bool with_uvs = true;
+	// 折线顶点的固定 uv（图集里的采样位置）。条带自带 uv，不受它影响。
+	real_t uv_u = 0.5f;
+	real_t uv_v = 0.0f;
+	// 单条折线的临时缓冲，跨折线复用。
+	StripBuf scratch;
+
+	int append_verts(const StripBuf &p_strip);
+	// triangle strip 展开（引擎的 AA 三带）。
+	void add_strip(const StripBuf &p_strip);
+	// 四边形带（NoteBand.strip 的拓扑：每段两个三角形）。
+	void add_band(const StripBuf &p_strip);
+	void add_polyline(const Vector2 *p_points, int p_count, const Color *p_colors,
+			int p_color_count, real_t p_width, bool p_aa);
+	Dictionary to_dict() const;
+};
+
+int DrawBatch::append_verts(const StripBuf &p_strip) {
+	const int base = (int)pts.size();
+	pts.insert(pts.end(), p_strip.pts.begin(), p_strip.pts.end());
+	cols.insert(cols.end(), p_strip.cols.begin(), p_strip.cols.end());
+	if (with_uvs) {
+		uvs.insert(uvs.end(), p_strip.uvs.begin(), p_strip.uvs.end());
+	}
+	return base;
+}
+
+void DrawBatch::add_strip(const StripBuf &p_strip) {
+	const int count = (int)p_strip.pts.size();
+	if (count < 3) {
+		return;
+	}
+	const int base = append_verts(p_strip);
+	for (int i = 0; i + 2 < count; ++i) {
+		// 三角带：偶数段 (i, i+1, i+2)，奇数段换一次绕序。
+		if ((i & 1) != 0) {
+			idx.push_back(base + i + 1);
+			idx.push_back(base + i);
+			idx.push_back(base + i + 2);
+		} else {
+			idx.push_back(base + i);
+			idx.push_back(base + i + 1);
+			idx.push_back(base + i + 2);
+		}
+	}
+}
+
+void DrawBatch::add_band(const StripBuf &p_strip) {
+	const int count = (int)p_strip.pts.size();
+	if (count < 4) {
+		return;
+	}
+	const int base = append_verts(p_strip);
+	for (int i = 0; i < count / 2 - 1; ++i) {
+		const int b = base + i * 2;
+		idx.push_back(b);
+		idx.push_back(b + 1);
+		idx.push_back(b + 2);
+		idx.push_back(b + 1);
+		idx.push_back(b + 3);
+		idx.push_back(b + 2);
+	}
+}
+
+Dictionary DrawBatch::to_dict() const {
+	PackedVector2Array out_pts;
+	PackedColorArray out_cols;
+	PackedVector2Array out_uvs;
+	PackedInt32Array out_idx;
+	out_pts.resize((int)pts.size());
+	out_cols.resize((int)cols.size());
+	out_idx.resize((int)idx.size());
+	if (!pts.empty()) {
+		memcpy(out_pts.ptrw(), pts.data(), pts.size() * sizeof(Vector2));
+		memcpy(out_cols.ptrw(), cols.data(), cols.size() * sizeof(Color));
+		memcpy(out_idx.ptrw(), idx.data(), idx.size() * sizeof(int32_t));
+	}
+	if (with_uvs) {
+		out_uvs.resize((int)uvs.size());
+		if (!uvs.empty()) {
+			memcpy(out_uvs.ptrw(), uvs.data(), uvs.size() * sizeof(Vector2));
+		}
+	}
+	Dictionary out;
+	out["points"] = out_pts;
+	out["colors"] = out_cols;
+	out["uvs"] = out_uvs;
+	out["indices"] = out_idx;
+	return out;
+}
+
+// 与 compute_polyline_edge_offset_clamped 逐位相同。
+inline Vector2 polyline_edge_offset_clamped(const Vector2 &p_segment_dir, const Vector2 &p_prev_dir) {
+	Vector2 bisector = (p_prev_dir * p_segment_dir.length() - p_segment_dir * p_prev_dir.length()).normalized();
+	float length = 1.0f;
+	const float angle = std::atan2(bisector.cross(p_prev_dir), bisector.dot(p_prev_dir));
+	const float sin_angle = std::sin(angle);
+	if (!Math::is_zero_approx(sin_angle) && !p_segment_dir.is_equal_approx(p_prev_dir)) {
+		length = 1.0f / sin_angle;
+		length = CLAMP(length, -3.0f, 3.0f);
+	} else {
+		bisector = p_segment_dir.orthogonal();
+	}
+	if (bisector.is_zero_approx()) {
+		bisector = p_segment_dir.orthogonal();
+	}
+	return bisector * length;
+}
+
+// 与 compute_polyline_segment_dir 逐位相同。
+inline Vector2 polyline_segment_dir(const Vector2 *p_points, int p_count, int p_index,
+		const Vector2 &p_prev_dir) {
+	if (p_index == p_count - 1) {
+		return p_prev_dir;
+	}
+	Vector2 dir = (p_points[p_index + 1] - p_points[p_index]).normalized();
+	if (dir.is_zero_approx()) {
+		dir = p_prev_dir;
+	}
+	return dir;
+}
+
+void DrawBatch::add_polyline(const Vector2 *p_points, int p_count, const Color *p_colors,
+		int p_color_count, real_t p_width, bool p_aa) {
+	if (p_count < 2 || (p_aa && p_width < 0.0f)) {
+		return;
+	}
+	if (p_aa) {
+		p_width = compensated_aa_width(p_width);
+	}
+	const bool loop = p_points[0].is_equal_approx(p_points[p_count - 1]);
+	Vector2 first_segment_dir;
+	Vector2 last_segment_dir;
+	for (int i = 1; i < p_count; ++i) {
+		first_segment_dir = (p_points[i] - p_points[i - 1]).normalized();
+		if (!first_segment_dir.is_zero_approx()) {
+			break;
+		}
+	}
+	for (int i = p_count - 1; i >= 1; --i) {
+		last_segment_dir = (p_points[i] - p_points[i - 1]).normalized();
+		if (!last_segment_dir.is_zero_approx()) {
+			break;
+		}
+	}
+
+	// AA：中间带 + 左右羽化；非 AA：一条 2N 顶点的带。
+	const int main_count = p_aa ? (loop ? p_count * 2 : p_count * 2 + 4) : p_count * 2;
+	const int side_count = p_aa ? (loop ? p_count * 2 : p_count * 2 + 5) : 0;
+	StripBuf &mid = scratch;
+	StripBuf left;
+	StripBuf right;
+	mid.pts.assign(main_count, Vector2());
+	mid.cols.assign(main_count, Color());
+	if (p_aa) {
+		left.pts.assign(side_count, Vector2());
+		left.cols.assign(side_count, Color());
+		right.pts.assign(side_count, Vector2());
+		right.cols.assign(side_count, Color());
+	}
+
+	const real_t border_size = p_width < 1.0f ? AA_FEATHER * p_width : AA_FEATHER;
+	Color color = Color(1, 1, 1, 1);
+	Color color2 = Color(1, 1, 1, 0);
+	Vector2 prev_segment_dir;
+	for (int i = 0; i < p_count; ++i) {
+		const bool is_first = (i == 0);
+		const bool is_last = (i == p_count - 1);
+		const Vector2 segment_dir = polyline_segment_dir(p_points, p_count, i, prev_segment_dir);
+		if (is_first && loop) {
+			prev_segment_dir = last_segment_dir;
+		} else if (is_last && loop) {
+			prev_segment_dir = first_segment_dir;
+		}
+
+		Vector2 base_edge_offset;
+		if (is_first && !loop) {
+			base_edge_offset = first_segment_dir.orthogonal();
+		} else if (is_last && !loop) {
+			base_edge_offset = last_segment_dir.orthogonal();
+		} else {
+			base_edge_offset = polyline_edge_offset_clamped(segment_dir, prev_segment_dir);
+		}
+
+		const Vector2 edge_offset = base_edge_offset * (p_width * 0.5f);
+		const Vector2 border = base_edge_offset * border_size;
+		const Vector2 pos = p_points[i];
+		const int j = p_aa ? (i * 2 + (loop ? 0 : 2)) : (i * 2);
+
+		mid.pts[j] = pos + edge_offset;
+		mid.pts[j + 1] = pos - edge_offset;
+		if (i < p_color_count) {
+			color = p_colors[i];
+			color2 = Color(color.r, color.g, color.b, 0);
+		}
+		mid.cols[j] = color;
+		mid.cols[j + 1] = color;
+
+		if (p_aa) {
+			left.pts[j] = pos + edge_offset;
+			left.pts[j + 1] = pos + edge_offset + border;
+			right.pts[j] = pos - edge_offset;
+			right.pts[j + 1] = pos - edge_offset - border;
+			left.cols[j] = color;
+			left.cols[j + 1] = color2;
+			right.cols[j] = color;
+			right.cols[j + 1] = color2;
+
+			if (is_first && !loop) {
+				const Vector2 begin_border = -segment_dir * border_size;
+				mid.pts[0] = pos + edge_offset + begin_border;
+				mid.pts[1] = pos - edge_offset + begin_border;
+				mid.cols[0] = color2;
+				mid.cols[1] = color2;
+				left.pts[0] = pos + edge_offset + begin_border;
+				left.pts[1] = pos + edge_offset + begin_border + border;
+				left.cols[0] = color2;
+				left.cols[1] = color2;
+				right.pts[0] = pos - edge_offset + begin_border;
+				right.pts[1] = pos - edge_offset + begin_border - border;
+				right.cols[0] = color2;
+				right.cols[1] = color2;
+			}
+
+			if (is_last && !loop) {
+				const Vector2 end_border = prev_segment_dir * border_size;
+				const int end_index = p_count * 2 + 2;
+				mid.pts[end_index] = pos + edge_offset + end_border;
+				mid.pts[end_index + 1] = pos - edge_offset + end_border;
+				mid.cols[end_index] = color2;
+				mid.cols[end_index + 1] = color2;
+				// 末端角的三角形从边缘角出发，避免两个三角形之间出现斜接缝。
+				left.pts[end_index] = pos + edge_offset;
+				left.pts[end_index + 1] = pos + edge_offset + end_border + border;
+				left.pts[end_index + 2] = pos + edge_offset + end_border;
+				left.cols[end_index] = color;
+				left.cols[end_index + 1] = color2;
+				left.cols[end_index + 2] = color2;
+				right.pts[end_index] = pos - edge_offset;
+				right.pts[end_index + 1] = pos - edge_offset + end_border - border;
+				right.pts[end_index + 2] = pos - edge_offset + end_border;
+				right.cols[end_index] = color;
+				right.cols[end_index + 1] = color2;
+				right.cols[end_index + 2] = color2;
+			}
+		}
+
+		prev_segment_dir = segment_dir;
+	}
+
+	// 引擎的提交顺序：中间带 → 左羽化 → 右羽化。
+	mid.uvs.assign(mid.pts.size(), Vector2(uv_u, uv_v));
+	add_strip(mid);
+	if (p_aa) {
+		left.uvs.assign(left.pts.size(), Vector2(uv_u, uv_v));
+		right.uvs.assign(right.pts.size(), Vector2(uv_u, uv_v));
+		add_strip(left);
+		add_strip(right);
+	}
+}
+
+// 与 NoteBand.strip 逐位相同：等宽折线扩成四边形带，v_plus/v_minus 是两侧的采样行。
+void build_band_strip(const PackedVector2Array &p_points, real_t p_half, bool p_closed,
+		real_t p_v_plus, real_t p_v_minus, real_t p_u, StripBuf &r_strip) {
+	const int count = p_points.size();
+	if (count < 2) {
+		return;
+	}
+	r_strip.pts.resize(count * 2);
+	r_strip.uvs.resize(count * 2);
+	PackedFloat32Array walked;
+	walked.resize(count);
+	double total = 0.0;
+	for (int i = 0; i < count; ++i) {
+		if (i > 0) {
+			total += p_points[i - 1].distance_to(p_points[i]);
+		}
+		walked[i] = (float)total;
+	}
+	for (int i = 0; i < count; ++i) {
+		const Vector2 prev = p_closed ? p_points[(i - 1 + count) % count] : p_points[MAX(i - 1, 0)];
+		const Vector2 next = p_closed ? p_points[(i + 1) % count] : p_points[MIN(i + 1, count - 1)];
+		const Vector2 tangent = (next - prev).normalized();
+		Vector2 normal = Vector2(-tangent.y, tangent.x);
+		real_t miter = 1.0;
+		if (i > 0 && i < count - 1) {
+			const Vector2 incoming = (p_points[i] - p_points[i - 1]).normalized();
+			const Vector2 outgoing = (p_points[i + 1] - p_points[i]).normalized();
+			const Vector2 average = Vector2(-(incoming.y + outgoing.y), incoming.x + outgoing.x);
+			if (average.length_squared() > 0.0001) {
+				normal = average.normalized();
+				miter = (real_t)CLAMP(1.0 / MAX(0.4, (double)normal.dot(Vector2(-outgoing.y, outgoing.x))), 1.0, 1.8);
+			}
+		}
+		const Vector2 offset = normal * p_half * miter;
+		r_strip.pts[i * 2] = p_points[i] + offset;
+		r_strip.pts[i * 2 + 1] = p_points[i] - offset;
+		const double u = p_u >= 0.0 ? (double)p_u : (total > 0.0 ? (double)walked[i] / total : 0.0);
+		r_strip.uvs[i * 2] = Vector2((real_t)u, p_v_plus);
+		r_strip.uvs[i * 2 + 1] = Vector2((real_t)u, p_v_minus);
+	}
 }
 
 } // namespace
@@ -135,39 +483,12 @@ Dictionary TamakiDraw::strip(const PackedVector2Array &p_points, double p_half, 
 	PackedInt32Array indices;
 	const int count = p_points.size();
 	if (count >= 2) {
+		StripBuf buf;
+		build_band_strip(p_points, (real_t)p_half, p_closed, 1.0f, 0.0f, -1.0f, buf);
 		verts.resize(count * 2);
 		uvs.resize(count * 2);
-		PackedFloat32Array walked;
-		walked.resize(count);
-		double total = 0.0;
-		for (int i = 0; i < count; ++i) {
-			if (i > 0) {
-				total += p_points[i - 1].distance_to(p_points[i]);
-			}
-			walked[i] = (float)total;
-		}
-		for (int i = 0; i < count; ++i) {
-			const Vector2 prev = p_closed ? p_points[(i - 1 + count) % count] : p_points[MAX(i - 1, 0)];
-			const Vector2 next = p_closed ? p_points[(i + 1) % count] : p_points[MIN(i + 1, count - 1)];
-			const Vector2 tangent = (next - prev).normalized();
-			Vector2 normal = Vector2(-tangent.y, tangent.x);
-			real_t miter = 1.0;
-			if (i > 0 && i < count - 1) {
-				const Vector2 incoming = (p_points[i] - p_points[i - 1]).normalized();
-				const Vector2 outgoing = (p_points[i + 1] - p_points[i]).normalized();
-				const Vector2 average = Vector2(-(incoming.y + outgoing.y), incoming.x + outgoing.x);
-				if (average.length_squared() > 0.0001) {
-					normal = average.normalized();
-					miter = (real_t)CLAMP(1.0 / MAX(0.4, (double)normal.dot(Vector2(-outgoing.y, outgoing.x))), 1.0, 1.8);
-				}
-			}
-			const Vector2 offset = normal * (real_t)p_half * miter;
-			verts[i * 2] = p_points[i] + offset;
-			verts[i * 2 + 1] = p_points[i] - offset;
-			const double u = total > 0.0 ? (double)walked[i] / total : 0.0;
-			uvs[i * 2] = Vector2(u, 1.0);
-			uvs[i * 2 + 1] = Vector2(u, 0.0);
-		}
+		memcpy(verts.ptrw(), buf.pts.data(), buf.pts.size() * sizeof(Vector2));
+		memcpy(uvs.ptrw(), buf.uvs.data(), buf.uvs.size() * sizeof(Vector2));
 		indices.resize((count - 1) * 6 + (p_closed ? 6 : 0));
 		int at = 0;
 		for (int i = 0; i < count - 1; ++i) {
@@ -843,6 +1164,105 @@ Dictionary TamakiDraw::circles(const PackedVector2Array &p_centers,
 	return out;
 }
 
+// ── AA 折线合批 ───────────────────────────────────────────────────
+// offsets 每两条一组：第 s 条折线是 points[offsets[2s] .. offsets[2s+1])。
+// 折线之间可以共用点（同一段弧上叠几条不同宽度的描边），不必复制点。
+Dictionary TamakiDraw::aa_batch(const PackedVector2Array &p_points,
+		const PackedInt32Array &p_offsets, const PackedFloat64Array &p_widths,
+		const PackedColorArray &p_colors) const {
+	DrawBatch batch;
+	const int strokes = MIN(MIN(p_offsets.size() / 2, p_widths.size()), p_colors.size());
+	for (int s = 0; s < strokes; ++s) {
+		const int from = p_offsets[s * 2];
+		const int to = p_offsets[s * 2 + 1];
+		if (from < 0 || to > p_points.size() || to < from) {
+			continue;
+		}
+		batch.add_polyline(p_points.ptr() + from, to - from, p_colors.ptr() + s, 1,
+				(real_t)p_widths[s], true);
+	}
+	return batch.to_dict();
+}
+
+Dictionary TamakiDraw::aa_stack(const PackedVector2Array &p_points,
+		const PackedFloat64Array &p_widths, const PackedColorArray &p_colors) const {
+	DrawBatch batch;
+	const int strokes = MIN(p_widths.size(), p_colors.size());
+	for (int s = 0; s < strokes; ++s) {
+		batch.add_polyline(p_points.ptr(), p_points.size(), p_colors.ptr() + s, 1,
+				(real_t)p_widths[s], true);
+	}
+	return batch.to_dict();
+}
+
+Dictionary TamakiDraw::glow_lines_aa(const PackedVector2Array &p_projected, int p_steps,
+		const PackedFloat64Array &p_light_alpha, const PackedColorArray &p_light_colors,
+		const PackedFloat64Array &p_band_lighten, const PackedFloat64Array &p_band_alpha,
+		const PackedFloat64Array &p_band_widths) const {
+	DrawBatch batch;
+	const int steps = MAX(p_steps, 1);
+	const int band_count = p_band_alpha.size();
+	const int line_size = steps + 1;
+	if (band_count <= 0 || p_projected.size() < line_size) {
+		return batch.to_dict();
+	}
+	const int light_count = p_projected.size() / (line_size * band_count);
+	PackedVector2Array line_points;
+	PackedColorArray line_colors;
+	line_points.resize(line_size);
+	line_colors.resize(line_size);
+	for (int l = 0; l < light_count; ++l) {
+		const real_t light_alpha = l < p_light_alpha.size() ? (real_t)p_light_alpha[l] : 1.0f;
+		const Color light_color = l < p_light_colors.size() ? p_light_colors[l] : Color(1, 1, 1, 1);
+		for (int b = 0; b < band_count; ++b) {
+			const real_t lighten = b < p_band_lighten.size() ? (real_t)p_band_lighten[b] : 0.0f;
+			const real_t band_alpha = b < p_band_alpha.size() ? (real_t)p_band_alpha[b] : 1.0f;
+			const real_t width = b < p_band_widths.size() ? (real_t)p_band_widths[b] : 1.0f;
+			int used = 0;
+			const int base = (l * band_count + b) * line_size;
+			for (int i = 0; i <= steps; ++i) {
+				const Vector2 point = p_projected[base + i];
+				if (!Math::is_finite(point.x) || !Math::is_finite(point.y) || point.x >= 1.0e9 || point.y >= 1.0e9) {
+					continue;
+				}
+				const double q = (double)i / (double)steps * 2.0 - 1.0;
+				const double envelope = Math::pow(MAX(0.0, Math::cos(q * Math::PI * 0.5)), 1.4);
+				line_points[used] = point;
+				const Color tint = light_color.lightened(lighten);
+				line_colors[used] = Color(tint.r, tint.g, tint.b, band_alpha * light_alpha * (real_t)envelope);
+				++used;
+			}
+			if (used >= 2) {
+				batch.add_polyline(line_points.ptr(), used, line_colors.ptr(), used, width, true);
+			}
+		}
+	}
+	return batch.to_dict();
+}
+
+Dictionary TamakiDraw::band_merge(const PackedVector2Array &p_points, double p_core_half,
+		double p_edge_half, const Color &p_core_color, const Color &p_edge_color, double p_core_u,
+		double p_edge_u, double p_glow_width, const Color &p_glow_color) const {
+	// 一条音符条带 = 底光（非 AA 单带）+ 色芯 + 白边，一次 triangle array 提交。
+	// 图集按列拼：色芯/底光采样纯白列，白边采样横截面列且 v 仍是 0..1，
+	// 所以白边采到的纹素和原来单独一张 1×64 贴图完全相同。
+	DrawBatch batch;
+	batch.uv_u = (real_t)p_core_u;
+	batch.uv_v = 0.5f;
+	if (p_glow_width > 0.0) {
+		batch.add_polyline(p_points.ptr(), p_points.size(), &p_glow_color, 1,
+				(real_t)p_glow_width, false);
+	}
+	StripBuf buf;
+	build_band_strip(p_points, (real_t)p_core_half, false, 0.5f, 0.5f, (real_t)p_core_u, buf);
+	buf.cols.assign(buf.pts.size(), p_core_color);
+	batch.add_band(buf);
+	build_band_strip(p_points, (real_t)p_edge_half, false, 1.0f, 0.0f, (real_t)p_edge_u, buf);
+	buf.cols.assign(buf.pts.size(), p_edge_color);
+	batch.add_band(buf);
+	return batch.to_dict();
+}
+
 void TamakiDraw::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("available"), &TamakiDraw::available);
 	ClassDB::bind_method(D_METHOD("ribbon", "ring", "normals", "gaps", "width", "z", "with_uvs"), &TamakiDraw::ribbon,
@@ -883,6 +1303,14 @@ void TamakiDraw::_bind_methods() {
 			&TamakiDraw::scale_points);
 	ClassDB::bind_method(D_METHOD("rects", "rects", "colors"), &TamakiDraw::rects);
 	ClassDB::bind_method(D_METHOD("circles", "centers", "radii", "colors"), &TamakiDraw::circles);
+	ClassDB::bind_method(D_METHOD("aa_batch", "points", "offsets", "widths", "colors"),
+			&TamakiDraw::aa_batch);
+	ClassDB::bind_method(D_METHOD("aa_stack", "points", "widths", "colors"), &TamakiDraw::aa_stack);
+	ClassDB::bind_method(D_METHOD("glow_lines_aa", "projected", "steps", "light_alpha",
+			"light_colors", "band_lighten", "band_alpha", "band_widths"), &TamakiDraw::glow_lines_aa);
+	ClassDB::bind_method(D_METHOD("band_merge", "points", "core_half", "edge_half", "core_color",
+			"edge_color", "core_u", "edge_u", "glow_width", "glow_color"),
+			&TamakiDraw::band_merge);
 	ClassDB::bind_method(D_METHOD("sparks", "ring", "gaps", "angles", "radii", "sizes", "ages", "lives",
 			"colors", "octagon", "ring_transform", "camera_transform", "projection", "viewport_size"),
 			&TamakiDraw::sparks);

@@ -58,6 +58,34 @@ static func band_core() -> Texture2D:
 	return white()
 
 
+## 色芯 + 白边合批用的图集：按列拼，不按行拼——横截面的 64 行和 v=0..1 都保持原样，
+## 所以白边每个像素采样到的纹素和单独一张 1×64 贴图逐位相同（按行拼会多出半纹素偏差）。
+## 0..3 列纯白（色芯/底光），4..7 列是 band_edge 的横截面。
+## 返回 [texture, core_u, edge_u]：u 取各自列的中心，v 不变。
+const ATLAS_COLS := 8
+const ATLAS_WHITE_COLS := 4
+
+
+static func band_atlas(skin: Dictionary, width: float) -> Array:
+	var id := String(skin.get("id", "sticker"))
+	var key := "atlas:%s:%d:%d" % [id, roundi(width * 2.0), roundi(float(skin["gloss"]) * 8.0)]
+	if _cache.has(key):
+		return _cache[key]
+	var edge := band_edge(skin, width).get_image()
+	var img := Image.create(ATLAS_COLS, BAND_H, false, Image.FORMAT_RGBA8)
+	for y in BAND_H:
+		var section := edge.get_pixel(0, y)
+		for x in ATLAS_WHITE_COLS:
+			img.set_pixel(x, y, Color(1, 1, 1, 1))
+		for x in range(ATLAS_WHITE_COLS, ATLAS_COLS):
+			img.set_pixel(x, y, section)
+	var tex := ImageTexture.create_from_image(img)
+	# 列 1 和列 5 的纹素中心。
+	var out := [tex, 1.5 / float(ATLAS_COLS), (float(ATLAS_WHITE_COLS) + 1.5) / float(ATLAS_COLS)]
+	_cache[key] = out
+	return out
+
+
 # ── 静态字形 ─────────────────────────────────────────────────────
 # 全部按半径烘成白色/灰度 + alpha，绘制时用颜色染色；以后皮肤换同名 PNG 即可。
 

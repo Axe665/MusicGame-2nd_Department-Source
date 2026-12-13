@@ -39,10 +39,32 @@ Godot 4.7 GDExtension：把编辑器/试玩每帧重建的绘制几何和故事�
 | `wedges(ring, gaps, base_deg, span_deg, samples, scale, inner, color, alpha, ring_xform, camera_xform, projection, viewport)` | `[{points, colors}]` 外缘 + 内缘多边形 | `Preview3D._track_fill_soft_wedge` |
 | `rects(rects, colors)` | `{points, colors, indices}` 实心矩形整批三角化（每矩形 4 顶点 / 6 索引） | 时间轴逐条 `draw_rect`；实测比引擎的 rect 合批慢，时间轴没有启用 |
 | `circles(centers, radii, colors)` | `{points, colors, indices}` 一批实心圆：每圆 65 个边点（第 65 个是接缝重复点）+ 圆心存最后，索引 `(圆心, i, i+1)` | `Preview3D._draw_note_pops` 里逐圆 `draw_circle`（命中爆点的圆头/中心） |
+| `aa_batch(points, offsets, widths, colors)` | `{points, colors, uvs, indices}` 一批抗锯齿折线 | 逐条 `draw_polyline(..., true)` |
+| `aa_stack(points, widths, colors)` | 同上，所有描边共用同一串点 | 同一段弧上的描边/芯/高光 |
+| `glow_lines_aa(projected, steps, light_alpha, light_colors, band_lighten, band_alpha, band_widths)` | `{points, colors, indices}` 轨道光带的 AA 合批 | `NativeDraw.glow_lines` + 逐条 `draw_polyline_colors` |
+| `band_merge(points, core_half, edge_half, core_color, edge_color, core_u, edge_u, glow_width, glow_color)` | `{points, colors, uvs, indices}` 音符条带的底光 + 色芯 + 白边 | `NoteBand.draw` 的两次提交 + 一条底光折线 |
+
+### 抗锯齿折线合批
+
+`draw_polyline(..., antialiased=true)` 在引擎里是 **3 个 draw**（中间带 + 左羽化 + 右羽化，
+`RendererCanvasCull::canvas_item_add_polyline`）。`aa_batch` / `aa_stack` 把这 3 个
+triangle strip 按引擎的顶点、颜色、三角形顺序展开成索引三角形，把一帧里几十条折线合成
+**1 个** `canvas_item_add_triangle_array`。像素逐位相同：顶点值、三角形顺序、混合顺序都没变，
+所以 `tests/test_runner.gd` 的 `test_native_aa_batch_diff`（GDScript 逐行移植的引擎公式，
+顶点误差 < 0.001px、颜色/索引完全相等）和离屏逐像素对比都守得住。
+
+### 音符条带合批（`band_merge`）
+
+色芯（1×1 白图）和白边（1×64 横截面）原本是两次提交。`NoteSkin.band_atlas()` 把它们
+**按列**拼成一张 8×64 图集：0..3 列纯白、4..7 列是横截面，两段各取自己列中心的 u，
+**v 不变**（仍是 0..1），所以白边每个像素采到的纹素和单独一张 1×64 贴图完全相同。
+按行拼（横截面 0..63 行 + 纯白行）试过，会因为多出半纹素偏差让边缘一行亮 ~2%；
+按列拼逐像素为 0 差异。
 
 输出与 GDScript 版**逐元素完全相等**（float32 运算顺序一致，double 中间量也照搬），
 `tests/test_runner.gd` 的 `test_native_ribbon_diff` / `test_native_path_geometry_diff` /
-`test_native_fx_geometry_diff` / `test_native_render_geometry_diff` 守着这条约束。
+`test_native_fx_geometry_diff` / `test_native_render_geometry_diff` /
+`test_native_aa_batch_diff` / `test_native_band_merge` 守着这条约束。
 
 ## 回退
 

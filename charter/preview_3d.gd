@@ -3441,6 +3441,8 @@ func _prewarm_skins(chart: Chart) -> void:
 	# 按当前音符缩放固定下来的横截面/圆头/条带贴图（1×64，很便宜）。
 	NoteSkin.band_edge(skin, 18.0 * ns * k * band)
 	NoteSkin.band_edge(skin, SEEK_BAND_WIDTH * ns * k * band)
+	NoteSkin.band_atlas(skin, 18.0 * ns * k * band)
+	NoteSkin.band_atlas(skin, SEEK_BAND_WIDTH * ns * k * band)
 	var hold_w := 16.0 * ns
 	NoteSkin.hold_cap_edge(hold_w, 6.0 * ns * 0.5)
 	var path_band := 5.0 * PATH_SIZE_SCALE * ns * band
@@ -4641,9 +4643,8 @@ func _draw_flat_ring(canvas: Control, chart: Chart, t: float) -> void:
 
 func _draw_flat_ring_run(canvas: Control, run: PackedVector2Array, glow_color: Color,
 		glow_width: float, main_color: Color, main_width: float) -> void:
-	canvas.draw_polyline(run, glow_color, glow_width, true)
-	canvas.draw_polyline(run, main_color, main_width, true)
-	canvas.draw_polyline(run, Color(1, 1, 1, 0.18), 1.0, true)
+	_aa_stack(canvas, run, PackedFloat64Array([glow_width, main_width, 1.0]),
+		PackedColorArray([glow_color, main_color, Color(1, 1, 1, 0.18)]))
 
 
 ## 轨道光效：悬停弱光、按住强光都连续跟随光标；每次新输入只在按下的角度闪一下。
@@ -4958,15 +4959,25 @@ func _draw_bezel(canvas: Control, chart: Chart, t: float) -> void:
 	var center: Vector2 = affine[0]
 	if not _valid_point(center):
 		return
+	var points := PackedVector2Array()
+	var offsets := PackedInt32Array()
+	var widths := PackedFloat64Array()
+	var colors := PackedColorArray()
 	for radius in [470.0, 474.0, 478.0, 482.0]:
-		var points := NativeDraw.affine_arc(center, affine[1], affine[2], radius, 0.0, TAU, 96)
-		if points.is_empty():
-			points = PackedVector2Array()
+		var ring := NativeDraw.affine_arc(center, affine[1], affine[2], radius, 0.0, TAU, 96)
+		if ring.is_empty():
+			ring = PackedVector2Array()
 			for i in 97:
 				var angle := TAU * float(i) / 96.0
-				points.append(_affine_point(Vector2(cos(angle), sin(angle)) * radius, affine))
-		if points.size() > 1:
-			canvas.draw_polyline(points, Color(1, 1, 1, 0.09), 1.0, true)
+				ring.append(_affine_point(Vector2(cos(angle), sin(angle)) * radius, affine))
+		if ring.size() > 1:
+			offsets.append(points.size())
+			offsets.append(points.size() + ring.size())
+			points.append_array(ring)
+			widths.append(1.0)
+			colors.append(Color(1, 1, 1, 0.09))
+	# 四圈装饰环合成一次提交（原来每圈一条 AA 折线 = 3 个 draw）。
+	_aa_batch(canvas, points, offsets, widths, colors)
 	_draw_affine_arcs(canvas, affine, [[20.0, 44.0], [137.0, 160.0]], 466.0, Color(UITheme.AMBER.r, UITheme.AMBER.g, UITheme.AMBER.b, 0.82), 1.8)
 	_draw_affine_arcs(canvas, affine, [[-40.5, -10.0], [-4.0, 44.0], [138.0, 168.0], [174.0, 204.0], [210.0, 234.0]], 505.0, Color(1, 1, 1, 0.92), 9.8)
 	for angle in [-101.0, -162.0, -37.0, 29.0, 141.0]:
@@ -5078,14 +5089,36 @@ func _draw_limit_wall_run(canvas: Control, outer: PackedVector2Array, bevel: Pac
 	# 两条带分别覆盖 bevel→inner 和 outer→bevel；外层原有的警示斜纹已删。
 	NoteBand.draw_pairs(canvas, bevel, inner, NoteSkin.limit_body_inner(), Color(1, 1, 1, alpha))
 	NoteBand.draw_pairs(canvas, outer, bevel, NoteSkin.limit_body_outer(), Color(1, 1, 1, alpha))
+	# 外沿/内沿的描边按原顺序攒成一批：一段三点集，四条 AA 描边一次提交。
+	# offsets 每两条一组（首、尾），所以下面每条描边两行。
+	# shortcut: 三条弧由同一份 steps 生成、长度必然相同，取 min 只是防御性写法。
+	var count := mini(outer.size(), mini(bevel.size(), inner.size()))
+	var points := PackedVector2Array()
+	points.append_array(outer.slice(0, count))
+	points.append_array(bevel.slice(0, count))
+	points.append_array(inner.slice(0, count))
+	var offsets := PackedInt32Array()
+	var widths := PackedFloat64Array()
+	var colors := PackedColorArray()
 	if warning > 0.01:
 		# The inset rim still identifies the hazard while Seek shares the judgment line.
-		canvas.draw_polyline(bevel, Color(1.0, 0.46, 0.54, 0.80 * alpha * warning), 2.4 * size, true)
-		canvas.draw_polyline(inner, Color(0.90, 0.18, 0.24, 0.46 * alpha * warning), 1.5 * size, true)
+		offsets.append_array(PackedInt32Array([count, count * 2]))
+		widths.append(2.4 * size)
+		colors.append(Color(1.0, 0.46, 0.54, 0.80 * alpha * warning))
+		offsets.append_array(PackedInt32Array([count * 2, count * 3]))
+		widths.append(1.5 * size)
+		colors.append(Color(0.90, 0.18, 0.24, 0.46 * alpha * warning))
 	if note_glow:
-		canvas.draw_polyline(outer, Color(0.95, 0.14, 0.24, 0.16 * alpha), 9.0 * size, true)
-	canvas.draw_polyline(outer, Color(1.0, 0.68, 0.76, 0.92 * alpha), 2.0 * size, true)
-	canvas.draw_polyline(inner, Color(0.92, 0.20, 0.26, 0.32 * alpha), 1.2 * size, true)
+		offsets.append_array(PackedInt32Array([0, count]))
+		widths.append(9.0 * size)
+		colors.append(Color(0.95, 0.14, 0.24, 0.16 * alpha))
+	offsets.append_array(PackedInt32Array([0, count]))
+	widths.append(2.0 * size)
+	colors.append(Color(1.0, 0.68, 0.76, 0.92 * alpha))
+	offsets.append_array(PackedInt32Array([count * 2, count * 3]))
+	widths.append(1.2 * size)
+	colors.append(Color(0.92, 0.20, 0.26, 0.32 * alpha))
+	_aa_batch(canvas, points, offsets, widths, colors)
 
 
 ## 红区激活期间的判定多边形（外弧 + 内弧）。
@@ -6375,13 +6408,53 @@ func _stroke_band(canvas: Control, points: PackedVector2Array, color: Color, wid
 	var band := float(skin["band"]) if size_scale < 0.0 else 1.0
 	var glow := float(skin["glow"])
 	var w := width * k * band
+	var core_width := maxf(3.0, w * 0.62)
+	var glow_width := 0.0
+	var glow_color := Color(0, 0, 0, 0)
 	if glow > 0.01 and glow_mul > 0.01:
-		canvas.draw_polyline(points, Color(color.r, color.g, color.b, 0.10 * glow * glow_mul * alpha),
-			w + 18.0 * glow_mul, false)
-	NoteBand.draw(canvas, points, maxf(3.0, w * 0.62), NoteSkin.band_core(),
-		Color(color.r, color.g, color.b, 0.94 * alpha))
-	NoteBand.draw(canvas, points, NoteSkin.band_outer(skin, w), NoteSkin.band_edge(skin, w),
-		Color(1, 1, 1, alpha))
+		glow_width = w + 18.0 * glow_mul
+		glow_color = Color(color.r, color.g, color.b, 0.10 * glow * glow_mul * alpha)
+	var core_color := Color(color.r, color.g, color.b, 0.94 * alpha)
+	var edge_color := Color(1, 1, 1, alpha)
+	var edge_width := NoteSkin.band_outer(skin, w)
+	# 底光 + 色芯 + 白边合成一次提交（同一张按列拼的图集），替掉原来的三次/四次绘制。
+	if NoteBand.draw_merged(canvas, points, core_width, edge_width, NoteSkin.band_atlas(skin, w),
+			core_color, edge_color, glow_width, glow_color):
+		return
+	if glow_width > 0.0:
+		canvas.draw_polyline(points, glow_color, glow_width, false)
+	NoteBand.draw(canvas, points, core_width, NoteSkin.band_core(), core_color)
+	NoteBand.draw(canvas, points, edge_width, NoteSkin.band_edge(skin, w), edge_color)
+
+
+## 同一折线的多条 AA 描边合成一次 triangle array 提交（外圈/芯/高光一次画完）。
+## 后端缺失时逐条 draw_polyline，顺序和画面都与原来相同。
+func _aa_stack(canvas: Control, points: PackedVector2Array, widths: PackedFloat64Array,
+		colors: PackedColorArray) -> void:
+	if points.size() >= 2:
+		var batch := NativeDraw.aa_stack(points, widths, colors)
+		if not batch.is_empty() and not (batch["points"] as PackedVector2Array).is_empty():
+			RenderingServer.canvas_item_add_triangle_array(canvas.get_canvas_item(),
+				batch["indices"], batch["points"], batch["colors"])
+			return
+	for i in widths.size():
+		canvas.draw_polyline(points, colors[i], widths[i], true)
+
+
+## 一批不同折线的 AA 描边：offsets 每两条一组（首、尾），折线之间可以共用点。
+## 后端缺失时逐条 draw_polyline，顺序和画面都与原来相同。
+func _aa_batch(canvas: Control, points: PackedVector2Array, offsets: PackedInt32Array,
+		widths: PackedFloat64Array, colors: PackedColorArray) -> void:
+	if not offsets.is_empty():
+		var batch := NativeDraw.aa_batch(points, offsets, widths, colors)
+		if not batch.is_empty() and not (batch["points"] as PackedVector2Array).is_empty():
+			RenderingServer.canvas_item_add_triangle_array(canvas.get_canvas_item(),
+				batch["indices"], batch["points"], batch["colors"])
+			return
+	for i in widths.size():
+		var run := points.slice(offsets[i * 2], offsets[i * 2 + 1])
+		if run.size() >= 2:
+			canvas.draw_polyline(run, colors[i], widths[i], true)
 
 
 ## 环上的圆：星头的落点标记（不再包含星星本体）。
@@ -7088,12 +7161,20 @@ func _draw_seek_warning_arc(canvas: Control, angle: float, span: float, tint: Co
 				return
 			points.append(p)
 	var size: float = _note_scale()
+	var widths := PackedFloat64Array()
+	var colors := PackedColorArray()
 	if note_glow:
-		canvas.draw_polyline(points, Color(tint, 0.19 * alpha), 30.0 * size, true)
-		canvas.draw_polyline(points, Color(tint, 0.32 * alpha), 21.0 * size, true)
-	canvas.draw_polyline(points, Color(tint.darkened(0.73), 0.91 * alpha), 17.0 * size, true)
-	canvas.draw_polyline(points, Color(tint, 0.98 * alpha), 12.0 * size, true)
-	canvas.draw_polyline(points, Color(tint.lightened(0.44), 0.94 * alpha), 4.0 * size, true)
+		widths.append(30.0 * size)
+		colors.append(Color(tint, 0.19 * alpha))
+		widths.append(21.0 * size)
+		colors.append(Color(tint, 0.32 * alpha))
+	widths.append(17.0 * size)
+	colors.append(Color(tint.darkened(0.73), 0.91 * alpha))
+	widths.append(12.0 * size)
+	colors.append(Color(tint, 0.98 * alpha))
+	widths.append(4.0 * size)
+	colors.append(Color(tint.lightened(0.44), 0.94 * alpha))
+	_aa_stack(canvas, points, widths, colors)
 
 
 func _draw_seek_ring(canvas: Control, note: Note, beat: float, scale: float, size: float, color: Color, alpha: float, push: float, emphasis: float, red: bool = false) -> void:
@@ -7551,6 +7632,17 @@ func _draw_glow_bands(canvas: Control, beat: float, lights: Array, sec: float, s
 				scales, _ring_root.transform, _camera.get_camera_transform(),
 				_camera.get_camera_projection(), _camera.get_viewport().get_visible_rect().size)
 			if projected.size() == active.size() * bands.size() * 17:
+				var band_widths := PackedFloat64Array()
+				for band in bands:
+					band_widths.append(float(band[1]) * size)
+				# 所有光带的 AA 三带合成一个 triangle array：原来每条 band 一个 draw。
+				var batch := NativeDraw.glow_lines_aa(projected, 16, light_alpha, light_colors,
+					lighten, band_alpha, band_widths)
+				if not batch.is_empty() and not (batch["points"] as PackedVector2Array).is_empty():
+					RenderingServer.canvas_item_add_triangle_array(canvas.get_canvas_item(),
+						batch["indices"], batch["points"], batch["colors"])
+					return
+				# 旧库没有 glow_lines_aa：按原来的逐条 AA 折线画。
 				var lines := NativeDraw.glow_lines(projected, 16, light_alpha, light_colors, lighten,
 					band_alpha)
 				if not lines.is_empty():
@@ -7681,9 +7773,10 @@ func _draw_note_pops(canvas: Control) -> void:
 		var centers := PackedVector2Array()
 		var radii := PackedFloat64Array()
 		var colors := PackedColorArray()
-		canvas.draw_polyline(scaled, Color(0, 0, 0, 0.55 * alpha), width + 5.0 * pop_scale, true)
-		canvas.draw_polyline(scaled, Color(1, 1, 1, 0.92 * alpha), width, true)
-		canvas.draw_polyline(scaled, Color(color.r, color.g, color.b, 0.94 * alpha), maxf(3.0, width * 0.62), true)
+		_aa_stack(canvas, scaled,
+			PackedFloat64Array([width + 5.0 * pop_scale, width, maxf(3.0, width * 0.62)]),
+			PackedColorArray([Color(0, 0, 0, 0.55 * alpha), Color(1, 1, 1, 0.92 * alpha),
+				Color(color.r, color.g, color.b, 0.94 * alpha)]))
 		for endpoint in [scaled[0], scaled[-1]]:
 			_pop_circle(canvas, native, centers, radii, colors, endpoint, cap * 2.0, Color(0, 0, 0, 0.66 * alpha))
 			_pop_circle(canvas, native, centers, radii, colors, endpoint, cap * 1.58, Color(1, 1, 1, 0.94 * alpha))
