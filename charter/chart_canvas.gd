@@ -1159,6 +1159,11 @@ func _path_screen_point(note: Note, local: float) -> Vector2:
 	)
 
 
+## 相邻采样点跨过 0°/360° 接缝时会横穿整个画布：绘制、点击、框选都要断开。
+static func _path_seam_gap(a: Vector2, b: Vector2, plot_width: float) -> bool:
+	return absf(a.x - b.x) > maxf(1.0, plot_width) * 0.5
+
+
 func _draw_path(note: Note) -> void:
 	var total := maxf(0.001, note.duration())
 	var y0 := _beat_to_y(note.beat)
@@ -1182,6 +1187,7 @@ func _draw_path(note: Note) -> void:
 	var run := PackedVector2Array()
 	# 采样点数按屏幕长度走：缩小看时 41 点已经是每像素一个点，白算。
 	var steps := clampi(int(absf(y1 - y0) / 5.0) + 2, 8, 41)
+	var plot_width := _plot_rect().size.x
 	for i in steps:
 		var local := total * float(i) / float(steps - 1)
 		if note.erased_at(local):
@@ -1189,7 +1195,12 @@ func _draw_path(note: Note) -> void:
 				runs.append(run)
 			run = PackedVector2Array()
 			continue
-		run.append(_path_screen_point(note, local))
+		var point := _path_screen_point(note, local)
+		if run.size() > 0 and _path_seam_gap(run[run.size() - 1], point, plot_width):
+			if run.size() > 1:
+				runs.append(run)
+			run = PackedVector2Array()
+		run.append(point)
 	if run.size() > 1:
 		runs.append(run)
 	for piece in runs:
@@ -2166,13 +2177,21 @@ func _path_body_distance(note: Note, pos: Vector2) -> float:
 	var total := maxf(0.001, note.duration())
 	var run: Array[Vector2] = []
 	var best := INF
+	var plot_width := _plot_rect().size.x
+	var previous := Vector2.INF
 	for i in 41:
 		var local := total * float(i) / 40.0
 		if note.erased_at(local):
 			best = minf(best, _path_run_distance(run, pos))
 			run = []
+			previous = Vector2.INF
 			continue
-		run.append(_path_screen_point(note, local))
+		var point := _path_screen_point(note, local)
+		if previous.is_finite() and _path_seam_gap(previous, point, plot_width):
+			best = minf(best, _path_run_distance(run, pos))
+			run = []
+		run.append(point)
+		previous = point
 	return minf(best, _path_run_distance(run, pos))
 
 
@@ -2754,14 +2773,16 @@ func _note_in_marquee(note: Note) -> bool:
 			return true
 		var total := maxf(0.001, note.duration())
 		var previous := Vector2.INF
+		var plot_width := _plot_rect().size.x
 		for i in 41:
 			var local := total * float(i) / 40.0
 			if note.erased_at(local):
 				previous = Vector2.INF
 				continue
 			var point := _path_screen_point(note, local)
-			if previous.is_finite() and _segment_hits_marquee(previous, point):
-				return true
+			if previous.is_finite() and not _path_seam_gap(previous, point, plot_width):
+				if _segment_hits_marquee(previous, point):
+					return true
 			previous = point
 	if note.type == "bell":
 		var bell_center := Vector2(_u_to_x(note.center_u), _beat_to_y(note.beat))

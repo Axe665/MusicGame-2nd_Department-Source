@@ -123,7 +123,8 @@ func _initialize() -> void:
 		"test_playtest_feedback",
 		"test_judge_label_filter",
 		"test_bar_lines",
-		"test_beat_grid_lines",
+		"test_path_seam_gap",
+	"test_beat_grid_lines",
 		"test_pinned_scroll",
 		"test_flow_flip_anchor",
 		"test_ring_span_label",
@@ -3765,6 +3766,18 @@ func test_bar_lines() -> bool:
 	ok(Preview3D.bar_line_beats(timing, 4.01, after).has(5.0), "a falling bar line survives the BPM change")
 	near(timing.approach(5.0, 3.99, 1000.0), 0.745, 0.01, "bar progress is continuous before the BPM change")
 	near(timing.approach(5.0, 4.01, 1000.0), 0.7525, 0.01, "bar progress is continuous after the BPM change")
+	return true
+
+
+## Path 跨 0°/360° 的采样点不能连成一条横穿画布的假线（绘制、点击、框选共用同一条判据）。
+func test_path_seam_gap() -> bool:
+	var left := Vector2(2.0, 10.0)
+	var right := Vector2(798.0, 12.0)
+	ok(ChartCanvas._path_seam_gap(left, right, 800.0), "a 0/360 seam jump is not a segment")
+	ok(not ChartCanvas._path_seam_gap(Vector2(100.0, 0.0), Vector2(300.0, 5.0), 800.0),
+		"a normal sample keeps its segment")
+	ok(not ChartCanvas._path_seam_gap(Vector2(500.0, 0.0), Vector2(300.0, 5.0), 800.0),
+		"a backwards step inside the plot is still a segment")
 	return true
 
 
@@ -11501,6 +11514,19 @@ func test_playtest_ui_builds() -> bool:
 	eq(run._replay_bar != null and not run._replay_bar.visible, true, "replay bar is built but hidden")
 	eq(run._replay_exit_button != null and run._replay_exit_button.get_parent() == run._replay_bar.get_child(0),
 		true, "replay bar ends with an exit button")
+	# 回放控制条：3 秒无输入自动隐藏；暂停/拖动/输入时留着。
+	run.replay_mode = true
+	run._replay_bar_input_ms = Time.get_ticks_msec()
+	ok(run._replay_bar_should_show(), "a fresh replay keeps the control bar visible")
+	run._replay_bar_input_ms = Time.get_ticks_msec() - Playtest.REPLAY_BAR_IDLE_MS - 1
+	ok(not run._replay_bar_should_show(), "3 seconds without input hides the replay control bar")
+	run._replay_seeking = true
+	ok(run._replay_bar_should_show(), "dragging the progress slider keeps it visible")
+	run._replay_seeking = false
+	run._paused = true
+	ok(run._replay_bar_should_show(), "a paused replay keeps it visible")
+	run._paused = false
+	run.replay_mode = false
 	run.free()
 	return true
 
