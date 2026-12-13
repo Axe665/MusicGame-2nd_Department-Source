@@ -138,7 +138,7 @@
 | 吸附 + 单点粒子 | 4.28ms | 0.44ms |
 | 连续跟随 + 跟随粒子 | 4.04ms | 0.40ms |
 
-`process_ms` 从 1.87 升到 2.60，因为按住期间每帧都在推进粒子；仍低于 16.7ms 预算。
+表里的 frame p95 是帧间隔（含引擎地板）。当时另记的 `process_ms`（`Performance.TIME_PROCESS`）在 headless 下读数不可靠，已从 harness 移除；现在看帧内计时的 `work_*`。
 
 ## PERFECT 光扇与粒子
 
@@ -163,7 +163,8 @@ headless 只能量 CPU（引擎地板约 6.9ms）：
 
 - `PERF playtest.sections` 在 headless 下仍有意义：`_draw` 会录制绘制命令，只是不做 GPU 光栅化；`draw_calls_2d` 才是 0。要看真实 GPU/绘制调用必须用 `xvfb-run` 或真机。
 - `bench_preview` 现在按引擎帧（`bench_frames`）做分母，并在采样前 `reset_bench()` 清掉 warmup；之前用 `_perf_frames`，它每 2 秒会被调试打印清零，慢场景会变成累计值。
-- CI 的 `perf` job 只比 `work_p50/p95` 的帧间隔，不跑 GPU；它不阻塞合并。
+- CI 的 `perf` job 比的是帧内 CPU（`work_p50/p90`：节点 `_process` + 绘制阶段），不跑 GPU；它不阻塞合并。
+- 换机器或换 runner 后，用 `--write-baseline=res://tests/perf_baseline.json` 重记基线；`calibration_ms` 只按算力缩放容差，不能替代重记。
 
 ## Path 几何缓存（2026-12）
 
