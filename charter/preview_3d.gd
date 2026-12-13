@@ -134,8 +134,7 @@ var ring_drag_low_detail: bool = false
 ## 仅轨迹导出时关掉：不显示 3D 判定环。
 var show_playfield: bool = true
 var show_debug: bool = false
-## Dedicated input overlay: geometry and progress come from live playtest states.
-var show_path_judgement := false
+## Live playtest Path state, keyed by note id (geometry/progress read by playtest).
 var path_judgement_states: Dictionary = {}
 var flow_scale: float = 1.0
 ## Trace 门框的主色（默认银白）。
@@ -3304,8 +3303,6 @@ func draw_layer(layer: String, canvas: Control) -> void:
 			_draw_alpha_commands(canvas, chart, t)
 			if ring_edit_mode:
 				_draw_selected_command_guides(canvas, chart, t)
-			if show_path_judgement and draw_note_layers:
-				_draw_path_judgement(canvas, chart, t, pre)
 			_draw_track_hits(canvas, t)
 			if draw_note_layers:
 				_draw_note_pops(canvas)
@@ -6153,110 +6150,6 @@ func path_judgement_points(local_points: PackedVector2Array, beat: float) -> Pac
 func path_judgement_scale() -> float:
 	# Input tolerance follows the visible ring size, independently of cursor art.
 	return maxf(1.0, _avg_radius_cache)
-
-
-func path_judgement_debug(note: Note, beat: float) -> Dictionary:
-	var state: Dictionary = path_judgement_states.get(note.id, {})
-	var tracker: PathProgress = state.get("path_tracker")
-	if tracker == null:
-		return {}
-	return {"points": path_judgement_points(tracker.points, beat),
-		"radius": tracker.contact_radius * path_judgement_scale(),
-		"next": tracker.next_index, "mandatory": tracker.mandatory,
-		"required": tracker.required_index, "coverage": tracker.coverage,
-		"progress": tracker.progress, "covered": tracker.covered, "gates": tracker.gates,
-		"gate_radii": tracker.gate_radii, "next_gate": tracker.next_gate,
-		"cleared": tracker.cleared, "group_count": tracker.group_count,
-		"on": tracker.group_on, "off": tracker.group_off,
-		"remaining": tracker.remaining_groups(),
-		"tail_radius": float(state.get("path_tail_radius", 0.0)),
-		"missed": bool(state.get("tail_judged", false)) and not bool(state.get("tail_hit", false))}
-
-
-func set_path_judgement_visible(value: bool) -> void:
-	show_path_judgement = value
-	if _overlay != null:
-		_redraw_all()
-
-
-func _draw_path_judgement(canvas: Control, chart: Chart, beat: float, pre: float) -> void:
-	var font := UITheme.mono_font()
-	var confirmed := Color(0.25, 1.0, 0.55)
-	var pending := Color(0.25, 0.65, 1.0)
-	var current := Color(1.0, 0.65, 0.15)
-	var failed := Color(1.0, 0.25, 0.3)
-	for note in chart.notes:
-		if note.type != "path" or note.beat > beat + pre or beat > note.end_beat + 0.8:
-			continue
-		var data := path_judgement_debug(note, beat)
-		if data.is_empty():
-			continue
-		var points: PackedVector2Array = data["points"]
-		var radius := float(data["radius"])
-		var next := int(data["next_gate"])
-		var gates: PackedInt32Array = data["gates"]
-		var radii: PackedFloat32Array = data["gate_radii"]
-		var covered: PackedByteArray = data["covered"]
-		var cleared: PackedByteArray = data["cleared"]
-		# Draw only valid segments, so boundary gaps never become fake corridors.
-		var run := PackedVector2Array()
-		var run_covered := false
-		for i in points.size() - 1:
-			if not _valid_point(points[i]) or not _valid_point(points[i + 1]):
-				_draw_path_corridor_run(canvas, run, radius, confirmed if run_covered else pending)
-				run.clear()
-				continue
-			var is_covered := covered[i] != 0
-			if not run.is_empty() and run_covered != is_covered:
-				_draw_path_corridor_run(canvas, run, radius, confirmed if run_covered else pending)
-				run.clear()
-			if run.is_empty():
-				run.append(points[i])
-				run_covered = is_covered
-			run.append(points[i + 1])
-		_draw_path_corridor_run(canvas, run, radius, confirmed if run_covered else pending)
-		for i in gates.size():
-			var point := points[gates[i]]
-			if not _valid_point(point):
-				continue
-			var gate_radius := float(radii[i]) * path_judgement_scale()
-			var color := confirmed if i < cleared.size() and cleared[i] != 0 else pending
-			if i == next:
-				color = failed if bool(data["missed"]) else current
-			canvas.draw_circle(point, gate_radius, Color(color, 0.045))
-			canvas.draw_arc(point, gate_radius, 0.0, TAU, 40, Color(color, 0.85), 2.4 if i == next else 1.0, true)
-			var label := str(i + 1)
-			var offset := Vector2(-font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, 12).x * 0.5, 4)
-			canvas.draw_string_outline(font, point + offset, label, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, 3, Color(0, 0, 0, 0.9))
-			canvas.draw_string(font, point + offset, label, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, color)
-		if not points.is_empty() and _valid_point(points[0]):
-			# On/Off 是两组窗口的输入：On=光标在组内，Off=进入过又离开。
-			var on: PackedByteArray = data["on"]
-			var off: PackedByteArray = data["off"]
-			var window := "-"
-			if next >= 0 and next < on.size():
-				window = "%s%s" % ["进" if on[next] != 0 else "-", "出" if off[next] != 0 else "-"]
-			var label := "#%d  组%d/%d  窗%s  剩%d" % [note.id, mini(next, int(data["group_count"])), int(data["group_count"]), window, int(data["remaining"])]
-			var position := points[0] + Vector2(12, -radius - 12)
-			canvas.draw_string_outline(UITheme.FONT_REGULAR, position, label, HORIZONTAL_ALIGNMENT_LEFT, -1, 13, 4, Color(0, 0, 0, 0.9))
-			canvas.draw_string(UITheme.FONT_REGULAR, position, label, HORIZONTAL_ALIGNMENT_LEFT, -1, 13, Color.WHITE)
-		if not points.is_empty() and _valid_point(points[-1]) and float(data["tail_radius"]) > 0.0:
-			canvas.draw_arc(points[-1], float(data["tail_radius"]), 0.0, TAU, 48, Color(1, 1, 1, 0.35), 1.0, true)
-	var legend := "F10：绿=已消组 / 蓝=未消组 / 橙=下一组 / 白圈=尾区，窗=当前组是否已进/已出"
-	canvas.draw_string_outline(UITheme.FONT_REGULAR, Vector2(24, 72), legend, HORIZONTAL_ALIGNMENT_LEFT, -1, 14, 4, Color.BLACK)
-	canvas.draw_string(UITheme.FONT_REGULAR, Vector2(24, 72), legend, HORIZONTAL_ALIGNMENT_LEFT, -1, 14, Color.WHITE)
-
-
-func _draw_path_corridor_run(canvas: Control, run: PackedVector2Array, radius: float, color: Color) -> void:
-	if run.size() < 2:
-		return
-	# Rounded outlines avoid miter spikes that would falsely imply extra area
-	# at sharp corners. Outlines also preserve holes in a closed loop.
-	for outline in Geometry2D.offset_polyline(run, radius, Geometry2D.JOIN_ROUND, Geometry2D.END_ROUND):
-		if outline.size() >= 2:
-			outline.append(outline[0])
-			canvas.draw_polyline(outline, Color(color, 0.45), 1.4, true)
-	canvas.draw_polyline(run, Color(color, 0.65), 1.0, true)
 
 
 func set_path_erased_to(note: Note, fraction: float) -> void:

@@ -2718,7 +2718,8 @@ func test_style_presets() -> bool:
 	ok(Playtest.PRESS_KEEP_MS < 100.0, "a press only lives for about one frame")
 	eq(Playtest.KEY_DEBOUNCE_MS, 50.0, "the same key is debounced for 50ms")
 	ok(Playtest.EARLY_MS < Playtest.HIT_WINDOW_MS, "early presses are stricter than late ones")
-	eq(Playtest.PATH_TAIL_SWEEP_EARLY_MS, Playtest.TAIL_GOOD_MS, "finishing a slide early stops at the GOOD window")
+	ok(Playtest.TAIL_CRITICAL_MS < Playtest.TAIL_GREAT_MS and Playtest.TAIL_GREAT_MS < Playtest.TAIL_GOOD_MS,
+		"tail windows widen CRITICAL < GREAT < GOOD")
 	ok(Playtest.HOLD_RELEASE_GRACE_MS >= 100.0 and Playtest.HOLD_RELEASE_GRACE_MS <= 260.0,
 		"the hold release grace is long enough to re-press")
 	ok(Playtest.hold_release_grace_alive(1000.0, 1000.0 + Playtest.HOLD_RELEASE_GRACE_MS - 1.0),
@@ -2915,9 +2916,9 @@ func test_per_note_accuracy_shares() -> bool:
 	eq(run._combo, 1, "the Path head still adds combo")
 	eq(int(run._tier_counts["CRITICAL"]), 1, "the results bar counts the head tier once")
 	run._settle(note, "PERFECT", INF, 1, "", -1.0, false,
-		Playtest.path_tail_half("FULL", "CRITICAL"), true, "", true, false)
+		Playtest.path_tail_half("FULL", "CRITICAL", 1.0), true, "", true, false)
 	eq(run._judged_total, 1, "the Path tail adds the note's single count")
-	near(run._accuracy(), 102.0, 0.001, "head CRITICAL + tail FULL = 1.02, same as any other note")
+	near(run._accuracy(), 102.0, 0.001, "head CRITICAL + tail CRITICAL + all checkpoints = 1.02")
 	eq(int(run._tier_counts["CRITICAL"]), 1, "the tail adds no second bar entry")
 	eq(int(run._tier_counts.get("PERFECT", 0)), 0, "the tail adds no timing tier to the bar")
 	eq(run._combo, 2, "the Path still adds two combo")
@@ -2928,24 +2929,26 @@ func test_per_note_accuracy_shares() -> bool:
 	miss_run._settle(note, "MISS", INF, 1, "", -1.0, false,
 		0.5 * Playtest._tier_weight("MISS"), true, "MISS", false)
 	miss_run._settle(note, "PERFECT", INF, 1, "", -1.0, false,
-		Playtest.path_tail_half("FULL", "MISS"), true, "", true, false)
-	near(miss_run._accuracy(), 50.0, 0.001, "head MISS + tail FULL = 0.5")
+		Playtest.path_tail_half("FULL", "CRITICAL", 1.0), true, "", true, false)
+	near(miss_run._accuracy(), 51.0, 0.001, "head MISS + tail CRITICAL = 0.51")
 	miss_run.free()
 	var fray_run := Playtest.new()
 	fray_run._states[1] = {"done": false}
 	fray_run._settle(note, "CRITICAL", 0.0, 1, "", -1.0, false,
 		0.5 * Playtest._tier_weight("CRITICAL"), true, "CRITICAL", false)
 	fray_run._settle(note, "MISS", INF, 1, "", -1.0, false,
-		Playtest.path_tail_half("FRAY", "CRITICAL"), true, "", true, false)
+		Playtest.path_tail_half("FRAY", "MISS", 1.0), true, "", true, false)
 	near(fray_run._accuracy(), 81.0, 0.001, "head CRITICAL + tail FRAY = 0.81 (tail half 0.3)")
-	near(Playtest.path_tail_half("FULL", "CRITICAL"), 0.51, 0.0001,
-		"a critical head lifts the FULL tail half so the whole Path reaches 1.02")
-	near(Playtest.path_tail_half("FULL", "PERFECT"), 0.5, 0.0001,
-		"without a critical head the FULL tail is still half")
-	near(Playtest.path_tail_half("FULL", "MISS"), 0.5, 0.0001,
-		"a missed head still earns the full tail half")
-	near(Playtest.path_tail_half("FRAY", "CRITICAL"), 0.3, 0.0001,
-		"the critical lift only applies to FULL")
+	near(Playtest.path_tail_half("FULL", "CRITICAL", 1.0), 0.51, 0.0001,
+		"a CRITICAL tail contributes 0.51 so the whole Path reaches 1.02")
+	near(Playtest.path_tail_half("FULL", "GREAT", 1.0), 0.425, 0.0001,
+		"a GREAT tail contributes 0.425")
+	near(Playtest.path_tail_half("FULL", "GOOD", 1.0), 0.3, 0.0001,
+		"a GOOD tail contributes 0.3")
+	near(Playtest.path_tail_half("FULL", "CRITICAL", 0.8), 0.408, 0.0001,
+		"checkpoint completion scales the tail half")
+	near(Playtest.path_tail_half("FRAY", "MISS", 1.0), 0.3, 0.0001,
+		"FRAY stays a fixed 0.3 regardless of the tier")
 	near(0.5 * Playtest.path_tail_weight("FULL"), 0.5, 0.0001, "tail FULL contributes 0.5")
 	near(0.5 * Playtest.path_tail_weight("FRAY"), 0.3, 0.0001, "tail FRAY contributes 0.3")
 	near(Playtest.path_tail_weight("LOST"), 0.0, 0.0001, "tail LOST weighs 0")
@@ -3001,27 +3004,26 @@ func test_accuracy_closes_on_finish() -> bool:
 	# 覆盖率仍是硬条件：跳组太多、覆盖率不足的同一状态只能补 FRAY。
 	var full_run := Playtest.new()
 	full_run._ordered_notes.append(path)
-	var done_tracker := PathProgress.new()
-	done_tracker.group_count = 1
-	done_tracker.next_gate = 1
-	done_tracker.coverage = 1.0
-	full_run._states[1] = {"done": false, "head_judged": true, "head_tier": "CRITICAL",
-		"tail_judged": false, "path_tail_touched": true, "path_tracker": done_tracker}
+	full_run._states[1] = {"done": false, "head_judged": true, "head_hit": true,
+		"head_tier": "CRITICAL", "tail_judged": false, "path_finish_ms": 1000.0,
+		"path_tail_ref_ms": 1000.0, "path_tracker": PathProgress.new()}
 	full_run._accuracy_sum = 0.51
 	full_run._settle_pending_notes()
-	near(full_run._accuracy(), 102.0, 0.001, "a finished body that touched the tail closes as FULL")
+	near(full_run._accuracy(), 102.0, 0.001,
+		"a completed tail closes as FULL with the CRITICAL tail half")
 	full_run.free()
 	var low_run := Playtest.new()
 	low_run._ordered_notes.append(path)
 	var low_tracker := PathProgress.new()
-	low_tracker.group_count = 1
-	low_tracker.next_gate = 1
-	low_tracker.coverage = 0.5
-	low_run._states[1] = {"done": false, "head_judged": true, "head_tier": "CRITICAL",
-		"tail_judged": false, "path_tail_touched": true, "path_tracker": low_tracker}
+	low_tracker._checkpoint_hits = PackedByteArray([1, 0])
+	low_tracker._hit_count = 1
+	low_run._states[1] = {"done": false, "head_judged": true, "head_hit": true,
+		"head_tier": "CRITICAL", "tail_judged": false, "path_finish_ms": 1000.0,
+		"path_tail_ref_ms": 1000.0, "path_tracker": low_tracker}
 	low_run._accuracy_sum = 0.51
 	low_run._settle_pending_notes()
-	near(low_run._accuracy(), 81.0, 0.001, "a skipped body closes as FRAY even with tail contact")
+	near(low_run._accuracy(), 76.5, 0.001,
+		"half the checkpoints scales the CRITICAL tail half to 0.255")
 	low_run.free()
 	return true
 
@@ -9179,9 +9181,15 @@ func test_auto_play() -> bool:
 func test_path_tail_judge() -> bool:
 	ok(Playtest.PATH_TAIL_RADIUS_RATIO > 0.15 and Playtest.PATH_TAIL_RADIUS_RATIO < 0.75,
 		"tail radius shrinks with the slide length")
-	ok(PathProgress.NO_SKIP_GROUP_LIMIT == 3, "short slides protect their middle group")
-	ok(PathProgress.FULL_COVERAGE > 0.5 and PathProgress.FULL_COVERAGE < 1.0,
-		"a FULL tail needs most of the corridor actually traced")
+	eq(Playtest.TAIL_CRITICAL_MS, 120.0, "tail CRITICAL window is 120ms")
+	eq(Playtest.TAIL_GREAT_MS, 250.0, "tail GREAT window is 250ms")
+	eq(Playtest.TAIL_GOOD_MS, 345.0, "tail GOOD window is 345ms")
+	eq(Playtest.path_tail_tier(0.0), "CRITICAL", "on-time tail is CRITICAL")
+	eq(Playtest.path_tail_tier(120.0), "CRITICAL", "120ms is still CRITICAL")
+	eq(Playtest.path_tail_tier(121.0), "GREAT", "past 120ms is GREAT")
+	eq(Playtest.path_tail_tier(251.0), "GOOD", "past 250ms is GOOD")
+	eq(Playtest.path_tail_tier(345.0), "GOOD", "345ms is still GOOD")
+	eq(Playtest.path_tail_tier(346.0), "MISS", "past 345ms no longer completes")
 	var ring := 430.0
 	var chord := 2.0 * ring * sin(deg_to_rad(22.5))
 	var radius := clampf(minf(Playtest.PATH_TAIL_RADIUS, chord * Playtest.PATH_TAIL_RADIUS_RATIO), 56.0, Playtest.PATH_TAIL_RADIUS)
@@ -10080,14 +10088,14 @@ func test_path_zone_granularity() -> bool:
 	tracker.configure(short_path)
 	var projected := tracker.points
 	tracker.confirm_head()
-	eq(tracker.group_count, 3, "a 0.7R slide splits into 3 judgement zones again")
-	eq(tracker.remaining_groups(), 2, "the head counts as the first cleared zone")
-	# 沿轨迹喂一串点：进度必须跟着走，而不是一口气算完整条。
+	eq(tracker.checkpoint_count(), 2, "a 0.7R slide has two interior checkpoints")
+	eq(tracker.checkpoint_hits(), 0, "no checkpoint is credited before moving")
+	# 沿轨迹喂一串点：检查点跟着鼠标经过逐个命中。
 	for i in projected.size():
 		tracker.feed(projected[i], 100.0 + float(i) * 5.0, projected, tracker.contact_radius * 2.0, 0.0)
 	ok(tracker.fraction > 0.0, "tracing the slide builds progress")
-	ok(tracker.remaining_groups() < 2, "tracing clears judgement zones")
-	ok(tracker.body_ready(), "the tail connects once every zone is traced")
+	eq(tracker.checkpoint_hits(), 2, "tracing the slide hits every checkpoint")
+	near(tracker.completion_ratio(), 1.0, 0.0001, "all checkpoints means full completion")
 	# 判定器不接收 BPM / 飞行时长：同一段轨迹在任何设置下结果一致（结构性保证）。
 	var replayed := PathProgress.new()
 	replayed.configure(short_path)

@@ -51,7 +51,7 @@ godot --headless --path . res://tests/replay_integration.tscn      # 回放集�
 - 音符修饰：`hs` / `sv` / `head_speed` / `spawn` / `bounce` 的夹取与往返，弹跳公式两端归位，A–E 触摸区到 33 路传感器的映射和镜像互换，旧谱面缺省字段
 - 演出指令：32 条目录（判定线 1、文本 2、滤镜 29），默认参数与夹取，三段包络和 `KALEIDOSCOPE` 的有界开关语义，近义指令折叠（雪花噪点、碎裂 → 故障；高斯模糊、拖影 → 径向模糊），同名指令取最强，JSON 往返与未知指令丢弃
 - 圆的 C(u)、最近点反解、五角星 Path 的表现层
-- Path 跳区擦除范围、擦除段不生成中段检查点，JSON 和工程 `set.json` 都保留这些数据
+- Path 擦除范围、擦除段不生成中段检查点，JSON 和工程 `set.json` 都保留这些数据
 
 **边界**
 

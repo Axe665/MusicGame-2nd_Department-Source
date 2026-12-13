@@ -69,16 +69,11 @@ const PATH_TAIL_RADIUS_RATIO := 0.42
 const PathTracker = preload("res://core/path_progress.gd")
 const PATH_INPUT_CAPACITY := 2048
 const PATH_LOG_LIMIT_BYTES := 4 * 1024 * 1024
-## 尾区早到 GOOD 的基础窗口；实际早到窗口取 max(这个, Perfect 扩展值)。
-const PATH_TAIL_SWEEP_EARLY_MS := 300.0
-## 星尾完成窗口（连续滑动有鼠标延迟，比 Tap 宽）。
-## 120/300 是 maimai ±233/600 的收紧版；尾判不再分计时档，只留 FULL/FRAY/LOST。
-const TAIL_PERFECT_MS := 120.0
-const TAIL_GOOD_MS := 300.0
-## 尾判的 BAD 带和 Tap 的 BAD 档同宽（GOOD 之后 20ms），再晚才 LOST。
-const TAIL_BAD_MS := TAIL_GOOD_MS + (BAD_MS - GOOD_MS)
-## 尾区停留最多把 Perfect/Great 的早到窗口扩到 GOOD 窗口（300ms）。
-const TAIL_EXT_MAX_MS := 300.0
+## 尾判参考=星星进尾区。早到按参考时刻算；晚到按 120/250/345ms 降成
+## CRITICAL/GREAT/GOOD，再晚不算完成。
+const TAIL_CRITICAL_MS := 120.0
+const TAIL_GREAT_MS := 250.0
+const TAIL_GOOD_MS := 345.0
 ## 位置判定：鼠标到音符图形边缘外还有这么多像素也算命中。
 ## Tap / Hold 头 / Path 头 / Anchor 共用这一把尺子（再各自加上图形半径）。
 ## 瞄准辅助：像素距离超了，但鼠标落在音符角度 ±12° 内也算命中
@@ -365,7 +360,6 @@ var _pause_overlay: Control = null
 var _pause_status: Label
 var _pause_style: Label
 var _pause_tiers: Label
-var _path_judgement_toggle: CheckButton
 var _mouse_keys_toggle: CheckButton
 var _paused: bool = false
 ## 压低 BGM 的来源：暂停菜单 / 设置弹窗各自独立，任一打开都压低，全部关闭才恢复。
@@ -852,11 +846,6 @@ func _build_pause_overlay() -> void:
 	UITheme.style_mono(_pause_tiers, 11, UITheme.MUTED)
 	box.add_child(_pause_tiers)
 	box.add_child(HSeparator.new())
-	_path_judgement_toggle = CheckButton.new()
-	_path_judgement_toggle.text = "显示 Path 判定区域（F10）"
-	_path_judgement_toggle.focus_mode = Control.FOCUS_NONE
-	_path_judgement_toggle.toggled.connect(_set_path_judgement_visible)
-	box.add_child(_path_judgement_toggle)
 	_mouse_keys_toggle = CheckButton.new()
 	_mouse_keys_toggle.text = "鼠标左右键算 Tap"
 	_mouse_keys_toggle.tooltip_text = "关掉后左右键不参与判定；鼠标移动、滚轮 Seek 照常"
@@ -890,7 +879,7 @@ func _build_pause_overlay() -> void:
 	_add_pause_button(box, "试玩设置", func() -> void: playtest_settings_requested.emit())
 	_add_pause_button(box, "设置", func() -> void: settings_requested.emit())
 	var hints := Label.new()
-	hints.text = "任意有效键或鼠标左右键：Tap / Hold / Anchor；Path / Bell 用鼠标定位；Seek 用滚轮上/下接住；Limit 停留 200ms 断连；[ / ] 判定偏移；F9 日志 / F10 判定区域。"
+	hints.text = "任意有效键或鼠标左右键：Tap / Hold / Anchor；Path / Bell 用鼠标定位；Seek 用滚轮上/下接住；Limit 停留 200ms 断连；[ / ] 判定偏移；F9 日志。"
 	hints.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	hints.custom_minimum_size = Vector2(380, 0)
 	hints.add_theme_font_size_override("font_size", 10)
@@ -1019,12 +1008,6 @@ func _seek_relative(delta_ms: float) -> void:
 	_seek_replay(clampf((_replay_ms + delta_ms - _replay_start_ms) / span, 0.0, 1.0))
 
 
-func _set_path_judgement_visible(value: bool) -> void:
-	_preview.set_path_judgement_visible(value)
-	_path_judgement_toggle.set_pressed_no_signal(value)
-	_write_path_input_log({"kind": "judgement_overlay", "enabled": value})
-
-
 ## 暂停菜单/设置弹窗打开时压低 BGM：音量 0.25 + 300Hz 低通，离开时 500ms 恢复
 ## （对齐 lazer MusicController.Duck 的默认值）。只有统一混音有这条效果链。
 ## source 区分两个独立来源：暂停菜单和设置弹窗分别开关，不会互相覆盖。
@@ -1087,8 +1070,6 @@ func _set_paused(value: bool) -> void:
 		_preview.freeze_ring_3d(true)
 		if _mouse_keys_toggle != null:
 			_mouse_keys_toggle.set_pressed_no_signal(bool(_app.mouse_keys) if _app != null else true)
-		if _path_judgement_toggle != null:
-			_path_judgement_toggle.set_pressed_no_signal(bool(_preview.show_path_judgement) if _preview != null else false)
 		_refresh_pause_status()
 		# 暂停时 HUD 若还露在遮罩后面，也要回到最终准确率，而不是继续投影。
 		_update_hud_state()
@@ -1243,9 +1224,8 @@ func _init_states() -> void:
 			"path_finish_ms": INF,
 			"path_tail_ref_chart_ms": end_chart,
 			"path_tail_ref_ms": end_chart,
-			"path_tail_end_ms": end_chart,
-			"path_tail_dwell_ms": 0.0,
-			"path_tail_perfect_early_ms": TAIL_PERFECT_MS,
+			"path_tail_deadline_ms": end_chart + TAIL_GOOD_MS,
+			"path_tail_tier": "",
 			"slide_cued": false,
 			"path_auto_index": 0,
 			"armed": false,
@@ -2997,15 +2977,12 @@ func _judge_tap_path(note: Note, ms: float, beat: float) -> void:
 	_add_log("PATH #%d TAP-LIKE %s" % [note.id, tier])
 
 
-## 星尾三态只看身体：身体走完、覆盖率够高且踩进尾区 = FULL；
-## 有部分推进 = FRAY；完全没动 = LOST。跳过的组不算覆盖率，所以“跳完身体”
-## 只能拿 FRAY。
-func _path_tail_state(state: Dictionary, tracker: PathProgress) -> String:
-	if tracker.body_ready() and tracker.coverage >= PathProgress.FULL_COVERAGE \
-			and is_finite(float(state.get("path_finish_ms", INF))):
+## 星尾三态：尾区在窗口内接触 = FULL；头命中但没到尾 = FRAY；
+## 头也没中 = LOST。中段完成率只折算尾半份，不改变三态。
+static func _path_tail_state(state: Dictionary) -> String:
+	if is_finite(float(state.get("path_finish_ms", INF))):
 		return "FULL"
-	if tracker.next_gate > 1 or tracker.coverage > 0.0 \
-			or bool(state.get("path_tail_touched", false)):
+	if bool(state.get("head_hit", false)):
 		return "FRAY"
 	return "LOST"
 
@@ -3078,44 +3055,38 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 		var tail_radius := clampf(minf(tail_cap, chord * PATH_TAIL_RADIUS_RATIO), 56.0 * px, tail_cap)
 		state["path_tail_radius"] = tail_radius
 		_update_path_progress(note, state, tracker, ms, beat, mouse, tail_radius)
-		var entry_chart := float(state.get("path_tail_ref_chart_ms", tail_ms))
-		var dwell := float(state.get("path_tail_dwell_ms", 0.0))
-		var end_sample := float(state.get("path_tail_end_ms", tail_ms))
 		var finish_ms := float(state["path_finish_ms"])
-		var tail_state := _path_tail_state(state, tracker)
-		var tail_contact := bool(state.get("path_tail_contact", false))
+		var tail_state := _path_tail_state(state)
 		var tail_ref_ms := float(state.get("path_tail_ref_ms", tail_ms))
-		# 身体没清完但已经在参考时刻后踩进尾区：立即落 FRAY，不再等到 +320ms。
-		var settle_now := tail_contact and ms >= tail_ref_ms and tail_state != "FULL"
+		var deadline := float(state.get("path_tail_deadline_ms", tail_ref_ms + TAIL_GOOD_MS))
 		if tail_state == "FULL":
-			var tail_error := finish_ms - entry_chart
+			var tail_tier := path_tail_tier(finish_ms - tail_ref_ms)
 			state["tail_hit"] = true
 			state["path_tail_state"] = "FULL"
-			# 尾半份：头判 CRITICAL 时补到 0.51，整颗 Path 和其它音符一样能到 1.02。
+			state["path_tail_tier"] = tail_tier
+			# 尾半份 = 0.5 × 尾档 × 中段完成率；头 CRITICAL + 尾 CRITICAL 才到 1.02。
 			_settle(note, "PERFECT", INF, 1, "", -1.0, false,
-				path_tail_half("FULL", String(state.get("head_tier", ""))), true, "", true, false)
+				path_tail_half("FULL", tail_tier, tracker.completion_ratio()),
+				true, "", true, false)
 			_preview.add_track_hit(note.tail_angle, UITheme.MINT, 0.0, Preview3D.PATH_TRACK_SEC)
 			_preview.add_note_pop("path_tail", note, beat)
 			_play_hit("tail", randf_range(0.98, 1.02))
-			_add_log("PATH #%d TAIL FULL" % note.id)
+			_add_log("PATH #%d TAIL FULL %s (%.0fms)" % [note.id, tail_tier, finish_ms - tail_ref_ms])
 			state["tail_judged"] = true
 			tracker.mark_complete()
 			_write_path_input_log({"kind": "tail", "note": note.id, "state": "FULL",
-				"error_ms": tail_error, "end_error_ms": finish_ms - tail_ms,
-				"dwell_ms": dwell, "coverage": tracker.coverage})
-		elif settle_now or ms > end_sample + TAIL_BAD_MS:
-			# 时间窗内没踩进尾区，或已经在参考时刻后进了尾区但身体没清完：
-			# 按身体进度分 FRAY / LOST，不再给时间档位。
-			var remaining := tracker.remaining_groups()
+				"tier": tail_tier, "error_ms": finish_ms - tail_ref_ms,
+				"completion": tracker.completion_ratio()})
+		elif ms > deadline:
 			state["tail_hit"] = false
 			state["path_tail_state"] = tail_state
 			_settle(note, "MISS", INF, 1, "", -1.0, false,
 				0.5 * path_tail_weight(tail_state), true, "", true, false)
-			_add_log("PATH #%d TAIL %s (remaining %d)" % [note.id, tail_state, remaining])
+			_add_log("PATH #%d TAIL %s (checkpoints %d/%d)" % [
+				note.id, tail_state, tracker.checkpoint_hits(), tracker.checkpoint_count()])
 			state["tail_judged"] = true
 			_write_path_input_log({"kind": "tail", "note": note.id, "state": tail_state,
-				"coverage": tracker.coverage, "next": tracker.next_index,
-				"remaining": remaining})
+				"completion": tracker.completion_ratio()})
 	if state["tail_judged"] and not state["done"]:
 		var status := String(state.get("path_tail_state", "LOST"))
 		match status:
@@ -3142,20 +3113,15 @@ func _update_path_progress(note: Note, state: Dictionary, tracker: PathProgress,
 	var tail_ms := float(state["end_ms"])
 	if ms < start_ms - HIT_WINDOW_MS or tracker.points.size() < 2:
 		return
-	state["path_tail_contact"] = false
 	var projected := _preview.path_judgement_points(tracker.points, beat)
 	var radius := tracker.contact_radius * _preview.path_judgement_scale()
-	# maimai 的尾判参考：星星进入尾区的那一刻，而不是 Slide 结束。
-	# 停留时间 dwell 用来扩展早到窗口；晚到仍按终点算，避免“跟星星走到
-	# 终点”被反判成晚。所有时间都换算到包含判定偏移的采样时钟。
+	# 尾判参考：星星进入尾区的那一刻，而不是 Slide 结束。
+	# 所有时间都换算到包含判定偏移的采样时钟。
 	var entry_param := tracker.tail_entry_parameter(projected, tail_radius)
 	var entry_chart := chart.timing.beat_to_chart_ms(note.beat + note.duration() * entry_param)
-	var dwell := maxf(0.0, tail_ms - entry_chart)
 	state["path_tail_ref_chart_ms"] = entry_chart
 	state["path_tail_ref_ms"] = entry_chart + offset_ms
-	state["path_tail_end_ms"] = tail_ms + offset_ms
-	state["path_tail_dwell_ms"] = dwell
-	state["path_tail_perfect_early_ms"] = TAIL_PERFECT_MS + minf(dwell * 0.25, TAIL_EXT_MAX_MS)
+	state["path_tail_deadline_ms"] = entry_chart + offset_ms + TAIL_GOOD_MS
 	if auto_play:
 		# AUTO feeds each path separately through the same checkpoint tracker.
 		var total := maxf(0.001, note.duration())
@@ -3190,22 +3156,10 @@ func _update_path_progress(note: Note, state: Dictionary, tracker: PathProgress,
 
 func _feed_path_sample(state: Dictionary, tracker: PathProgress, point: Vector2, ms: float, projected: PackedVector2Array, radius: float, start_ms: float, tail_radius: float) -> void:
 	tracker.feed(point, ms, projected, radius, start_ms, radius / tracker.contact_radius)
-	# 尾区接触也算身体有推进：FULL 没成的 FRAY 判定的兜底。
-	if ms >= start_ms and point.is_finite() and tail_radius > 0.0 and not projected.is_empty() \
-			and projected[projected.size() - 1].is_finite() \
-			and point.distance_to(projected[projected.size() - 1]) <= tail_radius:
-		state["path_tail_touched"] = true
-		state["path_tail_contact"] = true
 	if is_finite(float(state["path_finish_ms"])):
 		return
 	var ref := float(state.get("path_tail_ref_ms", float(state["end_ms"])))
-	var end_sample := float(state.get("path_tail_end_ms", float(state["end_ms"])))
-	var perfect := float(state.get("path_tail_perfect_early_ms", TAIL_PERFECT_MS))
-	var finish := tracker.finish_contact(ref - maxf(PATH_TAIL_SWEEP_EARLY_MS, perfect),
-		end_sample + TAIL_BAD_MS, tail_radius, ref, perfect)
-	# 尾区接触只补最后一组里没划到的弧长；前面跳过的组仍然不算 coverage。
-	if is_finite(finish) and tracker.body_ready():
-		tracker.cover_tail_gap()
+	var finish := tracker.finish_contact(ref - TAIL_GOOD_MS, ref + TAIL_GOOD_MS, tail_radius, ref)
 	state["path_finish_ms"] = finish
 
 
@@ -3395,22 +3349,14 @@ func _record_path_input_frame(note: Note, state: Dictionary, tracker: PathProgre
 		_write_path_input_log({"kind": "geometry", "note": note.id, "beat": note.beat,
 			"end_beat": note.end_beat, "wait": note.wait_beat, "points": geometry,
 			"gates": Array(tracker.gates), "contact_radius": tracker.contact_radius})
-	var gate := mini(tracker.next_gate, tracker.gates.size() - 1)
-	var next := int(tracker.gates[gate]) if gate >= 0 else -1
-	var target := projected[next] if next >= 0 else Vector2.INF
-	var target_radius := float(tracker.gate_radii[gate]) * _preview.path_judgement_scale() if gate >= 0 else radius
-	var distance := mouse.distance_to(target)
-	var reason := "before_body_start" if ms < start_ms else ("approaching_region" if distance > target_radius else "inside_region")
 	var record := {"kind": "frame", "note": note.id, "time_ms": snappedf(ms, 0.01),
 		"beat": beat, "start_ms": start_ms, "offset_ms": _active_offset(),
-		"head_hit": state["head_hit"], "coverage": tracker.coverage, "progress": tracker.progress,
+		"head_hit": state["head_hit"], "hits": tracker.checkpoint_hits(),
+		"checkpoints": tracker.checkpoint_count(),
+		"completion": snappedf(tracker.completion_ratio(), 0.0001),
 		"erase": snappedf(tracker.fraction, 0.0001), "visual": snappedf(tracker.visual_fraction, 0.0001),
-		"next": tracker.next_index, "next_gate": tracker.next_gate, "gate_count": tracker.group_count,
-		"remaining": tracker.remaining_groups(), "body_ready": tracker.body_ready(),
-		"count": projected.size(), "cursor": _path_log_point(mouse), "target": _path_log_point(target),
-		"distance": snappedf(distance, 0.01) if is_finite(distance) else -1.0,
-		"radius": radius, "target_radius": target_radius, "target_index": next,
-		"reason": reason, "sample_count": _path_motion_samples.size()}
+		"count": projected.size(), "cursor": _path_log_point(mouse), "radius": radius,
+		"sample_count": _path_motion_samples.size()}
 	if not _path_motion_samples.is_empty():
 		var first: Dictionary = _path_motion_samples[0]
 		var last: Dictionary = _path_motion_samples[-1]
@@ -4188,8 +4134,7 @@ static func _seek_tier(error_ms: float) -> String:
 	return JudgeMath.tier_for(clampf(error_ms, -BAD_MS, BAD_MS))
 
 
-## 星尾三态权重：身体走完并踩进尾区 = FULL 1.0，只走了一部分 = FRAY 0.6，
-## 完全没动 = LOST 0。尾判不再按时间误差分 CRITICAL/PERFECT/…。
+## 星尾三态权重：完成 = FULL 1.0，头中但没到尾 = FRAY 0.6，头也没中 = LOST 0。
 static func path_tail_weight(state: String) -> float:
 	match state:
 		"FULL": return 1.0
@@ -4197,11 +4142,22 @@ static func path_tail_weight(state: String) -> float:
 	return 0.0
 
 
-## 尾半份的权重。头判 CRITICAL 且尾 FULL 时补到 0.51，让整颗 Path 和其它音符
-## 一样能到 1.02（尾没有时间维度，所以 CP 奖励只在这一种组合下给）。
-static func path_tail_half(state: String, head_tier: String) -> float:
-	if state == "FULL" and head_tier == "CRITICAL":
-		return 0.5 * CRITICAL_WEIGHT
+## 进尾区时刻相对参考帧的档位；早到按参考帧算，晚到按 120/250/345 降档。
+static func path_tail_tier(error_ms: float) -> String:
+	if error_ms <= TAIL_CRITICAL_MS:
+		return "CRITICAL"
+	if error_ms <= TAIL_GREAT_MS:
+		return "GREAT"
+	if error_ms <= TAIL_GOOD_MS:
+		return "GOOD"
+	return "MISS"
+
+
+## 尾半份 = 0.5 × 尾档权重 × 中段完成率；头 CRITICAL + 尾 CRITICAL + 全检查点
+## 才能到 1.02。FRAY/LOST 仍按固定 0.6/0 权重，不受完成率影响。
+static func path_tail_half(state: String, tail_tier: String, completion: float) -> float:
+	if state == "FULL":
+		return 0.5 * _tier_weight(tail_tier) * clampf(completion, 0.0, 1.0)
 	return 0.5 * path_tail_weight(state)
 
 
@@ -4534,10 +4490,6 @@ func _input(event: InputEvent) -> void:
 					_close_path_input_log()
 				get_viewport().set_input_as_handled()
 				return
-			if event.keycode == KEY_F10:
-				_set_path_judgement_visible(not _preview.show_path_judgement)
-				get_viewport().set_input_as_handled()
-				return
 			if event.keycode == KEY_BRACKETLEFT or event.keycode == KEY_BRACKETRIGHT:
 				var delta := 5.0 if event.keycode == KEY_BRACKETRIGHT else -5.0
 				if _app != null:
@@ -4582,20 +4534,18 @@ func _settle_pending_notes() -> void:
 				tracker.confirm_head(mouse)
 				_settle(note, "MISS", INF, 1, "", -1.0, false, 0.0, true, "MISS", false)
 			if not bool(state.get("tail_judged", false)):
-				var tail_state := _path_tail_state(state, tracker)
-				# 结账这一刻光标可能刚离开尾区：身体走完且进过尾区就算 FULL，
-				# 不能因为我们提前结算把它降成 FRAY。覆盖率仍是硬条件。
-				if tail_state != "FULL" and tracker.body_ready() \
-						and tracker.coverage >= PathProgress.FULL_COVERAGE \
-						and bool(state.get("path_tail_touched", false)):
-					tail_state = "FULL"
+				var tail_state := _path_tail_state(state)
 				state["path_tail_state"] = tail_state
 				match tail_state:
 					"FULL": _path_full += 1
 					"FRAY": _path_fray += 1
 					"LOST": _path_lost += 1
+				var tail_tier := "MISS"
+				if tail_state == "FULL":
+					tail_tier = path_tail_tier(float(state["path_finish_ms"])
+						- float(state.get("path_tail_ref_ms", state.get("end_ms", 0.0))))
 				_settle(note, "PERFECT" if tail_state == "FULL" else "MISS", INF, 1, "", -1.0,
-					false, path_tail_half(tail_state, String(state.get("head_tier", ""))),
+					false, path_tail_half(tail_state, tail_tier, tracker.completion_ratio()),
 					true, "", true, false)
 				state["tail_judged"] = true
 			state["done"] = true

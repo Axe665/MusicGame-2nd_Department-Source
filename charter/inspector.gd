@@ -759,7 +759,7 @@ func _build_note_page_for(page: VBoxContainer, note: Note) -> void:
 	)
 	_note_widgets["path_da"] = pda
 	_remember_row("path_da", pda)
-	_label(path_body, "判定点只做编辑器标记；中段仍是滑到即可，不逐点扣分。", 11, UITheme.MUTED)
+	_label(path_body, "判定点只做编辑器标记；中段滑过检查点即可，漏点只按比例折算尾半份。", 11, UITheme.MUTED)
 	_label(path_body, "跳区 / 擦除", 12, UITheme.INK)
 	var erase := _spin(path_body, "中段擦除 %", 0.0, 0.0, 80.0, 5.0, func(value: float) -> void:
 		if _active_note != null:
