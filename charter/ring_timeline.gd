@@ -58,9 +58,12 @@ var _selected_command: AlphaCommand = null
 
 var _content: Control
 var _drag_layer: Control
+var _chrome: Control
 var _overlay: Control
 ## 拖动期间只有被拖的那条轨在变：静态层跳过它，由独立的 CanvasItem 每帧重画。
 var _drag_lanes: Array[int] = []
+## 图层头/页脚只随窗口和缩放变化：拖动中缓存这个键，不变就不重画。
+var _chrome_key := ""
 var _menu: MenuButton
 var _filter_menu: PopupMenu
 var _filter_menu_beat := 0.0
@@ -142,6 +145,16 @@ class DragLayer:
 			tl._draw_drag_lane(self)
 
 
+## 拖动期间盖在动态轨道上面的静态图层头/页脚：只随窗口/缩放变化重画一次。
+class ChromeLayer:
+	extends Control
+
+	func _draw() -> void:
+		var tl := get_parent()
+		if tl != null and tl.has_method("_draw_chrome"):
+			tl._draw_chrome(self)
+
+
 func _init(p_workspace) -> void:
 	workspace = p_workspace
 	custom_minimum_size = Vector2(0, _timeline_height())
@@ -156,6 +169,10 @@ func _init(p_workspace) -> void:
 	_drag_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_drag_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	add_child(_drag_layer)
+	_chrome = ChromeLayer.new()
+	_chrome.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_chrome.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	add_child(_chrome)
 	_overlay = OverlayLayer.new()
 	_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -225,6 +242,14 @@ func invalidate() -> void:
 	# 拖动期间静态层只让出被拖的轨一次，之后每帧只重画动态层。
 	if _content != null and (lane_changed or _drag_lanes.is_empty()):
 		_content.queue_redraw()
+	if _chrome != null:
+		# 图层头/页脚和被拖的轨同属静态内容：拖动开始时画一次，之后只在
+		# 窗口/缩放变化时再画；结束拖动时清掉（内容层会把它们画回去）。
+		var chrome_key := "%.3f|%.3f|%d|%d" % [workspace.window_start(), workspace.view_beats(),
+			int(size.x), int(size.y)]
+		if lane_changed or (not _drag_lanes.is_empty() and chrome_key != _chrome_key):
+			_chrome_key = chrome_key
+			_chrome.queue_redraw()
 	if _drag_layer != null:
 		_drag_layer.queue_redraw()
 	if _overlay != null:
@@ -764,7 +789,7 @@ func _draw_content(canvas: CanvasItem) -> void:
 		_draw_footer(canvas, chart)
 
 
-## 拖动期间只画变化的那条轨：色带、关键帧、图层头和页脚，顺序与整帧绘制一致。
+## 拖动期间只画变化的那条轨；图层头/页脚是静态的，走 ChromeLayer 缓存。
 func _draw_drag_lane(canvas: CanvasItem) -> void:
 	var chart: Chart = workspace.chart()
 	if chart == null or _drag_lanes.is_empty():
@@ -777,6 +802,13 @@ func _draw_drag_lane(canvas: CanvasItem) -> void:
 			_draw_command_lane(canvas, lane, _lane_items(lane), chart)
 		else:
 			_draw_lane(canvas, lane, _lane_items(lane), chart, bpb, workspace.content_end_beat())
+
+
+## 拖动中盖在动态轨道上的静态部分；没有拖动时整层不画。
+func _draw_chrome(canvas: CanvasItem) -> void:
+	var chart: Chart = workspace.chart()
+	if chart == null or _drag_lanes.is_empty():
+		return
 	_draw_gutter(canvas, chart)
 	_draw_footer(canvas, chart)
 

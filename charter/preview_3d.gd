@@ -824,6 +824,8 @@ func apply_ring_quality() -> void:
 		7:
 			_subviewport.msaa_3d = Viewport.MSAA_4X
 			_subviewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA
+	# 静止画面下子视口是 DISABLED，改分辨率/抗锯齿要自己补一帧。
+	_force_3d_frame = true
 	if _overlay != null:
 		_redraw_all()
 
@@ -1398,8 +1400,10 @@ func _process(_delta: float) -> void:
 		or not _track_hits.is_empty()
 	if scene_dirty:
 		_invalidate_layers(OVERLAY_SCENE_LAYERS)
-		# HUD 跟场景同帧重画：游戏内元素必须保持一致的刷新节奏。
-		_invalidate_hud()
+		# HUD 跟场景同帧重画，但只有显示值真的变了才重画：数值在变化的当帧就刷新，
+		# 静止帧不再白算两条弧和文字。连击走单独的 combo 层，仍然同帧。
+		# 试玩还会在写完 HUD 值之后自己调一次（判定发生在 _process 之后，只靠这里会晚一帧）。
+		invalidate_hud_if_changed(chart, t)
 		_perf_frames += 1
 		if chart != null:
 			var bars_t := Time.get_ticks_usec()
@@ -1422,10 +1426,12 @@ func _process(_delta: float) -> void:
 		_force_3d_frame = _force_3d_frame or (render_playfield and not _viewport_container.visible)
 		_viewport_container.visible = render_playfield
 	if render_playfield:
-		var animate_3d := playing or playtest_mode or _tilt.distance_to(_tilt_target) > 0.01
+		# 3D 子视口只在这个 3D 场景本身变了才重渲染：环网格（形变）/镜头（含鼠标倾斜）。
+		# 时间推进、音符下落、HUD、轨道光都在 2D 层，不构成重画 3D 的理由；
+		# 显隐切换/画质改动由 _force_3d_frame 补一帧。
 		# 形变时每帧都要重画：UPDATE_ONCE 渲染完会被引擎改回 DISABLED，
 		# 而缓存的 _render_mode 还停在 ONCE，后面的帧就再也不更新（正是卡顿/不动的来源）。
-		_update_3d_mode(animate_3d, view_changed or _mesh_dirty or mesh_key != _last_mesh_key)
+		_update_3d_mode(view_changed, _mesh_dirty or mesh_key != _last_mesh_key)
 	elif _subviewport != null and _render_mode != SubViewport.UPDATE_DISABLED:
 		freeze_ring_3d(true)
 	_last_process_time = t
@@ -3352,6 +3358,31 @@ func _redraw_all() -> void:
 ## HUD 两层跟主画面同帧重画。queue_redraw 每帧只合并一次，所以判定再密也只是一帧一次。
 func _invalidate_hud() -> void:
 	_invalidate_layers(["hud_live", "hud_static"])
+
+
+## HUD 显示值签名：只有它变化才重画（见 `invalidate_hud_if_changed`）。
+var _hud_state_key := ""
+
+
+## 试玩 HUD 只在显示的东西变了才重画（不是降频：改的当帧就画）。
+## 进度带按 0.1% 量化——弧长是 1/1000 圈，肉眼看不出台阶；文字/准度/评级按显示精度比较。
+## 编辑器预览的 hud_live 层还画洋葱皮和边界手柄，跟播放头/选择耦合，保持同帧重画。
+func invalidate_hud_if_changed(chart: Chart, t: float) -> void:
+	if not playtest_mode:
+		# 回到编辑器 HUD：下一次进试玩必须重画，键要失效。
+		_hud_state_key = ""
+		_invalidate_hud()
+		return
+	var progress := clampf(t / maxf(1.0, chart.duration_beats()), 0.0, 1.0)
+	var key := "%d|%d|%s|%s|%s|%s|%d|%d|%d|%d|%dx%d" % [
+		roundi(progress * 1000.0), roundi(hud_accuracy * 100.0), hud_rating, hud_title,
+		hud_difficulty, str(hud_options), int(hud_auto), int(show_hud),
+		int(maxf(0.0, hud_ms) / 1000.0), int(maxf(0.0, hud_total_ms) / 1000.0),
+		int(size.x), int(size.y)]
+	if key == _hud_state_key:
+		return
+	_hud_state_key = key
+	_invalidate_hud()
 
 
 func _invalidate_layers(layers: Array) -> void:

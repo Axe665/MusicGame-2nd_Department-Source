@@ -3977,6 +3977,9 @@ func _update_hud_state() -> void:
 	_preview.hud_auto = auto_play
 	_preview.hud_ms = _visual_ms
 	_preview.hud_total_ms = chart.timing.beat_to_chart_ms(chart.duration_beats())
+	# 判定在本帧稍后才可能改准度/评级，所以由这里（值已经写好）决定要不要重画 HUD；
+	# 挂在 preview 的 _process 上会晚一帧，正好和 combo 层错开。
+	_preview.invalidate_hud_if_changed(chart, _preview.get_time_beat())
 
 
 func _accuracy() -> float:

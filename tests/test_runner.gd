@@ -33,6 +33,15 @@ class AccuracyModeFakeApp extends Node:
 	var accuracy_mode := "static"
 
 
+## HUD 惰性重画测试用：只数 _invalidate_hud 被调用几次。
+class HudInvalidateProbe:
+	extends Preview3D
+	var hud_invalidations := 0
+
+	func _invalidate_hud() -> void:
+		hud_invalidations += 1
+
+
 func _initialize() -> void:
 	var tests := [
 		"test_timing",
@@ -93,6 +102,7 @@ func _initialize() -> void:
 		"test_style_presets",
 		"test_hud_visible_persists",
 		"test_hud_label_clip",
+		"test_hud_redraws_only_when_values_change",
 		"test_position_judgement",
 		"test_press_assignment",
 		"test_press_space_priority",
@@ -138,6 +148,7 @@ func _initialize() -> void:
 		"test_note_window_cache",
 		"test_ring_timeline_filter_menu",
 		"test_ring_playhead_only_redraws_overlay",
+		"test_ring_drag_chrome_cache",
 		"test_ring_marquee_and_drag",
 		"test_shape_key_cache_invalidation",
 		"test_key_ids_and_v2_migration",
@@ -2692,6 +2703,59 @@ func test_hud_label_clip() -> bool:
 	eq(preview._hud_fit_line(long, font, 19, 120.0, HORIZONTAL_ALIGNMENT_RIGHT), line,
 		"the label line is cached")
 	preview.free()
+	return true
+
+
+## 试玩 HUD 只在显示值变化时重画：改变的当帧就画，静止帧不画；连击在单独的 combo 层。
+func test_hud_redraws_only_when_values_change() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	var preview := HudInvalidateProbe.new()
+	preview.playtest_mode = true
+	preview.hud_accuracy = 100.0
+	preview.invalidate_hud_if_changed(chart, 0.4)
+	eq(preview.hud_invalidations, 1, "first HUD frame draws")
+	preview.invalidate_hud_if_changed(chart, 0.4)
+	eq(preview.hud_invalidations, 1, "unchanged HUD values do not redraw")
+	preview.invalidate_hud_if_changed(chart, 0.4002)
+	eq(preview.hud_invalidations, 1, "sub-0.1% progress keeps the gauge cached")
+	preview.invalidate_hud_if_changed(chart, 0.402)
+	eq(preview.hud_invalidations, 2, "0.2% progress redraws the gauge")
+	preview.hud_accuracy = 99.5
+	preview.invalidate_hud_if_changed(chart, 0.402)
+	eq(preview.hud_invalidations, 3, "a judgement redraws the HUD on the same frame")
+	preview.hud_combo = 7
+	preview.invalidate_hud_if_changed(chart, 0.402)
+	eq(preview.hud_invalidations, 3, "combo lives on the combo layer, not the HUD")
+	preview.playtest_mode = false
+	preview.invalidate_hud_if_changed(chart, 0.402)
+	eq(preview.hud_invalidations, 4, "leaving playtest forces the editor HUD to repaint")
+	preview.free()
+	return true
+
+
+## 拖动关键帧时图层头/页脚走单独的缓存层：窗口/缩放不变就不再重画。
+func test_ring_drag_chrome_cache() -> bool:
+	var app: App = load("res://charter/app.gd").new()
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	app.chart = chart
+	var workspace := RingWorkspace.new()
+	workspace._app = app
+	var timeline := RingTimeline.new(workspace)
+	workspace._timeline = timeline
+	workspace._drag_kind = "key"
+	timeline.invalidate()
+	ok(not timeline._chrome_key.is_empty(), "drag start caches the chrome layer")
+	var cached := timeline._chrome_key
+	timeline.invalidate()
+	eq(timeline._chrome_key, cached, "repeated drag frames reuse the cached chrome")
+	workspace._view_start += 8.0
+	timeline.invalidate()
+	ok(timeline._chrome_key != cached, "moving the window while dragging redraws the chrome")
+	timeline.free()
+	workspace.free()
+	app.free()
 	return true
 
 
