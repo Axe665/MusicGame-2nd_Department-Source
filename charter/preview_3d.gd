@@ -75,8 +75,8 @@ const PATH_EXIT_FADE_SEC := 0.24
 const ANCHOR_LINK_WIDTH := 3.6
 ## 松手补按窗口内的变暗程度（1 = 不变暗）。
 const HOLD_SLIP_DIM := 0.35
-## Hold 头尾共用一个圆角端头；尾部白边/色芯降到这个比例，留一点静态提示。
-const HOLD_TAIL_CAP_STRENGTH := 0.5
+## Hold 头尾是同一个圆角端头；头再往里多一道白色内线（尾没有），按下前就能分出头。
+const HOLD_HEAD_STROKE := 0.55
 ## 命中后音符整体放大淡出的时长与最终倍数（osu!std 式击打光）。
 ## 从音符落在环上的实际大小起步，不再额外放大基座。
 const NOTE_POP_SEC := 0.24
@@ -6416,13 +6416,13 @@ func _hold_node_screen(chart: Chart, note: Note, relative_beat: float, relative_
 	return center.lerp(boundary, 0.25).lerp(boundary, q)
 
 
-## Hold 头/尾共用的圆角金条贴图。strength 缩放白边和色芯（尾部略暗，形状完全一样）。
+## Hold 头/尾共用的圆角金条贴图。
 func _draw_hold_cap_band(canvas: Control, band_a: Vector2, band_b: Vector2, fade: float,
-		tint: Color = UITheme.GOLD, strength: float = 1.0) -> void:
+		tint: Color = UITheme.GOLD) -> void:
 	var ns := _note_scale()
 	var band_w := 16.0 * ns
 	var edge := 6.0 * ns * 0.5
-	var a := fade * strength
+	var a := fade
 	NoteBand.draw(canvas, PackedVector2Array([band_a, band_b]), NoteSkin.hold_cap_outer(band_w, edge),
 		NoteSkin.hold_cap_edge(band_w, edge), Color(1, 1, 1, a))
 	NoteBand.draw(canvas, PackedVector2Array([band_a, band_b]), band_w * 0.62, NoteSkin.band_core(),
@@ -6501,15 +6501,22 @@ func _draw_hold_sector(canvas: Control, chart: Chart, note: Note, t: float, pre:
 			canvas.draw_line(outer[0], inner[0], Color(1, 1, 1, edge_alpha), 1.0, false)
 			canvas.draw_line(outer[-1], inner[-1], Color(1, 1, 1, edge_alpha), 1.0, false)
 		return
-	# 头部：圆角金条 + 白色内高光（世界计划式的圆润端头）；尾部虚化。
+	# 头尾同一个圆角端头；头多一道白色内线，尾只有单条。
 	if outer.size() > 1 and not hide_head:
 		if highlight:
 			# 下一颗要按的 Hold：头带外再垫一层柔光，叠在一起时先看它。
 			canvas.draw_line(outer[0], outer[outer.size() - 1], Color(tint.r, tint.g, tint.b, 0.22 * fade), 30.0 * _note_scale(), false)
 			canvas.draw_line(outer[0], outer[outer.size() - 1], Color(1, 1, 1, 0.30 * fade), 24.0 * _note_scale(), false)
 		_draw_hold_cap_band(canvas, outer[0], outer[outer.size() - 1], fade, tint)
+		if inner.size() > 1:
+			var inward := ((inner[0] + inner[inner.size() - 1]) * 0.5
+				- (outer[0] + outer[outer.size() - 1]) * 0.5).normalized()
+			var band_w := 16.0 * _note_scale()
+			var offset := inward * band_w * HOLD_HEAD_STROKE
+			canvas.draw_line(outer[0] + offset, outer[outer.size() - 1] + offset,
+				Color(1, 1, 1, 0.85 * fade), band_w * 0.16, false)
 	if inner.size() > 1 and inner_scale > 0.002:
-		_draw_hold_cap_band(canvas, inner[0], inner[inner.size() - 1], fade, tint, HOLD_TAIL_CAP_STRENGTH)
+		_draw_hold_cap_band(canvas, inner[0], inner[inner.size() - 1], fade, tint)
 
 
 ## 同角度多颗 Hold 的深度：越晚到越淡，先到的保持实心；下限 0.65 保证还看得见。
