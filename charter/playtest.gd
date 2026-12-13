@@ -277,6 +277,12 @@ var offline_mode: bool = false
 var sfx_capture: Variant = null
 var offline_ms: float = 0.0
 var _replay_seeking: bool = false
+## 回放控制条：无输入 3 秒后淡出（和主场景的 idle 阈值一致），动一下就回来。
+const REPLAY_BAR_IDLE_MS := 3000
+const REPLAY_BAR_FADE_SEC := 0.15
+var _replay_bar_shown := false
+var _replay_bar_input_ms: int = 0
+var _replay_bar_tween: Tween = null
 var _replay_bar: Control = null
 var _replay_slider: HSlider = null
 var _replay_play_button: Button = null
@@ -919,6 +925,7 @@ func _build_replay_bar() -> void:
 	_replay_bar = PanelContainer.new()
 	_replay_bar.name = "ReplayBar"
 	_replay_bar.visible = false
+	_replay_bar.modulate.a = 0.0
 	_replay_bar.mouse_filter = Control.MOUSE_FILTER_STOP
 	add_child(_replay_bar)
 	_replay_bar.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
@@ -983,9 +990,43 @@ func _build_replay_bar() -> void:
 	row.add_child(_replay_exit_button)
 
 
+func _replay_bar_should_show() -> bool:
+	if _replay_bar == null or not replay_mode or _finished:
+		return false
+	# 暂停/拖动进度条是稳定状态，条子要留着能用。
+	if _paused or _replay_seeking:
+		return true
+	if _replay_bar_shown and _replay_bar.get_global_rect().has_point(
+			_replay_bar.get_global_mouse_position()):
+		return true
+	return Time.get_ticks_msec() - _replay_bar_input_ms < REPLAY_BAR_IDLE_MS
+
+
+func _set_replay_bar_visible(shown: bool) -> void:
+	if _replay_bar == null or _replay_bar_shown == shown:
+		return
+	_replay_bar_shown = shown
+	if _replay_bar_tween != null and _replay_bar_tween.is_valid():
+		_replay_bar_tween.kill()
+	if shown:
+		_replay_bar.visible = true
+		_replay_bar.mouse_filter = Control.MOUSE_FILTER_STOP
+		_replay_bar_tween = create_tween()
+		_replay_bar_tween.tween_property(_replay_bar, "modulate:a", 1.0, REPLAY_BAR_FADE_SEC)
+		return
+	# 淡出期间不吃鼠标，免得挡住底下的点击。
+	_replay_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_replay_bar_tween = create_tween()
+	_replay_bar_tween.tween_property(_replay_bar, "modulate:a", 0.0, REPLAY_BAR_FADE_SEC)
+	_replay_bar_tween.tween_callback(func() -> void:
+		if _replay_bar != null and not _replay_bar_shown:
+			_replay_bar.visible = false)
+
+
 func _update_replay_bar() -> void:
 	if _replay_bar == null or not replay_mode:
 		return
+	_set_replay_bar_visible(_replay_bar_should_show())
 	if _replay_play_button != null:
 		_replay_play_button.text = "继续" if _paused else "暂停"
 	if _replay_seeking:
@@ -2036,7 +2077,8 @@ func _enter_replay(data: Replay) -> void:
 		_preview.mouse_screen = _replay_cursor
 		_preview._update_cursor()
 	if _replay_bar != null:
-		_replay_bar.visible = true
+		_replay_bar_input_ms = Time.get_ticks_msec()
+		_set_replay_bar_visible(true)
 	_update_replay_bar()
 	_add_log("REPLAY 载入 %d 个事件" % _replay_events.size())
 
@@ -2313,7 +2355,7 @@ func _exit_replay(immediate: bool = false) -> void:
 	if not _finished:
 		_finish(not immediate)
 	if _replay_bar != null:
-		_replay_bar.visible = false
+		_set_replay_bar_visible(false)
 	if _results != null and _pending_results.is_empty():
 		_results.visible = true
 	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
@@ -4347,6 +4389,8 @@ func _register_press(key: int, point: Vector2 = Vector2.INF) -> void:
 
 
 func _input(event: InputEvent) -> void:
+	if replay_mode:
+		_replay_bar_input_ms = Time.get_ticks_msec()
 	if _ready_layer != null and _ready_layer.visible:
 		# 倒计时期间只认 Esc 和 F8：取消回编辑器，或提前把 AUTO 打开/关掉。
 		if event is InputEventKey and event.pressed and not event.echo:
@@ -4568,7 +4612,7 @@ func _finish(hold: bool = true) -> void:
 	_finished = true
 	_settle_pending_notes()
 	if _replay_bar != null:
-		_replay_bar.visible = false
+		_set_replay_bar_visible(false)
 	if _record != null and not replay_mode:
 		_record.result = {
 			"hit": _hit_count,
