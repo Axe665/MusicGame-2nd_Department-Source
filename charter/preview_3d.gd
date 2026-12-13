@@ -75,6 +75,8 @@ const PATH_EXIT_FADE_SEC := 0.24
 const ANCHOR_LINK_WIDTH := 3.6
 ## 松手补按窗口内的变暗程度（1 = 不变暗）。
 const HOLD_SLIP_DIM := 0.35
+## Hold 头尾共用一个圆角端头；尾部白边/色芯降到这个比例，留一点静态提示。
+const HOLD_TAIL_CAP_STRENGTH := 0.5
 ## 命中后音符整体放大淡出的时长与最终倍数（osu!std 式击打光）。
 ## 从音符落在环上的实际大小起步，不再额外放大基座。
 const NOTE_POP_SEC := 0.24
@@ -3410,7 +3412,6 @@ func _prewarm_skins(chart: Chart) -> void:
 	NoteSkin.band_edge(skin, SEEK_BAND_WIDTH * ns * k * band)
 	var hold_w := 16.0 * ns
 	NoteSkin.hold_cap_edge(hold_w, 6.0 * ns * 0.5)
-	NoteSkin.hold_tail_glow(hold_w)
 	var path_band := 5.0 * PATH_SIZE_SCALE * ns * band
 	NoteSkin.path_edge(path_band * 1.7 + 4.0)
 	# Anchor / Bell 的菱形中心：真正的 _bake 大图，提前烘掉。
@@ -6415,33 +6416,23 @@ func _hold_node_screen(chart: Chart, note: Note, relative_beat: float, relative_
 	return center.lerp(boundary, 0.25).lerp(boundary, q)
 
 
-## Hold 头/尾共用的圆角金条贴图。
-func _draw_hold_cap_band(canvas: Control, band_a: Vector2, band_b: Vector2, fade: float, tint: Color = UITheme.GOLD) -> void:
+## Hold 头/尾共用的圆角金条贴图。strength 缩放白边和色芯（尾部略暗，形状完全一样）。
+func _draw_hold_cap_band(canvas: Control, band_a: Vector2, band_b: Vector2, fade: float,
+		tint: Color = UITheme.GOLD, strength: float = 1.0) -> void:
 	var ns := _note_scale()
 	var band_w := 16.0 * ns
 	var edge := 6.0 * ns * 0.5
+	var a := fade * strength
 	NoteBand.draw(canvas, PackedVector2Array([band_a, band_b]), NoteSkin.hold_cap_outer(band_w, edge),
-		NoteSkin.hold_cap_edge(band_w, edge), Color(1, 1, 1, fade))
+		NoteSkin.hold_cap_edge(band_w, edge), Color(1, 1, 1, a))
 	NoteBand.draw(canvas, PackedVector2Array([band_a, band_b]), band_w * 0.62, NoteSkin.band_core(),
-		Color(tint.r, tint.g, tint.b, 0.95 * fade))
+		Color(tint.r, tint.g, tint.b, 0.95 * a))
 	# 两端圆头：染色盘 + 白环，和整条的横截面同一套颜色。
 	for point in [band_a, band_b]:
-		_blit_sized(canvas, NoteSkin.dot_core(), point, band_w, Color(tint.r, tint.g, tint.b, 0.95 * fade))
-		_blit_sized(canvas, NoteSkin.ring_line(), point, band_w, Color(1, 1, 1, 0.92 * fade))
+		_blit_sized(canvas, NoteSkin.dot_core(), point, band_w, Color(tint.r, tint.g, tint.b, 0.95 * a))
+		_blit_sized(canvas, NoteSkin.ring_line(), point, band_w, Color(1, 1, 1, 0.92 * a))
 	canvas.draw_line(band_a + Vector2(0, -band_w * 0.18), band_b + Vector2(0, -band_w * 0.18),
-		Color(1, 1, 0.94, 0.45 * fade), band_w * 0.18, false)
-
-
-## Hold 尾端：形状同头，但用多层柔光代替锐利描边，一眼就能分清头尾。
-func _draw_hold_tail_band(canvas: Control, band_a: Vector2, band_b: Vector2, fade: float, tint: Color = UITheme.GOLD) -> void:
-	var ns := _note_scale()
-	var band_w := 16.0 * ns
-	var band := PackedVector2Array([band_a, band_b])
-	NoteBand.draw(canvas, band, band_w * 2.0, NoteSkin.hold_tail_glow(band_w),
-		Color(tint.r, tint.g, tint.b, fade))
-	NoteBand.draw(canvas, band, band_w * 0.34, NoteSkin.band_core(), Color(1, 1, 1, 0.30 * fade))
-	for point in [band_a, band_b]:
-		_blit_sized(canvas, NoteSkin.soft_dot(), point, band_w * 2.0, Color(tint.r, tint.g, tint.b, 0.20 * fade))
+		Color(1, 1, 0.94, 0.45 * a), band_w * 0.18, false)
 
 
 func _draw_hold_sector(canvas: Control, chart: Chart, note: Note, t: float, pre: float, fade: float, hide_head: bool = false, tint: Color = UITheme.GOLD, part: int = 0, highlight: bool = false) -> void:
@@ -6518,7 +6509,7 @@ func _draw_hold_sector(canvas: Control, chart: Chart, note: Note, t: float, pre:
 			canvas.draw_line(outer[0], outer[outer.size() - 1], Color(1, 1, 1, 0.30 * fade), 24.0 * _note_scale(), false)
 		_draw_hold_cap_band(canvas, outer[0], outer[outer.size() - 1], fade, tint)
 	if inner.size() > 1 and inner_scale > 0.002:
-		_draw_hold_tail_band(canvas, inner[0], inner[inner.size() - 1], fade, tint)
+		_draw_hold_cap_band(canvas, inner[0], inner[inner.size() - 1], fade, tint, HOLD_TAIL_CAP_STRENGTH)
 
 
 ## 同角度多颗 Hold 的深度：越晚到越淡，先到的保持实心；下限 0.65 保证还看得见。

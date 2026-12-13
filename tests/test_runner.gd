@@ -7190,6 +7190,12 @@ func test_osu_browser_alignment() -> bool:
 	eq(OsuBrowser._thousands(168089), "168,089", "play counts get thousands separators")
 	eq(OsuBrowser._thousands(999), "999", "short counts stay as-is")
 	eq(OsuBrowser._thousands(0), "0", "zero stays zero")
+	eq(OsuBrowser._progress_percent(0, -1), -1.0, "an unknown total keeps the bar still")
+	eq(OsuBrowser._progress_percent(338, 338), -1.0,
+		"a mirror error page is too small to drive the progress bar")
+	near(OsuBrowser._progress_percent(5242880, 11990447), 43.72, 0.01,
+		"downloaded bytes over the real total")
+	eq(OsuBrowser._progress_percent(99999999, 1000 * 1024), 100.0, "the bar never passes 100%")
 	return true
 
 
@@ -12635,10 +12641,8 @@ func test_note_skin_textures() -> bool:
 	var cap_img := cap.get_image()
 	ok(cap_img.get_pixel(0, NoteSkin.BAND_H / 2).a < 0.01, "hold cap keeps its core transparent")
 	ok(cap_img.get_pixel(0, 0).a > 0.0 and cap_img.get_pixel(0, 0).r > 0.8, "hold cap rim is white, not black")
-	var tail := NoteSkin.hold_tail_glow(18.0)
-	var tail_img := tail.get_image()
-	ok(tail_img.get_pixel(0, NoteSkin.BAND_H / 2).a > 0.2, "hold tail glow peaks in the middle")
-	ok(tail_img.get_pixel(0, 0).a < 0.01, "hold tail glow fades at its edge")
+	ok(Preview3D.HOLD_TAIL_CAP_STRENGTH > 0.2 and Preview3D.HOLD_TAIL_CAP_STRENGTH < 1.0,
+		"the hold tail reuses the head cap at a dimmer strength")
 	var ball := NoteSkin.path_ball_base().get_image()
 	ok(ball.get_pixel(32, 32).a < 0.05, "path ball base leaves the core empty")
 	ok(ball.get_pixel(32, 2).a > 0.5, "path ball base keeps its dark ring")

@@ -403,24 +403,6 @@ static func hold_cap_edge(width: float, _edge: float) -> Texture2D:
 	return tex
 
 
-## Hold 尾端：一条柔光横截面（中间最亮，向两侧淡出），宽度是两倍带宽。
-static func hold_tail_glow(width: float) -> Texture2D:
-	var key := "hold_tail:%d" % roundi(width * 2.0)
-	if _cache.has(key):
-		return _cache[key]
-	var img := Image.create(1, BAND_H, false, Image.FORMAT_RGBA8)
-	for y in BAND_H:
-		var v := (float(y) + 0.5) / float(BAND_H) * 2.0 - 1.0
-		var d := absf(v) * width * 2.0
-		var a := 0.30 * pow(maxf(0.0, 1.0 - minf(d / width, 1.0)), 1.2)
-		a += 0.04 * maxf(0.0, 1.0 - minf(d / (width * 2.0), 1.0))
-		img.set_pixel(0, y, Color(1, 1, 1, a))
-	var tex := ImageTexture.create_from_image(img)
-	_cache[key] = tex
-	return tex
-
-
-## Path 头球：深色外圈（0.77–1.0R），中间留给染色球芯。
 static func path_ball_base() -> Texture2D:
 	return _bake(64, "path_ball_base", func(u: Vector2) -> Color:
 		var r := u.length()
