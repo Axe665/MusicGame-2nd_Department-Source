@@ -14,6 +14,9 @@ const DOWNLOAD_URLS := [
 	"https://osu.direct/api/d/%d",
 ]
 const COVER_DIR := "user://osu_covers"
+## 小于这个字节数（64 KiB）的响应不可能是谱面包，只可能是镜像的错误页；
+## 拿它算进度会先跳到 100% 再回到 0%。
+const PROGRESS_MIN_BYTES := 65536
 ## osu! 官方的类型 / 语言枚举（索引就是 API 的 genre_id / language_id）。
 const GENRES := ["任何", "电子游戏", "动画", "J-Pop", "J-Rock", "同人", "纯音乐", "K-Pop", "电子", "摇滚", "嘻哈", "流行", "金属", "古典", "民谣", "爵士"]
 const LANGUAGES := ["任何", "英语", "中文", "日语", "韩语", "西班牙语", "法语", "德语", "意大利语", "俄语", "波兰语", "葡萄牙语"]
@@ -764,6 +767,9 @@ func _download_osz(set_id: int) -> String:
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(folder))
 	var target := folder + "chart.osz"
 	for template in DOWNLOAD_URLS:
+		# 每个镜像是独立的一次下载：先把条子清零，别带上一个镜像的数值。
+		if _progress_bar != null:
+			_progress_bar.value = 0.0
 		_set_progress_text("下载 osu! 谱面（#%d）…" % set_id)
 		var bytes := await _http_get(String(template) % set_id, "下载 osu! 谱面", 120.0, true)
 		if bytes.size() < 2048:
@@ -773,6 +779,10 @@ func _download_osz(set_id: int) -> String:
 			continue
 		file.store_buffer(bytes)
 		file.close()
+		# 收尾也画到 100%：关窗和下载完成在同一帧，否则最后看到的是 80% 左右。
+		if _progress_bar != null:
+			_progress_bar.value = 100.0
+			await get_tree().process_frame
 		return target
 	return ""
 
@@ -871,15 +881,23 @@ func _set_progress_text(text: String) -> void:
 		_status.text = text
 
 
+## 进度百分比；总量未知或小到只能算错误页时返回 -1，条子保持不动。
+static func _progress_percent(got: int, total: int) -> float:
+	if total < PROGRESS_MIN_BYTES:
+		return -1.0
+	return clampf(float(got) / float(total), 0.0, 1.0) * 100.0
+
+
 ## 下载中：已下 / 总量 + 平均速度（最近 8 个采样）。
 func _update_download_progress(got: int, total: int, speed_samples: Array) -> void:
 	if _progress_label == null:
 		return
 	var text := "下载中 %.1f MB" % (float(got) / 1048576.0)
-	if total > 0:
+	var percent := _progress_percent(got, total)
+	if percent >= 0.0:
 		text += " / %.1f MB" % (float(total) / 1048576.0)
 		if _progress_bar != null:
-			_progress_bar.value = clampf(float(got) / float(total), 0.0, 1.0) * 100.0
+			_progress_bar.value = percent
 	if not speed_samples.is_empty():
 		var speed := 0.0
 		for sample in speed_samples:
