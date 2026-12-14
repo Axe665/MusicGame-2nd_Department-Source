@@ -72,6 +72,17 @@ var _pan_origin := Vector2.ZERO
 var mouse_design := Vector2(-1, -1)
 ## 悬停变化（编辑器更新读数用）。
 var _on_hover_changed: Callable = Callable()
+## 采样结果按 (图层, 加色) 归一次桶：普通/加色两遍合成、6 个图层各扫一遍全是白跑。
+## 键 = 谱面代数 + 播放头 + state 数；invalidate() 会把代数 +1。
+var _bucket_board: Storyboard = null
+var _bucket_generation := -1
+var _bucket_ms := -INF
+var _bucket_count := -1
+var _buckets: Array = []
+## 图层名 → 序号（顺序必须和 Storyboard.LAYERS 一致；每条 state 一次 find 会是 200 次字符串比较）。
+const LAYER_INDEX := {
+	"Video": 0, "Background": 1, "Fail": 2, "Pass": 3, "Foreground": 4, "Overlay": 5,
+}
 
 
 func _init() -> void:
@@ -443,6 +454,7 @@ func _draw_items(ci: Control, additive_only: bool) -> void:
 	var sink := DrawSink.create(ci, {"tile": {"white": Rect2(0.0, 0.0, 1.0, 1.0)}})
 	var batched := sink._batch != null
 	# 先画的在下：Video → Background → Fail → Pass → Foreground → Overlay。
+	var buckets := _buckets_for(frame)
 	for layer in Storyboard.LAYERS:
 		if hidden_layers.has(layer):
 			continue
@@ -454,10 +466,9 @@ func _draw_items(ci: Control, additive_only: bool) -> void:
 		var run_uv4 := PackedVector2Array()
 		var run_constant := true
 		var run_quads := 0
-		for k in frame.count:
+		var slot := int(LAYER_INDEX.get(layer, 1)) * 2 + (1 if additive_only else 0)
+		for k in (buckets[slot] as Array[int]):
 			var state := frame.states[k] as Storyboard.State
-			if state.layer != layer or state.additive != additive_only:
-				continue
 			# 热路径不建 Dictionary，也不重复拼路径/查贴图：按 path 缓存一次。
 			var cached = _draw_textures.get(state.path)
 			var texture: Texture2D
@@ -548,6 +559,28 @@ func _draw_items(ci: Control, additive_only: bool) -> void:
 		sink.flush()
 	else:
 		ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+
+
+## (图层, 加色) 索引桶。每次采样只归一次：原来普通/加色两遍、六个图层各扫一遍，
+## 每帧要在 200 个 state 上做 2400 次「是不是这一层」的判断。
+func _buckets_for(frame: Storyboard.Frame) -> Array:
+	if board == _bucket_board and _bucket_generation == board.generation \
+			and _bucket_ms == playhead_ms and _bucket_count == frame.count:
+		return _buckets
+	_bucket_board = board
+	_bucket_generation = board.generation
+	_bucket_ms = playhead_ms
+	_bucket_count = frame.count
+	_buckets = []
+	_buckets.resize(Storyboard.LAYERS.size() * 2)
+	for i in _buckets.size():
+		var bucket: Array[int] = []
+		_buckets[i] = bucket
+	for k in frame.count:
+		var state := frame.states[k] as Storyboard.State
+		var slot := int(LAYER_INDEX.get(state.layer, 1)) * 2 + (1 if state.additive else 0)
+		(_buckets[slot] as Array[int]).append(k)
+	return _buckets
 
 
 func _flush_sprites(sink: DrawSink, points: PackedVector2Array, tints: PackedColorArray,

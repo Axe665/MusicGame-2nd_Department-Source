@@ -739,6 +739,8 @@ var _cache_ms := -INF
 var _cache_result: Array[Dictionary] = []
 ## 热路径结果：复用同一份扁平数组和 Frame，避免每帧几百次分配。
 var _flat_ms := -INF
+## 每次 invalidate() 递增：编辑后采样内容换了，画布的按层索引桶要跟着作废。
+var generation := 0
 var _flat_frame := Frame.new()
 var _flat_states: Array = []
 var _flat_sprites: Array = []
@@ -776,6 +778,7 @@ func build_index() -> void:
 ## 编辑后调用：索引与采样缓存都要重算（否则改完还画旧状态）。
 func invalidate() -> void:
 	_index_ready = false
+	generation += 1
 	_buckets.clear()
 	_persistent.clear()
 	_cache_ms = -INF

@@ -904,11 +904,20 @@ func _draw_ruler(canvas: CanvasItem, start: float, span: float, bpb: float) -> v
 	var step := 1
 	while float(step) * bar_px < 72.0 and step < 64:
 		step *= 2
+	# 刻线另有像素地板：整曲缩到 <1 px/小节时，1251 对小节线已经合成一条色带，
+	# 每列写两遍纯属浪费（全曲档实测占标尺绘制过半）。step 是 2 的幂且总比
+	# tick_step 大，所以带标签的小节线一定落在 tick_step 上，标签不会和刻线脱节。
+	# 循环本身按 tick_step 跳（每次 _x_for 都是一次调用）：起点向下取整到 tick_step 的
+	# 倍数，左边缘不会漏掉刻线；越界过滤照旧。
+	var tick_step := 1
+	while float(tick_step) * bar_px < 2.0 and tick_step < 64:
+		tick_step *= 2
 	var first := floori(start / bpb)
+	first = floori(float(first) / float(tick_step)) * tick_step
 	var last := ceili((start + span) / bpb)
 	var bars := PackedVector2Array()
 	var labels: Array = []
-	for bar in range(first, last + 1):
+	for bar in range(first, last + 1, tick_step):
 		var x := _x_for(float(bar) * bpb)
 		if x < GUTTER - 1.0 or x > size.x + 1.0:
 			continue
@@ -1085,10 +1094,11 @@ func _draw_note_lane(canvas: CanvasItem, chart: Chart, start: float, span: float
 	var step := maxi(1, ceili(float(visible) / float(NOTE_DETAIL_LIMIT)))
 	var tick_h := NOTE_ROW_H - 10.0
 	# 长条线和刻线分开攒：原来每颗音符都在 line / rect 之间切换，1 万音符谱
-	# 直接变成上千个 draw call。
+	# 直接变成上千个 draw call。刻线用 2 px 宽的竖线一次提交（和 2×18 的 rect 同一块覆盖）。
 	var spans := PackedVector2Array()
 	var span_colors := PackedColorArray()
-	var ticks: Array = []
+	var ticks := PackedVector2Array()
+	var tick_colors := PackedColorArray()
 	var i := lo
 	while i < hi:
 		var beat := _note_beats[i]
@@ -1102,12 +1112,15 @@ func _draw_note_lane(canvas: CanvasItem, chart: Chart, start: float, span: float
 					spans.append(Vector2(x, center + tick_h * 0.5 - 1.0))
 					spans.append(Vector2(x2, center + tick_h * 0.5 - 1.0))
 					span_colors.append(Color(color.r, color.g, color.b, 0.45))
-			ticks.append([Rect2(Vector2(x - 1.0, center - tick_h * 0.5), Vector2(2.0, tick_h)), color])
+			ticks.append(Vector2(x, center - tick_h * 0.5))
+			ticks.append(Vector2(x, center + tick_h * 0.5))
+			# 一条线段一个颜色：colors.size() 要和 points.size()/2 对齐。
+			tick_colors.append(color)
 		i += step
 	if spans.size() > 1:
 		canvas.draw_multiline_colors(spans, span_colors, 1.0)
-	for row in ticks:
-		canvas.draw_rect(row[0], row[1])
+	if ticks.size() > 1:
+		canvas.draw_multiline_colors(ticks, tick_colors, 2.0)
 
 
 func _lane_morph(lane: int, target, span: float) -> float:

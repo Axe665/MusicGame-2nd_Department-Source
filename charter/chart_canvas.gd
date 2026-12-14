@@ -48,6 +48,9 @@ var _drag_start: Vector2 = Vector2.ZERO
 var _drag_start_beat: float = 0.0
 var _drag_start_u: float = 0.0
 var _drag_notes: Array[Dictionary] = []
+## _draw_notes 的两份临时容器：每帧新建空 Array/Dictionary 也是分配，复用即可。
+var _draw_drag_notes: Array[Note] = []
+var _draw_drag_set: Dictionary = {}
 var _drag_region: Region = null
 var _drag_width_side: int = 0
 var _drag_width_note: Note = null
@@ -1094,16 +1097,19 @@ func _draw_notes(plot: Rect2) -> void:
 		_path_design_cache.clear()
 	# 拖动只改被拖那几颗的拍：二分索引对其它音符仍然成立，把它们单独补画就行。
 	# 以前拖动时整屏重扫 1 万音符（实测 4.8ms，走索引 1.1ms）。
-	var dragging: Array[Note] = []
+	# 两份容器复用：不拖动时每帧也不新建空 Array/Dictionary（两份分配纯属白给）。
+	var dragging := _draw_drag_notes
+	dragging.clear()
+	var drag_set := _draw_drag_set
+	drag_set.clear()
 	if _drag_mode != "" or _drag_width_note != null:
 		for item in _drag_notes:
 			dragging.append(item["note"])
 		for note: Note in [_drag_tail_note, _drag_head_note, _drag_width_note]:
 			if note != null and not dragging.has(note):
 				dragging.append(note)
-	var drag_set: Dictionary = {}
-	for note in dragging:
-		drag_set[note] = true
+		for note in dragging:
+			drag_set[note] = true
 	# 被拖音符的拍在变，但只有它一颗：拖动中不重建排序（1 万音符排序是每帧几毫秒）。
 	var reuse := not dragging.is_empty() and _sorted_chart == chart \
 		and _sorted_count == chart.notes.size() and not _sorted_notes.is_empty()
@@ -1728,24 +1734,26 @@ func _u_intervals(angle: float, width: float) -> Array[Vector2]:
 	return result
 
 
+const LEGEND: Array = [
+	["tap", "Tap", UITheme.CORAL],
+	["hold", "Hold", UITheme.AMBER],
+	["path", "Path", UITheme.CYAN],
+	["seek", "Seek", UITheme.SEEK_IN],
+	["anchor", "Anchor", UITheme.VIOLET],
+	["bell", "Bell", UITheme.GOLD],
+	["limit", "Limit", UITheme.RED],
+]
+
+
 func _draw_legend(plot: Rect2) -> void:
 	if _app == null:
 		return
 	var y := plot.end.y + 8.0
-	var entries := [
-		{"type": "tap", "label": "Tap", "color": UITheme.CORAL},
-		{"type": "hold", "label": "Hold", "color": UITheme.AMBER},
-		{"type": "path", "label": "Path", "color": UITheme.CYAN},
-		{"type": "seek", "label": "Seek", "color": UITheme.SEEK_IN},
-		{"type": "anchor", "label": "Anchor", "color": UITheme.VIOLET},
-		{"type": "bell", "label": "Bell", "color": UITheme.GOLD},
-		{"type": "limit", "label": "Limit", "color": UITheme.RED},
-	]
 	var x := plot.position.x + 4.0
-	for entry in entries:
-		var color: Color = entry["color"]
+	for entry in LEGEND:
+		var color: Color = entry[2]
 		var p := Vector2(x, y)
-		match String(entry["type"]):
+		match String(entry[0]):
 			"tap":
 				draw_line(p + Vector2(-5, 0), p + Vector2(5, 0), color, 4.0, true)
 				draw_line(p + Vector2(0, -4), p + Vector2(0, 4), UITheme.INK, 1.0)
@@ -1763,7 +1771,7 @@ func _draw_legend(plot: Rect2) -> void:
 				_draw_dot(p, 1.5, color)
 			"limit":
 				draw_arc(p, 4.0, -PI * 0.8, PI * 0.2, 12, color, 3.0, true)
-		_str(UITheme.mono_font(), Vector2(x + 9, y + 4), String(entry["label"]), HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.48))
+		_str(UITheme.mono_font(), Vector2(x + 9, y + 4), String(entry[1]), HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.48))
 		x += 88.0
 
 
