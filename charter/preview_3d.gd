@@ -1265,6 +1265,7 @@ func _process(_delta: float) -> void:
 		_last_fit_key = ""
 		_last_mesh_key = ""
 	_update_mouse_tilt(_delta)
+	_update_hud_bake()
 	var track_lights_live := false
 	for i in range(_track_press_flashes.size() - 1, -1, -1):
 		_track_press_flashes[i]["age"] = float(_track_press_flashes[i]["age"]) + _delta
@@ -3262,6 +3263,7 @@ func draw_layer(layer: String, canvas: Control) -> void:
 		# 显隐/滤镜 uniform 每帧写一次即可（子层不重复写）。
 		_apply_filters(chart, t)
 	if chart == null:
+		_hud_hide_blit()
 		return
 	var pre := _pre_read_beats(chart, t)
 	var draw_note_layers := show_notes and not ring_drag_low_detail
@@ -3332,6 +3334,10 @@ func draw_layer(layer: String, canvas: Control) -> void:
 		"hud_static":
 			if show_hud:
 				_draw_hud_static(canvas, chart, t)
+			else:
+				_hud_hide_blit()
+		"hud_bake":
+			_draw_hud_columns(canvas, chart, t)
 			if show_debug:
 				_draw_debug(canvas, chart, t)
 	var used := Time.get_ticks_usec() - started_usec
@@ -8306,6 +8312,8 @@ func _draw_hud_live(canvas: Control, chart: Chart, t: float) -> void:
 func _draw_hud_static(canvas: Control, chart: Chart, t: float) -> void:
 	if playtest_mode:
 		_draw_play_hud_columns(canvas, chart, t)
+	else:
+		_hud_hide_blit()
 
 
 ## 编辑器预览的旧仪表：进度 / 评级 / 准度三段弧 + 误差条。
@@ -8394,7 +8402,29 @@ func _draw_play_combo_layer(canvas: Control) -> void:
 ## 试玩 HUD v3：信息贴着环的左右两侧，垂直居中。
 ## 左：TRACK / 曲名 / 难度 / 可选进度与用时；右：ACCURACY / 大字准度 / 评级章 / 连击。
 ## 判定字仍在音符处；五档计数只在暂停页和结算页显示。
+##
+## 两列整块烘进一张贴图：字号不同 = 图集纹理不同，逐行 draw 一行至少一个 draw call
+## （实测 13 个），贴图整层只剩 1 个。内容变的那一帧仍直接画文字，下一帧才换贴图，
+## 所以永远不会显示上一帧的旧数字。
 func _draw_play_hud_columns(canvas: Control, chart: Chart, t: float) -> void:
+	var metrics := _hud_column_metrics()
+	if metrics.is_empty():
+		_hud_hide_blit()
+		return
+	var rect := _hud_columns_rect(metrics)
+	var key := _hud_columns_key(metrics, chart, t, rect)
+	# shortcut: 只在画布 1:1 时烘焙。窗口被 canvas_items 拉伸（1920x1080 → 1.2）时
+	# 贴图会和直接画的字形相位差半个像素，这种窗口继续逐行画文字。
+	if not (_hud_bake_scale_ok() and _hud_bake_ready and _hud_bake_key == key and _hud_bake_rect == rect):
+		_hud_hide_blit()
+		_draw_hud_columns(canvas, chart, t)
+	_draw_hud_corners(canvas, metrics)
+	_hud_live_key = key
+	_hud_live_rect = rect
+
+
+## 左右两列（烘焙内容，不含 AUTO/水印）。
+func _draw_hud_columns(canvas: Control, chart: Chart, t: float) -> void:
 	var bounds := size
 	if bounds.x < 320.0 or bounds.y < 240.0:
 		return
@@ -8403,7 +8433,6 @@ func _draw_play_hud_columns(canvas: Control, chart: Chart, t: float) -> void:
 	if metrics.is_empty():
 		return
 	var s: float = metrics["s"]
-	var margin: float = metrics["margin"]
 	var bold := UITheme.bold_font()
 	var mono := UITheme.mono_font()
 	var center: Vector2 = metrics["center"]
@@ -8414,13 +8443,181 @@ func _draw_play_hud_columns(canvas: Control, chart: Chart, t: float) -> void:
 	var right_x: float = metrics["right_x"]
 	_draw_hud_track_column(canvas, left_x + col_w, col_w, center.y, s, op, progress, bold, mono)
 	_draw_hud_score_column(canvas, right_x, col_w, center.y, s, op, accuracy, bold, mono)
+
+
+## AUTO 与水印不进烘焙：位置离两列很远，包进贴图会把整块撑到全屏，贴回来的填充反而更贵。
+func _draw_hud_corners(canvas: Control, metrics: Dictionary) -> void:
+	var s: float = metrics["s"]
+	var margin: float = metrics["margin"]
+	var center: Vector2 = metrics["center"]
+	var mono := UITheme.mono_font()
+	var op := clampf(float(hud_options.get("opacity", 100)) / 100.0, 0.3, 1.0)
 	# AUTO 必须一直看得见：连击位置改成「角落」时，之前完全没有 AUTO 标记，
 	# 玩家手动输入被自动演示吞掉还以为试玩坏了。
 	if hud_auto:
 		_draw_hud_text(canvas, "p_auto", mono, Vector2(center.x, margin + 12.0 * s), "AUTO",
 			_hud_small(s), _hud_tint(UITheme.AMBER, op), 2)
 	if bool(hud_options.get("show_watermark", false)):
-		_draw_hud_text(canvas, "p_watermark", mono, Vector2(margin, bounds.y - margin), "试玩预览 / 非正式", _hud_small(s), _hud_tint(UITheme.MUTED, op))
+		_draw_hud_text(canvas, "p_watermark", mono, Vector2(margin, size.y - margin), "试玩预览 / 非正式", _hud_small(s), _hud_tint(UITheme.MUTED, op))
+
+
+## ── HUD 文字烘焙 ─────────────────────────────────────────────────
+## 内容不变时整块贴图只有 1 个 draw call；变了当场画文字，下一帧起换贴图。
+var _hud_bake_vp: SubViewport
+var _hud_bake_canvas: Control
+var _hud_blit: TextureRect
+var _hud_blit_rect := Rect2()
+var _hud_bake_rect := Rect2()
+var _hud_live_rect := Rect2()
+var _hud_live_key := ""
+var _hud_bake_key := ""
+var _hud_bake_cfg_key := ""
+var _hud_seen_key := ""
+var _hud_bake_ready := false
+
+
+## 两列的包围盒（外扩一圈）：贴图要盖住全部文字，否则会被 SubViewport 裁掉。
+func _hud_columns_rect(metrics: Dictionary) -> Rect2:
+	var s: float = metrics["s"]
+	var col_w: float = metrics["col_w"]
+	var left_x: float = metrics["left_x"]
+	var right_x: float = metrics["right_x"]
+	var center_y: float = (metrics["center"] as Vector2).y
+	var pad := 24.0 * s
+	var track_h := _hud_track_height(s)
+	var top := center_y - track_h * 0.5
+	var bottom := center_y + track_h * 0.5
+	var mono := UITheme.mono_font()
+	var bold := UITheme.bold_font()
+	# 右列：标签行 + 大字准度。TextLine 行高比字号大，按 1.45 倍留余量。
+	var label_row := 24.0 * s
+	var acc_size := int(round(38.0 * s))
+	var score_top := center_y - _hud_score_height(s) * 0.5
+	var score_bottom := score_top + label_row + float(acc_size) * 1.45
+	var acc_text := "—" if hud_accuracy < 0.0 else "%.2f%%" % hud_accuracy
+	var acc_w := bold.get_string_size(acc_text, HORIZONTAL_ALIGNMENT_LEFT, -1, acc_size).x
+	var label_w := mono.get_string_size("ACCURACY", HORIZONTAL_ALIGNMENT_LEFT, -1, _hud_small(s)).x
+	# 评级章右对齐在「ACCURACY + 10s + 章宽」，可能比列宽还长。
+	var chip_w := mono.get_string_size(hud_rating, HORIZONTAL_ALIGNMENT_LEFT, -1,
+		maxi(11, int(round(13.0 * s)))).x + 14.0 * s
+	var right := right_x + maxf(maxf(col_w, acc_w), label_w + 10.0 * s + chip_w)
+	var rect := Rect2(left_x - pad, minf(top, score_top) - pad,
+		right - left_x + pad * 2.0, maxf(bottom, score_bottom) - minf(top, score_top) + pad * 2.0)
+	rect.position = rect.position.floor()
+	rect.size = rect.size.ceil()
+	return rect
+
+
+## 只把真正显示出来的字算进签名：进度/用时的选项关着时，它们的变化不该触发重烘。
+func _hud_columns_key(metrics: Dictionary, chart: Chart, t: float, rect: Rect2) -> String:
+	var parts := PackedStringArray([str(rect), "%.2f" % float(metrics["s"]),
+		"%.1f" % float(metrics["col_w"]), hud_title, hud_difficulty, hud_rating,
+		"—" if hud_accuracy < 0.0 else "%.2f%%" % hud_accuracy, str(hud_options)])
+	if bool(hud_options.get("show_percent", false)):
+		parts.append("%d" % roundi(clampf(t / maxf(1.0, chart.duration_beats()), 0.0, 1.0) * 100.0))
+	if bool(hud_options.get("show_time", false)):
+		parts.append("%s/%s" % [_hud_time(hud_ms), _hud_time(hud_total_ms)])
+	return "|".join(parts)
+
+
+## 每帧一次：内容连续两帧没变才烘（数值每帧都在跳的场合不白烘），烘完的下一帧才贴。
+func _update_hud_bake() -> void:
+	if _hud_live_key.is_empty() or not _hud_bake_scale_ok():
+		return
+	if _hud_bake_ready and _hud_bake_key == _hud_live_key:
+		return
+	var stable := _hud_live_key == _hud_seen_key
+	_hud_seen_key = _hud_live_key
+	if not stable:
+		return
+	if _hud_bake_cfg_key != _hud_live_key:
+		_bake_hud_columns()
+		_hud_bake_cfg_key = _hud_live_key
+		return
+	if _hud_bake_vp == null:
+		return
+	_hud_bake_key = _hud_live_key
+	_hud_bake_rect = _hud_live_rect
+	_hud_blit.texture = _hud_bake_vp.get_texture()
+	_hud_blit.position = _hud_blit_rect.position
+	_hud_blit.size = _hud_blit_rect.size
+	_hud_blit.visible = true
+	_hud_bake_ready = true
+	_invalidate_layers(["hud_static"])
+
+
+## 画布单位 / 设备像素。贴图只在这个比值为 1 时和直接画逐像素一致。
+func _hud_bake_scale_ok() -> bool:
+	var view := get_viewport()
+	if view == null:
+		return false
+	var ov := float(view.size.x) / maxf(1.0, view.get_visible_rect().size.x)
+	return absf(ov - 1.0) <= 0.01
+
+
+## 按画布坐标 1:1 烘。
+func _bake_hud_columns() -> void:
+	if not _ensure_hud_bake():
+		return
+	var rect := _hud_live_rect
+	var dev := Rect2i(rect.position, rect.size)
+	_hud_bake_vp.size = dev.size
+	_hud_bake_vp.msaa_2d = get_viewport().msaa_2d
+	# 整块平移：文字坐标是画布单位，贴图里正好落在整数像素上，栅格相位和直接画一致。
+	_hud_bake_vp.canvas_transform = Transform2D(Vector2(1, 0), Vector2(0, 1),
+		-Vector2(dev.position))
+	_hud_bake_canvas.queue_redraw()
+	_hud_blit_rect = Rect2(Vector2(dev.position), Vector2(dev.size))
+	_hud_bake_vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	_hud_bake_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+
+
+## 透明 SubViewport 出来的是预乘 alpha，贴回来必须用预乘混合，否则半透明部分会变暗。
+func _ensure_hud_bake() -> bool:
+	var host: Control = _layer_nodes.get("hud_static")
+	if host == null:
+		return false
+	if _hud_blit != null and is_instance_valid(_hud_blit) and _hud_blit.get_parent() == host:
+		return true
+	_hud_bake_vp = SubViewport.new()
+	_hud_bake_vp.name = "HudBake"
+	_hud_bake_vp.transparent_bg = true
+	_hud_bake_vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	add_child(_hud_bake_vp)
+	_hud_bake_canvas = Control.new()
+	_hud_bake_canvas.set_script(load("res://charter/preview_overlay.gd"))
+	_hud_bake_canvas.set("preview", self)
+	_hud_bake_canvas.set("layer_name", "hud_bake")
+	_hud_bake_canvas.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_hud_bake_vp.add_child(_hud_bake_canvas)
+	# 全 rect 锚点会跟着 SubViewport 尺寸走，这里改成固定 rect：Control 的 rect 决定裁剪
+	# 判定，太小的话整块画布命令会被当到视口外丢掉。
+	_hud_bake_canvas.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	_hud_bake_canvas.position = Vector2.ZERO
+	_hud_bake_canvas.size = size
+	_hud_blit = TextureRect.new()
+	_hud_blit.name = "HudBlit"
+	_hud_blit.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_hud_blit.stretch_mode = TextureRect.STRETCH_SCALE
+	_hud_blit.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	_hud_blit.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_hud_blit.visible = false
+	var mat := CanvasItemMaterial.new()
+	mat.blend_mode = CanvasItemMaterial.BLEND_MODE_PREMULT_ALPHA
+	_hud_blit.material = mat
+	host.add_child(_hud_blit)
+	_hud_bake_ready = false
+	return true
+
+
+func _hud_hide_blit() -> void:
+	if _hud_blit != null and is_instance_valid(_hud_blit):
+		_hud_blit.visible = false
+	_hud_bake_ready = false
+	# 隐藏期间不再烘：否则 _update_hud_bake 会在 HUD 关掉后又把贴图贴回来。
+	_hud_live_key = ""
+	_hud_seen_key = ""
+	_hud_bake_cfg_key = ""
 
 
 ## HUD 两侧列的几何只算一次：绘制和标签预排版共用，避免两套公式漂移。
@@ -8460,23 +8657,29 @@ func warm_hud_labels() -> void:
 			col_w - 14.0 * s)
 
 
+## 左列总高：绘制与烘焙包围盒共用一份，免得两套公式漂移。
+func _hud_track_height(s: float) -> float:
+	var height := 0.0
+	if bool(hud_options.get("show_title", true)):
+		height += 15.0 * s
+		if not hud_title.is_empty():
+			height += 25.0 * s
+	if bool(hud_options.get("show_difficulty", true)) and not hud_difficulty.is_empty():
+		height += 27.0 * s
+	if bool(hud_options.get("show_percent", false)):
+		height += 15.0 * s
+	if bool(hud_options.get("show_time", false)):
+		height += 15.0 * s
+	return height
+
+
 ## 左列：垂直居中，宽度随窗口收窄；长曲名截断成省略号。
 func _draw_hud_track_column(canvas: Control, right_x: float, col_w: float, center_y: float, s: float, op: float, progress: float, bold: Font, mono: Font) -> void:
 	var show_title := bool(hud_options.get("show_title", true))
 	var show_diff := bool(hud_options.get("show_difficulty", true)) and not hud_difficulty.is_empty()
 	var show_pct := bool(hud_options.get("show_percent", false))
 	var show_time := bool(hud_options.get("show_time", false))
-	var height := 0.0
-	if show_title:
-		height += 15.0 * s
-		if not hud_title.is_empty():
-			height += 25.0 * s
-	if show_diff:
-		height += 27.0 * s
-	if show_pct:
-		height += 15.0 * s
-	if show_time:
-		height += 15.0 * s
+	var height := _hud_track_height(s)
 	var y := center_y - height * 0.5
 	if show_title:
 		_draw_hud_text(canvas, "p_track", mono, Vector2(right_x, y), "TRACK", _hud_small(s), _hud_tint(UITheme.MUTED, 0.85 * op), 1)
@@ -8496,17 +8699,21 @@ func _draw_hud_track_column(canvas: Control, right_x: float, col_w: float, cente
 		_draw_hud_text(canvas, "p_time", mono, Vector2(right_x, y), "%s / %s" % [_hud_time(hud_ms), _hud_time(hud_total_ms)], _hud_small(s), _hud_tint(UITheme.MUTED, op), 1)
 
 
+## 右列总高：绘制与烘焙包围盒共用一份（连击在角落时给 COMBO 留空）。
+func _hud_score_height(s: float) -> float:
+	# 标签行要容得下 22px 的评级章，否则章底会压到准度数字顶部。
+	var height := 24.0 * s + float(int(round(38.0 * s)))
+	if String(hud_options.get("combo_mode", "center")) == "corner":
+		height += 8.0 * s + 50.0 * s
+	return height
+
+
 ## 右列：准度是主体；评级章与 ACCURACY 同排右对齐，连击在下方。
 func _draw_hud_score_column(canvas: Control, x: float, col_w: float, center_y: float, s: float, op: float, accuracy: float, bold: Font, mono: Font) -> void:
 	var acc_text := "—" if accuracy < 0.0 else "%.2f%%" % accuracy
 	var acc_size := int(round(38.0 * s))
-	var combo_mode := String(hud_options.get("combo_mode", "center"))
-	var reserve_combo := combo_mode == "corner"
-	# 标签行要容得下 22px 的评级章，否则章底会压到准度数字顶部。
 	var label_row := 24.0 * s
-	var height := label_row + acc_size
-	if reserve_combo:
-		height += 8.0 * s + 50.0 * s
+	var height := _hud_score_height(s)
 	var y := center_y - height * 0.5
 	var small := _hud_small(s)
 	var label_w := mono.get_string_size("ACCURACY", HORIZONTAL_ALIGNMENT_LEFT, -1, small).x

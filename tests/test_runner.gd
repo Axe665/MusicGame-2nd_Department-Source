@@ -106,6 +106,7 @@ func _initialize() -> void:
 		"test_hud_visible_persists",
 		"test_hud_label_clip",
 		"test_hud_redraws_only_when_values_change",
+		"test_hud_bake_rect_and_key",
 		"test_position_judgement",
 		"test_press_assignment",
 		"test_press_space_priority",
@@ -3122,6 +3123,41 @@ func test_hud_redraws_only_when_values_change() -> bool:
 	preview.playtest_mode = false
 	preview.invalidate_hud_if_changed(chart, 0.402)
 	eq(preview.hud_invalidations, 4, "leaving playtest forces the editor HUD to repaint")
+	preview.free()
+	return true
+
+
+## HUD 文字烘焙的包围盒要真包住两列（连击放角落时右列更高，漏了就会被 SubViewport 裁掉），
+## 内容签名只认真正显示出来的字。
+func test_hud_bake_rect_and_key() -> bool:
+	var preview := HudInvalidateProbe.new()
+	preview.playtest_mode = true
+	preview.hud_title = "Song"
+	preview.hud_difficulty = "Expert"
+	preview.hud_accuracy = 88.0
+	preview.hud_rating = "B"
+	preview.hud_options = {"scale": 100, "combo_mode": "corner", "show_title": true,
+		"show_difficulty": true, "show_percent": false, "show_time": false}
+	var metrics := {"s": 1.0, "center": Vector2(800.0, 450.0), "margin": 14.0,
+		"col_w": 300.0, "left_x": 100.0, "right_x": 1200.0}
+	var rect := preview._hud_columns_rect(metrics)
+	var track_h := preview._hud_track_height(1.0)
+	var score_h := preview._hud_score_height(1.0)
+	ok(rect.position.y <= 450.0 - score_h * 0.5,
+		"the bake block covers the score column top when combo sits in the corner")
+	ok(rect.end.y >= 450.0 - score_h * 0.5 + 24.0 + 38.0 * 1.36,
+		"the bake block covers the accuracy number")
+	ok(rect.position.y <= 450.0 - track_h * 0.5 and rect.end.y >= 450.0 + track_h * 0.5,
+		"the bake block covers the whole track column")
+	ok(rect.position.x <= 100.0 and rect.end.x >= 1500.0, "the bake block covers both columns")
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	var key := preview._hud_columns_key(metrics, chart, 0.0, rect)
+	eq(preview._hud_columns_key(metrics, chart, 1.0, rect), key,
+		"progress stays out of the bake key while 进度 is hidden")
+	preview.hud_options["show_percent"] = true
+	ok(preview._hud_columns_key(metrics, chart, 1.0, rect) != key,
+		"visible 进度 changes the bake key")
 	preview.free()
 	return true
 
