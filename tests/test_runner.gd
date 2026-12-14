@@ -56,6 +56,7 @@ func _initialize() -> void:
 		"test_boundary_frame",
 		"test_selected_note_lookup",
 		"test_live_edit_notifications",
+		"test_live_note_move_keeps_note_caches",
 		"test_background_chart_snapshot",
 		"test_self_intersection",
 		"test_plane_path",
@@ -935,6 +936,44 @@ func test_live_edit_notifications() -> bool:
 	preview._on_chart_live_changed()
 	ok(not preview._mesh_dirty, "note drag keeps the ring mesh valid")
 	preview.free()
+	return true
+
+
+## live 拖动只报告几颗音符：note_version 不动（1 万音符的缓存保持有效），
+## 双押索引按报告的音符换桶，松手提交后才整表失效。
+func test_live_note_move_keeps_note_caches() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	var a := Note.new("anchor", 1.0, 0.0, 60.0)
+	a.id = 1
+	a.pair_id = "P"
+	var b := Note.new("anchor", 1.0, 180.0, 60.0)
+	b.id = 2
+	b.pair_id = "P"
+	chart.notes = [a, b]
+	ok(chart.anchor_partner(a) == b, "anchor pair resolves before the drag")
+	var version_before := chart.note_version
+	a.beat = 2.0
+	chart.mark_note_live([a])
+	eq(chart.note_version, version_before, "a live move keeps the whole-chart note caches valid")
+	ok(chart.anchor_partner(a) == null, "the anchor index follows the moved note's beat")
+	b.beat = 2.0
+	chart.mark_note_live([b])
+	ok(chart.anchor_partner(a) == b, "the pair reconnects at the new beat")
+	var app = load("res://charter/app.gd").new()
+	app.chart = chart
+	app.begin_edit()
+	var flushed := {"moved": -1}
+	app.chart_live_changed.connect(func() -> void: flushed.moved = app.live_moved_notes.size())
+	chart.notes[0].beat = 3.0
+	app.touch_chart([chart.notes[0]])
+	eq(app.live_moved_notes.size(), 1, "the moved note is reported to the live listeners")
+	app._process(0.016)
+	eq(flushed.moved, 1, "live listeners see the moved note")
+	eq(app.live_moved_notes.size(), 0, "the moved-note list clears after the flush")
+	app.finish_edit()
+	ok(chart.note_version > version_before, "committing the edit invalidates the full note caches")
+	app.free()
 	return true
 
 

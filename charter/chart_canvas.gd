@@ -1707,7 +1707,7 @@ func _gui_input(event: InputEvent) -> void:
 		if _pending_hold != null:
 			var end_beat := _snap_beat_to_subdivision(_y_to_beat(event.position.y), _snap_bypass(event))
 			_pending_hold.end_beat = maxf(_pending_hold.beat, end_beat)
-			_app.touch_chart()
+			_app.touch_chart([_pending_hold])
 		if _drag_mode in ["note", "width", "hold_end", "path_tail", "path_head", "region_body", "region_width"] and _app != null:
 			_app.note_drag_active = true
 		if _drag_mode == "note":
@@ -2435,6 +2435,7 @@ func _drag_notes_update(screen: Vector2, event: InputEventMouseMotion) -> void:
 	var delta_u := u - _drag_start_u
 	if event.ctrl_pressed:
 		delta_u = 0.0
+	var moved: Array[Note] = []
 	for item in _drag_notes:
 		var note: Note = item["note"]
 		if note.lock:
@@ -2451,7 +2452,8 @@ func _drag_notes_update(screen: Vector2, event: InputEventMouseMotion) -> void:
 			note.end_beat = maxf(note.beat + 0.25, float(item["end"]) + beat_delta)
 		if note.type == "path":
 			note.tail_angle = fposmod(float(item["tail"]) + delta_u * 360.0, 360.0)
-	_app.touch_chart()
+		moved.append(note)
+	_app.touch_chart(moved)
 
 
 func _drag_hold_update(screen: Vector2, event: InputEventMouseMotion) -> void:
@@ -2460,7 +2462,7 @@ func _drag_hold_update(screen: Vector2, event: InputEventMouseMotion) -> void:
 	var note: Note = _drag_notes[0]["note"]
 	var beat: float = _snap_beat_to_subdivision(_y_to_beat(screen.y), _snap_bypass(event))
 	note.end_beat = maxf(note.beat + 0.25, beat)
-	_app.touch_chart()
+	_app.touch_chart([note])
 
 
 ## 抓尾巴：Hold 只拉长短；Path 横向改尾角、纵向改结束拍。
@@ -2486,7 +2488,7 @@ func _drag_path_tail_update(screen: Vector2, event: InputEventMouseMotion) -> vo
 		_drag_tail_start + (_x_to_u(screen.x) - _drag_tail_origin) * 360.0, _snap_bypass(event)), 360.0)
 	_drag_tail_note.end_beat = maxf(_drag_tail_note.beat + 0.25,
 		_snap_beat_to_subdivision(_y_to_beat(screen.y), _snap_bypass(event)))
-	_app.touch_chart()
+	_app.touch_chart([_drag_tail_note])
 
 
 ## Path 头：横向改头角、纵向改起始拍；头永远贴在环上（半径 1.0）。
@@ -2521,7 +2523,7 @@ func _drag_path_head_update(screen: Vector2, event: InputEventMouseMotion) -> vo
 		# 手绘 Path：只挪头那一点，中间形状不动。
 		note.trace_pts[0]["x"] = cos(deg_to_rad(note.angle))
 		note.trace_pts[0]["y"] = sin(deg_to_rad(note.angle))
-	_app.touch_chart()
+	_app.touch_chart([note])
 
 
 ## 头不能越过尾巴：至少留 0.25 拍。
@@ -2558,7 +2560,7 @@ func _drag_width_update(screen: Vector2) -> void:
 		width = dragged_width(
 			_drag_width_start, delta_u, _drag_width_side, _drag_width_note.length_ratio())
 	_drag_width_note.width = width
-	_app.touch_chart()
+	_app.touch_chart([_drag_width_note])
 
 
 ## 画出来的是 width × length_ratio，鼠标位移要换算回 width，边缘才跟手；
