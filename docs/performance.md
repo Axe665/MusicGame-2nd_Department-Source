@@ -694,3 +694,29 @@ id→音符缓存（O(选中数)），不再遍历 `chart.notes`。同机对照�
 | `playtest_fx` p50 | 14.34–14.69ms | **11.66–11.98ms** |
 
 冻结帧（1 / 8 / 16 个 pop，三种 age，四种音符）逐像素 0 差异。
+
+## 2026-12-14：启动惰性化（弹窗 / 环编辑器 / 试玩）
+
+`Godot --benchmark --quit-after 3` 的 `Load Autoloads`+`Load Game` 这两格**不含**
+`main.gd:_ready` 本身（`_ready` 在表格打印之后才跑），所以别只看 `Main::Start`：
+本机实测 `main._ready` 单独就是 3.09s，比表格里两格加起来还大。
+
+慢的不是 `App._ready`（settings 0.2ms + 音频设备 0.0ms + 轮询 0.4ms + 载入示例谱 3.3ms），
+而是每个 `Window`（`FileDialog`/`AcceptDialog`）都自带子视口：6 个 FileDialog 约 400ms，
+`OsuBrowser` 682ms、`NewChartDialog` 251ms、`SongImportDialog` 152ms、`ChartBrowser` 124ms、
+`RingWorkspace` 590ms。这些面板第一帧根本看不见，改成第一次打开时再建
+（`_ensure_*()`，幂等，调用点同步拿到实例），并把它们的 `preload`/类型标注换成
+`load()`，否则开机照样白编译脚本（`playtest.gd` 246ms、`storyboard_editor.gd` 111ms）。
+
+| 探针 | 改前 | 改后 |
+|---|---|---|
+| `main._ready` 体（3 次） | 3106 / 3078 / 3088ms | 768 / 788 / 783ms |
+| 到 `_ready` 入口（脚本编译完） | 1757–1794ms | 1353–1381ms |
+| 进程墙钟 `--quit-after 3` | 5.15–5.20s | 2.41–2.42s |
+| `Load Game`（场景 + 脚本编译） | 749–768ms | 327–340ms |
+| `Main::Start` | 1430–1463ms | 997–1024ms |
+
+`Load Autoloads` 仍是 660–690ms，但那是 `app.gd` 的依赖图编译，主界面第一帧同样要用；
+把 autoload 换成空脚本后这一格降到 0.8ms、`Load Game` 反而涨到 1313ms，`Main::Start` 不变。
+第一帧就要用的东西（工具栏、检查器当前页、画布、3D 预览、`.user://charts` 目录、校验浮层、
+4ms 的 `App._ready`）一律没动；减少的只是看不见的节点（`editor_idle.nodes` 2050 → 687）。

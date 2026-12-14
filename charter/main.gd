@@ -153,8 +153,6 @@ var _snap_option: OptionButton
 var _rail_snap_check: CheckBox
 var _lbp_dialog: FileDialog
 var _report_dialog: AcceptDialog
-var _difficulty_dialog: ConfirmationDialog
-var _difficulty_list: ItemList
 var _difficulty_edit: ConfirmationDialog = null
 var _difficulty_name_edit: LineEdit = null
 var _difficulty_stars_spin: SpinBox = null
@@ -163,18 +161,17 @@ var _difficulty_delete_index: int = -1
 var _add_difficulty_dialog: ConfirmationDialog = null
 var _add_difficulty_picker: DifficultyPicker = null
 var _add_difficulty_clone := true
-var _pending_osz: String = ""
-var _pending_kind: String = "osu"
 var _import_dir_dialog: FileDialog
 var _audio_dialog: FileDialog
-var _song_dialog: SongImportDialog
-var _chart_browser: ChartBrowser
+## `_song_dialog` / `_chart_browser` / `_osu_browser` / `_new_dialog` / `_playtest` 的脚本
+## 只在第一次用到时 load；写了类型标注，开机就会顺带编译它们，所以刻意留成无类型。
+var _song_dialog
+var _chart_browser
 var _sb_dialog: FileDialog = null
-## 故事板编辑器（新建/编辑 .osb）。
-const StoryboardEditorScript := preload("res://charter/storyboard_editor.gd")
+## 故事板编辑器（新建/编辑 .osb）。脚本只在第一次打开时 load，别在开机时编译。
 var _sb_editor: Control = null
 ## 独立的“在线 osu! 谱面”窗口（卡片式，只列 osu!std）。
-var _osu_browser: OsuBrowser
+var _osu_browser
 ## 设置里「转码缓存」体积显示。
 var _cache_label: Label = null
 var _import_progress: AcceptDialog = null
@@ -187,8 +184,8 @@ var _load_bar: ProgressBar = null
 var _load_show_at_msec: int = 0
 var _import_progress_label: Label = null
 var _import_progress_bar: ProgressBar = null
-var _new_dialog: NewChartDialog
-var _playtest: Playtest
+var _new_dialog
+var _playtest
 ## 试玩前的设置窗口：倍速 / 音符速度 / 星速 / 星显。
 var _playtest_dialog: AcceptDialog = null
 var _playtest_rate: SpinBox = null
@@ -295,7 +292,6 @@ func _ready() -> void:
 	_sfx.set_custom_head(String(_app.hit_sfx_custom_head) if _app != null else "")
 	_sfx.set_custom_slide(String(_app.path_sfx_custom) if _app != null else "")
 	_build_dialogs()
-	_build_audio_popup()
 	_setup_updater()
 	call_deferred("_check_gpu_crash_loop")
 	call_deferred("_maybe_check_updates")
@@ -500,7 +496,7 @@ func _run_bench() -> void:
 		if is_nan(shot_beat):
 			await get_tree().create_timer(shot_at).timeout
 		else:
-			var target_ms := _playtest.chart.beat_to_ms(shot_beat)
+			var target_ms: float = _playtest.chart.beat_to_ms(shot_beat)
 			while is_instance_valid(_playtest) and _playtest._chart_ms() < target_ms:
 				await get_tree().process_frame
 			print("[bench] shot beat=%.2f" % _playtest._chart_ms())
@@ -1029,13 +1025,6 @@ func _build_ui() -> void:
 	main_row.move_child(_preview_panel, 4)
 	main_row.move_child(_preview_reopen, 5)
 	_main_row = main_row
-	_ring_workspace = preload("res://charter/ring_workspace.gd").new()
-	add_child(_ring_workspace)
-	_ring_workspace.closed.connect(func() -> void:
-		_preview.set_process(true)
-		_preview.queue_redraw()
-	)
-	_ring_workspace.play_toggled.connect(_toggle_play)
 	if _app != null and _app.preview_collapsed:
 		_set_preview_collapsed(true, false)
 
@@ -1815,7 +1804,7 @@ func _build_audio_popup() -> void:
 
 func _show_audio_popup(button: Button) -> void:
 	if _audio_popup == null:
-		return
+		_build_audio_popup()
 	_sync_volume_sliders()
 	var size := Vector2i(250, 190)
 	var at := Vector2i(button.global_position.x, button.global_position.y - size.y - 6)
@@ -1857,7 +1846,27 @@ func _build_audio() -> void:
 	_audio.finished.connect(_on_audio_finished)
 
 
+## 第一帧就要用的便宜货：校验浮层（0.12 秒后第一次校验就可能弹）和导入报告。
 func _build_dialogs() -> void:
+	var charts_dir := ProjectSettings.globalize_path("user://charts")
+	DirAccess.make_dir_recursive_absolute(charts_dir)
+	_report_dialog = AcceptDialog.new()
+	_report_dialog.title = "导入报告"
+	_report_dialog.dialog_autowrap = true
+	add_child(_report_dialog)
+	_validation_popup_layer = Control.new()
+	_validation_popup_layer.name = "ValidationPopups"
+	_validation_popup_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_validation_popup_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_validation_popup_layer.z_index = 80
+	add_child(_validation_popup_layer)
+
+
+## 文件/导入/在线浏览器这些弹窗都是一次性 UI，建一次就要 50–700ms
+## （每个 Window 自带子视口），所以按第一次打开再建，开机不付这笔钱。
+func _ensure_open_dialog() -> FileDialog:
+	if _open_dialog != null:
+		return _open_dialog
 	_open_dialog = FileDialog.new()
 	_open_dialog.file_mode = FileDialog.FILE_MODE_OPEN_ANY
 	_open_dialog.access = FileDialog.ACCESS_FILESYSTEM
@@ -1868,6 +1877,12 @@ func _build_dialogs() -> void:
 	_open_dialog.dir_selected.connect(open_selected)
 	_open_dialog.file_selected.connect(open_selected)
 	add_child(_open_dialog)
+	return _open_dialog
+
+
+func _ensure_save_dialog() -> FileDialog:
+	if _save_dialog != null:
+		return _save_dialog
 	_save_dialog = FileDialog.new()
 	_save_dialog.file_mode = FileDialog.FILE_MODE_OPEN_DIR
 	_save_dialog.access = FileDialog.ACCESS_FILESYSTEM
@@ -1877,6 +1892,12 @@ func _build_dialogs() -> void:
 		_sync_from_app()
 	)
 	add_child(_save_dialog)
+	return _save_dialog
+
+
+func _ensure_import_dialog() -> FileDialog:
+	if _import_dialog != null:
+		return _import_dialog
 	_import_dialog = FileDialog.new()
 	_import_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILE
 	_import_dialog.access = FileDialog.ACCESS_FILESYSTEM
@@ -1884,6 +1905,12 @@ func _build_dialogs() -> void:
 	_import_dialog.title = "导入 osu! / 舞萌 Simai"
 	_import_dialog.file_selected.connect(_on_import_osz_selected)
 	add_child(_import_dialog)
+	return _import_dialog
+
+
+func _ensure_import_dir_dialog() -> FileDialog:
+	if _import_dir_dialog != null:
+		return _import_dir_dialog
 	_import_dir_dialog = FileDialog.new()
 	_import_dir_dialog.file_mode = FileDialog.FILE_MODE_OPEN_DIR
 	_import_dir_dialog.access = FileDialog.ACCESS_FILESYSTEM
@@ -1892,20 +1919,40 @@ func _build_dialogs() -> void:
 		_on_import_osz_selected(path.path_join("maidata.txt"))
 	)
 	add_child(_import_dir_dialog)
+	return _import_dir_dialog
+
+
+func _ensure_audio_dialog() -> FileDialog:
+	if _audio_dialog != null:
+		return _audio_dialog
 	_audio_dialog = FileDialog.new()
 	_audio_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILE
 	_audio_dialog.access = FileDialog.ACCESS_FILESYSTEM
 	_audio_dialog.filters = PackedStringArray(["*.wav, *.mp3, *.ogg, *.flac, *.m4a, *.aac, *.opus ; 音频文件", "*.* ; 全部文件"])
 	_audio_dialog.title = "导入歌曲（自动识别 BPM 与 offset）"
-	_audio_dialog.file_selected.connect(func(path: String) -> void: _song_dialog.open_for(path))
+	_audio_dialog.file_selected.connect(func(path: String) -> void:
+		_ensure_song_dialog().open_for(path)
+	)
 	add_child(_audio_dialog)
-	_song_dialog = SongImportDialog.new()
+	return _audio_dialog
+
+
+func _ensure_song_dialog():
+	if _song_dialog != null:
+		return _song_dialog
+	_song_dialog = load("res://charter/song_import.gd").new()
 	_song_dialog.applied.connect(func() -> void:
 		_sync_from_app()
 		_show_toast("已写入识别结果；可在“时间”页继续微调 BPM / offset。", "info")
 	)
 	add_child(_song_dialog)
-	_chart_browser = ChartBrowser.new()
+	return _song_dialog
+
+
+func _ensure_chart_browser():
+	if _chart_browser != null:
+		return _chart_browser
+	_chart_browser = load("res://charter/chart_browser.gd").new()
 	# 在线谱面：下载完的 maidata.txt 走和本地导入完全一样的流程
 	# （转好所有难度 → 存套组 → 开新窗口），新窗口顶部可切难度。
 	_chart_browser.source_ready.connect(func(source_path: String) -> void:
@@ -1915,11 +1962,23 @@ func _build_dialogs() -> void:
 		_show_toast(message, "warning")
 	)
 	add_child(_chart_browser)
-	_osu_browser = OsuBrowser.new()
+	return _chart_browser
+
+
+func _ensure_osu_browser():
+	if _osu_browser != null:
+		return _osu_browser
+	_osu_browser = load("res://charter/osu_browser.gd").new()
 	_osu_browser.source_ready.connect(func(source_path: String, star_hints: Dictionary) -> void:
 		_on_import_osz_selected(source_path, _osu_browser.take_include_video(), star_hints)
 	)
 	add_child(_osu_browser)
+	return _osu_browser
+
+
+func _ensure_lbp_dialog() -> FileDialog:
+	if _lbp_dialog != null:
+		return _lbp_dialog
 	_lbp_dialog = FileDialog.new()
 	_lbp_dialog.file_mode = FileDialog.FILE_MODE_SAVE_FILE
 	_lbp_dialog.access = FileDialog.ACCESS_FILESYSTEM
@@ -1932,45 +1991,20 @@ func _build_dialogs() -> void:
 		_app.export_package(path)
 	)
 	add_child(_lbp_dialog)
-	_report_dialog = AcceptDialog.new()
-	_report_dialog.title = "导入报告"
-	_report_dialog.dialog_autowrap = true
-	add_child(_report_dialog)
-	_difficulty_dialog = ConfirmationDialog.new()
-	_difficulty_dialog.title = "选择导入难度"
-	_difficulty_dialog.dialog_text = "谱面包含多个难度，请选择："
-	_difficulty_dialog.ok_button_text = "导入"
-	_difficulty_dialog.cancel_button_text = "取消"
-	var diff_box := VBoxContainer.new()
-	diff_box.add_theme_constant_override("separation", 6)
-	_difficulty_list = ItemList.new()
-	_difficulty_list.custom_minimum_size = Vector2(520, 240)
-	diff_box.add_child(_difficulty_list)
-	_difficulty_dialog.add_child(diff_box)
-	_difficulty_dialog.confirmed.connect(func() -> void:
-		var selected := _difficulty_list.get_selected_items()
-		if selected.size() > 0 and not _pending_osz.is_empty():
-			if _pending_kind == "simai":
-				_import_maimai(_pending_osz, int(_difficulty_list.get_item_metadata(selected[0])))
-			else:
-				_import_osz(_pending_osz, selected[0])
-	)
-	add_child(_difficulty_dialog)
-	_new_dialog = NewChartDialog.new()
+	return _lbp_dialog
+
+
+func _ensure_new_dialog():
+	if _new_dialog != null:
+		return _new_dialog
+	_new_dialog = load("res://charter/new_chart_dialog.gd").new()
 	_new_dialog.created.connect(func(meta: Dictionary) -> void:
 		_app.new_chart(meta)
 		_new_dialog.hide()
 		_sync_from_app()
 	)
 	add_child(_new_dialog)
-	var charts_dir := ProjectSettings.globalize_path("user://charts")
-	DirAccess.make_dir_recursive_absolute(charts_dir)
-	_validation_popup_layer = Control.new()
-	_validation_popup_layer.name = "ValidationPopups"
-	_validation_popup_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	_validation_popup_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_validation_popup_layer.z_index = 80
-	add_child(_validation_popup_layer)
+	return _new_dialog
 
 
 func _sync_appearance() -> void:
@@ -2148,9 +2182,23 @@ func _on_hover_changed(_u: float, _beat: float) -> void:
 	pass
 
 
-func _open_ring_workspace() -> void:
-	if _ring_workspace == null or _app == null or _app.chart == null:
+## 环编辑器是全屏覆盖层，第一次点开才建：构建本身 ~0.6s，开机不该付。
+func _ensure_ring_workspace() -> void:
+	if _ring_workspace != null:
 		return
+	_ring_workspace = load("res://charter/ring_workspace.gd").new()
+	add_child(_ring_workspace)
+	_ring_workspace.closed.connect(func() -> void:
+		_preview.set_process(true)
+		_preview.queue_redraw()
+	)
+	_ring_workspace.play_toggled.connect(_toggle_play)
+
+
+func _open_ring_workspace() -> void:
+	if _app == null or _app.chart == null:
+		return
+	_ensure_ring_workspace()
 	_app.ring_editor_open = true
 	# 工作区是全屏覆盖层；底下那套编辑界面先藏起来，否则每帧还要再画一遍。
 	if _main_row != null:
@@ -2707,14 +2755,14 @@ func _on_snap_changed(division: int) -> void:
 
 
 func _on_audio_import_requested() -> void:
-	_audio_dialog.popup_centered_ratio(0.8)
+	_ensure_audio_dialog().popup_centered_ratio(0.8)
 
 
 func _on_audio_detect_requested(path: String) -> void:
 	if path.strip_edges().is_empty():
-		_audio_dialog.popup_centered_ratio(0.8)
+		_ensure_audio_dialog().popup_centered_ratio(0.8)
 		return
-	_song_dialog.open_for(path)
+	_ensure_song_dialog().open_for(path)
 
 
 func _on_tab_changed(index: int) -> void:
@@ -2808,7 +2856,7 @@ func _open_storyboard_editor() -> void:
 	if _app == null or _app.chart == null:
 		return
 	if _sb_editor == null:
-		_sb_editor = StoryboardEditorScript.new()
+		_sb_editor = load("res://charter/storyboard_editor.gd").new()
 		_sb_editor.saved.connect(_on_storyboard_saved)
 		_sb_editor.seek_requested.connect(_on_storyboard_seek)
 		_sb_editor.edited.connect(_on_storyboard_edited)
@@ -3469,13 +3517,13 @@ func _on_menu(id: int) -> void:
 		52:
 			_open_calibration()
 		0:
-			_new_dialog.popup_centered_ratio(0.62)
+			_ensure_new_dialog().popup_centered_ratio(0.62)
 		1:
-			_open_dialog.popup_centered_ratio(0.75)
+			_ensure_open_dialog().popup_centered_ratio(0.75)
 		2:
 			_save()
 		3:
-			_save_dialog.popup_centered_ratio(0.75)
+			_ensure_save_dialog().popup_centered_ratio(0.75)
 		16:
 			_add_difficulty_copy()
 		58:
@@ -3494,26 +3542,26 @@ func _on_menu(id: int) -> void:
 			_app.load_autosave()
 			_sync_from_app()
 		6:
-			_import_dialog.popup_centered_ratio(0.75)
+			_ensure_import_dialog().popup_centered_ratio(0.75)
 		8:
-			_import_dir_dialog.popup_centered_ratio(0.75)
+			_ensure_import_dir_dialog().popup_centered_ratio(0.75)
 		9:
-			_audio_dialog.popup_centered_ratio(0.75)
+			_ensure_audio_dialog().popup_centered_ratio(0.75)
 		19:
 			if _inspector != null:
 				_inspector.open_video_picker()
 		15:
-			_chart_browser.popup_centered_ratio(0.8)
+			_ensure_chart_browser().popup_centered_ratio(0.8)
 		28:
 			_import_storyboard_dialog()
 		29:
 			_open_storyboard_editor()
 		18:
-			_osu_browser.popup_centered_ratio(0.8)
+			_ensure_osu_browser().popup_centered_ratio(0.8)
 		57:
 			_import_replay_dialog()
 		7:
-			_lbp_dialog.popup_centered_ratio(0.75)
+			_ensure_lbp_dialog().popup_centered_ratio(0.75)
 		5:
 			get_tree().quit()
 		10:
@@ -3567,7 +3615,7 @@ func _save() -> void:
 	# 旧格式（单 .json / .set.json / 谱面包）先另存为工程文件夹。
 	var target: String = _app.chart_path if not _app.chart_path.is_empty() else _app.set_path
 	if target.is_empty() or not ChartIO.is_project_path(target):
-		_save_dialog.popup_centered_ratio(0.75)
+		_ensure_save_dialog().popup_centered_ratio(0.75)
 		return
 	_app.save_chart()
 	_sync_from_app()
@@ -4727,7 +4775,7 @@ func _start_playtest(from_start: bool) -> void:
 	if _app.quality_preset == "auto" and not _app.auto_quality_measured:
 		_app.auto_quality_preset = _app.recommend_quality_tier()
 		_app.apply_quality_preset("auto")
-	_playtest = Playtest.new()
+	_playtest = load("res://charter/playtest.gd").new()
 	_playtest.bench_mode = "--bench" in OS.get_cmdline_user_args()
 	_playtest.auto_play = bool(_app.playtest_auto) or "--auto" in OS.get_cmdline_user_args()
 	_playtest.next_playback_rate = _rate
@@ -4765,7 +4813,7 @@ func _start_replay(data: Replay) -> void:
 			data.settings["mirror"] = inferred
 		else:
 			_show_toast("谱面在录制之后被改过，回放结果可能和当时不同", "error")
-	_playtest = Playtest.new()
+	_playtest = load("res://charter/playtest.gd").new()
 	_playtest.replay_source = data
 	add_child(_playtest)
 	# 回放以前漏了这三项：故事板恒开、暗度恒 0，和首次试玩的画面不一致。
@@ -4834,17 +4882,17 @@ func _input(event: InputEvent) -> void:
 			KEY_S:
 				if event.ctrl_pressed:
 					if event.shift_pressed:
-						_save_dialog.popup_centered_ratio(0.75)
+						_ensure_save_dialog().popup_centered_ratio(0.75)
 					else:
 						_save()
 					accept_event()
 			KEY_O:
 				if event.ctrl_pressed:
-					_open_dialog.popup_centered_ratio(0.75)
+					_ensure_open_dialog().popup_centered_ratio(0.75)
 					accept_event()
 			KEY_N:
 				if event.ctrl_pressed:
-					_new_dialog.popup_centered_ratio(0.62)
+					_ensure_new_dialog().popup_centered_ratio(0.62)
 					accept_event()
 			KEY_Z:
 				if event.ctrl_pressed:
