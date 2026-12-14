@@ -793,7 +793,7 @@ Array TamakiDraw::glow_lines(const PackedVector2Array &p_projected, int p_steps,
 					continue;
 				}
 				const double q = (double)i / (double)steps * 2.0 - 1.0;
-				const double envelope = Math::pow(MAX(0.0, Math::cos(q * Math::PI * 0.5)), 1.4);
+				const double envelope = Math::pow(MAX(0.0, Math::cos(q * Math_PI * 0.5)), 1.4);
 				points[used] = point;
 				const Color tint = light_color.lightened(lighten);
 				colors[used] = Color(tint.r, tint.g, tint.b, band_alpha * light_alpha * (real_t)envelope);
@@ -867,7 +867,7 @@ Array TamakiDraw::wedges(const PackedVector2Array &p_ring, const PackedByteArray
 			used = 0;
 			continue;
 		}
-		const double envelope = Math::pow(MAX(0.0, Math::cos(q * Math::PI * 0.5)), 1.5);
+		const double envelope = Math::pow(MAX(0.0, Math::cos(q * Math_PI * 0.5)), 1.5);
 		points[used] = point;
 		colors[used] = Color(p_color.r, p_color.g, p_color.b, (real_t)(p_alpha * envelope));
 		++used;
@@ -928,8 +928,8 @@ PackedVector2Array TamakiDraw::spiky(const Vector2 &p_center, double p_spin, dou
 	PackedVector2Array out;
 	out.resize(count * 2);
 	for (int i = 0; i < count; ++i) {
-		const double outer_angle = p_spin + Math::TAU * (double)i / (double)count;
-		const double inner_angle = p_spin + Math::TAU * ((double)i + 0.5) / (double)count;
+		const double outer_angle = p_spin + Math_TAU * (double)i / (double)count;
+		const double inner_angle = p_spin + Math_TAU * ((double)i + 0.5) / (double)count;
 		out[i * 2] = p_center + Vector2(Math::cos(outer_angle), Math::sin(outer_angle)) * (real_t)p_outer;
 		out[i * 2 + 1] = p_center + Vector2(Math::cos(inner_angle), Math::sin(inner_angle)) * (real_t)p_inner;
 	}
@@ -1141,7 +1141,7 @@ Dictionary TamakiDraw::circles(const PackedVector2Array &p_centers,
 			const Color color = p_colors[c];
 			const int base = v;
 			for (int i = 0; i <= 64; ++i) {
-				const double angle = (double)i * Math::TAU / 64.0;
+				const double angle = (double)i * Math_TAU / 64.0;
 				verts[v] = center + Vector2((real_t)Math::cos(angle), (real_t)Math::sin(angle)) * radius;
 				colors[v] = color;
 				++v;
@@ -1226,7 +1226,7 @@ Dictionary TamakiDraw::glow_lines_aa(const PackedVector2Array &p_projected, int 
 					continue;
 				}
 				const double q = (double)i / (double)steps * 2.0 - 1.0;
-				const double envelope = Math::pow(MAX(0.0, Math::cos(q * Math::PI * 0.5)), 1.4);
+				const double envelope = Math::pow(MAX(0.0, Math::cos(q * Math_PI * 0.5)), 1.4);
 				line_points[used] = point;
 				const Color tint = light_color.lightened(lighten);
 				line_colors[used] = Color(tint.r, tint.g, tint.b, band_alpha * light_alpha * (real_t)envelope);

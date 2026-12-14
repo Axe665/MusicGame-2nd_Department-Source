@@ -36,7 +36,7 @@ enum Kind {
 	FLIP_V = 10
 };
 
-const double ELASTIC_CONST = 2.0 * Math::PI / 0.3;
+const double ELASTIC_CONST = 2.0 * Math_PI / 0.3;
 const double ELASTIC_CONST2 = 0.3 / 4.0;
 const double BACK_CONST = 1.70158;
 const double BACK_CONST2 = 1.70158 * 1.525;
@@ -471,7 +471,7 @@ int TamakiStoryboardSampler::draw_layer(const RID &p_canvas, const PackedInt32Ar
 		const Vector2 size = texture_sizes[tex_index];
 		const Vector2 pos = p_field_offset + state.pos * p_field_scale;
 		const Vector2 sprite_scale = state.scale * p_field_scale * texture_boost[tex_index];
-		const double rotation = state.rotation * Math::PI / 180.0;
+		const double rotation = state.rotation * Math_PI / 180.0;
 		const Vector2 anchor = anchor_for(sprite.origin, size);
 		if (!sprite_intersects(p_view_size, pos, size, anchor, sprite_scale, rotation)) {
 			continue;
@@ -582,11 +582,11 @@ double TamakiStoryboardSampler::apply_easing(int p_id, double p_t) {
 			return 1.0 - u * u * u * u * u * 16.0;
 		}
 		case 15:
-			return 1.0 - std::cos(p_t * Math::PI * 0.5);
+			return 1.0 - std::cos(p_t * Math_PI * 0.5);
 		case 16:
-			return std::sin(p_t * Math::PI * 0.5);
+			return std::sin(p_t * Math_PI * 0.5);
 		case 17:
-			return 0.5 - 0.5 * std::cos(Math::PI * p_t);
+			return 0.5 - 0.5 * std::cos(Math_PI * p_t);
 		case 18:
 			return std::pow(2.0, 10.0 * (p_t - 1.0)) + EXPO_OFFSET * (p_t - 1.0);
 		case 19:
