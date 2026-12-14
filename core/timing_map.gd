@@ -465,10 +465,16 @@ func parse_beat(text: String) -> float:
 
 ## Beat lines with bar/beat classification for the canvas ruler.
 ## Every denominator unit gets a line; signature changes always start a bar.
-func beat_lines(from_beat: float, to_beat: float, max_count: int = 4096) -> Array[Dictionary]:
-	var result: Array[Dictionary] = []
+## 返回 5 份平行数组：[beat, bar, unit, denominator, bar_line]。
+## 画布网格一屏要几百拍，每拍建一个 Dictionary 实测 0.4ms，所以热路径用打包版。
+func beat_lines_packed(from_beat: float, to_beat: float, max_count: int = 4096) -> Array:
+	var beats := PackedFloat64Array()
+	var bars_out := PackedInt32Array()
+	var units := PackedInt32Array()
+	var denominators := PackedInt32Array()
+	var bar_flags := PackedByteArray()
 	if to_beat < from_beat:
-		return result
+		return [beats, bars_out, units, denominators, bar_flags]
 	var rows := _effective_signatures()
 	var bars := 0
 	for i in rows.size():
@@ -487,15 +493,33 @@ func beat_lines(from_beat: float, to_beat: float, max_count: int = 4096) -> Arra
 		while beat <= to_beat + 0.0001 and beat < next - 0.000001:
 			var within := beat - row.beat
 			var bar_offset := floorf(within / length + 0.000001) * length
-			result.append({
-				"beat": snappedf(beat, 0.000001),
-				"bar": bars + int(roundf(bar_offset / length)),
-				"unit": int(roundf((within - bar_offset) / unit)) + 1,
-				"denominator": row.denominator,
-				"bar_line": absf(within - bar_offset) <= 0.0001,
-			})
-			if result.size() >= max_count:
-				return result
+			beats.append(snappedf(beat, 0.000001))
+			bars_out.append(bars + int(roundf(bar_offset / length)))
+			units.append(int(roundf((within - bar_offset) / unit)) + 1)
+			denominators.append(row.denominator)
+			bar_flags.append(1 if absf(within - bar_offset) <= 0.0001 else 0)
+			if beats.size() >= max_count:
+				return [beats, bars_out, units, denominators, bar_flags]
 			beat += unit
 		bars += maxi(0, int(ceilf((minf(next, to_beat + unit) - row.beat) / length - 0.000001)))
+	return [beats, bars_out, units, denominators, bar_flags]
+
+
+## beat_lines 的字典版：给条目少的调用方（预览/事件轨/测试）保留原来的返回值。
+func beat_lines(from_beat: float, to_beat: float, max_count: int = 4096) -> Array[Dictionary]:
+	var result: Array[Dictionary] = []
+	var packed := beat_lines_packed(from_beat, to_beat, max_count)
+	var beats: PackedFloat64Array = packed[0]
+	var bars: PackedInt32Array = packed[1]
+	var units: PackedInt32Array = packed[2]
+	var denominators: PackedInt32Array = packed[3]
+	var bar_flags: PackedByteArray = packed[4]
+	for i in beats.size():
+		result.append({
+			"beat": beats[i],
+			"bar": bars[i],
+			"unit": units[i],
+			"denominator": denominators[i],
+			"bar_line": bar_flags[i] != 0,
+		})
 	return result

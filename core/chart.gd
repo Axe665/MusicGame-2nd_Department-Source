@@ -51,6 +51,8 @@ var ring_version: int = 0
 var _stamp_notes := -1
 var _stamp_shapes := -1
 var _stamp_keys := -1
+## 关键帧集合结构变了（增删/换谱）：排序缓存必须整表重排。只改拍（拖动）不用。
+var _keys_order_dirty := true
 var _stamp_views := -1
 var _stamp_duration := -1
 var _stamp_anchors := -1
@@ -78,6 +80,7 @@ func mark_dirty() -> void:
 	_stamp_notes = -1
 	_stamp_shapes = -1
 	_stamp_keys = -1
+	_keys_order_dirty = true
 	_stamp_views = -1
 	_stamp_duration = -1
 	_stamp_anchors = -1
@@ -493,6 +496,18 @@ func sorted_shape_keys() -> Array[Dictionary]:
 	if stamp == _stamp_keys:
 		return _sorted_keys_cache
 	_stamp_keys = stamp
+	# 拖动只改拍：上一帧的顺序通常还是升序，扫一遍（0.03ms）比重排 200 帧
+	#（sort_custom 每帧 0.19ms）便宜得多；跨过邻帧真乱序了才整表重排。
+	if not _keys_order_dirty and _sorted_keys_cache.size() == shape_keys.size():
+		var ordered := _sorted_keys_cache
+		var sorted_ok := true
+		for i in range(1, ordered.size()):
+			if float(ordered[i - 1].get("beat", 0.0)) > float(ordered[i].get("beat", 0.0)):
+				sorted_ok = false
+				break
+		if sorted_ok:
+			return ordered
+	_keys_order_dirty = false
 	var result: Array[Dictionary] = []
 	for key in shape_keys:
 		if key is Dictionary:
