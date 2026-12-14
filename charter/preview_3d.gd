@@ -3291,14 +3291,21 @@ func draw_layer(layer: String, canvas: Control) -> void:
 		"path":
 			if draw_note_layers:
 				# 爆点先画：星头/尾环本体随后压在上面，不会出现第二颗不透明的头。
-				_draw_path_head_pops(canvas)
-				_draw_paths(canvas, chart, t, pre)
+				# 整层攒成一份几何，最后一次提交（顺序就是这个顺序）。
+				var sink := DrawSink.create(canvas, _draw_atlas())
+				_draw_path_head_pops(sink)
+				_draw_paths(sink, chart, t, pre)
+				sink.flush()
 		"hold":
 			if draw_note_layers:
-				_draw_holds(canvas, chart, t, pre)
+				var sink := DrawSink.create(canvas, _draw_atlas())
+				_draw_holds(sink, chart, t, pre)
+				sink.flush()
 		"notes":
 			if draw_note_layers:
-				_draw_notes(canvas, chart, t, pre)
+				var sink := DrawSink.create(canvas, _draw_atlas())
+				_draw_notes(sink, chart, t, pre)
+				sink.flush()
 			# 端点/中心点的实例缓冲在这里一次性提交，子节点随后绘制。
 			_flush_caps()
 		"preview":
@@ -3344,6 +3351,35 @@ func draw_layer(layer: String, canvas: Control) -> void:
 			_perf_sections[5] += used
 		"bars":
 			_perf_sections[6] += used
+
+
+var _atlases := {}
+var _atlas_key := ""
+
+
+## 一层合批用的图集：横截面按当前缩放烘成固定列，字形是 64×64 图块。
+## 键只跟皮肤/缩放有关，同一局里不变；缺口重建走 NoteSkin 的缓存。
+func _draw_atlas() -> Dictionary:
+	# 原生批次不可用时不要建图集：图集会把横截面/字形的贴图缓存提前烘出来，
+	# 换掉 NoteSkin 的缓存历史（path_edge 这类按宽度烘的贴图会差半个纹素），
+	# 纯 GDScript 回退就再也对不上基线了。
+	if not NativeDraw.draw_batch_available():
+		return {}
+	var skin := _skin()
+	var ns := _note_scale()
+	var note_w := 18.0 * ns * float(skin["scale"]) * float(skin["band"])
+	var path_w := 5.0 * PATH_SIZE_SCALE * ns * float(skin["band"]) * 1.7 + 4.0
+	var hold_w := 16.0 * ns
+	# Anchor 用 maxf(1.0, ns) 的半径（编辑器缩到很小时不再变小），Bell 用真实缩放。
+	var anchor_r := 9.0 * maxf(1.0, ns)
+	var bell_r := 9.0 * ns
+	var key := "%s|%d|%d|%d|%d|%d" % [String(skin.get("id", "")), roundi(note_w * 2.0),
+		roundi(path_w * 2.0), roundi(hold_w * 2.0), roundi(anchor_r * 2.0), roundi(bell_r * 2.0)]
+	if key != _atlas_key:
+		_atlas_key = key
+		_atlases = NoteSkin.draw_atlas(skin, {"note": note_w, "path": path_w, "hold": hold_w,
+			"anchor": anchor_r, "bell": bell_r})
+	return _atlases
 
 
 ## 所有层都重画（判定/编辑状态变化时用；每帧路径只重画变化的那几层）。
@@ -3443,6 +3479,9 @@ func _prewarm_skins(chart: Chart) -> void:
 	NoteSkin.band_edge(skin, SEEK_BAND_WIDTH * ns * k * band)
 	NoteSkin.band_atlas(skin, 18.0 * ns * k * band)
 	NoteSkin.band_atlas(skin, SEEK_BAND_WIDTH * ns * k * band)
+	# 合批图集：和逐条绘制共用同一批横截面贴图（同样的取整键），所以必须一起预热，
+	# 否则首次绘制时才烘，取整桶和历史与逐条路径不同、白边位置会差一像素。
+	_draw_atlas()
 	var hold_w := 16.0 * ns
 	NoteSkin.hold_cap_edge(hold_w, 6.0 * ns * 0.5)
 	var path_band := 5.0 * PATH_SIZE_SCALE * ns * band
@@ -5017,7 +5056,7 @@ static func limit_visual_state(approach: float) -> Vector3:
 	return Vector3(outer, outer - depth, smoothstep(0.0, 0.46, approach))
 
 
-func _draw_red_regions(canvas: Control, chart: Chart, t: float) -> void:
+func _draw_red_regions(target: Control, chart: Chart, t: float) -> void:
 	if chart.regions.is_empty():
 		return
 	var now_ms: float = chart.timing.beat_to_chart_ms(t)
@@ -5025,6 +5064,7 @@ func _draw_red_regions(canvas: Control, chart: Chart, t: float) -> void:
 	# 否则每帧要为谱里全部 350 个区域各算一次 approach（实测 0.95ms）。
 	var travel_ms: float = _pre_read_ms(chart)
 	var horizon_ms: float = now_ms + travel_ms
+	var canvas := DrawSink.create(target, _draw_atlas())
 	for region in chart.regions:
 		if t >= region.end_beat:
 			continue
@@ -5038,9 +5078,10 @@ func _draw_red_regions(canvas: Control, chart: Chart, t: float) -> void:
 		if state.z <= 0.001:
 			continue
 		_draw_limit_wall(canvas, region, t, state, smoothstep(0.78, 1.0, progress))
+	canvas.flush()
 
 
-func _draw_limit_wall(canvas: Control, region: Region, beat: float, state: Vector3, warning: float) -> void:
+func _draw_limit_wall(canvas: DrawSink, region: Region, beat: float, state: Vector3, warning: float) -> void:
 	var chart := get_chart()
 	var width: float = clampf(region.width, 0.1, 360.0)
 	var steps: int = clampi(ceili(width / 6.0), 4, 60)
@@ -5080,15 +5121,20 @@ func _draw_limit_wall(canvas: Control, region: Region, beat: float, state: Vecto
 	_draw_limit_wall_run(canvas, outer, bevel, inner, state.z, warning)
 
 
-func _draw_limit_wall_run(canvas: Control, outer: PackedVector2Array, bevel: PackedVector2Array, inner: PackedVector2Array, alpha: float, warning: float) -> void:
+func _draw_limit_wall_run(canvas: DrawSink, outer: PackedVector2Array, bevel: PackedVector2Array, inner: PackedVector2Array, alpha: float, warning: float) -> void:
 	if outer.size() < 2:
 		return
 	var size: float = _note_scale()
 	# 配色：外沿是热的警示珊瑚红，墙体向圆心沉成深酒红并变透，
 	# 这样红区又不抢音符，又比一整块实心红更立体。
 	# 两条带分别覆盖 bevel→inner 和 outer→bevel；外层原有的警示斜纹已删。
-	NoteBand.draw_pairs(canvas, bevel, inner, NoteSkin.limit_body_inner(), Color(1, 1, 1, alpha))
-	NoteBand.draw_pairs(canvas, outer, bevel, NoteSkin.limit_body_outer(), Color(1, 1, 1, alpha))
+	var body := Color(1, 1, 1, alpha)
+	if not canvas.pairs(bevel, inner, "limit_inner", body):
+		canvas.flush()
+		NoteBand.draw_pairs(canvas.direct(), bevel, inner, NoteSkin.limit_body_inner(), body)
+	if not canvas.pairs(outer, bevel, "limit_outer", body):
+		canvas.flush()
+		NoteBand.draw_pairs(canvas.direct(), outer, bevel, NoteSkin.limit_body_outer(), body)
 	# 外沿/内沿的描边按原顺序攒成一批：一段三点集，四条 AA 描边一次提交。
 	# offsets 每两条一组（首、尾），所以下面每条描边两行。
 	# shortcut: 三条弧由同一份 steps 生成、长度必然相同，取 min 只是防御性写法。
@@ -5268,7 +5314,7 @@ func _visible_paths(chart: Chart, beat: float) -> Array[Note]:
 	return visible
 
 
-func _draw_path_trail(canvas: Control, chart: Chart, note: Note, t: float, projection_key: String,
+func _draw_path_trail(canvas: DrawSink, chart: Chart, note: Note, t: float, projection_key: String,
 		visible_count: int, trail_accent: Color, count: int, progress: float, trail_dim: float,
 		active: bool) -> void:
 	var stroke: PathStroke = _path_strokes.get(note)
@@ -5303,16 +5349,28 @@ func _draw_path_trail(canvas: Control, chart: Chart, note: Note, t: float, proje
 			canvas.draw_polyline(piece, Color(1, 1, 1, 0.34 * trail_dim),
 				band_width * 1.7 + 8.0, true)
 		var edge_width := band_width * 1.7 + 4.0
-		NoteBand.draw_strip(canvas, _path_band(stroke, i, piece, edge_width),
-			NoteSkin.path_edge(edge_width), Color(1, 1, 1, trail_dim))
+		var edge_band := _path_band(stroke, i, piece, edge_width)
+		var edge_color := Color(1, 1, 1, trail_dim)
+		if not canvas.strip(edge_band, "path_edge", edge_color):
+			canvas.flush()
+			NoteBand.draw_strip(canvas.direct(), edge_band, NoteSkin.path_edge(edge_width), edge_color)
 		if path_style == "ribbon":
-			NoteBand.draw_strip(canvas, _path_band(stroke, i, piece, band_width * 1.55), NoteSkin.band_core(),
-				Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.40 * trail_dim))
-			NoteBand.draw_strip(canvas, _path_band(stroke, i, piece, band_width * 0.42), NoteSkin.band_core(),
-				Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim))
+			var glow_color := Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.40 * trail_dim)
+			if not canvas.strip(_path_band(stroke, i, piece, band_width * 1.55), "white", glow_color):
+				canvas.flush()
+				NoteBand.draw_strip(canvas.direct(), _path_band(stroke, i, piece, band_width * 1.55),
+					NoteSkin.band_core(), glow_color)
+			var core_color := Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim)
+			var core_band := _path_band(stroke, i, piece, band_width * 0.42)
+			if not canvas.strip(core_band, "white", core_color):
+				canvas.flush()
+				NoteBand.draw_strip(canvas.direct(), core_band, NoteSkin.band_core(), core_color)
 		else:
-			NoteBand.draw_strip(canvas, _path_band(stroke, i, piece, band_width * 1.7), NoteSkin.band_core(),
-				Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim))
+			var core_color := Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim)
+			var core_band := _path_band(stroke, i, piece, band_width * 1.7)
+			if not canvas.strip(core_band, "white", core_color):
+				canvas.flush()
+				NoteBand.draw_strip(canvas.direct(), core_band, NoteSkin.band_core(), core_color)
 			if not dense_paths:
 				_draw_tread_marks(stroke, i, piece, band_width * 1.7,
 					Color(0.04, 0.05, 0.08, 0.45 * trail_dim), run_offset, stroke_total)
@@ -5347,7 +5405,7 @@ func _draw_path_trail(canvas: Control, chart: Chart, note: Note, t: float, proje
 		_flush_chevrons(canvas)
 
 
-func _draw_paths(canvas: Control, chart: Chart, t: float, _pre: float) -> void:
+func _draw_paths(canvas: DrawSink, chart: Chart, t: float, _pre: float) -> void:
 	var visible: Array[Note] = _visible_paths(chart, t)
 	# visible 是复用缓冲，比较用的旧集合必须留一份副本，否则永远是同一个数组。
 	if visible != _overlap_paths:
@@ -5867,7 +5925,7 @@ func _prepare_path_stroke(chart: Chart, note: Note) -> PathStroke:
 	return stroke
 
 
-func _draw_one_path(canvas: Control, chart: Chart, note: Note, t: float, projection_key: String,
+func _draw_one_path(canvas: DrawSink, chart: Chart, note: Note, t: float, projection_key: String,
 		visible_count: int, accent: Color, trail_accent: Color, dim: float, active: bool,
 		selected: bool, screen_center: Vector2) -> void:
 	var stroke := _prepare_path_stroke(chart, note)
@@ -6086,7 +6144,7 @@ func _path_head_tangent(chart: Chart, note: Note, beat: float, relative: float, 
 	return Vector2.ZERO
 
 
-func _draw_path_head_ball(canvas: Control, point: Vector2, direction: Vector2, width: float,
+func _draw_path_head_ball(canvas: DrawSink, point: Vector2, direction: Vector2, width: float,
 		tint: Color, alpha: float) -> void:
 	var radius: float = width * PATH_HEAD_BALL_RATIO * 0.5
 	_blit_sized(canvas, NoteSkin.dot_core(), point, radius * 1.54, Color(tint.darkened(0.48), alpha))
@@ -6117,7 +6175,7 @@ static func path_wait_indicator_state(timing: TimingMap, note: Note, beat: float
 	return Vector2(completion, opacity)
 
 
-func _draw_path_wait_indicator(canvas: Control, center: Vector2, radius: float, completion: float, opacity: float, mode: String, tint: Color = Color(0.55, 0.75, 1.0)) -> void:
+func _draw_path_wait_indicator(canvas: DrawSink, center: Vector2, radius: float, completion: float, opacity: float, mode: String, tint: Color = Color(0.55, 0.75, 1.0)) -> void:
 	if mode == "shrink":
 		var ring_radius := radius * lerpf(2.5, 1.0, completion)
 		var alpha := opacity * completion
@@ -6397,7 +6455,7 @@ func _skin() -> Dictionary:
 	return _skin_cache
 
 
-func _stroke_band(canvas: Control, points: PackedVector2Array, color: Color, width: float, alpha: float = 1.0, size_scale: float = -1.0, glow_mul: float = 1.0) -> void:
+func _stroke_band(canvas, points: PackedVector2Array, color: Color, width: float, alpha: float = 1.0, size_scale: float = -1.0, glow_mul: float = 1.0) -> void:
 	# 所有音符共用同一套描边/高光/发光，换肤只改参数，不改判定。
 	# 条带本体一次三角带提交（见 NoteBand），横截面贴图负责黑边/白边/高光，
 	# 中间透明区露出下面的纯色色芯。
@@ -6417,20 +6475,30 @@ func _stroke_band(canvas: Control, points: PackedVector2Array, color: Color, wid
 	var core_color := Color(color.r, color.g, color.b, 0.94 * alpha)
 	var edge_color := Color(1, 1, 1, alpha)
 	var edge_width := NoteSkin.band_outer(skin, w)
-	# 底光 + 色芯 + 白边合成一次提交（同一张按列拼的图集），替掉原来的三次/四次绘制。
-	if NoteBand.draw_merged(canvas, points, core_width, edge_width, NoteSkin.band_atlas(skin, w),
-			core_color, edge_color, glow_width, glow_color):
+	var sink: DrawSink = canvas if canvas is DrawSink else null
+	var target: CanvasItem = sink.direct() if sink != null else canvas
+	# 底光 + 色芯 + 白边攒进本层批次（同一张图集），整层一次提交。
+	if sink != null and sink.band_merged(points, core_width, edge_width, core_color, edge_color,
+			glow_width, glow_color):
 		return
+	if sink != null:
+		sink.flush()
 	if glow_width > 0.0:
-		canvas.draw_polyline(points, glow_color, glow_width, false)
-	NoteBand.draw(canvas, points, core_width, NoteSkin.band_core(), core_color)
-	NoteBand.draw(canvas, points, edge_width, NoteSkin.band_edge(skin, w), edge_color)
+		target.draw_polyline(points, glow_color, glow_width, false)
+	NoteBand.draw(target, points, core_width, NoteSkin.band_core(), core_color)
+	NoteBand.draw(target, points, edge_width, NoteSkin.band_edge(skin, w), edge_color)
 
 
 ## 同一折线的多条 AA 描边合成一次 triangle array 提交（外圈/芯/高光一次画完）。
 ## 后端缺失时逐条 draw_polyline，顺序和画面都与原来相同。
-func _aa_stack(canvas: Control, points: PackedVector2Array, widths: PackedFloat64Array,
+func _aa_stack(canvas, points: PackedVector2Array, widths: PackedFloat64Array,
 		colors: PackedColorArray) -> void:
+	# 合批层里逐条攒进同一份几何（原生 aa_stack 的几何完全相同）；否则走原生整批提交。
+	if canvas is DrawSink:
+		if points.size() >= 2:
+			for i in widths.size():
+				canvas.draw_polyline(points, colors[i], widths[i], true)
+		return
 	if points.size() >= 2:
 		var batch := NativeDraw.aa_stack(points, widths, colors)
 		if not batch.is_empty() and not (batch["points"] as PackedVector2Array).is_empty():
@@ -6443,8 +6511,14 @@ func _aa_stack(canvas: Control, points: PackedVector2Array, widths: PackedFloat6
 
 ## 一批不同折线的 AA 描边：offsets 每两条一组（首、尾），折线之间可以共用点。
 ## 后端缺失时逐条 draw_polyline，顺序和画面都与原来相同。
-func _aa_batch(canvas: Control, points: PackedVector2Array, offsets: PackedInt32Array,
+func _aa_batch(canvas, points: PackedVector2Array, offsets: PackedInt32Array,
 		widths: PackedFloat64Array, colors: PackedColorArray) -> void:
+	if canvas is DrawSink:
+		for i in widths.size():
+			var run := points.slice(offsets[i * 2], offsets[i * 2 + 1])
+			if run.size() >= 2:
+				canvas.draw_polyline(run, colors[i], widths[i], true)
+		return
 	if not offsets.is_empty():
 		var batch := NativeDraw.aa_batch(points, offsets, widths, colors)
 		if not batch.is_empty() and not (batch["points"] as PackedVector2Array).is_empty():
@@ -6458,7 +6532,7 @@ func _aa_batch(canvas: Control, points: PackedVector2Array, offsets: PackedInt32
 
 
 ## 环上的圆：星头的落点标记（不再包含星星本体）。
-func _draw_path_circle(canvas: Control, point: Vector2, scale: float, color: Color, alpha: float, ring_mul: float = 1.0) -> void:
+func _draw_path_circle(canvas: DrawSink, point: Vector2, scale: float, color: Color, alpha: float, ring_mul: float = 1.0) -> void:
 	if not _valid_point(point):
 		return
 	var s := clampf(scale, 0.2, 2.0) * PATH_HEAD_GROW * float(_skin()["scale"]) * PATH_SIZE_SCALE * PATH_HEAD_SCALE
@@ -6467,7 +6541,7 @@ func _draw_path_circle(canvas: Control, point: Vector2, scale: float, color: Col
 	_blit_sized(canvas, NoteSkin.ring_line(), point, 48.0 * s * ring_mul, Color(1, 1, 1, 0.30 * alpha))
 
 
-func _draw_star_filled(canvas: Control, point: Vector2, radius: float, color: Color, alpha: float = 1.0) -> void:
+func _draw_star_filled(canvas: DrawSink, point: Vector2, radius: float, color: Color, alpha: float = 1.0) -> void:
 	# 星形直接用多边形画：下落和爆点放大时半径每帧都在变，
 	# 走贴图会为每个 2px 桶各烘一张（单张 5–10ms），正是“星星一出现就卡”的来源。
 	canvas.draw_colored_polygon(_star_polygon(point, radius * 1.05), Color(0, 0, 0, 0.80 * alpha))
@@ -6488,17 +6562,17 @@ static func _star_polygon(point: Vector2, radius: float) -> PackedVector2Array:
 	return points
 
 
-func _blit_texture(canvas: Control, texture: Texture2D, point: Vector2, color: Color) -> void:
+func _blit_texture(canvas, texture: Texture2D, point: Vector2, color: Color) -> void:
 	var half := Vector2(texture.get_size()) * 0.5
 	canvas.draw_texture_rect(texture, Rect2(point - half, half * 2.0), false, color)
 
 
-func _blit_sized(canvas: Control, texture: Texture2D, point: Vector2, diameter: float, color: Color) -> void:
+func _blit_sized(canvas: DrawSink, texture: Texture2D, point: Vector2, diameter: float, color: Color) -> void:
 	var half := diameter * 0.5
 	canvas.draw_texture_rect(texture, Rect2(point - Vector2(half, half), Vector2(diameter, diameter)), false, color)
 
 
-func _draw_path_tail(canvas: Control, point: Vector2, top: bool, scale: float = 1.0, color: Color = UITheme.GOLD, dim: float = 1.0) -> void:
+func _draw_path_tail(canvas: DrawSink, point: Vector2, top: bool, scale: float = 1.0, color: Color = UITheme.GOLD, dim: float = 1.0) -> void:
 	if not _valid_point(point):
 		return
 	var alpha := (1.0 if top else 0.45) * dim
@@ -6521,16 +6595,24 @@ func _hold_node_screen(chart: Chart, note: Note, relative_beat: float, relative_
 
 
 ## Hold 头/尾共用的圆角金条贴图。strength 缩放白边和色芯（尾部略暗，形状完全一样）。
-func _draw_hold_cap_band(canvas: Control, band_a: Vector2, band_b: Vector2, fade: float,
+func _draw_hold_cap_band(canvas: DrawSink, band_a: Vector2, band_b: Vector2, fade: float,
 		tint: Color = UITheme.GOLD, strength: float = 1.0) -> void:
 	var ns := _note_scale()
 	var band_w := 16.0 * ns
 	var edge := 6.0 * ns * 0.5
 	var a := fade * strength
-	NoteBand.draw(canvas, PackedVector2Array([band_a, band_b]), NoteSkin.hold_cap_outer(band_w, edge),
-		NoteSkin.hold_cap_edge(band_w, edge), Color(1, 1, 1, a))
-	NoteBand.draw(canvas, PackedVector2Array([band_a, band_b]), band_w * 0.62, NoteSkin.band_core(),
-		Color(tint.r, tint.g, tint.b, 0.95 * a))
+	var cap_color := Color(1, 1, 1, a)
+	if not canvas.section_band(PackedVector2Array([band_a, band_b]),
+			NoteSkin.hold_cap_outer(band_w, edge), "hold_cap", cap_color):
+		canvas.flush()
+		NoteBand.draw(canvas.direct(), PackedVector2Array([band_a, band_b]),
+			NoteSkin.hold_cap_outer(band_w, edge), NoteSkin.hold_cap_edge(band_w, edge), cap_color)
+	var core_color := Color(tint.r, tint.g, tint.b, 0.95 * a)
+	if not canvas.section_band(PackedVector2Array([band_a, band_b]), band_w * 0.62, "white",
+			core_color):
+		canvas.flush()
+		NoteBand.draw(canvas.direct(), PackedVector2Array([band_a, band_b]), band_w * 0.62,
+			NoteSkin.band_core(), core_color)
 	# 两端圆头：染色盘 + 白环，和整条的横截面同一套颜色。
 	for point in [band_a, band_b]:
 		_blit_sized(canvas, NoteSkin.dot_core(), point, band_w, Color(tint.r, tint.g, tint.b, 0.95 * a))
@@ -6539,7 +6621,7 @@ func _draw_hold_cap_band(canvas: Control, band_a: Vector2, band_b: Vector2, fade
 		Color(1, 1, 0.94, 0.45 * a), band_w * 0.18, false)
 
 
-func _draw_hold_sector(canvas: Control, chart: Chart, note: Note, t: float, pre: float, fade: float, hide_head: bool = false, tint: Color = UITheme.GOLD, part: int = 0, highlight: bool = false) -> void:
+func _draw_hold_sector(canvas: DrawSink, chart: Chart, note: Note, t: float, pre: float, fade: float, hide_head: bool = false, tint: Color = UITheme.GOLD, part: int = 0, highlight: bool = false) -> void:
 	# 直长条 = 一个从圆心张开的扇形。整根条按**同一个径向速度**往判定环落：
 	# 头部（外缘）在 pre 拍内从圆心走到环上，尾部（内缘）晚 duration 拍跟随，
 	# 所以看起来是匀速下落，而不是"先快速长出来再慢慢收"。
@@ -6589,8 +6671,10 @@ func _draw_hold_sector(canvas: Control, chart: Chart, note: Note, t: float, pre:
 		return
 	if part == 0:
 		# 身体是一张内暗外亮的横截面贴图，一条三角带画完；颜色和淡出走顶点色。
-		NoteBand.draw_pairs(canvas, inner, outer, NoteSkin.hold_gradient(),
-			Color(tint.r, tint.g, tint.b, fade))
+		var body_color := Color(tint.r, tint.g, tint.b, fade)
+		if not canvas.pairs(inner, outer, "hold_grad", body_color):
+			canvas.flush()
+			NoteBand.draw_pairs(canvas.direct(), inner, outer, NoteSkin.hold_gradient(), body_color)
 		# 外弧：贴着判定环的高亮边。
 		canvas.draw_polyline(outer, Color(1, 1, 1, 0.72 * fade), 2.0, false)
 		canvas.draw_polyline(outer, Color(tint.r, tint.g, tint.b, 0.95 * fade), 1.0, false)
@@ -6622,7 +6706,7 @@ static func hold_stack_alpha(lead_beats: float, pre_beats: float) -> float:
 	return lerpf(1.0, 0.65, k)
 
 
-func _draw_holds(canvas: Control, chart: Chart, t: float, pre: float) -> void:
+func _draw_holds(canvas: DrawSink, chart: Chart, t: float, pre: float) -> void:
 	_hold_arc_cache.clear()
 	var ns := _note_scale()
 	var visible: Array[Note] = []
@@ -6685,7 +6769,7 @@ func _draw_holds(canvas: Control, chart: Chart, t: float, pre: float) -> void:
 		_draw_hold_sector(canvas, chart, note, t, pre, float(d["cap_fade"]), bool(d["hide_head"]), d["tint"], 1, note.id == next_id)
 
 
-func _draw_notes(canvas: Control, chart: Chart, t: float, pre: float) -> void:
+func _draw_notes(canvas: DrawSink, chart: Chart, t: float, pre: float) -> void:
 	var visible: Array[Note] = _visible_notes_buf
 	visible.clear()
 	# 试玩里音符留到判定出来为止（MISS 窗口最长 0.3s），编辑器预览仍只多留 0.3 拍。
@@ -6743,7 +6827,7 @@ func _anchor_screen_point(chart: Chart, note: Note, beat: float) -> Vector2:
 	return project_design((data.point as Vector2) * _note_visual_radius(note, beat))
 
 
-func _draw_anchor(canvas: Control, chart: Chart, note: Note, beat: float) -> void:
+func _draw_anchor(canvas: DrawSink, chart: Chart, note: Note, beat: float) -> void:
 	var alpha: float = chart.group_alpha(note.group_id) / 255.0
 	var landing: Vector2 = _anchor_screen_point(chart, note, beat)
 	if alpha <= 0.001 or not _valid_point(landing):
@@ -6771,12 +6855,12 @@ func _draw_anchor(canvas: Control, chart: Chart, note: Note, beat: float) -> voi
 
 
 ## 中间菱形：层次和 Tap 的中心圆点一致（黑边 + 白面 + 类型色芯）。
-func _draw_anchor_diamond(canvas: Control, point: Vector2, radius: float, tint: Color, alpha: float) -> void:
+func _draw_anchor_diamond(canvas, point: Vector2, radius: float, tint: Color, alpha: float) -> void:
 	_blit_texture(canvas, NoteSkin.diamond_fill(radius * 0.40), point, Color(tint.r, tint.g, tint.b, alpha))
 	_blit_texture(canvas, NoteSkin.diamond_shell(radius), point, Color(1, 1, 1, alpha))
 
 
-func _draw_tap_note(canvas: Control, chart: Chart, note: Note, t: float, pre: float) -> void:
+func _draw_tap_note(canvas: DrawSink, chart: Chart, note: Note, t: float, pre: float) -> void:
 	# 长度系统：普通 Tap = 0.5 l，大小 Tap = size_ratio × l；条带随半径从 1/6 长到 1。
 	# 修饰：HS 改变下落进度；spawn 抬高出生半径；bounce 让落点外凸/内凹；alpha 整体淡出。
 	var q := _note_visual_radius(note, t)
@@ -6822,7 +6906,7 @@ func _project_design_points_keep(design: PackedVector2Array) -> PackedVector2Arr
 	return out
 
 
-func _draw_length_band(canvas: Control, chart: Chart, angle: float, width: float, radius_scale: float, t: float, color: Color, alpha: float = 1.0) -> Vector2:
+func _draw_length_band(canvas: DrawSink, chart: Chart, angle: float, width: float, radius_scale: float, t: float, color: Color, alpha: float = 1.0) -> Vector2:
 	var ns := _note_scale()
 	var radius := maxf(0.0, radius_scale)
 	if width <= 0.05:
@@ -7592,10 +7676,12 @@ func _draw_track_hits(canvas: Control, beat: float) -> void:
 		full, [[0.985, 8.0, 0.55, 0.25]])
 
 
-func _draw_glow_bands(canvas: Control, beat: float, lights: Array, sec: float, span: float,
+func _draw_glow_bands(target: Control, beat: float, lights: Array, sec: float, span: float,
 		bands_full: Array, bands_compact: Array) -> void:
 	if lights.is_empty():
 		return
+	# 光带整批：所有灯 × 所有带按原顺序攒成一份几何，一次提交。
+	var canvas := DrawSink.create(target, _draw_atlas())
 	var size: float = _note_scale()
 	var bands: Array = bands_full if fx_budget == "full" else bands_compact
 	var active: Array = []
@@ -7632,23 +7718,14 @@ func _draw_glow_bands(canvas: Control, beat: float, lights: Array, sec: float, s
 				scales, _ring_root.transform, _camera.get_camera_transform(),
 				_camera.get_camera_projection(), _camera.get_viewport().get_visible_rect().size)
 			if projected.size() == active.size() * bands.size() * 17:
-				var band_widths := PackedFloat64Array()
-				for band in bands:
-					band_widths.append(float(band[1]) * size)
-				# 所有光带的 AA 三带合成一个 triangle array：原来每条 band 一个 draw。
-				var batch := NativeDraw.glow_lines_aa(projected, 16, light_alpha, light_colors,
-					lighten, band_alpha, band_widths)
-				if not batch.is_empty() and not (batch["points"] as PackedVector2Array).is_empty():
-					RenderingServer.canvas_item_add_triangle_array(canvas.get_canvas_item(),
-						batch["indices"], batch["points"], batch["colors"])
-					return
-				# 旧库没有 glow_lines_aa：按原来的逐条 AA 折线画。
+				# 逐条 AA 折线进本层批次（几何与 glow_lines_aa 的三带完全相同）。
 				var lines := NativeDraw.glow_lines(projected, 16, light_alpha, light_colors, lighten,
 					band_alpha)
 				if not lines.is_empty():
 					for line in lines:
 						canvas.draw_polyline_colors(line["points"], line["colors"],
 							float(bands[int(line["band"])][1]) * size, true)
+					canvas.flush()
 					return
 	# 回退：逐点查表 + 投影 + 包络（原生后端缺失时）。
 	var angles := PackedFloat64Array()
@@ -7691,6 +7768,7 @@ func _draw_glow_bands(canvas: Control, beat: float, lights: Array, sec: float, s
 				colors.append(Color(color.lightened(float(band[3])), float(band[2]) * alpha * envelope))
 			if line.size() >= 2:
 				canvas.draw_polyline_colors(line, colors, float(band[1]) * size, true)
+	canvas.flush()
 
 static func note_pop_scale(age: float, sec: float = NOTE_POP_SEC) -> float:
 	var t := clampf(age / sec, 0.0, 1.0)
@@ -7704,7 +7782,7 @@ static func path_pop_scale(age: float, sec: float = NOTE_POP_SEC) -> float:
 
 
 ## Path 头/尾爆点画在 Path 层最前面：整颗星头/尾环放大 2.2×，随后画的本体压在上面。
-func _draw_path_head_pops(canvas: Control) -> void:
+func _draw_path_head_pops(canvas: DrawSink) -> void:
 	var beat_now := get_time_beat()
 	for pop in _note_pops:
 		var kind := String(pop.get("kind", ""))
@@ -7740,11 +7818,10 @@ func _path_pops_alive() -> bool:
 	return false
 
 
-func _draw_note_pops(canvas: Control) -> void:
-	# 每个爆点的小圆攒成一批交给原生层，一次 triangle_array 提交代替逐圆 draw_circle。
-	# 批次在原来第一个圆的位置提交，和带体/菱形/闪光的叠放顺序不变。
-	# 没有原生库（或旧库没有 circles）时逐圆照画，同一顺序。
-	var native := NativeDraw.circles_available()
+func _draw_note_pops(target: Control) -> void:
+	# 所有爆点攒成一份几何，一次 triangle_array 提交（顺序就是原来的叠放顺序）。
+	# 原生批次不可用时 DrawSink 自动退回逐条 draw_*，画面和以前完全相同。
+	var canvas := DrawSink.create(target, _draw_atlas())
 	for pop in _note_pops:
 		var sec := float(pop.get("sec", NOTE_POP_SEC))
 		var age := float(pop.get("age", 0.0))
@@ -7770,28 +7847,24 @@ func _draw_note_pops(canvas: Control) -> void:
 			continue
 		var width := float(pop["width"]) * pop_scale
 		var cap := float(pop["cap"]) * pop_scale
-		var centers := PackedVector2Array()
-		var radii := PackedFloat64Array()
-		var colors := PackedColorArray()
 		_aa_stack(canvas, scaled,
 			PackedFloat64Array([width + 5.0 * pop_scale, width, maxf(3.0, width * 0.62)]),
 			PackedColorArray([Color(0, 0, 0, 0.55 * alpha), Color(1, 1, 1, 0.92 * alpha),
 				Color(color.r, color.g, color.b, 0.94 * alpha)]))
 		for endpoint in [scaled[0], scaled[-1]]:
-			_pop_circle(canvas, native, centers, radii, colors, endpoint, cap * 2.0, Color(0, 0, 0, 0.66 * alpha))
-			_pop_circle(canvas, native, centers, radii, colors, endpoint, cap * 1.58, Color(1, 1, 1, 0.94 * alpha))
-			_pop_circle(canvas, native, centers, radii, colors, endpoint, cap, Color(color.r, color.g, color.b, 0.95 * alpha))
+			canvas.draw_circle(endpoint, cap * 2.0, Color(0, 0, 0, 0.66 * alpha))
+			canvas.draw_circle(endpoint, cap * 1.58, Color(1, 1, 1, 0.94 * alpha))
+			canvas.draw_circle(endpoint, cap, Color(color.r, color.g, color.b, 0.95 * alpha))
 		var middle := scaled[scaled.size() / 2]
 		if String(pop.get("kind", "")) in ["anchor", "bell"]:
-			_flush_circles(canvas, centers, radii, colors)
 			_draw_anchor_diamond(canvas, middle, float(pop["marker"]) * pop_scale, color, alpha)
 		else:
-			_pop_circle(canvas, native, centers, radii, colors, middle, cap * 1.33, Color(0, 0, 0, 0.55 * alpha))
-			_pop_circle(canvas, native, centers, radii, colors, middle, cap, Color(1, 1, 1, 0.96 * alpha))
-			_pop_circle(canvas, native, centers, radii, colors, middle, cap * 0.5, Color(color.r, color.g, color.b, alpha))
-			_flush_circles(canvas, centers, radii, colors)
+			canvas.draw_circle(middle, cap * 1.33, Color(0, 0, 0, 0.55 * alpha))
+			canvas.draw_circle(middle, cap, Color(1, 1, 1, 0.96 * alpha))
+			canvas.draw_circle(middle, cap * 0.5, Color(color.r, color.g, color.b, alpha))
 		if flash > 0.0:
 			canvas.draw_polyline(scaled, Color(1, 1, 1, 0.50 * flash), maxf(2.0, width * 0.30), true)
+	canvas.flush()
 
 
 ## 爆点的单个小圆：原生层可用时攒进本批，否则立刻画。
@@ -8705,7 +8778,7 @@ func _draw_debug(canvas: Control, chart: Chart, t: float) -> void:
 			canvas.draw_string(mono, p + Vector2(4, -4), "%d°" % (i * 30), HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.42))
 
 
-func _draw_arrowhead(canvas: Control, point: Vector2, direction: Vector2, color: Color) -> void:
+func _draw_arrowhead(canvas: DrawSink, point: Vector2, direction: Vector2, color: Color) -> void:
 	var dir := direction.normalized()
 	if dir.length_squared() < 0.1:
 		return
@@ -8864,11 +8937,17 @@ func _chevron_add_span(start: int, count: int, color: Color) -> void:
 	_chevron_tints.append(color)
 
 
-func _flush_chevrons(canvas: Control) -> void:
+func _flush_chevrons(canvas: DrawSink) -> void:
 	if _chevron_points.is_empty():
 		return
-	NoteBand.draw_quads_flat_groups(canvas, _chevron_points, _chevron_groups, _chevron_tints, NoteSkin.chevron())
-	_chevron_points.clear()
+	var colors := NoteBand.quad_colors(_chevron_groups, _chevron_tints, _chevron_points.size() / 4)
+	if not canvas.quads(_chevron_points, colors, "chevron"):
+		canvas.flush()
+		NoteBand.draw_quads_flat_groups(canvas.direct(), _chevron_points, _chevron_groups,
+			_chevron_tints, NoteSkin.chevron())
+	# 重新分配而不是 clear()：Packed 数组和批次里的那份共享缓冲，clear() 会把
+	# 还没提交的几何清空（flush 在 _draw 末尾）。
+	_chevron_points = PackedVector2Array()
 	_chevron_tints.clear()
 	_chevron_groups.clear()
 
@@ -8899,7 +8978,7 @@ func _arc_points(angle: float, width: float, beat: float, steps: int) -> PackedV
 	return points
 
 
-func _draw_diamond(canvas: Control, point: Vector2, radius: float, color: Color) -> void:
+func _draw_diamond(canvas: DrawSink, point: Vector2, radius: float, color: Color) -> void:
 	if not _valid_point(point):
 		return
 	var points := PackedVector2Array([
@@ -8919,7 +8998,7 @@ func _draw_diamond(canvas: Control, point: Vector2, radius: float, color: Color)
 
 ## 金键：环上一段白描边金键（圆头 + 金色核心）。所有 Bell 都在判定环上。
 ## 长度走 Note.bell_width()，和 Tap 到环时的 31° 同级；不再是一条长 45° 的金板。
-func _draw_bell(canvas: Control, chart: Chart, note: Note, t: float) -> void:
+func _draw_bell(canvas: DrawSink, chart: Chart, note: Note, t: float) -> void:
 	# 和 Tap / Anchor 同一条胶囊：白壳 + 彩色核心 + 小圆头，中心换成菱形。
 	var q := _note_visual_radius(note, t)
 	var alpha := chart.group_alpha(note.group_id) / 255.0

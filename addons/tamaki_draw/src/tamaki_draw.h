@@ -116,6 +116,8 @@ public:
 			double p_core_u, double p_edge_u, double p_glow_width,
 			const Color &p_glow_color) const;
 
+	Dictionary draw_batch(const Array &p_ops, double p_uv_u, double p_uv_v) const;
+
 	Dictionary sparks(const PackedVector2Array &p_ring, const PackedByteArray &p_gaps,
 			const PackedFloat64Array &p_angles, const PackedFloat64Array &p_radii,
 			const PackedFloat64Array &p_sizes, const PackedFloat64Array &p_ages,

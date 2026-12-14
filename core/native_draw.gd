@@ -252,8 +252,7 @@ static func glow_lines_aa(projected: PackedVector2Array, steps: int,
 		band_alpha, band_widths)
 
 
-## 音符条带合批：底光（glow_width<=0 时不画）+ 色芯 + 白边，一张按列拼的图集一次提交。
-## core_u/edge_u 是图集里纯白列和横截面列的采样位置。返回 {points, colors, uvs, indices}。
+## 音符条带合批：底光（glow_width<=0 时不画）+ 色芯 + 白边，一张按列拼的图集一次提交。## core_u/edge_u 是图集里纯白列和横截面列的采样位置。返回 {points, colors, uvs, indices}。
 static func band_merge_available() -> bool:
 	return available() and _backend.has_method("band_merge")
 
@@ -265,6 +264,20 @@ static func band_merge(points: PackedVector2Array, core_half: float, edge_half: 
 		return {}
 	return _backend.band_merge(points, core_half, edge_half, core_color, edge_color, core_u,
 		edge_u, glow_width, glow_color)
+
+
+## 一层 2D 图元整批：ops 按绘制顺序排列，返回一份 {points, colors, uvs, indices}，
+## 一次 canvas_item_add_triangle_array 提交。每种图元的顶点/索引和对应的引擎 draw_*
+## 命令逐位相同（见 addons/tamaki_draw/README.md 的「图元批」）。
+## uv 是纯色图元（折线/圆/多边形）采样的白色纹素位置，必须落在纯白图块里。
+static func draw_batch_available() -> bool:
+	return available() and _backend.has_method("draw_batch")
+
+
+static func draw_batch(ops: Array, uv_u: float = 0.5, uv_v: float = 0.5) -> Dictionary:
+	if not draw_batch_available():
+		return {}
+	return _backend.draw_batch(ops, uv_u, uv_v)
 
 
 ## storyboard 逐帧状态求值器（TamakiStoryboardSampler）。旧库没有这个类时返回 null，

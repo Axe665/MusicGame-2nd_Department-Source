@@ -7,6 +7,7 @@
 #include <godot_cpp/core/math.hpp>
 
 #include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/geometry2d.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/core/defs.hpp>
 #include <godot_cpp/variant/packed_vector3_array.hpp>
@@ -392,6 +393,50 @@ void build_band_strip(const PackedVector2Array &p_points, real_t p_half, bool p_
 		r_strip.uvs[i * 2] = Vector2((real_t)u, p_v_plus);
 		r_strip.uvs[i * 2 + 1] = Vector2((real_t)u, p_v_minus);
 	}
+}
+
+// ── 通用 2D 图元批 ────────────────────────────────────────────────
+// 一层的所有几何按提交顺序展开成一份索引三角形，一次 canvas_item_add_triangle_array。
+// 每种图元的顶点/索引都与对应引擎命令逐位相同（draw_polyline / draw_line / draw_arc /
+// draw_circle / draw_colored_polygon / draw_texture_rect），只是共用一张贴图、一份数组。
+
+// 与 RendererCanvasCull::canvas_item_add_ellipse（antialiased=false）逐位相同：
+// 每圆 64 段（i*TAU/64）+ 圆心存最后，三角形 (圆心, i, i+1)。
+inline void batch_add_circle(DrawBatch &r_batch, const Vector2 &p_center, double p_radius,
+		const Color &p_color) {
+	const double step = Math_TAU / 64.0;
+	const int base = (int)r_batch.pts.size();
+	for (int i = 0; i <= 64; ++i) {
+		const double angle = (double)i * step;
+		r_batch.pts.push_back(p_center + Vector2((real_t)Math::cos(angle), (real_t)Math::sin(angle)) *
+						(real_t)p_radius);
+		r_batch.cols.push_back(p_color);
+		r_batch.uvs.push_back(Vector2());
+	}
+	r_batch.pts.push_back(p_center);
+	r_batch.cols.push_back(p_color);
+	r_batch.uvs.push_back(Vector2());
+	const int center = base + 65;
+	for (int i = 0; i < 64; ++i) {
+		r_batch.idx.push_back(center);
+		r_batch.idx.push_back(base + i);
+		r_batch.idx.push_back(base + i + 1);
+	}
+}
+
+// 与 CanvasItem::draw_ellipse_arc → draw_polyline 逐位相同（半径的两个轴相等）。
+inline void batch_add_arc(DrawBatch &r_batch, const Vector2 &p_center, double p_radius,
+		double p_start, double p_end, int p_count, double p_width, const Color &p_color,
+		bool p_aa) {
+	const int count = MAX(p_count, 2);
+	const real_t delta = (real_t)CLAMP(p_end - p_start, -Math_TAU, Math_TAU);
+	std::vector<Vector2> points(count);
+	for (int i = 0; i < count; ++i) {
+		const real_t theta = ((real_t)i / (real_t)(count - 1)) * delta + (real_t)p_start;
+		points[i] = p_center + Vector2((real_t)p_radius * Math::cos(theta),
+							   (real_t)p_radius * Math::sin(theta));
+	}
+	r_batch.add_polyline(points.data(), count, &p_color, 1, (real_t)p_width, p_aa);
 }
 
 } // namespace
@@ -1263,6 +1308,174 @@ Dictionary TamakiDraw::band_merge(const PackedVector2Array &p_points, double p_c
 	return batch.to_dict();
 }
 
+Dictionary TamakiDraw::draw_batch(const Array &p_ops, double p_uv_u, double p_uv_v) const {
+	// 一层 2D 几何整批：ops 按绘制顺序排列，输出一份 triangle array。
+	// 图集里的采样位置由调用方给（u / vm / vp），这里只负责顶点、颜色、索引和顺序。
+	// p_uv_u/p_uv_v 是纯色图元（折线/圆/多边形）采样的白色纹素：常数 uv，不插值。
+	DrawBatch batch;
+	batch.uv_u = (real_t)p_uv_u;
+	batch.uv_v = (real_t)p_uv_v;
+	for (int i = 0; i < p_ops.size(); ++i) {
+		const Dictionary op = p_ops[i];
+		const String kind = String(op.get("t", String()));
+		if (kind == "poly" || kind == "polyc") {
+			const PackedVector2Array points = op.get("p", PackedVector2Array());
+			if (points.size() < 2) {
+				continue;
+			}
+			const real_t width = (real_t)(double)op.get("w", -1.0);
+			const bool aa = (bool)op.get("aa", false);
+			if (kind == "poly") {
+				const Color color = op.get("c", Color(1, 1, 1, 1));
+				batch.add_polyline(points.ptr(), points.size(), &color, 1, width, aa);
+			} else {
+				const PackedColorArray colors = op.get("c", PackedColorArray());
+				batch.add_polyline(points.ptr(), points.size(), colors.ptr(), colors.size(), width, aa);
+			}
+		} else if (kind == "band") {
+			const PackedVector2Array points = op.get("p", PackedVector2Array());
+			if (points.size() < 2) {
+				continue;
+			}
+			StripBuf buf;
+			build_band_strip(points, (real_t)(double)op.get("half", 0.0),
+					(bool)op.get("closed", false), (real_t)(double)op.get("vp", 1.0),
+					(real_t)(double)op.get("vm", 0.0), (real_t)(double)op.get("u", 0.5), buf);
+			buf.cols.assign(buf.pts.size(), op.get("c", Color(1, 1, 1, 1)));
+			batch.add_band(buf);
+		} else if (kind == "pairs") {
+			const PackedVector2Array inner = op.get("a", PackedVector2Array());
+			const PackedVector2Array outer = op.get("b", PackedVector2Array());
+			const int count = MIN(inner.size(), outer.size());
+			if (count < 2) {
+				continue;
+			}
+			const real_t u = (real_t)(double)op.get("u", 0.5);
+			const Vector2 uv_in((real_t)u, (real_t)(double)op.get("vm", 0.0));
+			const Vector2 uv_out((real_t)u, (real_t)(double)op.get("vp", 1.0));
+			const Color color = op.get("c", Color(1, 1, 1, 1));
+			const int base = (int)batch.pts.size();
+			for (int k = 0; k < count; ++k) {
+				batch.pts.push_back(inner[k]);
+				batch.pts.push_back(outer[k]);
+				batch.cols.push_back(color);
+				batch.cols.push_back(color);
+				batch.uvs.push_back(uv_in);
+				batch.uvs.push_back(uv_out);
+			}
+			for (int k = 0; k < count - 1; ++k) {
+				const int b = base + k * 2;
+				batch.idx.push_back(b);
+				batch.idx.push_back(b + 1);
+				batch.idx.push_back(b + 2);
+				batch.idx.push_back(b + 1);
+				batch.idx.push_back(b + 3);
+				batch.idx.push_back(b + 2);
+			}
+		} else if (kind == "strip") {
+			// 已经算好的条带（Path 轨迹缓存）：只把 v 从 0..1 重映射到图集的行区间。
+			const PackedVector2Array points = op.get("p", PackedVector2Array());
+			const PackedVector2Array uvs = op.get("uvs", PackedVector2Array());
+			const PackedInt32Array indices = op.get("i", PackedInt32Array());
+			if (points.is_empty() || uvs.size() != points.size() || indices.is_empty()) {
+				continue;
+			}
+			const real_t u = (real_t)(double)op.get("u", 0.5);
+			const real_t vm = (real_t)(double)op.get("vm", 0.0);
+			const real_t vp = (real_t)(double)op.get("vp", 1.0);
+			const Color color = op.get("c", Color(1, 1, 1, 1));
+			const int base = (int)batch.pts.size();
+			for (int k = 0; k < points.size(); ++k) {
+				batch.pts.push_back(points[k]);
+				batch.cols.push_back(color);
+				batch.uvs.push_back(Vector2(u, vm + uvs[k].y * (vp - vm)));
+			}
+			for (int k = 0; k < indices.size(); ++k) {
+				batch.idx.push_back(base + indices[k]);
+			}
+		} else if (kind == "quads") {
+			// 展开好的四边形（箭头/履带纹）：每 4 个点一张图，uv 铺满图集里的图块。
+			const PackedVector2Array points = op.get("p", PackedVector2Array());
+			PackedColorArray colors = op.get("c", PackedColorArray());
+			const int count = points.size() / 4;
+			if (count < 1) {
+				continue;
+			}
+			const Vector2 uv_min = op.get("uvmin", Vector2(0, 0));
+			const Vector2 uv_max = op.get("uvmax", Vector2(1, 1));
+			const int base = (int)batch.pts.size();
+			for (int k = 0; k < count; ++k) {
+				const int at = k * 4;
+				batch.pts.push_back(points[at]);
+				batch.pts.push_back(points[at + 1]);
+				batch.pts.push_back(points[at + 2]);
+				batch.pts.push_back(points[at + 3]);
+				batch.uvs.push_back(Vector2(uv_min.x, uv_min.y));
+				batch.uvs.push_back(Vector2(uv_max.x, uv_min.y));
+				batch.uvs.push_back(Vector2(uv_max.x, uv_max.y));
+				batch.uvs.push_back(Vector2(uv_min.x, uv_max.y));
+				for (int c = 0; c < 4; ++c) {
+					batch.cols.push_back(at + c < colors.size() ? colors[at + c] : Color(1, 1, 1, 1));
+				}
+				batch.idx.push_back(base + at);
+				batch.idx.push_back(base + at + 1);
+				batch.idx.push_back(base + at + 2);
+				batch.idx.push_back(base + at);
+				batch.idx.push_back(base + at + 2);
+				batch.idx.push_back(base + at + 3);
+			}
+		} else if (kind == "quad") {
+			const PackedVector2Array points = op.get("p", PackedVector2Array());
+			const PackedVector2Array uvs = op.get("uv", PackedVector2Array());
+			if (points.size() != 4 || uvs.size() != 4) {
+				continue;
+			}
+			const int base = (int)batch.pts.size();
+			const Color color = op.get("c", Color(1, 1, 1, 1));
+			for (int k = 0; k < 4; ++k) {
+				batch.pts.push_back(points[k]);
+				batch.cols.push_back(color);
+				batch.uvs.push_back(uvs[k]);
+			}
+			batch.idx.push_back(base);
+			batch.idx.push_back(base + 1);
+			batch.idx.push_back(base + 2);
+			batch.idx.push_back(base);
+			batch.idx.push_back(base + 2);
+			batch.idx.push_back(base + 3);
+		} else if (kind == "polygon") {
+			// 与 canvas_item_add_polygon 相同：用引擎自己的三角化，所以三角形完全一致。
+			const PackedVector2Array points = op.get("p", PackedVector2Array());
+			if (points.size() < 3) {
+				continue;
+			}
+			const PackedInt32Array triangles = Geometry2D::get_singleton()->triangulate_polygon(points);
+			if (triangles.is_empty()) {
+				continue;
+			}
+			const int base = (int)batch.pts.size();
+			const Color color = op.get("c", Color(1, 1, 1, 1));
+			for (int k = 0; k < points.size(); ++k) {
+				batch.pts.push_back(points[k]);
+				batch.cols.push_back(color);
+				batch.uvs.push_back(Vector2(batch.uv_u, batch.uv_v));
+			}
+			for (int k = 0; k < triangles.size(); ++k) {
+				batch.idx.push_back(base + triangles[k]);
+			}
+		} else if (kind == "circle") {
+			batch_add_circle(batch, op.get("at", Vector2()), (double)op.get("r", 0.0),
+					op.get("c", Color(1, 1, 1, 1)));
+		} else if (kind == "arc") {
+			batch_add_arc(batch, op.get("at", Vector2()), (double)op.get("r", 0.0),
+					(double)op.get("a0", 0.0), (double)op.get("a1", 0.0), (int)op.get("n", 32),
+					(double)op.get("w", 1.0), op.get("c", Color(1, 1, 1, 1)),
+					(bool)op.get("aa", false));
+		}
+	}
+	return batch.to_dict();
+}
+
 void TamakiDraw::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("available"), &TamakiDraw::available);
 	ClassDB::bind_method(D_METHOD("ribbon", "ring", "normals", "gaps", "width", "z", "with_uvs"), &TamakiDraw::ribbon,
@@ -1311,6 +1524,8 @@ void TamakiDraw::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("band_merge", "points", "core_half", "edge_half", "core_color",
 			"edge_color", "core_u", "edge_u", "glow_width", "glow_color"),
 			&TamakiDraw::band_merge);
+	ClassDB::bind_method(D_METHOD("draw_batch", "ops", "uv_u", "uv_v"), &TamakiDraw::draw_batch,
+			DEFVAL(0.5), DEFVAL(0.5));
 	ClassDB::bind_method(D_METHOD("sparks", "ring", "gaps", "angles", "radii", "sizes", "ages", "lives",
 			"colors", "octagon", "ring_transform", "camera_transform", "projection", "viewport_size"),
 			&TamakiDraw::sparks);

@@ -162,6 +162,14 @@ static func draw_quads_flat_groups(canvas: CanvasItem, points: PackedVector2Arra
 	var count := points.size() / 4
 	if count < 1:
 		return
+	_submit_arrays(canvas, points, _quad_uvs(count), quad_colors(groups, colors_in, count),
+		_quad_indices(count), texture)
+
+
+## 按段展开成每张图 4 个顶点的颜色数组（合批图元也用它）。
+static func quad_colors(groups: Array, colors_in: PackedColorArray, count: int) -> PackedColorArray:
+	if count < 1:
+		return PackedColorArray()
 	if groups.size() > 12:
 		var colors := PackedColorArray()
 		colors.resize(count * 4)
@@ -172,17 +180,15 @@ static func draw_quads_flat_groups(canvas: CanvasItem, points: PackedVector2Arra
 			colors[b + 1] = tint
 			colors[b + 2] = tint
 			colors[b + 3] = tint
-		_submit_arrays(canvas, points, _quad_uvs(count), colors, _quad_indices(count), texture)
-		return
-	var colors := PackedColorArray()
+		return colors
+	var out := PackedColorArray()
 	for gi in groups.size():
 		var span: Vector2i = groups[gi]
 		var amount := maxi(0, span.y - span.x)
 		if amount == 0:
 			continue
-		var tint := colors_in[gi] if gi < colors_in.size() else Color.WHITE
-		colors.append_array(_solid_colors(tint, amount))
-	_submit_arrays(canvas, points, _quad_uvs(count), colors, _quad_indices(count), texture)
+		out.append_array(_solid_colors(colors_in[gi] if gi < colors_in.size() else Color.WHITE, amount))
+	return out
 
 
 static func _quad_uvs(count: int) -> PackedVector2Array:

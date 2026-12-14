@@ -85,6 +85,7 @@ func _initialize() -> void:
 		"test_native_render_geometry_diff",
 		"test_native_aa_batch_diff",
 		"test_native_band_merge",
+		"test_native_draw_batch",
 		"test_native_rects",
 		"test_audio_duck_sources",
 		"test_prewarm_visuals",
@@ -2341,6 +2342,109 @@ func test_native_band_merge() -> bool:
 	var glow_indices := (points.size() - 1) * 6
 	ok(indices[glow_indices] == count and indices[glow_indices + 5] == count + 2,
 		"band_merge: core strip follows the glow strip in the index buffer")
+	return true
+
+
+## 图元批：每种图元的顶点/索引必须和对应的、已经逐像素验证过的单批函数逐元素相同。
+## （draw_batch 只是把它们按顺序拼进一份数组，几何不能有任何变化。）
+func test_native_draw_batch() -> bool:
+	ok(NativeDraw.draw_batch_available(), "native draw extension exposes draw_batch")
+	var points := PackedVector2Array()
+	for i in 7:
+		var a := -0.5 + float(i) * 0.18
+		points.append(Vector2(cos(a) * 300.0, sin(a) * 180.0) + Vector2(800, 450))
+	var core_color := Color(1, 0.2, 0.3, 0.94)
+	var edge_color := Color(1, 1, 1, 0.8)
+	var core_u := 0.31
+	var edge_u := 0.62
+	var batch := NativeDraw.draw_batch([
+		{"t": "band", "p": points, "half": 5.0, "vm": 0.5, "vp": 0.5, "u": core_u, "c": core_color},
+		{"t": "band", "p": points, "half": 8.0, "vm": 0.0, "vp": 1.0, "u": edge_u, "c": edge_color},
+	], core_u, 0.5)
+	var verts: PackedVector2Array = batch["points"]
+	var batch_colors: PackedColorArray = batch["colors"]
+	var uvs: PackedVector2Array = batch["uvs"]
+	var indices: PackedInt32Array = batch["indices"]
+	var count := points.size() * 2
+	eq(verts.size(), count * 2, "draw_batch: two band strips")
+	eq(indices.size(), (points.size() - 1) * 6 * 2, "draw_batch: two quad strips")
+	var core_ref := NativeDraw.strip(points, 5.0)
+	var edge_ref := NativeDraw.strip(points, 8.0)
+	var core_points: PackedVector2Array = core_ref["points"]
+	var edge_points: PackedVector2Array = edge_ref["points"]
+	var same := true
+	var uv_ok := true
+	for i in count:
+		if verts[i] != core_points[i] or verts[count + i] != edge_points[i]:
+			same = false
+			break
+		if batch_colors[i] != core_color or batch_colors[count + i] != edge_color:
+			same = false
+			break
+		if uvs[i] != Vector2(core_u, 0.5):
+			uv_ok = false
+			break
+		if uvs[count + i] != Vector2(edge_u, (edge_ref["uvs"] as PackedVector2Array)[i].y):
+			uv_ok = false
+			break
+	ok(same, "draw_batch: band vertices match strip()")
+	ok(uv_ok, "draw_batch: band uvs use the piece's column and keep 0..1 for the edge")
+	# 圆：和 circles() 逐元素相同（同一份引擎 ellipse 公式）。
+	var circle := NativeDraw.draw_batch([{"t": "circle", "at": Vector2(10, 20), "r": 6.0,
+		"c": Color(0.4, 0.5, 0.6, 0.7)}], 0.5, 0.5)
+	var fans := NativeDraw.circles(PackedVector2Array([Vector2(10, 20)]),
+		PackedFloat64Array([6.0]), PackedColorArray([Color(0.4, 0.5, 0.6, 0.7)]))
+	var circle_points: PackedVector2Array = circle["points"]
+	var fan_points: PackedVector2Array = fans["points"]
+	var circle_same := circle_points.size() == fan_points.size()
+	if circle_same:
+		for i in circle_points.size():
+			if circle_points[i] != fan_points[i]:
+				circle_same = false
+				break
+	ok(circle_same, "draw_batch: circle vertices match circles()")
+	eq((circle["indices"] as PackedInt32Array), (fans["indices"] as PackedInt32Array),
+		"draw_batch: circle indices match circles()")
+	# 抗锯齿折线：和 aa_stack() 逐元素相同（同一份引擎三带公式）。
+	var widths := PackedFloat64Array([7.0, 3.0])
+	var colors := PackedColorArray([Color(0, 0, 0, 0.5), Color(1, 1, 1, 0.9)])
+	var stack := NativeDraw.aa_stack(points, widths, colors)
+	var poly := NativeDraw.draw_batch([
+		{"t": "poly", "p": points, "c": colors[0], "w": widths[0], "aa": true},
+		{"t": "poly", "p": points, "c": colors[1], "w": widths[1], "aa": true},
+	], 0.5, 0.25)
+	var stack_points: PackedVector2Array = stack["points"]
+	var poly_points: PackedVector2Array = poly["points"]
+	var aa_same := stack_points.size() == poly_points.size()
+	if aa_same:
+		for i in stack_points.size():
+			if stack_points[i] != poly_points[i]:
+				aa_same = false
+				break
+	ok(aa_same, "draw_batch: aa polylines match aa_stack()")
+	ok((poly["uvs"] as PackedVector2Array)[0] == Vector2(0.5, 0.25),
+		"draw_batch: solid primitives sample the given white texel")
+	# 四边形（贴图块）：4 顶点 / 6 索引，uv 按参数铺满图块。
+	var quad := NativeDraw.draw_batch([{"t": "quad",
+		"p": PackedVector2Array([Vector2(0, 0), Vector2(8, 0), Vector2(8, 8), Vector2(0, 8)]),
+		"uv": PackedVector2Array([Vector2(0.1, 0.2), Vector2(0.3, 0.2), Vector2(0.3, 0.6),
+			Vector2(0.1, 0.6)]),
+		"c": Color(1, 1, 1, 1)}], 0.5, 0.5)
+	eq((quad["points"] as PackedVector2Array).size(), 4, "draw_batch: quad has 4 vertices")
+	eq((quad["indices"] as PackedInt32Array).size(), 6, "draw_batch: quad has 6 indices")
+	ok((quad["uvs"] as PackedVector2Array)[2] == Vector2(0.3, 0.6),
+		"draw_batch: quad uvs are passed through")
+	# 多边形：和引擎同一套三角化，顶点/索引必须自洽（三角形索引全部在范围内）。
+	var star := NativeDraw.spiky(Vector2(50, 50), -PI * 0.5, 20.0, 9.0, 5)
+	var poly_batch := NativeDraw.draw_batch([{"t": "polygon", "p": star,
+		"c": Color(1, 0.8, 0.2, 0.9)}], 0.5, 0.5)
+	var poly_indices: PackedInt32Array = poly_batch["indices"]
+	var in_range := poly_indices.size() > 0
+	for index in poly_indices:
+		if index < 0 or index >= star.size():
+			in_range = false
+			break
+	ok(in_range, "draw_batch: polygon indices reference its own vertices")
 	return true
 
 
