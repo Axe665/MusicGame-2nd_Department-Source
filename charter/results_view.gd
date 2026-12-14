@@ -706,6 +706,7 @@ class GradeRing:
 	var grade := "—"
 	var _cover_rect: TextureRect = null
 	var _cover_clip: CoverClip = null
+	var _text := DrawSink.LabelCache.new()
 
 	func _init() -> void:
 		# 用父节点画一个圆形、clip_children 裁子节点。shader 的 UV 在
@@ -758,8 +759,7 @@ class GradeRing:
 					Color(1, 1, 1, 0.18), 1.5, true)
 				var mid := (start + end) * 0.5
 				var text_pos := center + Vector2.from_angle(mid) * (band_radius - 32.0)
-				draw_string(font, text_pos + Vector2(-9, 5), ResultsView.BAND_LABEL[i],
-					HORIZONTAL_ALIGNMENT_LEFT, -1, 14,
+				_text.draw(self, font, text_pos + Vector2(-9, 5), ResultsView.BAND_LABEL[i], 14,
 					Color(color.r, color.g, color.b, alpha if active else 0.68))
 
 		# 指针：准确率在环上的位置。
@@ -811,8 +811,8 @@ class GradeRing:
 			_cover_clip.queue_redraw()
 		_cover_clip.visible = cover != null
 		if cover == null:
-			draw_string(UITheme.bold_font(), center + Vector2(-70, 44), grade,
-				HORIZONTAL_ALIGNMENT_LEFT, 140, 96, Color(1, 1, 1, 0.10))
+			_text.draw(self, UITheme.bold_font(), center + Vector2(-70, 44), grade, 96,
+				Color(1, 1, 1, 0.10), HORIZONTAL_ALIGNMENT_LEFT, 140)
 		draw_arc(center, cover_radius + 2.0, 0.0, TAU, 96, Color(1, 1, 1, 0.10), 1.0, true)
 
 	func _band_index(value: float) -> int:

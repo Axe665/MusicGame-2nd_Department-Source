@@ -758,6 +758,15 @@ func _spin(low: float, high: float, step: float, value: float) -> SpinBox:
 	spin.custom_minimum_size = Vector2i(96, 0)
 	return spin
 
+
+## 拖动播放头每帧都调；值没变就不再写回 SpinBox（会重排 LineEdit）。
+static func _set_spin_value(spin: SpinBox, value: float) -> void:
+	if spin.step > 0.0:
+		value = snappedf(value, spin.step)
+	value = clampf(value, spin.min_value, spin.max_value)
+	if spin.value != value:
+		spin.value = value
+
 func open_for(chart: Chart, can_open: Callable = Callable()) -> void:
 	if _opening_chart == chart:
 		return
@@ -818,8 +827,7 @@ func open_for(chart: Chart, can_open: Callable = Callable()) -> void:
 	if not _main_is_playing():
 		seek_requested.emit(osb_ms)
 	_update_readout(osb_ms)
-	if _time_label != null:
-		_time_label.text = "%s / %s" % [_fmt_time_ms(osb_ms), _fmt_time_ms(_timeline.span_ms)]
+	_set_time_label(osb_ms, _timeline.span_ms)
 	call_deferred("_refresh_library")
 	opened.emit()
 
@@ -889,6 +897,14 @@ static func _fmt_time_ms(ms: float) -> String:
 	return "%d:%02d.%03d" % [minutes, seconds, millis]
 
 
+func _set_time_label(ms: float, total: float) -> void:
+	if _time_label == null:
+		return
+	var text := "%s / %s" % [_fmt_time_ms(ms), _fmt_time_ms(total)]
+	if _time_label.text != text:
+		_time_label.text = text
+
+
 static func _fmt_ms(ms: float) -> String:
 	if ms < 0.0:
 		return "—"
@@ -946,8 +962,8 @@ func _reset_command_fields() -> void:
 	if _cancel_edit_button != null:
 		_cancel_edit_button.visible = false
 	var ms := float(_timeline.playhead_ms)
-	_start_spin.value = _timeline.snap_ms(ms)
-	_end_spin.value = maxf(_start_spin.value, _timeline.snap_ms(ms + 500.0))
+	_set_spin_value(_start_spin, _timeline.snap_ms(ms))
+	_set_spin_value(_end_spin, maxf(_start_spin.value, _timeline.snap_ms(ms + 500.0)))
 
 static func _describe(command: Storyboard.Command) -> String:
 	var kind := command.kind_name
@@ -979,8 +995,7 @@ func _seek_to(ms: float) -> void:
 	_update_readout(ms)
 	if _cmd_editing < 0:
 		_reset_command_fields()
-	if _time_label != null:
-		_time_label.text = "%s / %s" % [_fmt_time_ms(ms), _fmt_time_ms(_timeline.span_ms)]
+	_set_time_label(ms, _timeline.span_ms)
 
 
 func _update_readout(ms: float = -1.0) -> void:
@@ -1000,8 +1015,10 @@ func _update_readout(ms: float = -1.0) -> void:
 	var mouse_text := "x — y —"
 	if _canvas != null and _canvas.mouse_design.x >= 0.0:
 		mouse_text = "x %d  y %d" % [roundi(_canvas.mouse_design.x), roundi(_canvas.mouse_design.y)]
-	_readout.text = "  %s  %s  可见 %d / %d  缩放 %d%%" % [
+	var text := "  %s  %s  可见 %d / %d  缩放 %d%%" % [
 		_fmt_ms(at), mouse_text, count, total, roundi(zoom * 100.0)]
+	if _readout.text != text:
+		_readout.text = text
 
 func _refresh_library() -> void:
 	if _library == null:
@@ -1625,7 +1642,9 @@ func _process(_delta: float) -> void:
 	if not playing:
 		_playing = false
 		if _fps_label != null:
-			_fps_label.text = "%d FPS" % int(Engine.get_frames_per_second())
+			var idle_fps := "%d FPS" % int(Engine.get_frames_per_second())
+			if _fps_label.text != idle_fps:
+				_fps_label.text = idle_fps
 		return
 	_playing = true
 	# osb 时间和 chart 时间差一个 offset；主界面播放时 playhead_beat 是 chart 拍。
@@ -1650,10 +1669,11 @@ func _process(_delta: float) -> void:
 			if now - _last_readout_msec >= 100:
 				_last_readout_msec = now
 				_update_readout(osb_ms)
-	if _time_label != null:
-		_time_label.text = "%s / %s" % [_fmt_time_ms(osb_ms), _fmt_time_ms(total)]
+	_set_time_label(osb_ms, total)
 	if _fps_label != null:
-		_fps_label.text = "%d FPS" % int(Engine.get_frames_per_second())
+		var fps_text := "%d FPS" % int(Engine.get_frames_per_second())
+		if _fps_label.text != fps_text:
+			_fps_label.text = fps_text
 
 
 ## 导入目录只读：第一次保存/加图时把素材复制到我们自己的编辑目录，不动原谱。
