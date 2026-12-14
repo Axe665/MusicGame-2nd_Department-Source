@@ -156,6 +156,18 @@ godot --headless --path . res://tests/perf_harness.tscn -- \
 `--scenario=playtest_fx` 测特效全开：PERFECT 光扇 + 命中脉冲 + 粒子，每帧都有命中（各项预算打满）。
 `--scenario=storyboard` 单独测故事板画布：加载 `tests/fixtures/storyboard/` 里的 200 sprite 夹具（2 张 PNG，普通层 + 加色层），逐帧移动播放头，量 `sample_flat()` + 合批后的绘制路径；`all` 也包含它。`--scenario=storyboard_editor` 打开真实故事板编辑器拖播放头（含读数、时间轴），量的是完整 scrub 帧，默认不进 `all`。
 
+其余用户可见表面也各有一个场景（都在 `all` 里）：
+
+- `editor_scrub`：真实 `main.tscn` 的 `ChartCanvas` 拖播放头（`App.seek` + 播放头跟随翻页），量的是编辑器拖动播放头的整帧。
+- `editor_drag`：同一画布拖一颗音符（`_begin_note_drag` + 每帧 `_drag_notes_update`），量拖动时按帧重绘整层音符的成本（O(N) 扫描）。
+- `editor_zoom`：全曲 2 px/beat 下逐帧滚动重画，量「网格 + 可见区间内全部音符」的绘制成本。
+- `pause`：真实 `Playtest` 打开后立即暂停，遮罩可见、预览冻结，量暂停期间的整帧成本（没有判定和 3D 更新）。
+- `results`：直接实例化 `ResultsView` 喂合成数据，把 3.65 s 入场上摊到整个 `--frames` 窗口；额外输出 `results_analysis`，即展开分析面板后再走一遍入场。
+- `browser`：在线谱面浏览器列表，只用 `charts/adx_*.json` 在本地建页；封面/难度懒加载在采样前清空，不联网。headless 下 `AcceptDialog` 子窗口不排版，所以把内容根挂到普通 `Control` 上再量。osu! 的 HTTP 搜索路径不在覆盖内。
+- `calibration`：校准弹窗的「看脉冲」模式，`_process` 每帧缩放圆环，走无播放器时的墙钟分支，不需要声卡。
+
+这些新场景照常打印 `work_*` 等字段，但基线里还没有它们的键，所以暂不参与回退判定；在 CI runner 上用 `--write-baseline` 重记后才会进门禁。
+
 每个场景还会输出 `PERF <scenario>.pipeline_compilations=canvas,mesh,surface,draw,specialization` 以及 `vram_mb`、`tex_mb`，是该场景 warmup 前到采样后的增量；headless 没有光栅化，这五个数都是 0，但照常输出。同样的 `--notes/--keys/--frames` 重跑，`sections` 与这组增量应当一致（帧时间 p50/p95 允许抖动）。
 每个场景还打印采样窗口最后一帧的 `draw_calls`、`primitives`（`Performance.RENDER_*`）与 `rs_draw_calls`、`rs_primitives`（`RenderingServer.RENDERING_INFO_*` 的同一量，两边并排方便核对）、`video_mem_mb`；headless 下这些都读作 0，要判断绘制压力必须在有渲染器时跑。
 `--gpu` 配真机（不要加 `--headless`）额外打印 `gpu_busy_pct`，即 `/sys/class/drm/card1/device/gpu_busy_percent` 的 amdgpu 占用率；读不到（非 Linux、非 amdgpu）就是 `n/a`。

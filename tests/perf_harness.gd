@@ -191,7 +191,10 @@ func _scenario_list() -> Array[String]:
 		if text.begins_with("--scenario="):
 			requested = text.split("=", true, 1)[1]
 	if requested == "all":
-		return ["editor_idle", "ring_idle", "ring_scrub", "ring_playback", "ring_all_zoom", "ring_key_drag", "playtest", "playtest_swipe", "playtest_fx", "storyboard"]
+		return ["editor_idle", "editor_scrub", "editor_drag", "editor_zoom",
+			"ring_idle", "ring_scrub", "ring_playback", "ring_all_zoom", "ring_key_drag",
+			"playtest", "playtest_swipe", "playtest_fx", "pause",
+			"results", "storyboard", "browser", "calibration"]
 	var result: Array[String] = []
 	for name in requested.split(",", false):
 		result.append(name)
@@ -245,6 +248,12 @@ func _run(scenario: String) -> void:
 	match scenario:
 		"editor_idle":
 			await _with_editor(func() -> String: return "editor_idle")
+		"editor_scrub":
+			await _with_editor_canvas("scrub")
+		"editor_drag":
+			await _with_editor_canvas("drag")
+		"editor_zoom":
+			await _with_editor_canvas("zoom")
 		"ring_idle":
 			await _with_ring("idle")
 		"ring_scrub":
@@ -261,6 +270,14 @@ func _run(scenario: String) -> void:
 			await _with_playtest_swipe()
 		"playtest_fx":
 			await _with_playtest_fx()
+		"pause":
+			await _with_pause()
+		"results":
+			await _with_results()
+		"browser":
+			await _with_browser()
+		"calibration":
+			await _with_calibration()
 		"storyboard":
 			await _with_storyboard()
 		"storyboard_editor":
@@ -348,6 +365,52 @@ func _with_editor(scrub: Callable) -> void:
 	if _main != null:
 		_main.queue_free()
 		_main = null
+	await _frames(4)
+
+
+## 编辑器画布（main.tscn 的真实 ChartCanvas）：
+## scrub = 拖播放头，drag = 拖音符，zoom = 全曲 2 px/beat 下滚动重画。
+func _with_editor_canvas(mode: String) -> void:
+	var app := get_node_or_null("/root/App")
+	var chart := _chart()
+	app.chart = chart
+	app.chart_path = ""
+	_main = load("res://charter/main.tscn").instantiate()
+	add_child(_main)
+	await _frames(_warmup)
+	var canvas: ChartCanvas = _main._canvas
+	# 拖音符/全曲视图时滚动只由采样步进驱动，别让播放头跟随把读数搅乱。
+	canvas.follow_playhead = mode != "scrub"
+	match mode:
+		"scrub":
+			canvas._drag_mode = "scrub"
+			await _sample("editor_scrub", func(index: int) -> void:
+				app.seek(fposmod(float(index) * 0.5, 200.0)))
+			canvas._drag_mode = ""
+		"drag":
+			canvas.scroll_beat = 0.0
+			var note: Note = chart.notes[0]
+			app.select_note(note.id, false)
+			var pos := Vector2(canvas._u_to_x(note.angle / 360.0), canvas._beat_to_y(note.beat))
+			canvas._begin_note_drag(pos)
+			var motion := InputEventMouseMotion.new()
+			await _sample("editor_drag", func(index: int) -> void:
+				canvas._drag_notes_update(pos + Vector2(float(index) * 0.5, float(index) * 0.25), motion))
+			app.finish_edit()
+			app.note_drag_active = false
+			canvas._drag_mode = ""
+			canvas._drag_notes.clear()
+		"zoom":
+			# 审计用的全曲档位：2 px/beat，整层网格 + 音符都在视野里。
+			canvas.px_per_beat = 2.0
+			canvas.scroll_beat = 0.0
+			await _sample("editor_zoom", func(index: int) -> void:
+				canvas.scroll_beat = fposmod(float(index) * 3.0, maxf(1.0, canvas._scroll_limit()))
+				canvas.queue_redraw())
+		_:
+			await _sample("editor_idle")
+	_main.queue_free()
+	_main = null
 	await _frames(4)
 
 
@@ -592,6 +655,160 @@ func _with_playtest_fx() -> void:
 	print("PERF playtest_fx.sections %s" % preview.summary())
 	preview.queue_free()
 	await _frames(4)
+
+
+## 暂停菜单：真实 Playtest 打开后立即暂停，遮罩（_build_pause_overlay）可见、
+## 预览冻结。量的是暂停期间整帧成本：没有判定、没有 3D 更新，只剩遮罩本身。
+func _with_pause() -> void:
+	var chart := _chart()
+	var playtest := Playtest.new()
+	add_child(playtest)
+	playtest.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	playtest.setup(chart, 0.0, "")
+	await _frames(_warmup)
+	# setup 是协程：等它真正开打再暂停，否则采样可能落在一局正在跑的试玩上。
+	for i in 240:
+		if playtest._running:
+			break
+		await get_tree().process_frame
+	playtest._set_paused(true)
+	await _frames(2)
+	await _sample("pause")
+	print("PERF pause.paused=%d overlay_visible=%d notes=%d" % [
+		1 if playtest._paused else 0, 1 if playtest._pause_overlay.visible else 0, chart.notes.size()])
+	playtest.queue_free()
+	await _frames(4)
+
+
+## 结算页：直接实例化 ResultsView，喂合成数据。入场由 _process 的 delta 推进，
+## 这里把 3.65s 摊到整个采样窗口，--frames=10 也能覆盖从 0 到稳态。
+## 第二段开「分析」面板再走一遍入场。
+func _with_results() -> void:
+	var view := ResultsView.new()
+	add_child(view)
+	await _frames(_warmup)
+	view.show_data(_results_payload())
+	await _frames(2)
+	await _sample("results", func(index: int) -> void:
+		view._intro_time = ResultsView.INTRO_SEC * float(index) / float(maxi(1, _sample_frames - 1)))
+	view.show_data(_results_payload())
+	view.toggle_panel("analysis")
+	await _frames(2)
+	await _sample("results_analysis", func(index: int) -> void:
+		view._intro_time = ResultsView.INTRO_SEC * float(index) / float(maxi(1, _sample_frames - 1)))
+	view.queue_free()
+	await _frames(4)
+
+
+## 在线谱面浏览器列表：只用本地 charts/adx_*.json 建页，封面/难度懒加载
+## （curl）在采样前剪掉，所以不需要网络。osu! 的 HTTP 搜索路径不在本场景内。
+## ChartBrowser 是 AcceptDialog（子窗口），headless 下窗口内容不排版；这里把
+## 它的内容根节点挂到普通 Control 上再量，控件树和刷新路径与真机一致。
+func _with_browser() -> void:
+	var host := Control.new()
+	host.name = "BrowserHost"
+	host.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	add_child(host)
+	var browser := ChartBrowser.new()
+	add_child(browser)
+	var box := browser._scroll.get_parent() as Control
+	box.get_parent().remove_child(box)
+	host.add_child(box)
+	box.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	# 卡片先回填难度，避免 _add_adx_card 排进 curl 队列。
+	for entry in browser._entries:
+		browser._adx_levels[String(entry.get("slug", ""))] = [{"index": 3, "level": "12"}]
+	browser._page = 0
+	browser._refresh_mai()
+	browser._meta_jobs.clear()
+	await _frames(_warmup)
+	# 卡片的最小尺寸要排完版才有滚动范围；等滚动条就绪，避免空采样。
+	for i in 120:
+		if browser._scroll.get_v_scroll_bar().max_value > 0.0:
+			break
+		await get_tree().process_frame
+	var max_scroll := maxi(0, int(browser._scroll.get_v_scroll_bar().max_value - browser._scroll.size.y))
+	await _sample("browser", func(index: int) -> void:
+		if max_scroll > 0:
+			browser._scroll.scroll_vertical = int(fposmod(float(index) * 90.0, float(max_scroll))))
+	print("PERF browser.cards=%d specs=%d scroll_max=%d" % [
+		browser._cards_box.get_child_count(), browser._specs.size(), max_scroll])
+	browser.queue_free()
+	host.queue_free()
+	await _frames(4)
+
+
+## 校准弹窗的「看脉冲」模式：_process 每帧缩放圆环。不建播放器，
+## 走 _player == null 的墙钟分支，所以没有声卡也能测。
+func _with_calibration() -> void:
+	var dialog := CalibrationDialog.new()
+	dialog.setup(get_node_or_null("/root/App"))
+	add_child(dialog)
+	await _frames(_warmup)
+	dialog.visible = true
+	dialog._mode = CalibrationDialog.MODE_VISUAL
+	dialog._beat.visible = true
+	dialog._running = true
+	dialog._start_usec = Time.get_ticks_usec()
+	await _frames(2)
+	await _sample("calibration", func(index: int) -> void:
+		# 相位由采样帧决定（0..500ms），脉冲幅度逐帧可复现。
+		dialog._start_usec = Time.get_ticks_usec() - int(fposmod(float(index) * 40.0,
+			CalibrationDialog.CLICK_MS) * 1000.0))
+	dialog.queue_free()
+	await _frames(4)
+
+
+## 结算页的合成数据：六档计数、偏差/散布样本、封面与背景走同一张夹具图。
+func _results_payload() -> Dictionary:
+	var errors: Array[float] = []
+	var hits: Array[Dictionary] = []
+	for i in 600:
+		var offset := sin(float(i) * 1.7) * 28.0
+		errors.append(offset)
+		hits.append({
+			"time": float(i) * 220.0,
+			"offset": offset,
+			"tier": "CRITICAL" if absf(offset) < 12.0 else ("PERFECT" if absf(offset) < 40.0 else "GREAT"),
+		})
+	var cover: Texture2D = null
+	var cover_path := "res://tests/fixtures/storyboard/a.png"
+	if ResourceLoader.exists(cover_path):
+		cover = load(cover_path)
+	return {
+		"accuracy": 98.76,
+		"grade": "S",
+		"fc": false,
+		"ap": false,
+		"auto": false,
+		"replay": false,
+		"mirror": "off",
+		"title": "PERF 合成结算",
+		"artist": "perf_harness",
+		"difficulty": "Expert",
+		"level": 13.0,
+		"creator": "bench",
+		"max_combo": 1840,
+		"judged": 2000,
+		"miss_notes": 2,
+		"miss_breaks": 0,
+		"ur": 12.34,
+		"bias": -0.8,
+		"limit_breaks": 0,
+		"path_full": 180,
+		"path_fray": 4,
+		"path_lost": 1,
+		"early": 96,
+		"late": 104,
+		"tiers": {"CRITICAL": 1620, "PERFECT": 330, "GREAT": 40, "GOOD": 6, "BAD": 2, "MISS": 2},
+		"cover": cover,
+		"backdrop": cover,
+		"errors": errors,
+		"hits": hits,
+		"span_ms": 132000.0,
+		"log": ["PERF 合成结算日志"],
+		"status": "PERF",
+	}
 
 
 ## 用户画质预设只影响表现层，不改判定。值取自 charter/app.gd 的 apply_quality_preset。
