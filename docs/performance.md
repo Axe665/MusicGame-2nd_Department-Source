@@ -720,3 +720,12 @@ id→音符缓存（O(选中数)），不再遍历 `chart.notes`。同机对照�
 把 autoload 换成空脚本后这一格降到 0.8ms、`Load Game` 反而涨到 1313ms，`Main::Start` 不变。
 第一帧就要用的东西（工具栏、检查器当前页、画布、3D 预览、`.user://charts` 目录、校验浮层、
 4ms 的 `App._ready`）一律没动；减少的只是看不见的节点（`editor_idle.nodes` 2050 → 687）。
+
+## Windows 原生扩展的运行时验证（2026-12-14）
+
+CI 的 `native-windows` job 只用 mingw 编 release 并上传 artifact，不启动 Windows 进程；
+提交进仓库的 `.dll` 因此补了一次运行时冒烟：用 4.7.2 导出 Windows 包（`--export-release "Windows"`），
+在 Wine 里以 `--headless --quit-after 30` 启动，`App._ready` 打印
+`[native-probe] draw=true batch=true hitmix=true` —— `tamaki_draw`、`TamakiDrawBatch`、
+`tamaki_hitmix`/`tamaki_storyboard_sampler` 全部加载成功，日志无 GDExtension 报错。
+这条只覆盖「扩展能否被 Windows 版 Godot 加载」，不覆盖真实 Windows 上的渲染与音频设备行为。
