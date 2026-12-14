@@ -22,6 +22,9 @@ const AUX_GAP := 6.0
 const FOOTER_H := 26.0
 const BAR_H := 30.0
 const KEY_SIZE := 12.0
+## 段落窄于这个宽度时不画 key 方块：整曲视图下 key 间隔只有 7 px，
+## 12 px 的方块互相遮挡、读不出信息，还占每 key 两条绘制。
+const KEY_MARKER_MIN_PX := 12.0
 const KEY_HIT := 9.0
 const EDGE_HIT := 5.0
 
@@ -1125,6 +1128,8 @@ func _draw_lane(canvas: CanvasItem, lane: int, items: Array, chart: Chart, bpb: 
 	var center := _lane_center(lane)
 	var bar_h := BAR_H if lane <= LANE_CAMERA else AUX_ROW_H - 4.0
 	var top := center - bar_h * 0.5
+	# key 方块按「未裁剪的段落宽度」判断：只被视口切掉一截的段落仍要画。
+	var px_per_beat := maxf(0.0001, _x_for(1.0) - _x_for(0.0))
 	if items.is_empty():
 		if lane == LANE_SHAPE:
 			# 没有形状帧 = 全程基础圆：画一条空心保持带，明确当前状态。
@@ -1229,11 +1234,13 @@ func _draw_lane(canvas: CanvasItem, lane: int, items: Array, chart: Chart, bpb: 
 				Vector2(ax, center + 3.5), Color(color.r, color.g, color.b, 0.9))
 		_draw_segment_content(canvas, lane, items[i], rect, chart, start, end, span_beats, morph, color,
 			is_last, clipped_start, clipped_end, has_target, target)
-		_collect_key_marker(lane, items[i], x0, center, color, selected, key_visible)
+		var true_w := (end - start) * px_per_beat
+		_collect_key_marker(lane, items[i], x0, center, color, selected,
+			key_visible and (true_w >= KEY_MARKER_MIN_PX or selected))
 		if lane <= LANE_CAMERA and x1 <= size.x - 1.0 and not is_last:
 			_lane_divider.append(Vector2(x1, center - bar_h * 0.5))
 			_lane_divider.append(Vector2(x1, center + bar_h * 0.5))
-			if lane == LANE_SHAPE:
+			if lane == LANE_SHAPE and true_w >= KEY_MARKER_MIN_PX:
 				_mark_rects.append(Vector4(x1 - 3.0, center + bar_h * 0.5 - 4.0, 6.0, 6.0))
 				_mark_colors.append(Color(color.r, color.g, color.b, 0.75))
 				_mark_widths.append(1.0)
