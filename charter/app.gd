@@ -1498,9 +1498,9 @@ var _poll_since_usec: int = 0
 ## 最近一次输入的时刻：自动保存的快照拷贝避开连续操作。
 var _last_activity_ms: int = 0
 const IDLE_BEFORE_AUTOSAVE_MS := 500
-## 快照拷贝每帧的预算。1 万音符约 26ms，原来按 1800µs 切片，
-## 相当于每帧丢 1.8ms；切小后单帧影响落在噪声里。
-const CHART_COPY_SLICE_USEC := 600
+## 快照拷贝每帧的预算。1 万音符完整快照约 70ms、仅校验约 49ms；
+## 按 250µs 切片后单帧额外开销约 0.25ms，落在噪声里。
+const CHART_COPY_SLICE_USEC := 250
 
 
 func _input(event: InputEvent) -> void:
@@ -1537,13 +1537,15 @@ func _process(delta: float) -> void:
 func _begin_chart_work(validate: bool, save: bool) -> void:
 	var source: Chart = chart
 	var version: int = source.version
+	var saving: bool = save and dirty
 	_chart_copying = true
-	var detached: Chart = await _copy_chart_for_worker(source, version)
+	# 仅校验时只需拷贝 Validator 会读的字段；同时要自动保存时才拷贝完整音符。
+	var detached: Chart = await _copy_chart_for_worker(source, version, not saving)
 	_chart_copying = false
 	if detached == null:
 		return
 	var target: String = ""
-	if save and dirty:
+	if saving:
 		target = "user://autosave_import.json" if child_window else "user://autosave.json"
 		_autosave_pending = false
 	if validate:
@@ -1566,7 +1568,7 @@ func _begin_chart_work(validate: bool, save: bool) -> void:
 			_accept_chart_validation(source, version, Validator.validate(detached, true))
 
 
-func _copy_chart_for_worker(source: Chart, version: int) -> Chart:
+func _copy_chart_for_worker(source: Chart, version: int, validation_only: bool = false) -> Chart:
 	# Copy raw fields so validation sees the exact draft, including invalid values
 	# and legacy data that would be normalized by a file round-trip.
 	var copy := Chart.new()
@@ -1623,10 +1625,13 @@ func _copy_chart_for_worker(source: Chart, version: int) -> Chart:
 		copy.view_states.append(dict_to_inst(inst_to_dict(state)))
 	for region in source.regions:
 		copy.regions.append(dict_to_inst(inst_to_dict(region)))
+	var source_notes: Array[Note] = source.notes
+	copy.notes.resize(source_notes.size())
+	var in_tree: bool = is_inside_tree()
 	var slice_start: int = Time.get_ticks_usec()
-	for note in source.notes:
-		copy.notes.append(_copy_note_for_worker(note))
-		if is_inside_tree() and Time.get_ticks_usec() - slice_start >= CHART_COPY_SLICE_USEC:
+	for index in source_notes.size():
+		copy.notes[index] = _copy_note_for_worker(source_notes[index], validation_only)
+		if in_tree and Time.get_ticks_usec() - slice_start >= CHART_COPY_SLICE_USEC:
 			await get_tree().process_frame
 			if chart != source or source.version != version:
 				return null
@@ -1634,7 +1639,9 @@ func _copy_chart_for_worker(source: Chart, version: int) -> Chart:
 	return copy
 
 
-func _copy_note_for_worker(source: Note) -> Note:
+func _copy_note_for_worker(source: Note, validation_only: bool = false) -> Note:
+	# Validator.validate() 及其 Chart/JudgeMath 辅助函数会读取的字段；
+	# 保持清单精确，未列出的字段在副本里保持默认值。
 	var copy := Note.new()
 	copy.id = source.id
 	copy.type = source.type
@@ -1644,17 +1651,28 @@ func _copy_note_for_worker(source: Note) -> Note:
 	copy.sized = source.sized
 	copy.size_ratio = source.size_ratio
 	copy.end_beat = source.end_beat
-	copy.wait_beat = source.wait_beat
 	copy.tail_angle = source.tail_angle
 	copy.tail_width = source.tail_width
-	copy.hold = source.hold
-	copy.radius = source.radius
 	copy.tolerance = source.tolerance
 	copy.samples_per_beat = source.samples_per_beat
+	copy.radius = source.radius
+	copy.center_u = source.center_u
+	copy.space = source.space
+	if not source.trace_pts.is_empty():
+		copy.trace_pts = source.trace_pts.duplicate(true)
+	copy.enabled = source.enabled
+	copy.group_id = source.group_id
+	copy.pair_id = source.pair_id
+	if validation_only:
+		return copy
+	copy.wait_beat = source.wait_beat
+	copy.hold = source.hold
 	copy.path_speed = source.path_speed
 	copy.path_style = source.path_style
-	copy.path_gaps = source.path_gaps.duplicate(true)
-	copy.visual_pts = source.visual_pts.duplicate(true)
+	if not source.path_gaps.is_empty():
+		copy.path_gaps = source.path_gaps.duplicate(true)
+	if not source.visual_pts.is_empty():
+		copy.visual_pts = source.visual_pts.duplicate(true)
 	copy.path_centrifuge = source.path_centrifuge
 	copy.path_axis = source.path_axis
 	copy.path_controls_set = source.path_controls_set
@@ -1664,13 +1682,8 @@ func _copy_note_for_worker(source: Note) -> Note:
 	copy.path_next_id = source.path_next_id
 	copy.path_chain = source.path_chain
 	copy.path_legacy = source.path_legacy
-	copy.space = source.space
-	copy.trace_pts = source.trace_pts.duplicate(true)
 	copy.anchor_pair = source.anchor_pair
-	copy.pair_id = source.pair_id
 	copy.color = source.color
-	copy.group_id = source.group_id
-	copy.enabled = source.enabled
 	copy.local_id = source.local_id
 	copy.has_custom_color = source.has_custom_color
 	copy.custom_color = source.custom_color
@@ -1679,7 +1692,6 @@ func _copy_note_for_worker(source: Note) -> Note:
 	copy.show_trail = source.show_trail
 	copy.path_custom_shape = source.path_custom_shape
 	copy.lock = source.lock
-	copy.center_u = source.center_u
 	copy.seek_orien = source.seek_orien
 	copy.seek_pending = source.seek_pending
 	copy.bell_radius = source.bell_radius
