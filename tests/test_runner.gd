@@ -89,6 +89,7 @@ func _initialize() -> void:
 		"test_native_draw_batch_object",
 		"test_native_layer_calls",
 		"test_native_arc_runs_layer",
+		"test_native_note_hold_fx_layers",
 		"test_native_rects",
 		"test_audio_duck_sources",
 		"test_prewarm_visuals",
@@ -2717,6 +2718,68 @@ func test_native_arc_runs_layer() -> bool:
 		"split=true produces at least as many pieces as split=false")
 	ok((split_points as PackedVector2Array).size() <= merged_points.size(),
 		"split=true drops the one-point fragment at the gap")
+	return true
+
+
+## 高层 layer 入口至少要走通并产出几何；逐像素正确性由离屏 harness 守。
+func test_native_note_hold_fx_layers() -> bool:
+	var batch := NativeDraw.new_batch()
+	ok(batch != null, "TamakiDrawBatch can be instantiated")
+	if batch == null:
+		return true
+	batch.set_white_uv(0.25, 0.4)
+	var ring := PackedVector2Array()
+	for i in 360:
+		ring.append(Vector2(cos(TAU * float(i) / 360.0), sin(TAU * float(i) / 360.0)) * 300.0)
+	var gaps := PackedByteArray()
+	gaps.resize(360)
+	var xform := Transform3D.IDENTITY
+	var glyphs := {
+		"anchor_fill_uv": Rect2(0.1, 0.2, 0.1, 0.1),
+		"anchor_fill_size": Vector2(16, 16),
+		"anchor_shell_uv": Rect2(0.2, 0.2, 0.1, 0.1),
+		"anchor_shell_size": Vector2(20, 20),
+		"bell_fill_uv": Rect2(0.3, 0.2, 0.1, 0.1),
+		"bell_fill_size": Vector2(16, 16),
+		"bell_shell_uv": Rect2(0.4, 0.2, 0.1, 0.1),
+		"bell_shell_size": Vector2(20, 20),
+	}
+	var notes: Dictionary = batch.note_layer(ring, gaps, PackedFloat64Array([0.0, 120.0]),
+		PackedFloat64Array([90.0, 60.0]), PackedInt32Array([8, 6]),
+		PackedFloat64Array([1.0, 0.8]), PackedInt32Array([0, 1]),
+		PackedColorArray([Color(1, 0.2, 0.3, 1), Color(0.4, 0.3, 1, 1)]),
+		PackedFloat64Array([1.0, 0.8]), PackedVector2Array([Vector2(INF, INF), Vector2(800, 450)]),
+		PackedVector2Array([Vector2(INF, INF), Vector2(820, 450)]),
+		PackedFloat64Array([0.0, 1.0]), 4.0, 6.0, 18.0, 0.15, 0.35, 0.25, 0.4,
+		0.5, 0.0, 1.0, 6.0, 1.0, glyphs, xform, xform, Projection.IDENTITY, Vector2(1600, 900))
+	ok(not notes.is_empty(), "note_layer returns cap arrays")
+	ok((notes["cap_pos"] as PackedVector2Array).size() >= 6, "note_layer queues both ends and centre")
+	ok(batch.size() > 0, "note_layer builds band geometry")
+	batch.clear()
+	var inner := PackedVector2Array([Vector2(700, 400), Vector2(720, 400), Vector2(740, 400)])
+	var outer := PackedVector2Array([Vector2(700, 460), Vector2(720, 460), Vector2(740, 460)])
+	batch.hold_body_layer(inner, PackedInt32Array([0, 3]), outer, PackedInt32Array([0, 3]),
+		PackedColorArray([Color(1, 0.8, 0.2, 1)]), PackedColorArray([Color(1, 1, 1, 0.7)]),
+		PackedColorArray([Color(1, 0.8, 0.2, 0.9)]), PackedColorArray([Color(1, 0.8, 0.2, 0.9)]),
+		PackedColorArray([Color(1, 1, 1, 0.3)]), PackedColorArray([Color(1, 1, 1, 0.3)]),
+		PackedByteArray([1]), PackedByteArray([1]), 0.5, 0.1, 0.9)
+	ok(batch.size() > 0, "hold_body_layer builds pairs and lines")
+	batch.clear()
+	batch.hold_cap_layer(PackedVector2Array([Vector2(700, 400)]),
+		PackedVector2Array([Vector2(740, 400)]), PackedFloat64Array([1.0]),
+		PackedColorArray([Color(1, 0.8, 0.2, 1)]), PackedByteArray([1]), 16.0, 20.0, 1.0,
+		{"hold_cap": Rect2(0.1, 0.2, 0.1, 0.6), "white": Vector2(0.25, 0.4),
+			"dot_core": Rect2(0, 0, 1, 1), "ring_line": Rect2(0, 0, 1, 1)})
+	ok(batch.size() > 0, "hold_cap_layer builds bands and discs")
+	batch.clear()
+	batch.pops_layer(PackedVector2Array([Vector2(700, 400), Vector2(720, 400),
+		Vector2(740, 400)]), PackedInt32Array([0, 3]), PackedVector2Array([Vector2(720, 400)]),
+		PackedFloat64Array([0.05]), PackedFloat64Array([0.24]), PackedFloat64Array([10.0]),
+		PackedFloat64Array([5.0]), PackedColorArray([Color(1, 0.2, 0.3, 1)]), 1.4, 0.08)
+	ok(batch.size() > 0, "pops_layer builds the pop capsule")
+	batch.clear()
+	batch.star(Vector2(800, 450), 20.0, Color(1, 0.9, 0.2, 1), 1.0)
+	ok(batch.size() > 0, "star builds the three star polygons")
 	return true
 
 
