@@ -12,28 +12,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # 原生扩展的 Windows 二进制在 windows-latest 上编：本机没有 mingw 时也不会再落后。
-  # 只上传 artifact，不自动提交；需要更新仓库里的 dll 时下载后手动替换。
+  # 原生扩展的 Windows 二进制：用容器里的 mingw 交叉编译（和本地同一套配方）。
+  # godot-cpp 被 .gitignore 忽略，所以这里按固定提交拉一份再编。
+  # 只上传 artifact，不自动提交；要更新仓库里的 dll 就下载后手动替换。
   native-windows:
-    runs-on: windows-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install scons
-        run: pip install scons
-      - name: Build tamaki_draw
-        working-directory: addons/tamaki_draw
+
+      - name: Fetch godot-cpp (pinned)
         run: |
-          scons platform=windows target=template_debug arch=x86_64 use_mingw=yes -j4
-          scons platform=windows target=template_release arch=x86_64 use_mingw=yes -j4
-      - name: Build tamaki_hitmix
-        working-directory: addons/tamaki_hitmix
+          for addon in tamaki_draw tamaki_hitmix; do
+            git init -q "addons/$addon/godot-cpp"
+            git -C "addons/$addon/godot-cpp" remote add origin https://github.com/godotengine/godot-cpp
+            git -C "addons/$addon/godot-cpp" fetch -q --depth 1 origin 5ffd70e34d0ab87009a9f0ffa3361bc8f4b09731
+            git -C "addons/$addon/godot-cpp" checkout -q FETCH_HEAD
+          done
+
+      - name: Cross-build with mingw (docker)
         run: |
-          scons platform=windows target=template_debug arch=x86_64 use_mingw=yes -j4
-          scons platform=windows target=template_release arch=x86_64 use_mingw=yes -j4
+          docker run --rm -v "$PWD":/work -w /work ubuntu:24.04 bash -lc '
+            set -e
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends python3 scons g++-mingw-w64-x86-64-posix >/dev/null
+            update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
+            update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
+            for addon in tamaki_draw tamaki_hitmix; do
+              scons -C "addons/$addon/godot-cpp" platform=windows target=template_debug arch=x86_64 use_mingw=yes -j4
+              scons -C "addons/$addon/godot-cpp" platform=windows target=template_release arch=x86_64 use_mingw=yes -j4
+              (cd "addons/$addon" && scons platform=windows target=template_debug arch=x86_64 use_mingw=yes -j4 && scons platform=windows target=template_release arch=x86_64 use_mingw=yes -j4)
+            done
+          '
+
       - uses: actions/upload-artifact@v4
         with:
           name: native-windows
