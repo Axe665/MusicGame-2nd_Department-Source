@@ -795,6 +795,10 @@ var _filter_cache_chart: Chart = null
 var _filter_cache_t := NAN
 var _filter_cache_version := -1
 var _filter_cache_state: Dictionary = {}
+var _filter_commands_chart: Chart = null
+var _filter_commands_version := -1
+var _filter_commands_cache: Array[AlphaCommand] = []
+var _filter_commands_max_extent := 0.0
 var quality_level: int = 0
 ## 音符弧带采样精度：true = 1/4°（全画质），false = 1/6°（省电，边缘略方）。
 var note_detail_fine: bool = true
@@ -1397,7 +1401,7 @@ func _process(_delta: float) -> void:
 	_update_filter_visibility(chart, t)
 	# 残影历史帧必须在主视口这一帧画完之前抓上一帧；用 UPDATE_ONCE 每帧抓一次。
 	var trail_live := false
-	if not chart.commands_in(AlphaCommand.CATEGORY_FILTER).is_empty():
+	if not _filter_commands(chart).is_empty():
 		trail_live = float(_filter_state(chart, t).get("uniforms", {}).get("trail", 0.0)) > 0.001
 	if _trail_viewport != null:
 		if trail_live:
@@ -10808,6 +10812,20 @@ func _filter_state(chart: Chart, t: float) -> Dictionary:
 	return state
 
 
+func _filter_commands(chart: Chart) -> Array[AlphaCommand]:
+	if chart != _filter_commands_chart or chart.version != _filter_commands_version:
+		_filter_commands_chart = chart
+		_filter_commands_version = chart.version
+		_filter_commands_cache = chart.commands_in(AlphaCommand.CATEGORY_FILTER)
+		var max_extent := 0.0
+		for command in _filter_commands_cache:
+			var extent := 0.5 if command.duration <= 0.0001 else maxf(0.0, command.duration)
+			if extent > max_extent:
+				max_extent = extent
+		_filter_commands_max_extent = max_extent
+	return _filter_commands_cache
+
+
 func _build_filter_state(chart: Chart, t: float) -> Dictionary:
 	var state := {
 		"brightness": 0.0, "contrast": 1.0, "saturation": 1.0, "hue_shift": 0.0,
@@ -10821,10 +10839,31 @@ func _build_filter_state(chart: Chart, t: float) -> Dictionary:
 	}
 	if chart == null:
 		return {"uniforms": state, "active": false, "region": {}}
+	var commands := _filter_commands(chart)
+	var lo := 0
+	var hi := commands.size()
+	var lower := t - _filter_commands_max_extent - 0.0001
+	while lo < hi:
+		var mid := (lo + hi) >> 1
+		if commands[mid].beat < lower:
+			lo = mid + 1
+		else:
+			hi = mid
 	var active := false
 	var last_filter: AlphaCommand = null
-	for command in chart.commands_in(AlphaCommand.CATEGORY_FILTER):
+	var index := lo
+	var count := commands.size()
+	while index < count:
+		var command := commands[index]
+		if command.beat > t + 0.0001:
+			break
+		index += 1
 		if not command.enabled:
+			continue
+		if command.duration <= 0.0001:
+			if t > command.beat + 0.5001:
+				continue
+		elif t > command.end_beat() + 0.0001:
 			continue
 		var env := command.envelope_at(t)
 		var in_window := t >= command.beat - 0.0001 and t <= command.end_beat() + 0.0001
@@ -10932,7 +10971,7 @@ func _update_filter_visibility(chart: Chart, t: float) -> void:
 	if _filter_warmup_left > 0:
 		_set_filter_visible(true)
 		return
-	if chart == null or chart.commands_in(AlphaCommand.CATEGORY_FILTER).is_empty():
+	if chart == null or _filter_commands(chart).is_empty():
 		_set_filter_visible(false)
 		return
 	_set_filter_visible(bool(_filter_state(chart, t).get("active", false)))
@@ -10949,7 +10988,7 @@ func _set_filter_visible(active: bool) -> void:
 func _apply_filters(chart: Chart, t: float) -> void:
 	if _filter_layer == null:
 		return
-	if chart == null or chart.commands_in(AlphaCommand.CATEGORY_FILTER).is_empty():
+	if chart == null or _filter_commands(chart).is_empty():
 		return
 	var state: Dictionary = _filter_state(chart, t)
 	# 没有滤镜生效时层本身由 _update_filter_visibility() 隐藏，这里不再写恒等 uniform。

@@ -1569,24 +1569,38 @@ func _begin_chart_work(validate: bool, save: bool) -> void:
 func _copy_chart_for_worker(source: Chart, version: int) -> Chart:
 	# Copy raw fields so validation sees the exact draft, including invalid values
 	# and legacy data that would be normalized by a file round-trip.
-	var fields: Dictionary = inst_to_dict(source)
-	for key: Variant in fields.keys():
-		if String(key).begins_with("_"):
-			fields.erase(key)
-	var copy: Chart = dict_to_inst(fields)
+	var copy := Chart.new()
+	copy.format_version = source.format_version
+	copy.audio_path = source.audio_path
+	copy.video_path = source.video_path
+	copy.video_offset_ms = source.video_offset_ms
+	copy.video_fps = source.video_fps
+	copy.video_opacity = source.video_opacity
+	copy.offset_ms = source.offset_ms
+	copy.difficulty = source.difficulty
 	copy.metadata = source.metadata.duplicate(true)
-	copy.editor = source.editor.duplicate(true)
-	copy.palette = source.palette.duplicate(true)
-	copy.shape_keys = source.shape_keys.duplicate(true)
-	copy.load_warnings = source.load_warnings.duplicate()
 	copy.timing = TimingMap.new()
 	copy.timing.offset_ms = source.timing.offset_ms
-	copy.timing.points.clear()
+	copy.default_shape_id = source.default_shape_id
 	copy.shapes = {}
-	copy.notes = []
 	copy.events = []
+	copy.shape_keys = source.shape_keys.duplicate(true)
+	copy.load_warnings = source.load_warnings.duplicate()
 	copy.view_states = []
 	copy.regions = []
+	copy.notes = []
+	copy.project_dir = source.project_dir
+	copy.project_main_path = source.project_main_path
+	copy.version = source.version
+	copy.note_version = source.note_version
+	copy.ring_version = source.ring_version
+	copy.commands = source.commands
+	copy.editor = source.editor.duplicate(true)
+	copy.palette = source.palette.duplicate(true)
+	copy.groups = source.groups
+	copy.current_group = source.current_group
+	copy.group_bpm_points = source.group_bpm_points
+	copy.timing.points.clear()
 	for point in source.timing.points:
 		copy.timing.points.append(TimingPoint.new(point.beat, point.bpm, point.beats_per_bar))
 	copy.timing.signatures.clear()
@@ -1611,16 +1625,72 @@ func _copy_chart_for_worker(source: Chart, version: int) -> Chart:
 		copy.regions.append(dict_to_inst(inst_to_dict(region)))
 	var slice_start: int = Time.get_ticks_usec()
 	for note in source.notes:
-		var data: Dictionary = inst_to_dict(note)
-		data[&"path_gaps"] = note.path_gaps.duplicate(true)
-		data[&"trace_pts"] = note.trace_pts.duplicate(true)
-		data[&"visual_pts"] = note.visual_pts.duplicate(true)
-		copy.notes.append(dict_to_inst(data))
+		copy.notes.append(_copy_note_for_worker(note))
 		if is_inside_tree() and Time.get_ticks_usec() - slice_start >= CHART_COPY_SLICE_USEC:
 			await get_tree().process_frame
 			if chart != source or source.version != version:
 				return null
 			slice_start = Time.get_ticks_usec()
+	return copy
+
+
+func _copy_note_for_worker(source: Note) -> Note:
+	var copy := Note.new()
+	copy.id = source.id
+	copy.type = source.type
+	copy.beat = source.beat
+	copy.angle = source.angle
+	copy.width = source.width
+	copy.sized = source.sized
+	copy.size_ratio = source.size_ratio
+	copy.end_beat = source.end_beat
+	copy.wait_beat = source.wait_beat
+	copy.tail_angle = source.tail_angle
+	copy.tail_width = source.tail_width
+	copy.hold = source.hold
+	copy.radius = source.radius
+	copy.tolerance = source.tolerance
+	copy.samples_per_beat = source.samples_per_beat
+	copy.path_speed = source.path_speed
+	copy.path_style = source.path_style
+	copy.path_gaps = source.path_gaps.duplicate(true)
+	copy.visual_pts = source.visual_pts.duplicate(true)
+	copy.path_centrifuge = source.path_centrifuge
+	copy.path_axis = source.path_axis
+	copy.path_controls_set = source.path_controls_set
+	copy.path_head_local = source.path_head_local
+	copy.path_part = source.path_part
+	copy.path_prev_id = source.path_prev_id
+	copy.path_next_id = source.path_next_id
+	copy.path_chain = source.path_chain
+	copy.path_legacy = source.path_legacy
+	copy.space = source.space
+	copy.trace_pts = source.trace_pts.duplicate(true)
+	copy.anchor_pair = source.anchor_pair
+	copy.pair_id = source.pair_id
+	copy.color = source.color
+	copy.group_id = source.group_id
+	copy.enabled = source.enabled
+	copy.local_id = source.local_id
+	copy.has_custom_color = source.has_custom_color
+	copy.custom_color = source.custom_color
+	copy.has_trail_color = source.has_trail_color
+	copy.trail_color = source.trail_color
+	copy.show_trail = source.show_trail
+	copy.path_custom_shape = source.path_custom_shape
+	copy.lock = source.lock
+	copy.center_u = source.center_u
+	copy.seek_orien = source.seek_orien
+	copy.seek_pending = source.seek_pending
+	copy.bell_radius = source.bell_radius
+	copy.hs = source.hs
+	copy.sv = source.sv
+	copy.head_speed = source.head_speed
+	copy.spawn = source.spawn
+	copy.bounce = source.bounce
+	copy.bounce_dir = source.bounce_dir
+	copy.touch_start = source.touch_start
+	copy.touch_end = source.touch_end
 	return copy
 
 
