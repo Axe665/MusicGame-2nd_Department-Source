@@ -2657,8 +2657,28 @@ func test_native_layer_calls() -> bool:
 	b.arc(centers[1], radii[1], starts[1], ends[1], counts[1], widths[1], c2, false)
 	ok(_native_arrays_equal(a.to_arrays(), b.to_arrays()), "arcs matches repeated arc")
 
-	var quads := PackedVector2Array([Vector2(0, 0), Vector2(10, 0), Vector2(10, 10),
+	var quad_points := PackedVector2Array([Vector2(0, 0), Vector2(10, 0), Vector2(10, 10),
 		Vector2(0, 10), Vector2(20, 0), Vector2(30, 0), Vector2(30, 10), Vector2(20, 10)])
+	var quad_cols := PackedColorArray()
+	var quad_uvs := PackedVector2Array()
+	for i in 2:
+		for k in 4:
+			quad_cols.append(c1 if i == 0 else c2)
+		var u0 := Vector2(0.1, 0.2) if i == 0 else Vector2(0.5, 0.1)
+		quad_uvs.append(u0)
+		quad_uvs.append(Vector2(u0.x + 0.2, u0.y))
+		quad_uvs.append(Vector2(u0.x + 0.2, u0.y + 0.3))
+		quad_uvs.append(Vector2(u0.x, u0.y + 0.3))
+	a = NativeDraw.new_batch()
+	a.set_white_uv(0.25, 0.4)
+	a.quads_uv(quad_points, quad_cols, quad_uvs, RID())
+	b = NativeDraw.new_batch()
+	b.set_white_uv(0.25, 0.4)
+	b.quad(quad_points.slice(0, 4), quad_uvs.slice(0, 4), c1)
+	b.quad(quad_points.slice(4, 8), quad_uvs.slice(4, 8), c2)
+	ok(_native_arrays_equal(a.to_arrays(), b.to_arrays()),
+		"quads_uv matches two single-quad calls with per-vertex UVs")
+	var quads := quad_points
 	var expanded := PackedColorArray()
 	for i in 8:
 		expanded.append(c1 if i < 4 else c2)
@@ -12935,7 +12955,11 @@ func test_storyboard_cache_budget() -> bool:
 
 	var old_touch := now - Preview3D.STORYBOARD_TEXTURE_GRACE_MS * 2
 	Preview3D._cache_storyboard_texture("touch_lru", image, 1.0, old_touch)
-	ok(Preview3D.storyboard_texture("touch_lru", false) != null, "a draw lookup still returns the cached storyboard texture")
+	var atlas_entry := Preview3D.storyboard_texture_entry("touch_lru", false)
+	ok(atlas_entry.get("tex") != null, "a draw lookup still returns the cached storyboard texture")
+	ok(atlas_entry.has("uv") and atlas_entry.has("region") \
+		and atlas_entry.get("size") == Vector2(16, 16),
+		"storyboard textures store their atlas UV, pixel region and design size")
 	eq(Preview3D._tex_last_used["touch_lru"], old_touch, "draw lookups can rely on periodic keepalive instead of touching LRU per sprite")
 	var touch_started := Time.get_ticks_msec()
 	Preview3D.storyboard_texture("touch_lru")

@@ -1,5 +1,7 @@
 #include "storyboard_sampler.h"
 
+#include "tamaki_draw.h"
+
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
 #include <godot_cpp/core/class_db.hpp>
@@ -12,6 +14,9 @@
 #include <godot_cpp/variant/transform2d.hpp>
 
 #include <cmath>
+#include <cstring>
+
+#include <godot_cpp/classes/ref.hpp>
 
 using namespace godot;
 
@@ -73,8 +78,8 @@ void TamakiStoryboardSampler::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("setup", "sprites", "texture_index"), &TamakiStoryboardSampler::setup,
 			DEFVAL(PackedInt32Array()));
 	ClassDB::bind_method(D_METHOD("sample", "ms"), &TamakiStoryboardSampler::sample);
-	ClassDB::bind_method(D_METHOD("set_textures", "textures", "sizes", "boost", "version"),
-			&TamakiStoryboardSampler::set_textures);
+	ClassDB::bind_method(D_METHOD("set_textures", "textures", "sizes", "boost", "version",
+			"uv_pos", "uv_size"), &TamakiStoryboardSampler::set_textures);
 	ClassDB::bind_method(D_METHOD("draw_layer", "canvas", "indices", "ms", "field_scale",
 			"field_offset", "additive_only", "view_size"),
 			&TamakiStoryboardSampler::draw_layer);
@@ -420,7 +425,8 @@ bool TamakiStoryboardSampler::sprite_intersects(Vector2 p_view, Vector2 p_pos, V
 }
 
 bool TamakiStoryboardSampler::set_textures(const Array &p_textures,
-		const PackedVector2Array &p_sizes, const PackedFloat64Array &p_boost, int p_version) {
+		const PackedVector2Array &p_sizes, const PackedFloat64Array &p_boost, int p_version,
+		const PackedVector2Array &p_uv_pos, const PackedVector2Array &p_uv_size) {
 	if (p_version == texture_version) {
 		return true;
 	}
@@ -428,12 +434,16 @@ bool TamakiStoryboardSampler::set_textures(const Array &p_textures,
 	texture_rids.clear();
 	texture_sizes.clear();
 	texture_boost.clear();
+	texture_uv_pos.clear();
+	texture_uv_size.clear();
 	texture_rids.reserve(p_textures.size());
 	for (int i = 0; i < p_textures.size(); i++) {
 		Texture2D *texture = Object::cast_to<Texture2D>(p_textures[i]);
 		texture_rids.push_back(texture != nullptr ? texture->get_rid() : RID());
 		texture_sizes.push_back(i < p_sizes.size() ? p_sizes[i] : Vector2());
 		texture_boost.push_back(i < p_boost.size() ? (real_t)p_boost[i] : (real_t)1.0);
+		texture_uv_pos.push_back(i < p_uv_pos.size() ? p_uv_pos[i] : Vector2(0, 0));
+		texture_uv_size.push_back(i < p_uv_size.size() ? p_uv_size[i] : Vector2(1, 1));
 	}
 	return true;
 }
@@ -444,11 +454,38 @@ int TamakiStoryboardSampler::draw_layer(const RID &p_canvas, const PackedInt32Ar
 	if (!configured || !p_canvas.is_valid()) {
 		return 0;
 	}
-	RenderingServer *rs = RenderingServer::get_singleton();
-	if (rs == nullptr) {
+	Ref<TamakiDrawBatch> batch;
+	batch.instantiate();
+	if (!batch.is_valid()) {
 		return 0;
 	}
+	std::vector<Vector2> pts;
+	std::vector<Color> cols;
+	std::vector<Vector2> uvs;
+	RID current_texture;
 	int drawn = 0;
+	const auto flush = [&]() {
+		if (pts.empty() || !current_texture.is_valid()) {
+			pts.clear();
+			cols.clear();
+			uvs.clear();
+			return;
+		}
+		PackedVector2Array out_pts;
+		out_pts.resize((int)pts.size());
+		memcpy(out_pts.ptrw(), pts.data(), pts.size() * sizeof(Vector2));
+		PackedColorArray out_cols;
+		out_cols.resize((int)cols.size());
+		memcpy(out_cols.ptrw(), cols.data(), cols.size() * sizeof(Color));
+		PackedVector2Array out_uvs;
+		out_uvs.resize((int)uvs.size());
+		memcpy(out_uvs.ptrw(), uvs.data(), uvs.size() * sizeof(Vector2));
+		batch->quads_uv(out_pts, out_cols, out_uvs, current_texture);
+		batch->submit(p_canvas, current_texture);
+		pts.clear();
+		cols.clear();
+		uvs.clear();
+	};
 	for (int k = 0; k < p_indices.size(); k++) {
 		const int index = p_indices[k];
 		if (index < 0 || index >= (int)sprites.size()) {
@@ -476,14 +513,37 @@ int TamakiStoryboardSampler::draw_layer(const RID &p_canvas, const PackedInt32Ar
 		if (!sprite_intersects(p_view_size, pos, size, anchor, sprite_scale, rotation)) {
 			continue;
 		}
+		if (texture_rid != current_texture) {
+			flush();
+			current_texture = texture_rid;
+		}
 		const Color colour = item_colour(state.colour, state.alpha, state.additive,
 				size, sprite_scale, p_view_size);
-		rs->canvas_item_add_set_transform(p_canvas,
-				Transform2D((real_t)rotation, sprite_scale, 0.0f, pos));
-		rs->canvas_item_add_texture_rect(p_canvas, Rect2(-anchor, size), texture_rid, false, colour);
+		const Transform2D xform((real_t)rotation, sprite_scale, 0.0f, pos);
+		const Vector2 local[4] = {
+			Vector2(-anchor.x, -anchor.y),
+			Vector2(size.x - anchor.x, -anchor.y),
+			Vector2(size.x - anchor.x, size.y - anchor.y),
+			Vector2(-anchor.x, size.y - anchor.y),
+		};
+		const Vector2 uv_pos = tex_index < (int)texture_uv_pos.size()
+				? texture_uv_pos[tex_index] : Vector2(0, 0);
+		const Vector2 uv_size = tex_index < (int)texture_uv_size.size()
+				? texture_uv_size[tex_index] : Vector2(1, 1);
+		const Vector2 uv[4] = {
+			uv_pos,
+			Vector2(uv_pos.x + uv_size.x, uv_pos.y),
+			uv_pos + uv_size,
+			Vector2(uv_pos.x, uv_pos.y + uv_size.y),
+		};
+		for (int c = 0; c < 4; ++c) {
+			pts.push_back(xform.xform(local[c]));
+			cols.push_back(colour);
+			uvs.push_back(uv[c]);
+		}
 		drawn++;
 	}
-	rs->canvas_item_add_set_transform(p_canvas, Transform2D());
+	flush();
 	return drawn;
 }
 

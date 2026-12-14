@@ -820,10 +820,11 @@ func has_native_draw() -> bool:
 
 ## 贴图只在缓存代次变化时交给原生层一次；之后 draw_layer 不再逐 sprite 查 Resource。
 func set_textures(textures: Array, sizes: PackedVector2Array, boost: PackedFloat64Array,
-		version: int) -> bool:
+		version: int, uv_pos: PackedVector2Array = PackedVector2Array(),
+		uv_size: PackedVector2Array = PackedVector2Array()) -> bool:
 	if not _ensure_sampler() or not _sampler.has_method("set_textures"):
 		return false
-	_sampler.call("set_textures", textures, sizes, boost, version)
+	_sampler.call("set_textures", textures, sizes, boost, version, uv_pos, uv_size)
 	return true
 
 

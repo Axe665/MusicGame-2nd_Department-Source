@@ -213,6 +213,11 @@ static var _tex_eviction_generation: int = 0
 static var _tex_pending: Dictionary = {}
 ## 超长边压到 1024 后，绘制时要按原尺寸放大回来，否则大背景会缩水成一半。
 static var _tex_boost: Dictionary = {}
+## 故事板图集：解码图按货架方式排进 RGBA8 图集（2px 边距、无 mipmap、线性过滤）。
+## 每张图在 _tex_cache 里存 {tex, uv, region, size}；同图集的多张图一个提交。
+const STORYBOARD_ATLAS_MAX := 2048
+const STORYBOARD_ATLAS_PAD := 2
+static var _sb_atlas_pages: Array[Dictionary] = []
 ## .osb 解析也放后台：3936 sprite 的谱实测 parse 232ms，放在首帧 draw 里就是一次卡死。
 static var _parse_pending: Dictionary = {}
 static var _parse_done: Dictionary = {}
@@ -249,6 +254,8 @@ var _sb_native_paths := PackedStringArray()
 var _sb_native_textures: Array = []
 var _sb_native_sizes := PackedVector2Array()
 var _sb_native_boost := PackedFloat64Array()
+var _sb_native_uv_pos := PackedVector2Array()
+var _sb_native_uv_size := PackedVector2Array()
 var _sb_native_tex_generation := -1
 ## 图层名 → 该层 sprite 下标（文件顺序）。
 var _sb_layer_indices: Dictionary = {}
@@ -4048,6 +4055,8 @@ func _build_storyboard_native_draw() -> void:
 	_sb_native_textures = []
 	_sb_native_sizes = PackedVector2Array()
 	_sb_native_boost = PackedFloat64Array()
+	_sb_native_uv_pos = PackedVector2Array()
+	_sb_native_uv_size = PackedVector2Array()
 	_sb_native_tex_generation = -1
 	_sb_layer_indices.clear()
 	if _storyboard == null:
@@ -4075,13 +4084,19 @@ func _refresh_storyboard_native_textures() -> void:
 	_sb_native_textures.clear()
 	_sb_native_sizes.resize(_sb_native_paths.size())
 	_sb_native_boost.resize(_sb_native_paths.size())
+	_sb_native_uv_pos.resize(_sb_native_paths.size())
+	_sb_native_uv_size.resize(_sb_native_paths.size())
 	for i in _sb_native_paths.size():
-		var texture: Texture2D = storyboard_texture(_sb_native_paths[i], false)
+		var entry := storyboard_texture_entry(_sb_native_paths[i], false)
+		var texture: Texture2D = entry.get("tex")
 		_sb_native_textures.append(texture)
-		_sb_native_sizes[i] = texture.get_size() if texture != null else Vector2.ZERO
+		_sb_native_sizes[i] = entry.get("size", Vector2.ZERO)
 		_sb_native_boost[i] = float(_tex_boost.get(_sb_native_paths[i], 1.0))
+		var uv: Rect2 = entry.get("uv", Rect2(0, 0, 1, 1))
+		_sb_native_uv_pos[i] = uv.position
+		_sb_native_uv_size[i] = uv.size
 	_storyboard.set_textures(_sb_native_textures, _sb_native_sizes, _sb_native_boost,
-		_sb_native_tex_generation)
+		_sb_native_tex_generation, _sb_native_uv_pos, _sb_native_uv_size)
 
 
 ## 谱面切换时重建 storyboard 缓存。
@@ -4350,12 +4365,30 @@ static func _get_cached_storyboard(dir: String) -> Storyboard:
 
 ## Per-frame preview draws may pass touch_lru=false; visible items are touched by _update_storyboard_textures() every 500 ms.
 static func storyboard_texture(full: String, touch_lru: bool = true) -> Texture2D:
+	var entry := storyboard_texture_entry(full, touch_lru)
+	return entry.get("tex")
+
+
+## 图集条目：{tex, uv, region, size}。没有就排队解码并返回空。
+static func storyboard_texture_entry(full: String, touch_lru: bool = true) -> Dictionary:
 	if not _tex_cache.has(full):
 		request_storyboard_texture(full)
-		return null
+		return {}
 	if touch_lru:
 		_tex_last_used[full] = Time.get_ticks_msec()
 	return _tex_cache[full]
+
+
+static func storyboard_texture_uv(full: String) -> Rect2:
+	return storyboard_texture_entry(full).get("uv", Rect2(0, 0, 1, 1))
+
+
+static func storyboard_texture_region(full: String) -> Rect2i:
+	return storyboard_texture_entry(full).get("region", Rect2i())
+
+
+static func storyboard_texture_size(full: String) -> Vector2:
+	return storyboard_texture_entry(full).get("size", Vector2.ZERO)
 
 
 static func keep_storyboard_texture(full: String, now: int) -> void:
@@ -4363,17 +4396,92 @@ static func keep_storyboard_texture(full: String, now: int) -> void:
 		_tex_last_used[full] = now
 
 
+## 货架打包：2px 边距 + 边缘复制，线性过滤不会采到邻图。
+static func _pack_storyboard_image(image: Image) -> Dictionary:
+	var w := image.get_width()
+	var h := image.get_height()
+	if w <= 0 or h <= 0 or w + STORYBOARD_ATLAS_PAD * 2 > STORYBOARD_ATLAS_MAX \
+			or h + STORYBOARD_ATLAS_PAD * 2 > STORYBOARD_ATLAS_MAX:
+		return {}
+	if _sb_atlas_pages.is_empty():
+		_new_storyboard_atlas()
+	var idx := _sb_atlas_pages.size() - 1
+	var atlas_entry: Dictionary = _sb_atlas_pages[idx]
+	var atlas_size: int = atlas_entry["size"]
+	# 单张图比当前图集大时换一张更大的，避免 512 图集装 1024 图。
+	if w + STORYBOARD_ATLAS_PAD * 2 > atlas_size or h + STORYBOARD_ATLAS_PAD * 2 > atlas_size:
+		idx = _new_storyboard_atlas(maxi(atlas_size, _atlas_size_for(w, h)))
+		atlas_entry = _sb_atlas_pages[idx]
+		atlas_size = atlas_entry["size"]
+	var x: int = atlas_entry["x"]
+	var y: int = atlas_entry["y"]
+	var row: int = atlas_entry["row"]
+	if x + w + STORYBOARD_ATLAS_PAD > atlas_size:
+		x = STORYBOARD_ATLAS_PAD
+		y += row + STORYBOARD_ATLAS_PAD
+		row = 0
+	if y + h + STORYBOARD_ATLAS_PAD > atlas_size:
+		idx = _new_storyboard_atlas(maxi(atlas_size, _atlas_size_for(w, h)))
+		atlas_entry = _sb_atlas_pages[idx]
+		atlas_size = atlas_entry["size"]
+		x = STORYBOARD_ATLAS_PAD
+		y = STORYBOARD_ATLAS_PAD
+		row = 0
+	var atlas: Image = atlas_entry["image"]
+	atlas.blit_rect(image, Rect2i(0, 0, w, h), Vector2i(x, y))
+	# 2px 边距复制边缘像素：线性过滤采到边界时不会混进透明/邻图。
+	for pad in range(1, STORYBOARD_ATLAS_PAD + 1):
+		atlas.blit_rect(image, Rect2i(0, 0, 1, h), Vector2i(x - pad, y))
+		atlas.blit_rect(image, Rect2i(w - 1, 0, 1, h), Vector2i(x + w + pad - 1, y))
+		atlas.blit_rect(image, Rect2i(0, 0, w, 1), Vector2i(x, y - pad))
+		atlas.blit_rect(image, Rect2i(0, h - 1, w, 1), Vector2i(x, y + h + pad - 1))
+		atlas.set_pixel(x - pad, y - pad, image.get_pixel(0, 0))
+		atlas.set_pixel(x + w + pad - 1, y - pad, image.get_pixel(w - 1, 0))
+		atlas.set_pixel(x - pad, y + h + pad - 1, image.get_pixel(0, h - 1))
+		atlas.set_pixel(x + w + pad - 1, y + h + pad - 1, image.get_pixel(w - 1, h - 1))
+	(atlas_entry["texture"] as ImageTexture).update(atlas)
+	atlas_entry["x"] = x + w + STORYBOARD_ATLAS_PAD
+	atlas_entry["y"] = y
+	atlas_entry["row"] = maxi(row, h)
+	_sb_atlas_pages[idx] = atlas_entry
+	return {
+		"tex": atlas_entry["texture"],
+		"uv": Rect2(float(x) / atlas_size, float(y) / atlas_size,
+			float(w) / atlas_size, float(h) / atlas_size),
+		"region": Rect2i(x, y, w, h),
+		"size": Vector2(w, h),
+	}
+
+
+static func _atlas_size_for(w: int, h: int) -> int:
+	var need := maxi(w, h) + STORYBOARD_ATLAS_PAD * 2
+	var size := 512
+	while size < need and size < STORYBOARD_ATLAS_MAX:
+		size *= 2
+	return mini(size, STORYBOARD_ATLAS_MAX)
+
+
+static func _new_storyboard_atlas(size: int = 512) -> int:
+	size = clampi(size, 512, STORYBOARD_ATLAS_MAX)
+	var image := Image.create(size, size, false, Image.FORMAT_RGBA8)
+	var texture := ImageTexture.create_from_image(image)
+	_sb_atlas_pages.append({"image": image, "texture": texture, "size": size,
+		"x": STORYBOARD_ATLAS_PAD, "y": STORYBOARD_ATLAS_PAD, "row": 0})
+	return _sb_atlas_pages.size() - 1
+
+
 static func _cache_storyboard_texture(full: String, image: Image, boost: float, now: int) -> void:
 	var bytes: int = 0
-	var texture: Texture2D = null
+	var entry: Dictionary = {}
 	if image != null:
-		texture = ImageTexture.create_from_image(image)
+		entry = _pack_storyboard_image(image)
 		# RGB images may occupy four bytes per pixel after upload.
 		bytes = maxi(image.get_data_size(), image.get_width() * image.get_height() * 4)
-		_tex_boost[full] = boost
-	else:
+		if not entry.is_empty():
+			_tex_boost[full] = boost
+	if entry.is_empty():
 		_tex_boost.erase(full)
-	_tex_cache[full] = texture
+	_tex_cache[full] = entry
 	_tex_cache_bytes += bytes - _tex_sizes.get(full, 0)
 	_tex_sizes[full] = bytes
 	_tex_last_used[full] = now
@@ -4605,10 +4713,12 @@ func _draw_storyboard_layers(canvas: Control, chart: Chart, t: float, layers: Ar
 			continue
 		for state: Storyboard.State in group:
 			var full: String = _storyboard_asset_path(state.path)
-			var texture: Texture2D = storyboard_texture(full, false)
+			var entry := storyboard_texture_entry(full, false)
+			var texture: Texture2D = entry.get("tex")
 			if texture == null:
 				continue
-			var sprite_size := Vector2(texture.get_width(), texture.get_height())
+			var sprite_size: Vector2 = entry.get("size", Vector2.ZERO)
+			var region: Rect2i = entry.get("region", Rect2i())
 			var anchor := _storyboard_anchor(state.origin, sprite_size)
 			var pos: Vector2 = offset + state.pos * scale
 			var sprite_scale: Vector2 = state.scale * scale * float(_tex_boost.get(full, 1.0))
@@ -4619,7 +4729,7 @@ func _draw_storyboard_layers(canvas: Control, chart: Chart, t: float, layers: Ar
 				continue
 			var colour := storyboard_item_colour(state.colour, state.alpha, state.additive, sprite_size, sprite_scale, view_size)
 			canvas.draw_set_transform(pos, rotation, sprite_scale)
-			canvas.draw_texture(texture, -anchor, colour)
+			canvas.draw_texture_rect_region(texture, Rect2(-anchor, sprite_size), region, colour)
 	canvas.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 

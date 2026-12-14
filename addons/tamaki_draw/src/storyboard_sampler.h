@@ -82,6 +82,9 @@ private:
 	std::vector<RID> texture_rids;
 	std::vector<Vector2> texture_sizes;
 	std::vector<real_t> texture_boost;
+	// 每张素材在图集里的归一化 UV 位置/尺寸。
+	std::vector<Vector2> texture_uv_pos;
+	std::vector<Vector2> texture_uv_size;
 	int texture_version = -1;
 
 	const Command *command_at(Sprite &p_sprite, int p_kind, double p_ms) const;
@@ -105,7 +108,9 @@ public:
 	Dictionary sample(double p_ms);
 	// 贴图数组和尺寸只在纹理代次变化时刷新，draw_layer 不再逐 sprite 查 Resource。
 	bool set_textures(const Array &p_textures, const PackedVector2Array &p_sizes,
-			const PackedFloat64Array &p_boost, int p_version);
+			const PackedFloat64Array &p_boost, int p_version,
+			const PackedVector2Array &p_uv_pos = PackedVector2Array(),
+			const PackedVector2Array &p_uv_size = PackedVector2Array());
 	// 直接向 CanvasItem 提交一层故事板：C++ 里完成求值、剔除、变换和贴图。
 	int draw_layer(const RID &p_canvas, const PackedInt32Array &p_indices, double p_ms,
 			real_t p_field_scale, Vector2 p_field_offset, bool p_additive_only,

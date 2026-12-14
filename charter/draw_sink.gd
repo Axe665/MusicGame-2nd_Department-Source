@@ -235,6 +235,26 @@ func sprites(points: PackedVector2Array, colors: PackedColorArray, texture: Text
 	return true
 
 
+## 一批带独立 UV 的贴图四边形（故事板图集）：points/colors/uvs 每 4 个一张。
+func quads_uv(points: PackedVector2Array, colors: PackedColorArray,
+		uvs: PackedVector2Array, texture: Texture2D) -> bool:
+	if _batch == null or _moved or points.size() < 4 or texture == null:
+		return false
+	_bind(texture)
+	_batch.quads_uv(points, colors, uvs, texture.get_rid())
+	return true
+
+
+## 一段共用同一 UV 矩形的贴图四边形（uv4 一张的四个角）。
+func quads_uv_rect(points: PackedVector2Array, colors: PackedColorArray,
+		uv4: PackedVector2Array, texture: Texture2D) -> bool:
+	if _batch == null or _moved or points.size() < 4 or uv4.size() < 4 or texture == null:
+		return false
+	_bind(texture)
+	_batch.quads_uv_rect(points, colors, uv4, texture.get_rid())
+	return true
+
+
 ## 一组四边形（箭头/履带纹），colors 每 4 个一份（每张图一个颜色）。
 func quads(points: PackedVector2Array, colors: PackedColorArray, section: String) -> bool:
 	if _batch == null or _moved or points.size() < 4:
