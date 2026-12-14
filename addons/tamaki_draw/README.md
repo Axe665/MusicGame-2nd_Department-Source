@@ -50,6 +50,9 @@ Godot 4.7 GDExtension：把编辑器/试玩每帧重建的绘制几何和故事�
 | `.band(points, half, u, v0, v1, color)` / `.pairs(inner, outer, u, v0, v1, color)` / `.strip(points, uvs, indices, u, v0, v1, color)` | 横截面带 / 成对条带 / 已缓存条带 | `NoteBand.draw` / `draw_pairs` / `draw_strip` |
 | `.band_runs(...)` / `.band_merged_runs(...)` / `.pairs_runs(...)` | 整层条带：每段从 points 直接建 strip，不再逐段回传 uvs/indices | Path 轨迹、Hold 身体、Tap 条带 |
 | `.polylines_runs(...)` / `.lines(...)` / `.arcs(...)` / `.quads_spans(...)` | 整层折线 / 线段 / 弧 / 每组一色的四边形 | Path 外描边、Hold 边线、光标 |
+| `.note_layer(...)` | 整层音符：采样条带 + 双押线 + 菱形；返回 MultiMesh 圆头参数 | Tap/Anchor/Bell 层 |
+| `.hold_body_layer(...)` / `.hold_cap_layer(...)` | 整层 Hold 身体 / 头尾（白边+色芯+盘环+高光） | Hold 层 |
+| `.pops_layer(...)` / `.star(...)` | 命中爆点胶囊 / Path 星头三层星形 | FX 爆点、Path 星头 |
 | `.quads(points, colors, uv_min, uv_max)` / `.quad(points, uvs, color)` / `.quad_transformed(center, size, angle, uv, color)` | 四边形贴图片 / 单个四边形 / 旋转四边形（Path 箭头） | `draw_quads_flat*` / `draw_texture_rect` / `draw_set_transform`+`draw_texture_rect` |
 | `.polygon(points, color)` / `.circles(centers, radii, colors)` / `.arc(center, r, a0, a1, n, w, color, aa)` / `.chevrons(points, directions, sizes, colors, uv_min, uv_max)` | 多边形 / 一批圆 / 弧 / 一小组箭头（角点在原生层展开） | `draw_colored_polygon` / 逐圆 `draw_circle` / `draw_arc` / `draw_set_transform`+`draw_texture_rect` |
 | `.set_white_uv(u, v)` / `.clear()` / `.size()` / `.to_arrays()` | 纯色图元采样点 / 清空 / 已生成三角形数 / 取数组（测试用） | — |

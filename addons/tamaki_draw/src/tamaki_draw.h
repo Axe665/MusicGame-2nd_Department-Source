@@ -201,6 +201,41 @@ public:
 			const Vector2 &p_uv_min, const Vector2 &p_uv_max);
 	// 一层的四边形按“每组一种颜色”提交：counts/colors 每组一项，顺序就是绘制顺序。
 	// 省掉调用方为每张四边形展开 4 份颜色的 GDScript 循环。
+	// 整层音符：一次采样 + 条带 + 菱形，返回需要 MultiMesh 提交的圆头参数。
+	Dictionary note_layer(const PackedVector2Array &p_ring, const PackedByteArray &p_gaps,
+			const PackedFloat64Array &p_starts, const PackedFloat64Array &p_spans,
+			const PackedInt32Array &p_steps, const PackedFloat64Array &p_scales,
+			const PackedInt32Array &p_kinds, const PackedColorArray &p_tints,
+			const PackedFloat64Array &p_alphas, const PackedVector2Array &p_link_a,
+			const PackedVector2Array &p_link_b, const PackedFloat64Array &p_partner_alphas,
+			double p_core_half, double p_edge_half, double p_band_width, double p_glow,
+			double p_glow_mul, double p_white_u, double p_white_v, double p_edge_u,
+			double p_edge_v0, double p_edge_v1, double p_link_width, double p_cap_scale,
+			const Dictionary &p_glyphs, const Transform3D &p_ring_transform,
+			const Transform3D &p_camera_transform, const Projection &p_projection,
+			const Vector2 &p_viewport_size);
+	// 五角星 + 中心圆（Path 星头）：三层缩放多边形一次提交。
+	void star(const Vector2 &p_point, double p_radius, const Color &p_color, double p_alpha);
+	// 一整层 Hold 身体：每颗一次 pairs + 外/内弧线 + 两侧径向边，顺序与旧路径相同。
+	void hold_body_layer(const PackedVector2Array &p_inner, const PackedInt32Array &p_inner_offsets,
+			const PackedVector2Array &p_outer, const PackedInt32Array &p_outer_offsets,
+			const PackedColorArray &p_body_colors, const PackedColorArray &p_outer_white,
+			const PackedColorArray &p_outer_tint, const PackedColorArray &p_inner_tint,
+			const PackedColorArray &p_inner_white, const PackedColorArray &p_edge_colors,
+			const PackedByteArray &p_has_tail, const PackedByteArray &p_has_edge,
+			double p_u, double p_v0, double p_v1);
+	// 一整层 Hold 头/尾：高亮线 + 白边/色芯 + 两端盘环 + 上沿高光。
+	void hold_cap_layer(const PackedVector2Array &p_a, const PackedVector2Array &p_b,
+			const PackedFloat64Array &p_fades, const PackedColorArray &p_tints,
+			const PackedByteArray &p_highlight, double p_band_w, double p_outer_w,
+			double p_ns, const Dictionary &p_atlas);
+	// 一层的命中爆点（Tap/Hold）：整条胶囊放大淡出 + 三圈端点 + 中心点 + 白闪。
+	// ages/secs 在原生层换算 alpha/pop_scale/flash；points/offsets 是每条音符的折线。
+	void pops_layer(const PackedVector2Array &p_points, const PackedInt32Array &p_offsets,
+			const PackedVector2Array &p_centers, const PackedFloat64Array &p_ages,
+			const PackedFloat64Array &p_secs,
+			const PackedFloat64Array &p_widths, const PackedFloat64Array &p_caps,
+			const PackedColorArray &p_colors, double p_scale_max, double p_flash_sec);
 	void quads_spans(const PackedVector2Array &p_points, const PackedInt32Array &p_counts,
 			const PackedColorArray &p_colors, const Vector2 &p_uv_min,
 			const Vector2 &p_uv_max);

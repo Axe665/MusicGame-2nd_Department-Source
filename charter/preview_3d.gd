@@ -522,6 +522,25 @@ var _chevron_groups: Array[Vector2i] = []
 var _path_overlap_samples: Dictionary[Note, PackedVector2Array] = {}
 ## 同一帧里 Hold 身体和头尾各算一次扇形；按 note 缓存这一帧的弧点，第二次直接复用。
 var _hold_arc_cache: Dictionary = {}
+## Hold 整层参数缓冲（身体 / 头尾各一次原生提交）。
+var _hb_inner := PackedVector2Array()
+var _hb_outer := PackedVector2Array()
+var _hb_inner_offsets := PackedInt32Array()
+var _hb_outer_offsets := PackedInt32Array()
+var _hb_body_colors := PackedColorArray()
+var _hb_outer_white := PackedColorArray()
+var _hb_outer_tint := PackedColorArray()
+var _hb_inner_tint := PackedColorArray()
+var _hb_inner_white := PackedColorArray()
+var _hb_edge_colors := PackedColorArray()
+var _hb_has_tail := PackedByteArray()
+var _hb_has_edge := PackedByteArray()
+var _hc_a := PackedVector2Array()
+var _hc_b := PackedVector2Array()
+var _hc_fade := PackedFloat64Array()
+var _hc_tint := PackedColorArray()
+var _hc_highlight := PackedByteArray()
+
 var _overlap_paths: Array[Note] = []
 var _overlap_any: bool = false
 var _sorted_notes_chart: Chart = null
@@ -6633,6 +6652,8 @@ func _draw_path_circle(canvas: DrawSink, point: Vector2, scale: float, color: Co
 func _draw_star_filled(canvas: DrawSink, point: Vector2, radius: float, color: Color, alpha: float = 1.0) -> void:
 	# 星形直接用多边形画：下落和爆点放大时半径每帧都在变，
 	# 走贴图会为每个 2px 桶各烘一张（单张 5–10ms），正是“星星一出现就卡”的来源。
+	if canvas.star(point, radius, color, alpha):
+		return
 	canvas.draw_colored_polygon(_star_polygon(point, radius * 1.05), Color(0, 0, 0, 0.80 * alpha))
 	canvas.draw_colored_polygon(_star_polygon(point, radius), Color(1, 1, 1, alpha))
 	canvas.draw_colored_polygon(_star_polygon(point, radius * 0.86), Color(color.r, color.g, color.b, alpha))
@@ -6799,6 +6820,38 @@ func _draw_hold_sector(canvas: DrawSink, chart: Chart, note: Note, t: float, pre
 			"points_outer": outer, "points_inner": inner}
 	if outer.size() < 2:
 		return
+	if canvas.atlas.size() > 0 and inner.size() >= 2:
+		if part == 0:
+			var body_color := Color(tint.r, tint.g, tint.b, fade)
+			var tail := inner.size() > 1 and inner_scale > 0.002
+			var tail_alpha := lerpf(0.35, 1.0, clampf(inner_scale, 0.0, 1.0)) if tail else 0.0
+			_hb_inner.append_array(inner)
+			_hb_inner_offsets.append(_hb_inner.size())
+			_hb_outer.append_array(outer)
+			_hb_outer_offsets.append(_hb_outer.size())
+			_hb_body_colors.append(body_color)
+			_hb_outer_white.append(Color(1, 1, 1, 0.72 * fade))
+			_hb_outer_tint.append(Color(tint.r, tint.g, tint.b, 0.95 * fade))
+			_hb_inner_tint.append(Color(tint.r, tint.g, tint.b, tail_alpha * fade))
+			_hb_inner_white.append(Color(1, 1, 1, 0.28 * tail_alpha * fade))
+			_hb_has_tail.append(1 if tail else 0)
+			var edge := outer.size() == inner.size() and outer.size() > 1
+			_hb_edge_colors.append(Color(1, 1, 1, 0.30 * fade))
+			_hb_has_edge.append(1 if edge else 0)
+			return
+		if outer.size() > 1 and not hide_head:
+			_hc_a.append(outer[0])
+			_hc_b.append(outer[outer.size() - 1])
+			_hc_fade.append(fade)
+			_hc_tint.append(tint)
+			_hc_highlight.append(1 if highlight else 0)
+		if inner.size() > 1 and inner_scale > 0.002:
+			_hc_a.append(inner[0])
+			_hc_b.append(inner[inner.size() - 1])
+			_hc_fade.append(fade * HOLD_TAIL_CAP_STRENGTH)
+			_hc_tint.append(tint)
+			_hc_highlight.append(0)
+		return
 	if part == 0:
 		# 身体是一张内暗外亮的横截面贴图，一条三角带画完；颜色和淡出走顶点色。
 		var body_color := Color(tint.r, tint.g, tint.b, fade)
@@ -6881,6 +6934,25 @@ static func hold_stack_alpha(lead_beats: float, pre_beats: float) -> float:
 
 func _draw_holds(canvas: DrawSink, chart: Chart, t: float, pre: float) -> void:
 	_hold_arc_cache.clear()
+	_hb_inner.resize(0)
+	_hb_outer.resize(0)
+	_hb_inner_offsets.resize(0)
+	_hb_inner_offsets.append(0)
+	_hb_outer_offsets.resize(0)
+	_hb_outer_offsets.append(0)
+	_hb_body_colors.clear()
+	_hb_outer_white.clear()
+	_hb_outer_tint.clear()
+	_hb_inner_tint.clear()
+	_hb_inner_white.clear()
+	_hb_edge_colors.clear()
+	_hb_has_tail.clear()
+	_hb_has_edge.clear()
+	_hc_a.resize(0)
+	_hc_b.resize(0)
+	_hc_fade.resize(0)
+	_hc_tint.clear()
+	_hc_highlight.clear()
 	var ns := _note_scale()
 	var visible: Array[Note] = []
 	# 回溯窗口按真实最长音符算：写死 128 拍会白扫上千颗短音符。
@@ -6934,12 +7006,21 @@ func _draw_holds(canvas: DrawSink, chart: Chart, t: float, pre: float) -> void:
 		if d.is_empty():
 			continue
 		_draw_hold_sector(canvas, chart, note, t, pre, float(d["body_fade"]), bool(d["hide_head"]), d["tint"], 0, false)
+	if _hb_outer_offsets.size() > 1:
+		canvas.hold_body_layer(_hb_inner, _hb_inner_offsets, _hb_outer, _hb_outer_offsets,
+			_hb_body_colors, _hb_outer_white, _hb_outer_tint, _hb_inner_tint,
+			_hb_inner_white, _hb_edge_colors, _hb_has_tail, _hb_has_edge, "hold_grad")
 	# 头/尾/按住标记统一最后画：同角度叠在一起时，每个 Hold 的头都看得见。
 	for note in visible:
 		var d: Dictionary = draw.get(note.id, {})
 		if d.is_empty():
 			continue
 		_draw_hold_sector(canvas, chart, note, t, pre, float(d["cap_fade"]), bool(d["hide_head"]), d["tint"], 1, note.id == next_id)
+	if not _hc_a.is_empty():
+		var band_w := 16.0 * _note_scale()
+		var edge := 6.0 * _note_scale() * 0.5
+		canvas.hold_cap_layer(_hc_a, _hc_b, _hc_fade, _hc_tint, _hc_highlight, band_w,
+			NoteSkin.hold_cap_outer(band_w, edge), _note_scale())
 
 
 func _draw_notes(canvas: DrawSink, chart: Chart, t: float, pre: float) -> void:
@@ -6947,7 +7028,7 @@ func _draw_notes(canvas: DrawSink, chart: Chart, t: float, pre: float) -> void:
 	visible.clear()
 	# 试玩里音符留到判定出来为止（MISS 窗口最长 0.3s），编辑器预览仍只多留 0.3 拍。
 	_collect_draw_notes(chart, t, 2.0 if playtest_mode else 0.3, visible)
-	if _draw_notes_layer(canvas, chart, t, visible):
+	if _draw_notes_native(canvas, chart, t, visible):
 		return
 	for note in visible:
 		if note_is_retired(note_state(note.id)):
@@ -6961,17 +7042,9 @@ func _draw_notes(canvas: DrawSink, chart: Chart, t: float, pre: float) -> void:
 				_draw_bell(canvas, chart, note, t)
 
 
-## 整层几何的参数缓冲：一次 arc_runs_layer + 每组一次 band_merged_runs。
-var _note_layer_points := PackedVector2Array()
-var _note_layer_offsets := PackedInt32Array()
-var _note_run_first := PackedInt32Array()
-var _note_run_last := PackedInt32Array()
-var _note_layer_notes: Array[Note] = []
-var _note_center := PackedVector2Array()
-
-
-## 原生路径：返回 false 时调用方逐颗回退（没有原生库/相机或宽度为 0 的例外）。
-func _draw_notes_layer(canvas: DrawSink, chart: Chart, t: float,
+## 整层音符一次原生提交：采样、条带、双押线、菱形都在原生层；
+## 圆头仍由 MultiMesh 子节点提交，所以原生返回每颗的圆心/半径/颜色。
+func _draw_notes_native(canvas: DrawSink, chart: Chart, t: float,
 		visible: Array[Note]) -> bool:
 	if canvas.atlas.is_empty() or not _ring_arc_ready(chart, t):
 		return false
@@ -6980,24 +7053,37 @@ func _draw_notes_layer(canvas: DrawSink, chart: Chart, t: float,
 	var band_width := 18.0 * ns * float(skin["scale"]) * float(skin["band"])
 	var core_half := maxf(3.0, band_width * 0.62) * 0.5
 	var edge_half := NoteSkin.band_outer(skin, band_width) * 0.5
-	var glow := float(skin["glow"])
 	var cap_scale := ns * float(skin["scale"])
+	var anchor_r := 9.0 * maxf(1.0, ns)
+	var bell_r := 9.0 * ns
 	var white := canvas.white_uv()
 	var edge_v := canvas.section_v("note_edge")
 	var edge_u := canvas.section_u("note_edge")
-	var notes: Array[Note] = []
-	var kinds := PackedInt32Array()
+	var anchor_fill := NoteSkin.diamond_fill(anchor_r * 0.40)
+	var anchor_shell := NoteSkin.diamond_shell(anchor_r)
+	var bell_fill := NoteSkin.diamond_fill(bell_r * 0.40)
+	var bell_shell := NoteSkin.diamond_shell(bell_r)
+	var glyphs := {
+		"anchor_fill_uv": canvas.atlas["tile"]["diamond_fill"],
+		"anchor_fill_size": anchor_fill.get_size(),
+		"anchor_shell_uv": canvas.atlas["tile"]["diamond_shell"],
+		"anchor_shell_size": anchor_shell.get_size(),
+		"bell_fill_uv": canvas.atlas["tile"]["diamond_fill_bell"],
+		"bell_fill_size": bell_fill.get_size(),
+		"bell_shell_uv": canvas.atlas["tile"]["diamond_shell_bell"],
+		"bell_shell_size": bell_shell.get_size(),
+	}
 	var starts := PackedFloat64Array()
 	var spans := PackedFloat64Array()
 	var steps := PackedInt32Array()
 	var scales := PackedFloat64Array()
+	var kinds := PackedInt32Array()
 	var tints := PackedColorArray()
 	var alphas := PackedFloat64Array()
-	var elem_of_visible := PackedInt32Array()
-	elem_of_visible.resize(visible.size())
-	elem_of_visible.fill(-1)
-	for vi in visible.size():
-		var note: Note = visible[vi]
+	var link_a := PackedVector2Array()
+	var link_b := PackedVector2Array()
+	var partner_alphas := PackedFloat64Array()
+	for note in visible:
 		if note_is_retired(note_state(note.id)):
 			continue
 		var kind := 0
@@ -7015,9 +7101,9 @@ func _draw_notes_layer(canvas: DrawSink, chart: Chart, t: float,
 				width = note.bell_width()
 			_:
 				continue
-		# 零宽 Tap 只画一个点，保留旧的单颗路径。
+		# 零宽 Tap 只画一个点，交回旧路径。
 		if width <= 0.05:
-			continue
+			return false
 		var tint: Color = UITheme.PINK
 		match kind:
 			1:
@@ -7025,71 +7111,12 @@ func _draw_notes_layer(canvas: DrawSink, chart: Chart, t: float,
 			2:
 				tint = note.resolved_color(chart, UITheme.KEY_YELLOW)
 		var alpha: float = chart.group_alpha(note.group_id) / 255.0
-		# 旧路径里 Anchor 落点无效（缺口/零透明度）时整颗不画；保持同样的取舍。
-		if kind == 1 and (alpha <= 0.001 or not _valid_point(_anchor_screen_point(chart, note, t))):
-			continue
-		elem_of_visible[vi] = notes.size()
-		notes.append(note)
-		kinds.append(kind)
-		starts.append(angle - width * 0.5)
-		spans.append(width)
-		steps.append(clampi(int(width / (4.0 if note_detail_fine else 6.0)), 16, 96))
-		scales.append(_note_visual_radius(note, t))
-		tints.append(tint)
-		alphas.append(alpha)
-	if notes.is_empty():
-		return false
-	var arcs := NativeDraw.arc_runs_layer(_fx_table_points, _fx_table_gaps, starts, spans, steps,
-		scales, PackedFloat64Array(), true, _ring_root.transform, _camera.get_camera_transform(),
-		_camera.get_camera_projection(), _camera.get_viewport().get_visible_rect().size)
-	if arcs.is_empty():
-		return false
-	_note_layer_points = arcs["points"]
-	_note_layer_offsets = arcs["offsets"]
-	var runs: PackedInt32Array = arcs["runs"]
-	_note_run_first.resize(notes.size())
-	_note_run_first.fill(-1)
-	_note_run_last.resize(notes.size())
-	_note_run_last.fill(-1)
-	for r in runs.size():
-		var e := runs[r]
-		if _note_run_first[e] < 0:
-			_note_run_first[e] = r
-		_note_run_last[e] = r
-	_note_layer_notes = notes
-	_note_center.resize(notes.size())
-	_note_center.fill(Vector2(INF, INF))
-	var group: Array[int] = []
-	for vi in visible.size():
-		var e := elem_of_visible[vi]
-		if e < 0:
-			var special: Note = visible[vi]
-			if note_is_retired(note_state(special.id)):
+		var partner_alpha := 0.0
+		var la := Vector2(INF, INF)
+		var lb := Vector2(INF, INF)
+		if kind == 1:
+			if alpha <= 0.001 or not _valid_point(_anchor_screen_point(chart, note, t)):
 				continue
-			if not group.is_empty():
-				_draw_note_group(canvas, group, alphas, tints, core_half, edge_half,
-					band_width, glow, white, edge_u, edge_v, cap_scale, kinds)
-				group.clear()
-			match special.type:
-				"tap":
-					_draw_tap_note(canvas, chart, special, t, 0.0)
-				"anchor":
-					_draw_anchor(canvas, chart, special, t)
-				"bell":
-					_draw_bell(canvas, chart, special, t)
-			continue
-		if kinds[e] == 0:
-			group.append(e)
-			continue
-		if not group.is_empty():
-			_draw_note_group(canvas, group, alphas, tints, core_half, edge_half,
-				band_width, glow, white, edge_u, edge_v, cap_scale, kinds)
-			group.clear()
-		var note: Note = notes[e]
-		var tint: Color = tints[e]
-		var alpha: float = alphas[e]
-		if kinds[e] == 1:
-			# 双押线在条带下面：先画线，再提交这颗的条带，最后压菱形。
 			var partner: Note = chart.anchor_partner(note)
 			if partner != null and note.id < partner.id 					and not note_is_retired(note_state(partner.id)):
 				var landing: Vector2 = _anchor_screen_point(chart, note, t)
@@ -7097,106 +7124,57 @@ func _draw_notes_layer(canvas: DrawSink, chart: Chart, t: float,
 				var offset: Vector2 = partner_point - landing
 				if _valid_point(landing) and _valid_point(partner_point) 						and offset.length_squared() > 4.0:
 					var inset: Vector2 = offset.limit_length(68.0 * maxf(1.0, ns)) * 0.25
-					var start: Vector2 = landing + inset
-					var end: Vector2 = partner_point - inset
-					var line_alpha: float = minf(alpha,
-						chart.group_alpha(partner.group_id) / 255.0)
-					var tip: Color = Color(tint, 0.80 * line_alpha)
-					var middle: Color = Color(tint, 0.24 * line_alpha)
-					canvas.draw_polyline_colors(PackedVector2Array([start,
-						start.lerp(end, 0.20), start.lerp(end, 0.80), end]),
-						PackedColorArray([tip, middle, middle, tip]), ANCHOR_LINK_WIDTH * ns, true)
-			var one: Array[int] = [e]
-			_draw_note_group(canvas, one, alphas, tints, core_half, edge_half, band_width,
-				glow, white, edge_u, edge_v, cap_scale, kinds)
-			var center: Vector2 = _note_center[e]
-			if _valid_point(center):
-				# Anchor 用 maxf(1.0, ns) 的半径（缩到很小时不再变小），和旧路径一致。
-				_draw_anchor_diamond(canvas, center, 9.0 * maxf(1.0, ns), tint, alpha)
-		else:
-			var one: Array[int] = [e]
-			_draw_note_group(canvas, one, alphas, tints, core_half, edge_half, band_width,
-				glow, white, edge_u, edge_v, cap_scale, kinds)
-			var center: Vector2 = _note_center[e]
-			if not _valid_point(center):
-				continue
-			_draw_anchor_diamond(canvas, center, 9.0 * ns, tint, alpha)
-			if bool(path_judgement_states.get(note.id, {}).get("sweep_chain", false)):
-				var halo := _bell_ring_point(chart, note.center_u * 360.0, t,
-					_note_visual_radius(note, t))
-				if halo.is_finite():
-					canvas.draw_arc(halo, BELL_CHAIN_TOLERANCE * ns, 0.0, TAU, 64,
-						Color(tint.r, tint.g, tint.b, 0.2 * alpha), 1.6, true)
-	if not group.is_empty():
-		_draw_note_group(canvas, group, alphas, tints, core_half, edge_half, band_width,
-			glow, white, edge_u, edge_v, cap_scale, kinds)
-	return true
-
-
-## 一组同款“长度条”音符一次提交：可选底光 + 色芯 + 白边。
-func _draw_note_group(canvas: DrawSink, group: Array[int], alphas: PackedFloat64Array,
-		tints: PackedColorArray, core_half: float, edge_half: float, band_width: float,
-		glow: float, white: Vector2, edge_u: float, edge_v: Vector2, cap_scale: float,
-		kinds: PackedInt32Array) -> void:
-	var flat := PackedVector2Array()
-	var offsets := PackedInt32Array([0])
-	var core_colors := PackedColorArray()
-	var edge_colors := PackedColorArray()
-	var glow_widths := PackedFloat64Array()
-	var glow_colors := PackedColorArray()
-	var centers: Array[Vector2] = []
-	var glow_mul := 0.35 if note_glow else 0.0
-	var has_glow := glow > 0.01 and glow_mul > 0.01
-	var glow_width := band_width + 18.0 * glow_mul if has_glow else 0.0
-	for e in group:
-		var tint: Color = tints[e]
-		var alpha: float = alphas[e]
-		var first := _note_run_first[e]
-		var last := _note_run_last[e]
-		var longest_start := 0
-		var longest_count := 0
-		if first < 0:
-			# 整段落在缺口里：旧路径什么也不画。
-			centers.append(Vector2(INF, INF))
-			_note_center[e] = Vector2(INF, INF)
+					la = landing + inset
+					lb = partner_point - inset
+					partner_alpha = chart.group_alpha(partner.group_id) / 255.0
+		starts.append(angle - width * 0.5)
+		spans.append(width)
+		steps.append(clampi(int(width / (4.0 if note_detail_fine else 6.0)), 16, 96))
+		scales.append(_note_visual_radius(note, t))
+		kinds.append(kind)
+		tints.append(tint)
+		alphas.append(alpha)
+		link_a.append(la)
+		link_b.append(lb)
+		partner_alphas.append(partner_alpha)
+	if starts.is_empty():
+		return false
+	var result := canvas.note_layer(_fx_table_points, _fx_table_gaps, starts, spans, steps,
+		scales, kinds, tints, alphas, link_a, link_b, partner_alphas, core_half, edge_half,
+		band_width, float(skin["glow"]), 0.35 if note_glow else 0.0, white.x, white.y,
+		edge_u, edge_v.x, edge_v.y, ANCHOR_LINK_WIDTH * maxf(1.0, ns), cap_scale, glyphs,
+		_ring_root.transform, _camera.get_camera_transform(),
+		_camera.get_camera_projection(), _camera.get_viewport().get_visible_rect().size)
+	if result.is_empty():
+		return false
+	var cap_pos: PackedVector2Array = result["cap_pos"]
+	var cap_rad: PackedFloat64Array = result["cap_rad"]
+	var cap_col: PackedColorArray = result["cap_col"]
+	var cap_alpha: PackedFloat64Array = result["cap_alpha"]
+	for i in cap_pos.size():
+		_queue_cap(cap_pos[i], cap_rad[i], cap_col[i], cap_alpha[i])
+	# 扫键串的铃判定圈仍在这里补画（原生层没有判定状态）。
+	for note in visible:
+		if note.type != "bell" 				or not bool(path_judgement_states.get(note.id, {}).get("sweep_chain", false)):
 			continue
-		for r in range(first, last + 1):
-			var a := _note_layer_offsets[r]
-			var b := _note_layer_offsets[r + 1]
-			var count := b - a
-			if count < 2:
+		var alpha := chart.group_alpha(note.group_id) / 255.0
+		var halo := _bell_ring_point(chart, note.center_u * 360.0, t,
+			_note_visual_radius(note, t))
+		if halo.is_finite():
+			var tint: Color = note.resolved_color(chart, UITheme.KEY_YELLOW)
+			canvas.draw_arc(halo, BELL_CHAIN_TOLERANCE * ns, 0.0, TAU, 64,
+				Color(tint.r, tint.g, tint.b, 0.2 * alpha), 1.6, true)
+	var centers: PackedVector2Array = result["centers"]
+	if show_debug:
+		for e in centers.size():
+			if kinds[e] != 0 or not _valid_point(centers[e]):
 				continue
-			flat.append_array(_note_layer_points.slice(a, b))
-			offsets.append(flat.size())
-			core_colors.append(Color(tint.r, tint.g, tint.b, 0.94 * alpha))
-			edge_colors.append(Color(1, 1, 1, alpha))
-			glow_widths.append(glow_width)
-			glow_colors.append(Color(tint.r, tint.g, tint.b,
-				0.10 * glow * glow_mul * alpha))
-			_queue_cap(_note_layer_points[a], 12.0 * cap_scale, tint, alpha)
-			_queue_cap(_note_layer_points[b - 1], 12.0 * cap_scale, tint, alpha)
-			if count > longest_count:
-				longest_count = count
-				longest_start = a
-		var center := Vector2(INF, INF)
-		if longest_count > 0:
-			center = _note_layer_points[longest_start + longest_count / 2]
-		centers.append(center)
-		_note_center[e] = center
-		_queue_cap(center, 8.0 * cap_scale, tint, alpha)
-	if offsets.size() > 1:
-		canvas.band_merged_runs(flat, offsets, PackedFloat64Array([core_half]),
-			PackedFloat64Array([edge_half]), core_colors, edge_colors, glow_widths,
-			glow_colors, white.x, white.y, edge_u, edge_v.x, edge_v.y)
-	for i in group.size():
-		var e := group[i]
-		if show_debug and kinds[e] == 0 and _valid_point(centers[i]):
-			var tint: Color = tints[e]
-			canvas.draw_string(UITheme.bold_font(), centers[i] + Vector2(-12, -22),
-				"TAP %.0f°%s" % [_note_layer_notes[e].arc_width(),
-				" ×l %.2f" % _note_layer_notes[e].size_ratio
-				if _note_layer_notes[e].sized else ""],
-				HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(tint.r, tint.g, tint.b, 0.85))
+			var note: Note = visible[e] if e < visible.size() else null
+			var tint := tints[e]
+			canvas.draw_string(UITheme.bold_font(), centers[e] + Vector2(-12, -22),
+				"TAP", HORIZONTAL_ALIGNMENT_LEFT, -1, 9,
+				Color(tint.r, tint.g, tint.b, 0.85))
+	return true
 
 
 ## Tap/Anchor/Bell 的可见集合：按拍降序遍历排序缓存；同拍插到层级较低的音符后面，
@@ -8288,66 +8266,134 @@ func _path_pops_alive() -> bool:
 
 func _draw_note_pops(target: Control) -> void:
 	# 所有爆点攒成一份几何，一次 triangle_array 提交（顺序就是原来的叠放顺序）。
-	# 原生批次不可用时 DrawSink 自动退回逐条 draw_*，画面和以前完全相同。
+	# 原生路径整层一次 pops_layer；Anchor/Bell 的菱形贴图仍走旧路径（纹理按半径烘）。
 	var canvas := DrawSink.create(target, _draw_atlas())
+	if canvas.atlas.is_empty():
+		for pop in _note_pops:
+			if String(pop.get("kind", "")) in ["path", "path_tail"]:
+				continue
+			_draw_pop_old(canvas, pop)
+		canvas.flush()
+		return
+	var flat := PackedVector2Array()
+	var offsets := PackedInt32Array([0])
+	var centers := PackedVector2Array()
+	var ages := PackedFloat64Array()
+	var secs := PackedFloat64Array()
+	var widths := PackedFloat64Array()
+	var caps := PackedFloat64Array()
+	var colors := PackedColorArray()
+	var native := true
 	for pop in _note_pops:
-		var sec := float(pop.get("sec", NOTE_POP_SEC))
+		var kind := String(pop.get("kind", ""))
+		if kind in ["path", "path_tail"]:
+			continue
 		var age := float(pop.get("age", 0.0))
+		var sec := float(pop.get("sec", NOTE_POP_SEC))
 		var t := clampf(age / sec, 0.0, 1.0)
 		var alpha := 1.0 - t
 		if alpha <= 0.01:
 			continue
-		var pop_scale := note_pop_scale(age, sec)
-		var color: Color = pop["color"]
-		var flash := clampf(1.0 - age / 0.08, 0.0, 1.0)
-		if String(pop.get("kind", "")) in ["path", "path_tail"]:
-			# Path 爆点画在 path 层最前面，压在本体下面。
+		if kind in ["anchor", "bell"]:
+			# 菱形用按半径烘的贴图，换纹理会 flush 批次；先提交前面的 Tap 爆点。
+			if native and offsets.size() > 1:
+				if not canvas.pops_layer(flat, offsets, centers, ages, secs, widths, caps,
+						colors, NOTE_POP_SCALE, 0.08):
+					native = false
+				canvas.flush()
+				flat = PackedVector2Array()
+				offsets = PackedInt32Array([0])
+				centers = PackedVector2Array()
+				ages = PackedFloat64Array()
+				secs = PackedFloat64Array()
+				widths = PackedFloat64Array()
+				caps = PackedFloat64Array()
+				colors = PackedColorArray()
+			if native:
+				_draw_pop_old(canvas, pop)
+			else:
+				_draw_pop_old(canvas, pop)
 			continue
-		# Tap / Hold / Bell / Anchor：把整条音符（带体 + 两端圆头 + 中心标识）一起放大淡出。
-		var points: PackedVector2Array = pop["points"]
-		var center: Vector2 = pop["center"]
-		var scaled := NativeDraw.scale_points(points, center, pop_scale)
-		if scaled.is_empty():
-			scaled = PackedVector2Array()
-			for p in points:
-				scaled.append(center + (p - center) * pop_scale)
-		if scaled.size() < 2:
+		var points: PackedVector2Array = pop.get("points", PackedVector2Array())
+		if points.size() < 2:
 			continue
-		var width := float(pop["width"]) * pop_scale
-		var cap := float(pop["cap"]) * pop_scale
-		_aa_stack(canvas, scaled,
-			PackedFloat64Array([width + 5.0 * pop_scale, width, maxf(3.0, width * 0.62)]),
-			PackedColorArray([Color(0, 0, 0, 0.55 * alpha), Color(1, 1, 1, 0.92 * alpha),
-				Color(color.r, color.g, color.b, 0.94 * alpha)]))
-		var centers := PackedVector2Array([scaled[0], scaled[0], scaled[0], scaled[-1],
-			scaled[-1], scaled[-1]])
-		var radii := PackedFloat64Array([cap * 2.0, cap * 1.58, cap, cap * 2.0, cap * 1.58, cap])
-		var tints := PackedColorArray([
-			Color(0, 0, 0, 0.66 * alpha), Color(1, 1, 1, 0.94 * alpha),
-			Color(color.r, color.g, color.b, 0.95 * alpha),
-			Color(0, 0, 0, 0.66 * alpha), Color(1, 1, 1, 0.94 * alpha),
-			Color(color.r, color.g, color.b, 0.95 * alpha)])
-		var middle := scaled[scaled.size() / 2]
-		if String(pop.get("kind", "")) in ["anchor", "bell"]:
-			canvas.circles(centers, radii, tints)
-			_draw_anchor_diamond(canvas, middle, float(pop["marker"]) * pop_scale, color, alpha)
-		else:
-			centers.append(middle)
-			centers.append(middle)
-			centers.append(middle)
-			radii.append(cap * 1.33)
-			radii.append(cap)
-			radii.append(cap * 0.5)
-			tints.append(Color(0, 0, 0, 0.55 * alpha))
-			tints.append(Color(1, 1, 1, 0.96 * alpha))
-			tints.append(Color(color.r, color.g, color.b, alpha))
-			canvas.circles(centers, radii, tints)
-		if flash > 0.0:
-			canvas.draw_polyline(scaled, Color(1, 1, 1, 0.50 * flash), maxf(2.0, width * 0.30), true)
+		if not native:
+			_draw_pop_old(canvas, pop)
+			continue
+		flat.append_array(points)
+		offsets.append(flat.size())
+		centers.append(pop.get("center", Vector2.ZERO))
+		ages.append(age)
+		secs.append(sec)
+		widths.append(float(pop.get("width", 1.0)))
+		caps.append(float(pop.get("cap", 1.0)))
+		colors.append(pop.get("color", Color.WHITE))
+	if native and offsets.size() > 1:
+		if not canvas.pops_layer(flat, offsets, centers, ages, secs, widths, caps, colors,
+				NOTE_POP_SCALE, 0.08):
+			native = false
+	if not native:
+		# 原生批次在途中不可用：退回逐条 DrawSink 直接绘制（顺序不变）。
+		for pop in _note_pops:
+			if String(pop.get("kind", "")) in ["path", "path_tail"]:
+				continue
+			_draw_pop_old(canvas, pop)
 	canvas.flush()
 
 
-## 爆点的单个小圆：原生层可用时攒进本批，否则立刻画。
+## 单个爆点的旧路径：Anchor/Bell 的菱形按半径烘贴图，或原生批次不可用时使用。
+func _draw_pop_old(canvas: DrawSink, pop: Dictionary) -> void:
+	var sec := float(pop.get("sec", NOTE_POP_SEC))
+	var age := float(pop.get("age", 0.0))
+	var t := clampf(age / sec, 0.0, 1.0)
+	var alpha := 1.0 - t
+	if alpha <= 0.01:
+		return
+	var pop_scale := note_pop_scale(age, sec)
+	var color: Color = pop["color"]
+	var flash := clampf(1.0 - age / 0.08, 0.0, 1.0)
+	var points: PackedVector2Array = pop["points"]
+	var center: Vector2 = pop["center"]
+	var scaled := NativeDraw.scale_points(points, center, pop_scale)
+	if scaled.is_empty():
+		scaled = PackedVector2Array()
+		for p in points:
+			scaled.append(center + (p - center) * pop_scale)
+	if scaled.size() < 2:
+		return
+	var width := float(pop["width"]) * pop_scale
+	var cap := float(pop["cap"]) * pop_scale
+	_aa_stack(canvas, scaled,
+		PackedFloat64Array([width + 5.0 * pop_scale, width, maxf(3.0, width * 0.62)]),
+		PackedColorArray([Color(0, 0, 0, 0.55 * alpha), Color(1, 1, 1, 0.92 * alpha),
+			Color(color.r, color.g, color.b, 0.94 * alpha)]))
+	var centers := PackedVector2Array([scaled[0], scaled[0], scaled[0], scaled[-1],
+		scaled[-1], scaled[-1]])
+	var radii := PackedFloat64Array([cap * 2.0, cap * 1.58, cap, cap * 2.0, cap * 1.58, cap])
+	var tints := PackedColorArray([
+		Color(0, 0, 0, 0.66 * alpha), Color(1, 1, 1, 0.94 * alpha),
+		Color(color.r, color.g, color.b, 0.95 * alpha),
+		Color(0, 0, 0, 0.66 * alpha), Color(1, 1, 1, 0.94 * alpha),
+		Color(color.r, color.g, color.b, 0.95 * alpha)])
+	var middle := scaled[scaled.size() / 2]
+	if String(pop.get("kind", "")) in ["anchor", "bell"]:
+		canvas.circles(centers, radii, tints)
+		_draw_anchor_diamond(canvas, middle, float(pop["marker"]) * pop_scale, color, alpha)
+	else:
+		centers.append(middle)
+		centers.append(middle)
+		centers.append(middle)
+		radii.append(cap * 1.33)
+		radii.append(cap)
+		radii.append(cap * 0.5)
+		tints.append(Color(0, 0, 0, 0.55 * alpha))
+		tints.append(Color(1, 1, 1, 0.96 * alpha))
+		tints.append(Color(color.r, color.g, color.b, alpha))
+		canvas.circles(centers, radii, tints)
+	if flash > 0.0:
+		canvas.draw_polyline(scaled, Color(1, 1, 1, 0.50 * flash), maxf(2.0, width * 0.30), true)
+
+
 func _pop_circle(canvas: Control, native: bool, centers: PackedVector2Array,
 		radii: PackedFloat64Array, colors: PackedColorArray, center: Vector2,
 		radius: float, color: Color) -> void:

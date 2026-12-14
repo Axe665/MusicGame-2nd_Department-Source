@@ -1847,6 +1847,437 @@ void TamakiDrawBatch::arcs(const PackedVector2Array &p_centers,
 	}
 }
 
+void batch_add_atlas_quad(DrawBatch &r_batch, const Vector2 &p_center, const Vector2 &p_size,
+		const Rect2 &p_uv, const Color &p_color) {
+	const Vector2 half = p_size * 0.5f;
+	const Vector2 from = p_center - half;
+	const Vector2 to = p_center + half;
+	const Vector2 uv_end = p_uv.position + p_uv.size;
+	const int base = (int)r_batch.pts.size();
+	r_batch.pts.push_back(from);
+	r_batch.pts.push_back(Vector2(to.x, from.y));
+	r_batch.pts.push_back(to);
+	r_batch.pts.push_back(Vector2(from.x, to.y));
+	r_batch.uvs.push_back(p_uv.position);
+	r_batch.uvs.push_back(Vector2(uv_end.x, p_uv.position.y));
+	r_batch.uvs.push_back(uv_end);
+	r_batch.uvs.push_back(Vector2(p_uv.position.x, uv_end.y));
+	for (int k = 0; k < 4; ++k) {
+		r_batch.cols.push_back(p_color);
+	}
+	r_batch.idx.push_back(base);
+	r_batch.idx.push_back(base + 1);
+	r_batch.idx.push_back(base + 2);
+	r_batch.idx.push_back(base);
+	r_batch.idx.push_back(base + 2);
+	r_batch.idx.push_back(base + 3);
+}
+
+Dictionary TamakiDrawBatch::note_layer(const PackedVector2Array &p_ring,
+		const PackedByteArray &p_gaps, const PackedFloat64Array &p_starts,
+		const PackedFloat64Array &p_spans, const PackedInt32Array &p_steps,
+		const PackedFloat64Array &p_scales, const PackedInt32Array &p_kinds,
+		const PackedColorArray &p_tints, const PackedFloat64Array &p_alphas,
+		const PackedVector2Array &p_link_a, const PackedVector2Array &p_link_b,
+		const PackedFloat64Array &p_partner_alphas, double p_core_half, double p_edge_half,
+		double p_band_width, double p_glow, double p_glow_mul, double p_white_u,
+		double p_white_v, double p_edge_u, double p_edge_v0, double p_edge_v1,
+		double p_link_width, double p_cap_scale, const Dictionary &p_glyphs,
+		const Transform3D &p_ring_transform, const Transform3D &p_camera_transform,
+		const Projection &p_projection, const Vector2 &p_viewport_size) {
+	DrawBatch &b = batch_state(state)->batch;
+	const int count = MIN(p_starts.size(), p_spans.size());
+	std::vector<Vector2> cap_pos;
+	std::vector<real_t> cap_rad;
+	std::vector<Color> cap_col;
+	std::vector<real_t> cap_alpha;
+	std::vector<Vector2> centers;
+	std::vector<Vector2> run;
+	const Transform3D camera_inv = p_camera_transform.affine_inverse();
+	const Vector2 screen_center = project_world(p_ring_transform.xform(Vector3(0, 0, 0)),
+			camera_inv, p_projection, p_viewport_size);
+	const bool has_glow = p_glow > 0.01 && p_glow_mul > 0.01;
+	const double glow_width = has_glow ? p_band_width + 18.0 * p_glow_mul : 0.0;
+	const Rect2 anchor_fill_uv = p_glyphs.get("anchor_fill_uv", Rect2(0, 0, 1, 1));
+	const Vector2 anchor_fill_size = p_glyphs.get("anchor_fill_size", Vector2(0, 0));
+	const Rect2 anchor_shell_uv = p_glyphs.get("anchor_shell_uv", Rect2(0, 0, 1, 1));
+	const Vector2 anchor_shell_size = p_glyphs.get("anchor_shell_size", Vector2(0, 0));
+	const Rect2 bell_fill_uv = p_glyphs.get("bell_fill_uv", Rect2(0, 0, 1, 1));
+	const Vector2 bell_fill_size = p_glyphs.get("bell_fill_size", Vector2(0, 0));
+	const Rect2 bell_shell_uv = p_glyphs.get("bell_shell_uv", Rect2(0, 0, 1, 1));
+	const Vector2 bell_shell_size = p_glyphs.get("bell_shell_size", Vector2(0, 0));
+	const auto flush_run = [&](int p_element, int &r_longest, Vector2 &r_center) {
+		if (run.size() >= 2) {
+			if ((int)run.size() >= r_longest) {
+				r_longest = (int)run.size();
+				r_center = run[run.size() / 2];
+			}
+			const Color tint = p_tints.is_empty() ? Color(1, 1, 1, 1)
+					: p_tints[MIN(p_element, p_tints.size() - 1)];
+			const double alpha = p_alphas.is_empty() ? 1.0
+					: p_alphas[MIN(p_element, p_alphas.size() - 1)];
+			const Color core(tint.r, tint.g, tint.b, (real_t)(0.94 * alpha));
+			const Color edge(1, 1, 1, (real_t)alpha);
+			if (glow_width > 0.0) {
+				const Color glow_color(tint.r, tint.g, tint.b,
+						(real_t)(0.10 * p_glow * p_glow_mul * alpha));
+				b.add_polyline(run.data(), (int)run.size(), &glow_color, 1,
+						(real_t)glow_width, false);
+			}
+			StripBuf buf;
+			build_band_strip_raw(run.data(), (int)run.size(), (real_t)p_core_half, false,
+					(real_t)p_white_v, (real_t)p_white_v, (real_t)p_white_u, buf);
+			buf.cols.assign(buf.pts.size(), core);
+			b.add_band(buf);
+			build_band_strip_raw(run.data(), (int)run.size(), (real_t)p_edge_half, false,
+					(real_t)p_edge_v1, (real_t)p_edge_v0, (real_t)p_edge_u, buf);
+			buf.cols.assign(buf.pts.size(), edge);
+			b.add_band(buf);
+			cap_pos.push_back(run[0]);
+			cap_pos.push_back(run[run.size() - 1]);
+			cap_rad.push_back((real_t)(12.0 * p_cap_scale));
+			cap_rad.push_back((real_t)(12.0 * p_cap_scale));
+			cap_col.push_back(tint);
+			cap_col.push_back(tint);
+			cap_alpha.push_back((real_t)alpha);
+			cap_alpha.push_back((real_t)alpha);
+		}
+		run.clear();
+	};
+	for (int e = 0; e < count; ++e) {
+		const int steps = MAX(p_steps.size() > e ? p_steps[e] : 1, 1);
+		const double scale = p_scales.size() > e ? p_scales[e] : 1.0;
+		const int kind = p_kinds.size() > e ? p_kinds[e] : 0;
+		int longest = 0;
+		Vector2 center = Vector2(INFINITY, INFINITY);
+		// 双押线在条带下面，和旧路径的绘制顺序一致。
+		if (kind == 1 && e < p_link_a.size() && e < p_link_b.size()
+				&& Math::is_finite(p_link_a[e].x) && Math::is_finite(p_link_b[e].x)) {
+			const Color tint = p_tints.is_empty() ? Color(1, 1, 1, 1)
+					: p_tints[MIN(e, p_tints.size() - 1)];
+			const double alpha = p_alphas.is_empty() ? 1.0
+					: p_alphas[MIN(e, p_alphas.size() - 1)];
+			const double partner_alpha = p_partner_alphas.size() > e ? p_partner_alphas[e] : alpha;
+			const double line_alpha = MIN(alpha, partner_alpha);
+			const Color tip(tint.r, tint.g, tint.b, (real_t)(0.80 * line_alpha));
+			const Color middle(tint.r, tint.g, tint.b, (real_t)(0.24 * line_alpha));
+			const Vector2 start = p_link_a[e];
+			const Vector2 end = p_link_b[e];
+			const Vector2 pts[4] = { start, start.lerp(end, 0.20f), start.lerp(end, 0.80f),
+				end };
+			const Color cols[4] = { tip, middle, middle, tip };
+			b.add_polyline(pts, 4, cols, 4, (real_t)p_link_width, true);
+		}
+		for (int i = 0; i <= steps; ++i) {
+			const double angle = p_starts[e] + p_spans[e] * (double)i / (double)steps;
+			Vector2 design;
+			bool valid = sample_ring(p_ring, p_gaps, angle, scale, design);
+			Vector2 point = Vector2(INFINITY, INFINITY);
+			if (valid) {
+				const Vector3 world = p_ring_transform.xform(Vector3(design.x, design.y, 0.0));
+				point = project_world(world, camera_inv, p_projection, p_viewport_size);
+				valid = Math::is_finite(point.x) && Math::is_finite(point.y);
+			}
+			if (!valid) {
+				flush_run(e, longest, center);
+				continue;
+			}
+			run.push_back(point);
+		}
+		flush_run(e, longest, center);
+		centers.push_back(center);
+		if (longest > 0) {
+			const Color tint = p_tints.is_empty() ? Color(1, 1, 1, 1)
+					: p_tints[MIN(e, p_tints.size() - 1)];
+			const double alpha = p_alphas.is_empty() ? 1.0
+					: p_alphas[MIN(e, p_alphas.size() - 1)];
+			cap_pos.push_back(center);
+			cap_rad.push_back((real_t)(8.0 * p_cap_scale));
+			cap_col.push_back(tint);
+			cap_alpha.push_back((real_t)alpha);
+			if (kind == 1 || kind == 2) {
+				const Rect2 fill_uv = kind == 1 ? anchor_fill_uv : bell_fill_uv;
+				const Vector2 fill_size = kind == 1 ? anchor_fill_size : bell_fill_size;
+				const Rect2 shell_uv = kind == 1 ? anchor_shell_uv : bell_shell_uv;
+				const Vector2 shell_size = kind == 1 ? anchor_shell_size : bell_shell_size;
+				batch_add_atlas_quad(b, center, fill_size, fill_uv,
+						Color(tint.r, tint.g, tint.b, (real_t)alpha));
+				batch_add_atlas_quad(b, center, shell_size, shell_uv,
+						Color(1, 1, 1, (real_t)alpha));
+			}
+		}
+	}
+	PackedVector2Array out_pos;
+	out_pos.resize((int)cap_pos.size());
+	if (!cap_pos.empty()) {
+		memcpy(out_pos.ptrw(), cap_pos.data(), cap_pos.size() * sizeof(Vector2));
+	}
+	PackedFloat64Array out_rad;
+	out_rad.resize((int)cap_rad.size());
+	for (int i = 0; i < (int)cap_rad.size(); ++i) {
+		out_rad[i] = cap_rad[i];
+	}
+	PackedColorArray out_col;
+	out_col.resize((int)cap_col.size());
+	if (!cap_col.empty()) {
+		memcpy(out_col.ptrw(), cap_col.data(), cap_col.size() * sizeof(Color));
+	}
+	PackedFloat64Array out_alpha;
+	out_alpha.resize((int)cap_alpha.size());
+	for (int i = 0; i < (int)cap_alpha.size(); ++i) {
+		out_alpha[i] = cap_alpha[i];
+	}
+	PackedVector2Array out_centers;
+	out_centers.resize((int)centers.size());
+	if (!centers.empty()) {
+		memcpy(out_centers.ptrw(), centers.data(), centers.size() * sizeof(Vector2));
+	}
+	Dictionary out;
+	out["cap_pos"] = out_pos;
+	out["cap_rad"] = out_rad;
+	out["cap_col"] = out_col;
+	out["cap_alpha"] = out_alpha;
+	out["centers"] = out_centers;
+	return out;
+}
+
+void TamakiDrawBatch::star(const Vector2 &p_point, double p_radius, const Color &p_color,
+		double p_alpha) {
+	DrawBatch &b = batch_state(state)->batch;
+	PackedVector2Array base;
+	base.resize(10);
+	for (int i = 0; i < 10; ++i) {
+		const double angle = -Math_PI * 0.5 + Math_TAU * (double)i / 10.0;
+		const double radius = (i % 2 == 0) ? p_radius : p_radius * 0.45;
+		base[i] = p_point + Vector2((real_t)(Math::cos(angle) * radius),
+				(real_t)(Math::sin(angle) * radius));
+	}
+	const PackedInt32Array triangles = Geometry2D::get_singleton()->triangulate_polygon(base);
+	if (triangles.is_empty()) {
+		return;
+	}
+	const double scales[3] = { 1.05, 1.0, 0.86 };
+	const Color colors[3] = { Color(0, 0, 0, (real_t)(0.80 * p_alpha)),
+		Color(1, 1, 1, (real_t)p_alpha),
+		Color(p_color.r, p_color.g, p_color.b, (real_t)p_alpha) };
+	for (int s = 0; s < 3; ++s) {
+		const int vert_base = (int)b.pts.size();
+		for (int i = 0; i < base.size(); ++i) {
+			b.pts.push_back(p_point + (base[i] - p_point) * (real_t)scales[s]);
+			b.cols.push_back(colors[s]);
+			b.uvs.push_back(Vector2(b.uv_u, b.uv_v));
+		}
+		for (int k = 0; k < triangles.size(); ++k) {
+			b.idx.push_back(vert_base + triangles[k]);
+		}
+	}
+	batch_add_circle(b, p_point, p_radius * 0.22, Color(0, 0, 0, (real_t)(0.82 * p_alpha)));
+}
+
+void TamakiDrawBatch::hold_body_layer(const PackedVector2Array &p_inner,
+		const PackedInt32Array &p_inner_offsets, const PackedVector2Array &p_outer,
+		const PackedInt32Array &p_outer_offsets, const PackedColorArray &p_body_colors,
+		const PackedColorArray &p_outer_white, const PackedColorArray &p_outer_tint,
+		const PackedColorArray &p_inner_tint, const PackedColorArray &p_inner_white,
+		const PackedColorArray &p_edge_colors, const PackedByteArray &p_has_tail,
+		const PackedByteArray &p_has_edge, double p_u, double p_v0, double p_v1) {
+	DrawBatch &b = batch_state(state)->batch;
+	const int count = MAX(0, MIN(p_inner_offsets.size(), p_outer_offsets.size()) - 1);
+	const Vector2 uv_in((real_t)p_u, (real_t)p_v0);
+	const Vector2 uv_out((real_t)p_u, (real_t)p_v1);
+	for (int i = 0; i < count; ++i) {
+		const int inner_start = CLAMP(p_inner_offsets[i], 0, p_inner.size());
+		const int inner_end = CLAMP(p_inner_offsets[i + 1], inner_start, p_inner.size());
+		const int outer_start = CLAMP(p_outer_offsets[i], 0, p_outer.size());
+		const int outer_end = CLAMP(p_outer_offsets[i + 1], outer_start, p_outer.size());
+		const int pairs = MIN(inner_end - inner_start, outer_end - outer_start);
+		if (pairs >= 2) {
+			const Color color = p_body_colors.is_empty() ? Color(1, 1, 1, 1)
+					: p_body_colors[MIN(i, p_body_colors.size() - 1)];
+			const int base = (int)b.pts.size();
+			for (int k = 0; k < pairs; ++k) {
+				b.pts.push_back(p_inner[inner_start + k]);
+				b.pts.push_back(p_outer[outer_start + k]);
+				b.cols.push_back(color);
+				b.cols.push_back(color);
+				b.uvs.push_back(uv_in);
+				b.uvs.push_back(uv_out);
+			}
+			for (int k = 0; k < pairs - 1; ++k) {
+				const int q = base + k * 2;
+				b.idx.push_back(q);
+				b.idx.push_back(q + 1);
+				b.idx.push_back(q + 2);
+				b.idx.push_back(q + 1);
+				b.idx.push_back(q + 3);
+				b.idx.push_back(q + 2);
+			}
+		}
+		const int outer_count = outer_end - outer_start;
+		if (outer_count >= 2) {
+			const Color white = p_outer_white.is_empty() ? Color(1, 1, 1, 1)
+					: p_outer_white[MIN(i, p_outer_white.size() - 1)];
+			const Color tint = p_outer_tint.is_empty() ? Color(1, 1, 1, 1)
+					: p_outer_tint[MIN(i, p_outer_tint.size() - 1)];
+			b.add_polyline(p_outer.ptr() + outer_start, outer_count, &white, 1, 2.0f, false);
+			b.add_polyline(p_outer.ptr() + outer_start, outer_count, &tint, 1, 1.0f, false);
+		}
+		const bool tail = i < p_has_tail.size() && p_has_tail[i] != 0;
+		const int inner_count = inner_end - inner_start;
+		if (tail && inner_count >= 2) {
+			const Color tint = p_inner_tint.is_empty() ? Color(1, 1, 1, 1)
+					: p_inner_tint[MIN(i, p_inner_tint.size() - 1)];
+			const Color white = p_inner_white.is_empty() ? Color(1, 1, 1, 1)
+					: p_inner_white[MIN(i, p_inner_white.size() - 1)];
+			b.add_polyline(p_inner.ptr() + inner_start, inner_count, &tint, 1, 3.0f, false);
+			b.add_polyline(p_inner.ptr() + inner_start, inner_count, &white, 1, 1.2f, false);
+		}
+		const bool edge = i < p_has_edge.size() && p_has_edge[i] != 0;
+		if (edge && pairs > 1) {
+			const Color color = p_edge_colors.is_empty() ? Color(1, 1, 1, 1)
+					: p_edge_colors[MIN(i, p_edge_colors.size() - 1)];
+			const Vector2 line[2] = { p_outer[outer_start], p_inner[inner_start] };
+			b.add_polyline(line, 2, &color, 1, 1.0f, false);
+			const Vector2 line2[2] = { p_outer[outer_end - 1], p_inner[inner_end - 1] };
+			b.add_polyline(line2, 2, &color, 1, 1.0f, false);
+		}
+	}
+}
+
+void TamakiDrawBatch::hold_cap_layer(const PackedVector2Array &p_a,
+		const PackedVector2Array &p_b, const PackedFloat64Array &p_fades,
+		const PackedColorArray &p_tints, const PackedByteArray &p_highlight, double p_band_w,
+		double p_outer_w, double p_ns, const Dictionary &p_atlas) {
+	DrawBatch &b = batch_state(state)->batch;
+	const int count = MIN(p_a.size(), p_b.size());
+	const Rect2 hold_uv = p_atlas.get("hold_cap", Rect2(0, 0, 1, 1));
+	const Vector2 white = p_atlas.get("white", Vector2(0.5, 0.5));
+	const Rect2 dot_uv = p_atlas.get("dot_core", Rect2(0, 0, 1, 1));
+	const Rect2 ring_uv = p_atlas.get("ring_line", Rect2(0, 0, 1, 1));
+	for (int i = 0; i < count; ++i) {
+		const double fade = p_fades.is_empty() ? 1.0 : p_fades[MIN(i, p_fades.size() - 1)];
+		const Color tint = p_tints.is_empty() ? Color(1, 1, 1, 1)
+				: p_tints[MIN(i, p_tints.size() - 1)];
+		const bool highlight = i < p_highlight.size() && p_highlight[i] != 0;
+		const Vector2 a = p_a[i];
+		const Vector2 c = p_b[i];
+		if (highlight) {
+			const Vector2 line[2] = { a, c };
+			const Color tint_line(tint.r, tint.g, tint.b, (real_t)(0.22 * fade));
+			const Color white_line(1, 1, 1, (real_t)(0.30 * fade));
+			b.add_polyline(line, 2, &tint_line, 1, (real_t)(30.0 * p_ns), false);
+			b.add_polyline(line, 2, &white_line, 1, (real_t)(24.0 * p_ns), false);
+		}
+		const Color cap_color(1, 1, 1, (real_t)fade);
+		const Vector2 points[2] = { a, c };
+		StripBuf buf;
+		build_band_strip_raw(points, 2, (real_t)(p_outer_w * 0.5), false,
+				(real_t)hold_uv.position.y, (real_t)(hold_uv.position.y + hold_uv.size.y),
+				(real_t)hold_uv.get_center().x, buf);
+		buf.cols.assign(buf.pts.size(), cap_color);
+		b.add_band(buf);
+		const Color core_color(tint.r, tint.g, tint.b, (real_t)(0.95 * fade));
+		build_band_strip_raw(points, 2, (real_t)(p_band_w * 0.31), false,
+				(real_t)white.y, (real_t)white.y, (real_t)white.x, buf);
+		buf.cols.assign(buf.pts.size(), core_color);
+		b.add_band(buf);
+		for (int k = 0; k < 2; ++k) {
+			batch_add_atlas_quad(b, points[k], Vector2((real_t)p_band_w, (real_t)p_band_w), dot_uv,
+					Color(tint.r, tint.g, tint.b, (real_t)(0.95 * fade)));
+			batch_add_atlas_quad(b, points[k], Vector2((real_t)p_band_w, (real_t)p_band_w), ring_uv,
+					Color(1, 1, 1, (real_t)(0.92 * fade)));
+		}
+		const Vector2 line[2] = { a + Vector2(0, (real_t)(-p_band_w * 0.18)),
+			c + Vector2(0, (real_t)(-p_band_w * 0.18)) };
+		const Color line_color(1, 1, (real_t)0.94, (real_t)(0.45 * fade));
+		b.add_polyline(line, 2, &line_color, 1, (real_t)(p_band_w * 0.18), false);
+	}
+}
+
+void TamakiDrawBatch::pops_layer(const PackedVector2Array &p_points,
+		const PackedInt32Array &p_offsets, const PackedVector2Array &p_centers,
+		const PackedFloat64Array &p_ages, const PackedFloat64Array &p_secs,
+		const PackedFloat64Array &p_widths,
+		const PackedFloat64Array &p_caps, const PackedColorArray &p_colors,
+		double p_scale_max, double p_flash_sec) {
+	DrawBatch &b = batch_state(state)->batch;
+	const int pops = MAX(0, p_offsets.size() - 1);
+	std::vector<Vector2> scaled;
+	std::vector<Vector2> centers;
+	std::vector<real_t> radii;
+	std::vector<Color> tints;
+	for (int i = 0; i < pops; ++i) {
+		const int start = CLAMP(p_offsets[i], 0, p_points.size());
+		const int end = CLAMP(p_offsets[i + 1], start, p_points.size());
+		const int count = end - start;
+		if (count < 2) {
+			continue;
+		}
+		const double age = i < p_ages.size() ? p_ages[i] : 0.0;
+		const double sec = i < p_secs.size() ? p_secs[i] : 0.24;
+		const double t = CLAMP(sec > 0.0 ? age / sec : 1.0, 0.0, 1.0);
+		const double alpha = 1.0 - t;
+		if (alpha <= 0.01) {
+			continue;
+		}
+		const double scale = 1.0 + (p_scale_max - 1.0) * (1.0 - std::pow(1.0 - t, 2.0));
+		const Color color = p_colors.is_empty() ? Color(1, 1, 1, 1)
+				: p_colors[MIN(i, p_colors.size() - 1)];
+		const double width = (i < p_widths.size() ? p_widths[i] : 1.0) * scale;
+		const double cap = (i < p_caps.size() ? p_caps[i] : 1.0) * scale;
+		const double flash = CLAMP(1.0 - (p_flash_sec > 0.0 ? age / p_flash_sec : 1.0), 0.0, 1.0);
+		scaled.resize(count);
+		const Vector2 center = i < p_centers.size() ? p_centers[i] : p_points[start];
+		for (int k = 0; k < count; ++k) {
+			scaled[k] = center + (p_points[start + k] - center) * (real_t)scale;
+		}
+		// 三层 AA 折线：黑边、白边、色芯（顺序与 _aa_stack 相同）。
+		const Color black(Color(0, 0, 0, 0.55 * alpha));
+		const Color white(Color(1, 1, 1, 0.92 * alpha));
+		const Color core(color.r, color.g, color.b, (real_t)(0.94 * alpha));
+		const real_t stroke_widths[3] = { (real_t)(width + 5.0 * scale), (real_t)width,
+			(real_t)MAX(3.0, width * 0.62) };
+		const Color stroke_colors[3] = { black, white, core };
+		for (int s = 0; s < 3; ++s) {
+			b.add_polyline(scaled.data(), count, &stroke_colors[s], 1, stroke_widths[s], true);
+		}
+		// 两端圆头（黑/白/色）与中心点。
+		centers.clear();
+		radii.clear();
+		tints.clear();
+		const Vector2 ends[2] = { scaled[0], scaled[count - 1] };
+		for (int e = 0; e < 2; ++e) {
+			centers.push_back(ends[e]);
+			centers.push_back(ends[e]);
+			centers.push_back(ends[e]);
+			radii.push_back((real_t)(cap * 2.0));
+			radii.push_back((real_t)(cap * 1.58));
+			radii.push_back((real_t)cap);
+			tints.push_back(Color(0, 0, 0, 0.66 * alpha));
+			tints.push_back(Color(1, 1, 1, 0.94 * alpha));
+			tints.push_back(Color(color.r, color.g, color.b, 0.95 * alpha));
+		}
+		const Vector2 middle = scaled[count / 2];
+		centers.push_back(middle);
+		centers.push_back(middle);
+		centers.push_back(middle);
+		radii.push_back((real_t)(cap * 1.33));
+		radii.push_back((real_t)cap);
+		radii.push_back((real_t)(cap * 0.5));
+		tints.push_back(Color(0, 0, 0, 0.55 * alpha));
+		tints.push_back(Color(1, 1, 1, 0.96 * alpha));
+		tints.push_back(Color(color.r, color.g, color.b, alpha));
+		for (int c = 0; c < (int)centers.size(); ++c) {
+			batch_add_circle(b, centers[c], radii[c], tints[c]);
+		}
+		if (flash > 0.0) {
+			const Color flash_color(1, 1, 1, 0.50 * flash);
+			b.add_polyline(scaled.data(), count, &flash_color, 1,
+					(real_t)MAX(2.0, width * 0.30), true);
+		}
+	}
+}
+
 void TamakiDrawBatch::quads(const PackedVector2Array &p_points, const PackedColorArray &p_colors,
 		const Vector2 &p_uv_min, const Vector2 &p_uv_max) {	const int count = p_points.size() / 4;
 	if (count < 1) {
@@ -2099,6 +2530,23 @@ void TamakiDrawBatch::_bind_methods() {
 			&TamakiDrawBatch::quads);
 	ClassDB::bind_method(D_METHOD("quads_spans", "points", "counts", "colors", "uv_min", "uv_max"),
 			&TamakiDrawBatch::quads_spans);
+	ClassDB::bind_method(D_METHOD("star", "point", "radius", "color", "alpha"),
+			&TamakiDrawBatch::star);
+	ClassDB::bind_method(D_METHOD("hold_body_layer", "inner", "inner_offsets", "outer",
+			"outer_offsets", "body_colors", "outer_white", "outer_tint", "inner_tint",
+			"inner_white", "edge_colors", "has_tail", "has_edge", "u", "v0", "v1"),
+			&TamakiDrawBatch::hold_body_layer);
+	ClassDB::bind_method(D_METHOD("hold_cap_layer", "a", "b", "fades", "tints", "highlight",
+			"band_w", "outer_w", "ns", "atlas"), &TamakiDrawBatch::hold_cap_layer);
+	ClassDB::bind_method(D_METHOD("note_layer", "ring", "gaps", "starts", "spans", "steps",
+			"scales", "kinds", "tints", "alphas", "link_a", "link_b", "partner_alphas",
+			"core_half", "edge_half", "band_width", "glow", "glow_mul", "white_u", "white_v",
+			"edge_u", "edge_v0", "edge_v1", "link_width", "cap_scale", "glyphs",
+			"ring_transform", "camera_transform", "projection", "viewport_size"),
+			&TamakiDrawBatch::note_layer);
+	ClassDB::bind_method(D_METHOD("pops_layer", "points", "offsets", "centers", "ages", "secs",
+			"widths", "caps", "colors", "scale_max", "flash_sec"),
+			&TamakiDrawBatch::pops_layer);
 	ClassDB::bind_method(D_METHOD("quad", "points", "uvs", "color"), &TamakiDrawBatch::quad);
 	ClassDB::bind_method(D_METHOD("quad_transformed", "center", "size", "angle", "uv", "color"),
 			&TamakiDrawBatch::quad_transformed);

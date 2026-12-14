@@ -590,6 +590,8 @@ func _apply_preview_settings(preview: Preview3D) -> void:
 				preview.path_style = value
 			"show_hud":
 				preview.show_hud = value != "off" and value != "false" and value != "0"
+			"show_notes":
+				preview.show_notes = value != "off" and value != "false" and value != "0"
 			"show_perfect_fx":
 				preview.show_perfect_fx = value != "off" and value != "false" and value != "0"
 			"bar_lines":

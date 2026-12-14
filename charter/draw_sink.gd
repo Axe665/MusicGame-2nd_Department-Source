@@ -400,6 +400,81 @@ func arcs(centers: PackedVector2Array, radii: PackedFloat64Array,
 	return true
 
 
+## Path 星头：三层五角星 + 中心圆，一次追加。
+func star(point: Vector2, radius: float, color: Color, alpha: float) -> bool:
+	if _batch == null or _moved or radius <= 0.0:
+		return false
+	_bind(atlas["tex"])
+	_batch.star(point, radius, color, alpha)
+	return true
+
+
+## 一整层 Hold 身体：成对条带 + 外/内弧线 + 两侧径向边，一次提交。
+func hold_body_layer(inner: PackedVector2Array, inner_offsets: PackedInt32Array,
+		outer: PackedVector2Array, outer_offsets: PackedInt32Array,
+		body_colors: PackedColorArray, outer_white: PackedColorArray,
+		outer_tint: PackedColorArray, inner_tint: PackedColorArray,
+		inner_white: PackedColorArray, edge_colors: PackedColorArray,
+		has_tail: PackedByteArray, has_edge: PackedByteArray, section: String) -> bool:
+	if _batch == null or _moved or inner_offsets.size() < 2 or outer_offsets.size() < 2:
+		return false
+	var tile := _section(section)
+	_bind(atlas["tex"])
+	_batch.hold_body_layer(inner, inner_offsets, outer, outer_offsets, body_colors,
+		outer_white, outer_tint, inner_tint, inner_white, edge_colors, has_tail, has_edge,
+		tile.get_center().x, tile.position.y, tile.end.y)
+	return true
+
+
+## 一整层 Hold 头/尾：高亮线 + 白边/色芯 + 两端盘环 + 上沿高光。
+func hold_cap_layer(a: PackedVector2Array, b: PackedVector2Array,
+		fades: PackedFloat64Array, tints: PackedColorArray, highlight: PackedByteArray,
+		band_w: float, outer_w: float, ns: float) -> bool:
+	if _batch == null or _moved or a.is_empty():
+		return false
+	var atlas_data := {
+		"hold_cap": _section("hold_cap"),
+		"white": _white().get_center(),
+		"dot_core": _section("dot_core"),
+		"ring_line": _section("ring_line"),
+	}
+	_bind(atlas["tex"])
+	_batch.hold_cap_layer(a, b, fades, tints, highlight, band_w, outer_w, ns, atlas_data)
+	return true
+
+
+## 整层音符：采样条带 + 菱形；返回需要 MultiMesh 提交的圆头参数。
+func note_layer(ring: PackedVector2Array, gaps: PackedByteArray, starts: PackedFloat64Array,
+		spans: PackedFloat64Array, steps: PackedInt32Array, scales: PackedFloat64Array,
+		kinds: PackedInt32Array, tints: PackedColorArray, alphas: PackedFloat64Array,
+		link_a: PackedVector2Array, link_b: PackedVector2Array,
+		partner_alphas: PackedFloat64Array, core_half: float, edge_half: float,
+		band_width: float, glow: float, glow_mul: float, white_u: float, white_v: float,
+		edge_u: float, edge_v0: float, edge_v1: float, link_width: float, cap_scale: float,
+		glyphs: Dictionary, ring_transform: Transform3D, camera_transform: Transform3D,
+		projection: Projection, viewport_size: Vector2) -> Dictionary:
+	if _batch == null or _moved or starts.is_empty():
+		return {}
+	_bind(atlas["tex"])
+	return _batch.note_layer(ring, gaps, starts, spans, steps, scales, kinds, tints, alphas,
+		link_a, link_b, partner_alphas, core_half, edge_half, band_width, glow, glow_mul,
+		white_u, white_v, edge_u, edge_v0, edge_v1, link_width, cap_scale, glyphs,
+		ring_transform, camera_transform, projection, viewport_size)
+
+
+## 一层的命中爆点（Tap/Hold）：整条胶囊 + 三圈端点 + 中心点 + 白闪。
+func pops_layer(points: PackedVector2Array, offsets: PackedInt32Array,
+		centers: PackedVector2Array, ages: PackedFloat64Array, secs: PackedFloat64Array,
+		widths: PackedFloat64Array, caps: PackedFloat64Array, colors: PackedColorArray,
+		scale_max: float, flash_sec: float) -> bool:
+	if _batch == null or _moved or points.is_empty() or offsets.size() < 2:
+		return false
+	_bind(atlas["tex"])
+	_batch.pops_layer(points, offsets, centers, ages, secs, widths, caps, colors, scale_max,
+		flash_sec)
+	return true
+
+
 ## 当前图集里某段的 u 中心 / v 区间（整层条带调用方取采样列）。
 func section_u(section: String) -> float:
 	return _section(section).get_center().x
