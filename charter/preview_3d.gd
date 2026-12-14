@@ -448,6 +448,45 @@ class PathChevron:
 	var direction: Vector2
 
 
+## 每颗音符的静态数据（只随谱面版本 / 流速 / 画质变化，不随播放时间、判定状态或组透明度变）。
+## 以前 _draw_notes / _draw_holds / _draw_paths 每帧每颗都要重算 target_ms / travel_ms / spawn。
+class NoteStaticState:
+	## 建表时的音符字段快照：直接改 Note（不 bump chart.version 的测试/脚本）也能自愈。
+	var snap_beat: float = 0.0
+	var snap_end_beat: float = 0.0
+	var snap_group: int = 0
+	var snap_type: String = ""
+	var snap_hs: float = 1.0
+	var snap_width: float = 0.0
+	var snap_size_ratio: float = 1.0
+	var snap_sized: bool = false
+	var snap_angle: float = 0.0
+	var snap_center_u: float = 0.0
+	var snap_color: int = 0
+	var snap_custom: bool = false
+	var snap_custom_color: Color = Color.WHITE
+	var target_ms: float = 0.0
+	var start_ms: float = 0.0
+	var span_ms: float = 1000.0
+	var speed: float = 1.0
+	var spawn_beat: float = 0.0
+	var fall_beat: float = 0.0
+	var bpm: float = 120.0
+	var end_bpm: float = 120.0
+	var kind: int = -1
+	var width: float = 0.0
+	var angle: float = 0.0
+	var steps: int = 16
+	var tint: Color = Color.WHITE
+	var hold_ready: bool = false
+	var hold_width: float = 4.0
+	var hold_half: float = 2.0
+	var hold_steps: int = 8
+	var hold_duration: float = 0.001
+	var hold_read: float = 0.001
+	var end_fade: float = 0.0
+
+
 ## 字体/贴图预热层：在 READY 后面画一遍所有判定字，把字形栅格化从首次命中挪走。
 ## 0.1% 透明度 + z_index -100，正常画面里不可见；READY 层会完全盖住它。
 class TextWarmup extends Control:
@@ -552,6 +591,18 @@ var _overlap_paths: Array[Note] = []
 var _overlap_any: bool = false
 var _sorted_notes_chart: Chart = null
 var _sorted_notes_stamp: int = -1
+## 每颗音符的静态时序/外观缓存：按 chart 身份 + version + 流速/画质失效；live 拖动按音符擦除。
+var _note_static_chart: Chart = null
+var _note_static_version: int = -1
+var _note_static_flow: float = 0.0
+var _note_static_fall: float = 0.0
+var _note_static_fine: bool = true
+var _note_static_cache: Dictionary = {}
+## 当前拍 → 谱面毫秒的单格缓存：同一帧所有音符共用一次 beat_to_chart_ms。
+var _chart_ms_chart: Chart = null
+var _chart_ms_version: int = -1
+var _chart_ms_beat: float = NAN
+var _chart_ms_value: float = 0.0
 var _group_ratio_chart: Chart = null
 var _group_ratio_version: int = -1
 var _group_ratio_value: float = 1.0
@@ -2145,6 +2196,7 @@ func clear_note_states() -> void:
 
 func _on_chart_changed() -> void:
 	warm_path_index()
+	_invalidate_note_static()
 	_sorted_notes_chart = null
 	path_cuts.clear()
 	path_sector_cuts.clear()
@@ -2179,7 +2231,14 @@ func _on_chart_live_changed() -> void:
 	# 只有被拖的那几颗变了：排序缓存按新拍就地换位，1 万音符的整表重排留在松手后。
 	if not full and _apply_live_moved_notes(moved):
 		_sorted_notes_stamp = get_chart()._note_stamp()
+	if full:
+		_invalidate_note_static()
+	else:
+		for note in moved:
+			if note is Note:
+				_note_static_cache.erase(note)
 	if path_moved:
+		_invalidate_note_static()
 		path_cuts.clear()
 		path_sector_cuts.clear()
 		_path_sector_cache.clear()
@@ -5453,7 +5512,7 @@ func _visible_paths(chart: Chart, beat: float) -> Array[Note]:
 	var first: int = _path_prefix_end.bsearch(beat)
 	var timing: TimingMap = chart.timing
 	var latest_head: float = timing.chart_ms_to_beat(
-		timing.beat_to_chart_ms(beat) + _pre_read_ms(chart) * _max_group_speed_ratio(chart)) + 0.000001
+		_chart_ms_at(chart, beat) + _pre_read_ms(chart) * _max_group_speed_ratio(chart)) + 0.000001
 	for i in range(first, _path_index.size()):
 		var entry: VisiblePath = _path_index[i]
 		if entry.first_beat > latest_head:
@@ -5461,8 +5520,9 @@ func _visible_paths(chart: Chart, beat: float) -> Array[Note]:
 		if entry.last_beat < beat:
 			continue
 		for part in entry.parts:
-			var spawn_beat := _spawn_beat(chart, part.beat, part.group_id)
-			var tail_beat := part.end_beat + path_visible_past_beats(chart.timing.bpm_at(part.end_beat))
+			var part_state := _note_static(chart, part)
+			var spawn_beat := part_state.spawn_beat
+			var tail_beat := part.end_beat + path_visible_past_beats(part_state.end_bpm)
 			if beat > tail_beat or beat < spawn_beat:
 				continue
 			if entry.note == null:
@@ -5660,7 +5720,7 @@ func _draw_paths(canvas: DrawSink, chart: Chart, t: float, _pre: float) -> void:
 		selected_note = _app.get_selected_note()
 	var projection_key: String = "%s|%s|%s" % [_mesh_key(chart, t), _last_view_key, size]
 	_path_setup_stamp = "%d|%.4f|%.4f" % [chart.version, flow_scale, chart.note_fall_ms()]
-	_path_now_ms = chart.timing.beat_to_chart_ms(t)
+	_path_now_ms = _chart_ms_at(chart, t)
 	# 环心一帧只投一次；以前每条 Path 在自己的分支里各算一遍。
 	var screen_center := project_design(Vector2.ZERO)
 	# 重叠明度档按叠放顺序分配；活跃 Path 永远 0 档（最亮）并最后绘制。
@@ -6268,7 +6328,8 @@ func _draw_one_path(canvas: DrawSink, chart: Chart, note: Note, t: float, projec
 	var state_beat := float(head_state.get("beat", note.beat))
 	var head_hit := bool(head_state.get("hit", true))
 	var fade_start := maxf(note.beat, state_beat) if head_hit else state_beat
-	var fade_beats := 0.3 * chart.timing.bpm_at(note.beat) / 60.0
+	var note_static: NoteStaticState = _note_static(chart, note)
+	var fade_beats := 0.3 * note_static.bpm / 60.0
 	var head_alpha := 1.0 - clampf((t - fade_start) / maxf(0.001, fade_beats), 0.0, 1.0)
 	# 假装饰星：轨迹常驻，星头从落点淡入后一直亮着。
 	# 关掉轨迹：星头像 Tap 一样落下并淡出，没有轨迹参与。
@@ -6320,7 +6381,7 @@ func _draw_one_path(canvas: DrawSink, chart: Chart, note: Note, t: float, projec
 		if ball_dim > 0.001 and _valid_point(point):
 			var direction := _path_head_tangent(chart, note, t, rel, point)
 			# 命中后的 0.24s 内球里先保留星星，让爆点看得清；打空的头保持原来的箭头。
-			var pop_window := NOTE_POP_SEC * chart.timing.bpm_at(note.beat) / 60.0
+			var pop_window := NOTE_POP_SEC * note_static.bpm / 60.0
 			if head_hit and _path_head_state.has(note.id) and t < note.beat + pop_window:
 				direction = Vector2.ZERO
 			elif t < note.beat + wait:
@@ -6881,14 +6942,15 @@ func _draw_hold_sector(canvas: DrawSink, chart: Chart, note: Note, t: float, pre
 	# 头部（外缘）在 pre 拍内从圆心走到环上，尾部（内缘）晚 duration 拍跟随，
 	# 所以看起来是匀速下落，而不是"先快速长出来再慢慢收"。
 	# part 0 = 身体，1 = 头/尾/高亮；分两遍画，同角度的 Hold 头永远压在身体上层。
-	var width := maxf(4.0, note.arc_width())
-	var half := width * 0.5
-	var steps := clampi(int(width / 3.0), 8, 48)
-	var duration := maxf(0.001, note.duration())
-	var head_start := _spawn_beat(chart, note.beat, note.group_id)
-	var read := maxf(0.001, note.beat - head_start)
+	var st := _hold_static(chart, note)
+	var width := st.hold_width
+	var half := st.hold_half
+	var steps := st.hold_steps
+	var duration := st.hold_duration
+	var head_start := st.spawn_beat
+	var read := st.hold_read
 	# 视觉头和尾都要跟判定带一样吃 hs；否则 HS≠1 的导入谱上，头会画在判定位置后面。
-	var speed := note.speed_scale()
+	var speed := st.speed
 	var outer_scale := clampf((t - head_start) / read * speed, 0.0, 1.0)
 	var inner_scale := clampf((t - note.beat - duration + read) / read * speed, 0.0, 1.0)
 	# 尾端压到环上（inner_scale 到 1）后不再返回：退化成零宽的最后一帧要留着，
@@ -7085,17 +7147,18 @@ func _draw_holds(canvas: DrawSink, chart: Chart, t: float, pre: float) -> void:
 		var note: Note = cache[i]
 		if note.type != "hold":
 			continue
-		var fade_beats := end_fade_beats(chart.timing.bpm_at(note.beat))
-		if t >= _spawn_beat(chart, note.beat, note.group_id) and t <= note.end_beat + maxf(0.3, fade_beats):
+		var st := _hold_static(chart, note)
+		if t >= st.spawn_beat and t <= note.end_beat + maxf(0.3, st.end_fade):
 			visible.append(note)
 	var draw: Dictionary = {}
 	var next_id := -1
 	var next_lead := INF
 	for note in visible:
+		var st := _hold_static(chart, note)
 		var state := note_state(note.id)
-		var tint := _note_tint(note, UITheme.HOLD)
+		var tint := st.tint
 		var group_mul := chart.group_alpha(note.group_id) / 255.0
-		var fade_beats := end_fade_beats(chart.timing.bpm_at(note.beat))
+		var fade_beats := st.end_fade
 		var fade := 1.0
 		if state == "hit":
 			fade = clampf(1.0 - (t - float(note_state_beats.get(note.id, note.end_beat))) / fade_beats, 0.0, 1.0)
@@ -7204,33 +7267,20 @@ func _draw_notes_native(canvas: DrawSink, chart: Chart, t: float,
 	var link_a := PackedVector2Array()
 	var link_b := PackedVector2Array()
 	var partner_alphas := PackedFloat64Array()
+	var current_ms := _chart_ms_at(chart, t)
 	for note in visible:
 		if note_is_retired(note_state(note.id)):
 			continue
-		var kind := 0
-		var angle := note.angle
-		var width := 0.0
-		match note.type:
-			"tap":
-				width = note.arc_width()
-			"anchor":
-				kind = 1
-				width = note.anchor_width()
-			"bell":
-				kind = 2
-				angle = note.center_u * 360.0
-				width = note.bell_width()
-			_:
-				continue
+		var st: NoteStaticState = _note_static(chart, note)
+		var kind := st.kind
+		if kind < 0:
+			continue
+		var angle := st.angle
+		var width := st.width
 		# 零宽 Tap 只画一个点，交回旧路径。
 		if width <= 0.05:
 			return false
-		var tint: Color = UITheme.PINK
-		match kind:
-			1:
-				tint = note.resolved_color(chart, UITheme.VIOLET)
-			2:
-				tint = note.resolved_color(chart, UITheme.KEY_YELLOW)
+		var tint: Color = st.tint
 		var alpha: float = chart.group_alpha(note.group_id) / 255.0
 		var partner_alpha := 0.0
 		var la := Vector2(INF, INF)
@@ -7250,8 +7300,8 @@ func _draw_notes_native(canvas: DrawSink, chart: Chart, t: float,
 					partner_alpha = chart.group_alpha(partner.group_id) / 255.0
 		starts.append(angle - width * 0.5)
 		spans.append(width)
-		steps.append(clampi(int(width / (4.0 if note_detail_fine else 6.0)), 16, 96))
-		scales.append(_note_visual_radius(note, t))
+		steps.append(st.steps)
+		scales.append(_note_visual_radius_state(note, st, current_ms))
 		kinds.append(kind)
 		tints.append(tint)
 		alphas.append(alpha)
@@ -7279,10 +7329,11 @@ func _draw_notes_native(canvas: DrawSink, chart: Chart, t: float,
 		if note.type != "bell" 				or not bool(path_judgement_states.get(note.id, {}).get("sweep_chain", false)):
 			continue
 		var alpha := chart.group_alpha(note.group_id) / 255.0
+		var st: NoteStaticState = _note_static(chart, note)
 		var halo := _bell_ring_point(chart, note.center_u * 360.0, t,
-			_note_visual_radius(note, t))
+			_note_visual_radius_state(note, st, current_ms))
 		if halo.is_finite():
-			var tint: Color = note.resolved_color(chart, UITheme.KEY_YELLOW)
+			var tint: Color = st.tint
 			canvas.draw_arc(halo, BELL_CHAIN_TOLERANCE * ns, 0.0, TAU, 64,
 				Color(tint.r, tint.g, tint.b, 0.2 * alpha), 1.6, true)
 	var centers: PackedVector2Array = result["centers"]
@@ -7308,7 +7359,7 @@ func _collect_draw_notes(chart: Chart, t: float, tail_beats: float, out: Array[N
 		var note: Note = cache[i]
 		if note.type in ["path", "hold", "seek"]:
 			continue
-		if t < _spawn_beat(chart, note.beat, note.group_id) or t > note.beat + tail_beats:
+		if t < _note_static(chart, note).spawn_beat or t > note.beat + tail_beats:
 			continue
 		var rank := _note_layer_rank(note.type)
 		var at := out.size()
@@ -7550,7 +7601,7 @@ func _draw_seeks(canvas: Control, chart: Chart, t: float) -> void:
 	var cursor: Vector2 = auto_cursor if auto_cursor.is_finite() else mouse_screen
 	_notes_around(chart, t, 2.0, 0.5, _seek_draw_notes)
 	for note in _seek_draw_notes:
-		if note.type != "seek" or t < _spawn_beat(chart, note.beat, note.group_id):
+		if note.type != "seek" or t < _note_static(chart, note).spawn_beat:
 			continue
 		var state: String = note_state(note.id)
 		var state_beat: float = float(note_state_beats.get(note.id, note.beat))
@@ -7603,7 +7654,7 @@ func _seek_previews(chart: Chart, beat: float) -> Array[Dictionary]:
 		var alpha: float = chart.group_alpha(note.group_id) / 255.0
 		if alpha <= 0.0 or note_is_retired(note_state(note.id)):
 			continue
-		var spawn_beat: float = _spawn_beat(chart, note.beat, note.group_id)
+		var spawn_beat: float = _note_static(chart, note).spawn_beat
 		var preview_start: float = spawn_beat - chart.timing.bar_length_at(note.beat)
 		if beat < preview_start or beat >= spawn_beat:
 			continue
@@ -10327,13 +10378,126 @@ func _drag_text(pos: Vector2) -> void:
 	_redraw_all()
 
 
+func _invalidate_note_static() -> void:
+	_note_static_cache.clear()
+	_note_static_chart = null
+	_note_static_version = -1
+
+
+## 同一帧里所有音符共享 t 的毫秒换算；timing/version 变了就重算。
+func _chart_ms_at(chart: Chart, beat: float) -> float:
+	if _chart_ms_chart == chart and _chart_ms_version == chart.version \
+			and _chart_ms_beat == beat:
+		return _chart_ms_value
+	var ms: float = chart.timing.beat_to_chart_ms(beat)
+	_chart_ms_chart = chart
+	_chart_ms_version = chart.version
+	_chart_ms_beat = beat
+	_chart_ms_value = ms
+	return ms
+
+
+func _note_static(chart: Chart, note: Note) -> NoteStaticState:
+	var fall_ms := chart.note_fall_ms()
+	if _note_static_chart != chart or _note_static_version != chart.version \
+			or _note_static_flow != flow_scale or _note_static_fall != fall_ms \
+			or _note_static_fine != note_detail_fine:
+		_note_static_cache.clear()
+		_note_static_chart = chart
+		_note_static_version = chart.version
+		_note_static_flow = flow_scale
+		_note_static_fall = fall_ms
+		_note_static_fine = note_detail_fine
+	var state: NoteStaticState = _note_static_cache.get(note)
+	if state != null:
+		return state
+	state = NoteStaticState.new()
+	state.snap_beat = note.beat
+	state.snap_end_beat = note.end_beat
+	state.snap_group = note.group_id
+	state.snap_type = note.type
+	state.snap_hs = note.hs
+	state.snap_width = note.width
+	state.snap_size_ratio = note.size_ratio
+	state.snap_sized = note.sized
+	state.snap_angle = note.angle
+	state.snap_center_u = note.center_u
+	state.snap_color = note.color
+	state.snap_custom = note.has_custom_color
+	state.snap_custom_color = note.custom_color
+	var pre_ms := _pre_read_ms(chart, note.beat)
+	var travel_ms := _group_travel_ms(chart, note.beat, note.group_id, pre_ms)
+	var target_ms: float = chart.timing.beat_to_chart_ms(note.beat)
+	state.target_ms = target_ms
+	state.span_ms = maxf(0.001, maxf(0.0, travel_ms))
+	state.start_ms = target_ms - state.span_ms
+	state.speed = note.speed_scale()
+	state.spawn_beat = chart.timing.chart_ms_to_beat(target_ms - maxf(0.0, travel_ms))
+	var fall_travel := _group_travel_ms(chart, note.beat, note.group_id, minf(pre_ms, 500.0))
+	state.fall_beat = chart.timing.chart_ms_to_beat(target_ms - maxf(0.0, fall_travel))
+	state.bpm = chart.timing.bpm_at(note.beat)
+	state.end_bpm = chart.timing.bpm_at(note.end_beat)
+	match note.type:
+		"tap":
+			state.kind = 0
+			state.width = note.arc_width()
+			state.angle = note.angle
+			state.tint = UITheme.PINK
+		"anchor":
+			state.kind = 1
+			state.width = note.anchor_width()
+			state.angle = note.angle
+			state.tint = note.resolved_color(chart, UITheme.VIOLET)
+		"bell":
+			state.kind = 2
+			state.angle = note.center_u * 360.0
+			state.width = note.bell_width()
+			state.tint = note.resolved_color(chart, UITheme.KEY_YELLOW)
+		"hold":
+			state.kind = -1
+			state.tint = note.resolved_color(chart, UITheme.HOLD)
+		_:
+			state.kind = -1
+	if state.kind >= 0:
+		state.steps = clampi(int(state.width / (4.0 if note_detail_fine else 6.0)), 16, 96)
+	_note_static_cache[note] = state
+	return state
+
+
+func _hold_static(chart: Chart, note: Note) -> NoteStaticState:
+	var state := _note_static(chart, note)
+	if not state.hold_ready:
+		state.hold_ready = true
+		state.hold_width = maxf(4.0, note.arc_width())
+		state.hold_half = state.hold_width * 0.5
+		state.hold_steps = clampi(int(state.hold_width / 3.0), 8, 48)
+		state.hold_duration = maxf(0.001, note.duration())
+		state.hold_read = maxf(0.001, note.beat - state.spawn_beat)
+		state.end_fade = end_fade_beats(state.bpm)
+	return state
+
+
 ## 音符下落进度：HS 越大越早冲到判定环，只影响该音符自身。
-func _note_progress(chart: Chart, note: Note, t: float) -> float:
-	var progress := _approach(chart, note.beat, t, note.group_id)
-	var speed := note.speed_scale()
-	if absf(speed - 1.0) > 0.001:
-		progress = clampf(progress * speed, 0.0, 1.0)
+func _note_progress_state(note: Note, state: NoteStaticState, current_ms: float) -> float:
+	var progress := clampf((current_ms - state.start_ms) / state.span_ms, 0.0, 1.0)
+	if absf(state.speed - 1.0) > 0.001:
+		progress = clampf(progress * state.speed, 0.0, 1.0)
 	return progress
+
+
+func _note_progress(chart: Chart, note: Note, t: float) -> float:
+	var state := _note_static(chart, note)
+	# 直接改 Note（测试/脚本）不走 version：这里核对字段快照，命中不了就重建。
+	if state.snap_beat != note.beat or state.snap_end_beat != note.end_beat \
+			or state.snap_group != note.group_id or state.snap_type != note.type \
+			or state.snap_hs != note.hs or state.snap_width != note.width \
+			or state.snap_size_ratio != note.size_ratio or state.snap_sized != note.sized \
+			or state.snap_angle != note.angle or state.snap_center_u != note.center_u \
+			or state.snap_color != note.color or state.snap_custom != note.has_custom_color \
+			or state.snap_custom_color != note.custom_color:
+		_note_static_cache.erase(note)
+		state = _note_static(chart, note)
+	return _note_progress_state(note, state, _chart_ms_at(chart, t))
 
 
 ## 音符视觉半径倍率：出生半径（spawn）+ 落点弹跳（bounce）。返回可 > 1，表示越过判定环外侧。
@@ -10347,6 +10511,10 @@ func _note_radius_scale(note: Note, progress: float) -> float:
 
 
 ## 音符当前半径：出生 1/6 → 判定拍 1（含 spawn / bounce）。
+func _note_visual_radius_state(note: Note, state: NoteStaticState, current_ms: float) -> float:
+	return maxf(0.0, _note_radius_scale(note, _note_progress_state(note, state, current_ms)))
+
+
 func _note_visual_radius(note: Note, beat: float) -> float:
 	var chart := get_chart()
 	if chart == null:
