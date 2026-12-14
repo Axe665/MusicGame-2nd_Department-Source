@@ -197,7 +197,7 @@ func _scenario_list() -> Array[String]:
 		return ["editor_idle", "editor_scrub", "editor_drag", "editor_zoom",
 			"ring_idle", "ring_scrub", "ring_playback", "ring_all_zoom", "ring_key_drag",
 			"playtest", "playtest_swipe", "playtest_fx", "pause",
-			"results", "storyboard", "browser", "calibration"]
+			"results", "storyboard", "storyboard_editor", "browser", "calibration"]
 	var result: Array[String] = []
 	for name in requested.split(",", false):
 		result.append(name)

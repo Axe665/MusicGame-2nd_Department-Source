@@ -17,6 +17,7 @@
 - 拍号分母固定为 4；3/8、6/8 需要后续扩展 BeatUnit。
 - 3D 预览中，环、舞台和刻度是 GPU 网格，音符和 HUD 仍是 2D 叠加层。这是为了保证编辑精度做的取舍。旧机器或集成显卡可以在「视图」页关闭 3D 环网格，回退到投影环线。
 - 示例音频（`audio/demo_click.wav`）是脚本生成的节拍点击轨，不是正式曲目，可以在「谱面」页替换音频路径。
+- macOS 没有 `addons/tamaki_draw` / `addons/tamaki_hitmix` 的预编译库：`NativeDraw.available()` 返回 false，几何与 2D 绘制自动回退到 GDScript 实现（输出一致，帧时间更高），打击音回退到播放器池。
 
 ## 试玩
 
