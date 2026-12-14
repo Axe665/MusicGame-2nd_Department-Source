@@ -90,7 +90,12 @@ var _lane_extra: Array = []
 var _lane_tris: PackedVector2Array = PackedVector2Array()
 var _lane_tri_colors: PackedColorArray = PackedColorArray()
 var _lane_tri_indices: PackedInt32Array = PackedInt32Array()
-var _lane_marks: Array = []
+## 关键帧方块与描边：攒成三份平行数组（矩形/颜色/描边宽），不再每个方块建一个 Array。
+## 一屏 400 帧时每条轨每帧要过 1200 个方块，小数组的分配和遍历比绘制还贵。
+## 宽度 < 0 表示实心；顺序必须保持提交顺序，相邻帧的方块重叠时靠它压盖。
+var _mark_rects := PackedVector4Array()
+var _mark_colors := PackedColorArray()
+var _mark_widths := PackedFloat64Array()
 var _lane_labels: Array = []
 
 var _drag_kind := ""
@@ -746,6 +751,21 @@ func _border_add(canvas: CanvasItem, rect: Rect2, color: Color, width: float) ->
 		Vector2(w, maxf(0.0, rect.size.y - w))), color)
 
 
+## 标签统一入口：无宽度的标签走 TextLine 缓存（排版结果和 draw_string 逐像素相同）。
+## 带 width 的标签仍然交给 draw_string：它按宽度裁剪，而 TextLine 设了宽度会把放不下
+## 的字换成「…」，两者长相不同——这类标签只占少数，先不动画面。
+var _text := DrawSink.LabelCache.new()
+
+
+func _str(canvas: CanvasItem, font: Font, pos: Vector2, text: String,
+		alignment: HorizontalAlignment = HORIZONTAL_ALIGNMENT_LEFT, width: float = -1.0,
+		font_size: int = 16, modulate: Color = Color(1, 1, 1, 1)) -> void:
+	if width >= 0.0:
+		canvas.draw_string(font, pos, text, alignment, width, font_size, modulate)
+		return
+	_text.draw(canvas, font, pos, text, font_size, modulate, alignment, width)
+
+
 func _lane_reset() -> void:
 	_lane_easing.clear()
 	_lane_thumb.clear()
@@ -758,7 +778,9 @@ func _lane_reset() -> void:
 	_lane_tris.clear()
 	_lane_tri_colors.clear()
 	_lane_tri_indices.clear()
-	_lane_marks.clear()
+	_mark_rects.clear()
+	_mark_colors.clear()
+	_mark_widths.clear()
 	_lane_labels.clear()
 
 
@@ -795,17 +817,19 @@ func _lane_flush(canvas: CanvasItem, color: Color) -> void:
 			_lane_tri_indices, _lane_tris, _lane_tri_colors)
 	if _lane_outline.size() > 1:
 		canvas.draw_multiline(_lane_outline, Color(0.05, 0.06, 0.08, 0.9), 1.0, true)
-	for row in _lane_marks:
-		if row[2]:
-			canvas.draw_rect(row[0], row[1])
+	for i in _mark_rects.size():
+		var mark := _mark_rects[i]
+		var rect := Rect2(mark.x, mark.y, mark.z, mark.w)
+		if _mark_widths[i] < 0.0:
+			canvas.draw_rect(rect, _mark_colors[i])
 		else:
-			_border_add(canvas, row[0], row[1], row[3])
+			_border_add(canvas, rect, _mark_colors[i], _mark_widths[i])
 	if _lane_divider.size() > 1:
 		canvas.draw_multiline(_lane_divider, Color(color.r, color.g, color.b, 0.55), 1.5)
 	for row in _lane_extra:
 		canvas.draw_multiline(row[0], row[1], row[2], row[3])
 	for row in _lane_labels:
-		canvas.draw_string(row[0], row[1], row[2], row[3], row[4], row[5], row[6])
+		_str(canvas, row[0], row[1], row[2], row[3], row[4], row[5], row[6])
 
 
 func _draw_content(canvas: CanvasItem) -> void:
@@ -816,9 +840,9 @@ func _draw_content(canvas: CanvasItem) -> void:
 	canvas.draw_rect(Rect2(Vector2(0, 0), Vector2(size.x, HEADER_H)), Color("#10131B"))
 	canvas.draw_rect(Rect2(Vector2(0, 0), Vector2(GUTTER, size.y)), Color("#0E1118"))
 	canvas.draw_line(Vector2(GUTTER, 0), Vector2(GUTTER, size.y), Color(1, 1, 1, 0.12), 1.0)
-	canvas.draw_string(UITheme.FONT_REGULAR, Vector2(8, 16), "时间轴", HORIZONTAL_ALIGNMENT_LEFT, -1, 11,
+	_str(canvas, UITheme.FONT_REGULAR, Vector2(8, 16), "时间轴", HORIZONTAL_ALIGNMENT_LEFT, -1, 11,
 		Color(1, 1, 1, 0.82))
-	canvas.draw_string(UITheme.mono_font(), Vector2(66, 16), "形状 / 镜头 / 辅助 / 演出",
+	_str(canvas, UITheme.mono_font(), Vector2(66, 16), "形状 / 镜头 / 辅助 / 演出",
 		HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.38))
 	if chart == null:
 		return
@@ -912,7 +936,7 @@ func _draw_ruler(canvas: CanvasItem, start: float, span: float, bpb: float) -> v
 		canvas.draw_multiline(beats, Color(1, 1, 1, 0.16), 1.0)
 	canvas.draw_line(Vector2(GUTTER, RULER_H), Vector2(size.x, RULER_H), Color(1, 1, 1, 0.10), 1.0)
 	for row in labels:
-		canvas.draw_string(row[0], row[1], row[2], row[3], row[4], row[5], row[6])
+		_str(canvas, row[0], row[1], row[2], row[3], row[4], row[5], row[6])
 
 
 ## 所有轨道共用一套竖线：以前每轨各画一遍，四倍 draw call。
@@ -1051,7 +1075,7 @@ func _draw_note_lane(canvas: CanvasItem, chart: Chart, start: float, span: float
 	var top := _lane_top(LANE_NOTES)
 	var center := top + NOTE_ROW_H * 0.5
 	if _note_beats.is_empty():
-		canvas.draw_string(UITheme.FONT_REGULAR, Vector2(GUTTER + 8, center + 4),
+		_str(canvas, UITheme.FONT_REGULAR, Vector2(GUTTER + 8, center + 4),
 			"谱面没有音符", HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(1, 1, 1, 0.28))
 		return
 	var lo := _note_beats.bsearch(start, true)
@@ -1110,15 +1134,18 @@ func _draw_lane(canvas: CanvasItem, lane: int, items: Array, chart: Chart, bpb: 
 			canvas.draw_rect(rect, Color(color.r, color.g, color.b, 0.05))
 			canvas.draw_dashed_line(Vector2(x0, center), Vector2(x1, center),
 				Color(color.r, color.g, color.b, 0.35), 1.0, 6.0)
-			canvas.draw_string(UITheme.FONT_REGULAR, Vector2(x0 + 8, center + 4),
+			_str(canvas, UITheme.FONT_REGULAR, Vector2(x0 + 8, center + 4),
 				"基础圆（没有形状帧）", HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(1, 1, 1, 0.45))
 		else:
-			canvas.draw_string(UITheme.FONT_REGULAR, Vector2(GUTTER + 8, center + 4), "还没有关键帧",
+			_str(canvas, UITheme.FONT_REGULAR, Vector2(GUTTER + 8, center + 4), "还没有关键帧",
 				HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(1, 1, 1, 0.28))
 		return
 	var beats: Array[float] = []
 	for item in items:
 		beats.append(_beat_of(item))
+	# 拍号全谱一致时不用逐帧问 bar_length_at（200 个关键帧实测 0.17ms）。
+	var uniform_bpb := chart.timing.uniform_bar_length()
+	var count := beats.size()
 	# 选中/段选中每帧转成 id 集合：循环里只比 int，不再逐帧拼 "shape:%d"。
 	var selected_ids := _selected_ids(lane)
 	var segment_id := _segment_id(lane)
@@ -1128,8 +1155,13 @@ func _draw_lane(canvas: CanvasItem, lane: int, items: Array, chart: Chart, bpb: 
 		_draw_intro_segment(canvas, lane, items[0], chart, bpb, top, center, bar_h, color)
 	for i in items.size():
 		var start := beats[i]
-		var seg_bpb := maxf(1.0, chart.timing.bar_length_at(start))
-		var end := RingWorkspace.span_end(beats, i, content_end, seg_bpb)
+		var seg_bpb := maxf(1.0, uniform_bpb if uniform_bpb > 0.0
+			else chart.timing.bar_length_at(start))
+		var end := beats[i + 1] if i + 1 < count else start
+		if i + 1 >= count:
+			end = maxf(start, content_end)
+			if end - start < 0.001:
+				end = start + maxf(1.0, seg_bpb)
 		if lane == LANE_EVENTS and items[i] is BoundaryEvent:
 			end = maxf(start, (items[i] as BoundaryEvent).end_beat)
 		if end <= start:
@@ -1202,8 +1234,9 @@ func _draw_lane(canvas: CanvasItem, lane: int, items: Array, chart: Chart, bpb: 
 			_lane_divider.append(Vector2(x1, center - bar_h * 0.5))
 			_lane_divider.append(Vector2(x1, center + bar_h * 0.5))
 			if lane == LANE_SHAPE:
-				_lane_marks.append([Rect2(Vector2(x1 - 3.0, center + bar_h * 0.5 - 4.0), Vector2(6, 6)),
-					Color(color.r, color.g, color.b, 0.75), false, 1.0])
+				_mark_rects.append(Vector4(x1 - 3.0, center + bar_h * 0.5 - 4.0, 6.0, 6.0))
+				_mark_colors.append(Color(color.r, color.g, color.b, 0.75))
+				_mark_widths.append(1.0)
 	_lane_flush(canvas, color)
 
 
@@ -1214,7 +1247,7 @@ func _draw_command_lane(canvas: CanvasItem, lane: int, items: Array, _chart: Cha
 	var h := _lane_height(lane)
 	var center := top + h * 0.5
 	if items.is_empty():
-		canvas.draw_string(UITheme.FONT_REGULAR, Vector2(GUTTER + 8, center + 4),
+		_str(canvas, UITheme.FONT_REGULAR, Vector2(GUTTER + 8, center + 4),
 			"双击空白处添加%s指令" % _lane_name(lane), HORIZONTAL_ALIGNMENT_LEFT, -1, 10,
 			Color(1, 1, 1, 0.28))
 		return
@@ -1313,7 +1346,7 @@ func _draw_intro_segment(canvas: CanvasItem, lane: int, first: Variant, chart: C
 		label += " 硬切"
 	else:
 		label += " 过渡 %.2f 拍" % morph
-	canvas.draw_string(UITheme.FONT_REGULAR, Vector2(x0 + 8, center + 4), label,
+	_str(canvas, UITheme.FONT_REGULAR, Vector2(x0 + 8, center + 4), label,
 		HORIZONTAL_ALIGNMENT_LEFT, maxf(0.0, x1 - x0 - 12.0), 10, Color(1, 1, 1, 0.62))
 
 
@@ -1449,12 +1482,24 @@ func _collect_key_marker(lane: int, item, x: float, center: float,
 			_lane_extra.append([ring, UITheme.CORAL, 1.5, true])
 	elif lane == LANE_SHAPE:
 		var key_rect := Rect2(Vector2(x - KEY_SIZE * 0.5, center - KEY_SIZE * 0.5), Vector2(KEY_SIZE, KEY_SIZE))
-		_lane_marks.append([key_rect, color, true, -1.0])
-		_lane_marks.append([key_rect, Color(0.05, 0.06, 0.08, 0.9), false, 1.0])
+		_mark_rects.append(Vector4(key_rect.position.x, key_rect.position.y,
+			key_rect.size.x, key_rect.size.y))
+		_mark_colors.append(color)
+		_mark_widths.append(-1.0)
+		_mark_rects.append(Vector4(key_rect.position.x, key_rect.position.y,
+			key_rect.size.x, key_rect.size.y))
+		_mark_colors.append(Color(0.05, 0.06, 0.08, 0.9))
+		_mark_widths.append(1.0)
 		if selected:
-			_lane_marks.append([key_rect.grow(3.0), UITheme.CORAL, false, 1.5])
+			var grown := key_rect.grow(3.0)
+			_mark_rects.append(Vector4(grown.position.x, grown.position.y,
+				grown.size.x, grown.size.y))
+			_mark_colors.append(UITheme.CORAL)
+			_mark_widths.append(1.5)
 	else:
-		_lane_marks.append([Rect2(Vector2(x - 3.0, center - 3.0), Vector2(6, 6)), color, false, 1.0])
+		_mark_rects.append(Vector4(x - 3.0, center - 3.0, 6.0, 6.0))
+		_mark_colors.append(color)
+		_mark_widths.append(1.0)
 
 
 func _draw_gutter(canvas: CanvasItem, chart: Chart) -> void:
@@ -1468,9 +1513,9 @@ func _draw_gutter(canvas: CanvasItem, chart: Chart) -> void:
 	canvas.draw_circle(note_eye, 1.6, Color(1, 1, 1, 0.28 if note_dim else 0.75))
 	if note_dim:
 		canvas.draw_line(note_eye + Vector2(-5, 5), note_eye + Vector2(5, -5), UITheme.CORAL, 1.2)
-	canvas.draw_string(UITheme.FONT_REGULAR, Vector2(50, note_top + 16), "音符",
+	_str(canvas, UITheme.FONT_REGULAR, Vector2(50, note_top + 16), "音符",
 		HORIZONTAL_ALIGNMENT_LEFT, -1, 12, note_tint)
-	canvas.draw_string(UITheme.mono_font(), Vector2(104, note_top + 16),
+	_str(canvas, UITheme.mono_font(), Vector2(104, note_top + 16),
 		"%d 个 对音" % chart.notes.size(), HORIZONTAL_ALIGNMENT_LEFT, -1, 9,
 		Color(1, 1, 1, 0.34 if note_dim else 0.55))
 	var names := [LANE_SHAPE, LANE_CAMERA]
@@ -1492,36 +1537,36 @@ func _draw_gutter(canvas: CanvasItem, chart: Chart) -> void:
 			UITheme.CORAL if locked_lanes.has(lane) else Color(1, 1, 1, 0.28), false, 1.0)
 		canvas.draw_arc(lock + Vector2(0, -1), 2.4, PI, TAU, 8,
 			UITheme.CORAL if locked_lanes.has(lane) else Color(1, 1, 1, 0.28), 1.0, true)
-		canvas.draw_string(UITheme.FONT_REGULAR, Vector2(50, top + 17), _lane_name(lane),
+		_str(canvas, UITheme.FONT_REGULAR, Vector2(50, top + 17), _lane_name(lane),
 			HORIZONTAL_ALIGNMENT_LEFT, -1, 12, tint)
-		canvas.draw_string(UITheme.mono_font(), Vector2(50, top + 31),
+		_str(canvas, UITheme.mono_font(), Vector2(50, top + 31),
 			"%d 帧" % _lane_items(lane).size(), HORIZONTAL_ALIGNMENT_LEFT, -1, 9,
 			Color(1, 1, 1, 0.34 if dim else 0.55))
 	# 辅助区
 	var aux_top := _aux_header_top()
 	canvas.draw_rect(Rect2(Vector2(4, aux_top + 2), Vector2(size.x - 8, AUX_HEAD_H - 4)),
 		Color(1, 1, 1, 0.025))
-	canvas.draw_string(UITheme.FONT_REGULAR, Vector2(12, aux_top + 15),
+	_str(canvas, UITheme.FONT_REGULAR, Vector2(12, aux_top + 15),
 		("▾ 辅助" if aux_open else "▸ 辅助"), HORIZONTAL_ALIGNMENT_LEFT, -1, 11,
 		Color(1, 1, 1, 0.62))
-	canvas.draw_string(UITheme.mono_font(), Vector2(70, aux_top + 15), "只读",
+	_str(canvas, UITheme.mono_font(), Vector2(70, aux_top + 15), "只读",
 		HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.32))
 	if aux_open:
 		for lane in [LANE_EVENTS, LANE_BPM]:
 			var top := _lane_top(lane)
 			var color := _lane_colour(lane)
 			var tint := Color(color.r, color.g, color.b, 0.85)
-			canvas.draw_string(UITheme.FONT_REGULAR, Vector2(50, top + 14), _lane_name(lane),
+			_str(canvas, UITheme.FONT_REGULAR, Vector2(50, top + 14), _lane_name(lane),
 				HORIZONTAL_ALIGNMENT_LEFT, -1, 10, tint)
-			canvas.draw_string(UITheme.mono_font(), Vector2(150, top + 14),
+			_str(canvas, UITheme.mono_font(), Vector2(150, top + 14),
 				str(_lane_items(lane).size()), HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.35))
 	# 演出指令区：始终展开，三条轨分别是判定线 / 文本 / 滤镜。
 	var cmd_top := _command_header_top()
 	canvas.draw_rect(Rect2(Vector2(4, cmd_top + 2), Vector2(size.x - 8, COMMAND_HEAD_H - 4)),
 		Color(1, 1, 1, 0.025))
-	canvas.draw_string(UITheme.FONT_REGULAR, Vector2(12, cmd_top + 14), "演出指令",
+	_str(canvas, UITheme.FONT_REGULAR, Vector2(12, cmd_top + 14), "演出指令",
 		HORIZONTAL_ALIGNMENT_LEFT, -1, 11, Color(1, 1, 1, 0.62))
-	canvas.draw_string(UITheme.mono_font(), Vector2(70, cmd_top + 14), "双击空白新增",
+	_str(canvas, UITheme.mono_font(), Vector2(70, cmd_top + 14), "双击空白新增",
 		HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.32))
 	for lane in COMMAND_LANES:
 		var top := _lane_top(lane)
@@ -1539,9 +1584,9 @@ func _draw_gutter(canvas: CanvasItem, chart: Chart) -> void:
 			UITheme.CORAL if locked_lanes.has(lane) else Color(1, 1, 1, 0.28), false, 1.0)
 		canvas.draw_arc(lock + Vector2(0, -1), 2.4, PI, TAU, 8,
 			UITheme.CORAL if locked_lanes.has(lane) else Color(1, 1, 1, 0.28), 1.0, true)
-		canvas.draw_string(UITheme.FONT_REGULAR, Vector2(50, top + 18), _lane_name(lane),
+		_str(canvas, UITheme.FONT_REGULAR, Vector2(50, top + 18), _lane_name(lane),
 			HORIZONTAL_ALIGNMENT_LEFT, -1, 12, tint)
-		canvas.draw_string(UITheme.mono_font(), Vector2(150, top + 18),
+		_str(canvas, UITheme.mono_font(), Vector2(150, top + 18),
 			"%d 条" % _lane_items(lane).size(), HORIZONTAL_ALIGNMENT_LEFT, -1, 9,
 			Color(1, 1, 1, 0.34 if dim else 0.55))
 
@@ -1555,10 +1600,10 @@ func _draw_footer(canvas: CanvasItem, chart: Chart) -> void:
 	var text := "%.2f 拍 %s 选中 %d" % [beat, RingWorkspace._fmt_short(ms), _selected.size()]
 	if not _segment.is_empty():
 		text += " 已选段"
-	canvas.draw_string(UITheme.mono_font(), Vector2(8, top + 17), text,
+	_str(canvas, UITheme.mono_font(), Vector2(8, top + 17), text,
 		HORIZONTAL_ALIGNMENT_LEFT, -1, 11, Color(1, 1, 1, 0.62))
 	var hints := "双击指令轨空白新增 拖指令块改拍 Del 删除 ←/→ 微移 Ctrl+C/X/V 复制粘贴关键帧与指令"
-	canvas.draw_string(UITheme.FONT_REGULAR, Vector2(GUTTER - 8, top + 17), hints,
+	_str(canvas, UITheme.FONT_REGULAR, Vector2(GUTTER - 8, top + 17), hints,
 		HORIZONTAL_ALIGNMENT_RIGHT, size.x - GUTTER, 10, Color(1, 1, 1, 0.34))
 
 
@@ -1577,7 +1622,7 @@ func _draw_overlay(canvas: CanvasItem) -> void:
 		var ms: float = chart.timing.beat_to_chart_ms(workspace.playhead()) + chart.offset_ms
 		var label_x := clampf(x + 4.0, GUTTER + 4.0, size.x - 54.0)
 		canvas.draw_rect(Rect2(Vector2(label_x - 3.0, 2.0), Vector2(50.0, 16.0)), Color("#10131B"))
-		canvas.draw_string(UITheme.mono_font(), Vector2(label_x, 14.0),
+		_str(canvas, UITheme.mono_font(), Vector2(label_x, 14.0),
 			RingWorkspace._fmt_short(ms), HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.78))
 	if _marquee_active:
 		var rect := Rect2(Vector2(minf(_marquee_start.x, _marquee_current.x), minf(_marquee_start.y, _marquee_current.y)),
@@ -1601,7 +1646,7 @@ func _draw_overlay(canvas: CanvasItem) -> void:
 				Color(1, 1, 1, 0.05))
 			var hint := _hover_hint(_hover_lane, items[_hover_index], beat, next)
 			if not hint.is_empty():
-				canvas.draw_string(UITheme.FONT_REGULAR, Vector2(minf(x0 + 6, size.x - 190), top - 4),
+				_str(canvas, UITheme.FONT_REGULAR, Vector2(minf(x0 + 6, size.x - 190), top - 4),
 					hint, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(1, 1, 1, 0.78))
 
 

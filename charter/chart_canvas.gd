@@ -677,6 +677,16 @@ func _apply_waveform_peaks(peaks: PackedFloat32Array) -> void:
 	queue_redraw()
 
 
+## 标签统一入口：走 TextLine 缓存（每帧几十个刻度/单位标签，重排比绘制贵）。
+var _text := DrawSink.LabelCache.new()
+
+
+func _str(font: Font, pos: Vector2, text: String,
+		alignment: HorizontalAlignment = HORIZONTAL_ALIGNMENT_LEFT, width: float = -1.0,
+		font_size: int = 16, modulate: Color = Color(1, 1, 1, 1)) -> void:
+	_text.draw(self, font, pos, text, font_size, modulate, alignment, width)
+
+
 func _draw() -> void:
 	var plot := _plot_rect()
 	draw_rect(Rect2(Vector2.ZERO, size), Color("#0E1015"))
@@ -811,7 +821,7 @@ func _draw_grid(plot: Rect2) -> void:
 			draw_line(Vector2(x, plot.position.y), Vector2(x, plot.end.y), color, 1.0)
 		if major:
 			var label := "%d°" % (i * 30)
-			draw_string(font, Vector2(x - 12, plot.position.y - 7), label, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.52))
+			_str(font, Vector2(x - 12, plot.position.y - 7), label, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.52))
 	# 全谱 4/4 时：四条四分线一起加粗，每拍中点（小节八分位）画红线。
 	var emphasize := is_uniform_four_four(chart.timing)
 	var uniform_bar := chart.timing.uniform_bar_length()
@@ -844,15 +854,23 @@ func _draw_grid(plot: Rect2) -> void:
 				label_step *= 2
 	# 缩到 4px/拍 以下时拍线已经糊成一片，只留小节线，省掉成百上千条线。
 	# 这一步也不再逐拍遍历：beat_lines() 每拍建一个字典，一屏 400+ 拍就是 0.4ms。
+	# 一屏几百条拍线，逐条走 _beat_to_y 要多花两次调用（每帧 0.1ms）；这里把
+	# 「拍 → y」展开成同一套算式，滚动/缩放当帧一致。
+	var y_base := plot.position.y if flow_down else plot.end.y
+	var y_sign := 1.0 if flow_down else -1.0
 	var hide_beat_lines := beat_px < 4.0
 	if not hide_beat_lines:
-		for entry in chart.timing.beat_lines(top_beat, bottom_beat):
-			var is_bar: bool = entry["bar_line"]
-			var beat := float(entry["beat"])
-			var y := _beat_to_y(beat)
+		var packed := chart.timing.beat_lines_packed(top_beat, bottom_beat)
+		var line_beats: PackedFloat64Array = packed[0]
+		var line_bars: PackedInt32Array = packed[1]
+		var line_units: PackedInt32Array = packed[2]
+		var line_flags: PackedByteArray = packed[4]
+		for i in line_beats.size():
+			var is_bar := line_flags[i] != 0
+			var y := y_base + y_sign * (line_beats[i] - scroll_beat) * beat_px
 			if y < plot.position.y - 2.0 or y > plot.end.y + 2.0:
 				continue
-			var bar_index: int = entry["bar"]
+			var bar_index := line_bars[i]
 			var accent := is_bar and uniform_bar > 0.0 and bar_index % BAR_ACCENT_EVERY == 0
 			var width := 3.2 if accent else beat_line_width(is_bar, emphasize)
 			# 4/4 谱把拍线提到和红线同一观感，普通谱面维持原来的淡线。
@@ -862,35 +880,38 @@ func _draw_grid(plot: Rect2) -> void:
 			# 左侧标尺：小节线写小节号，其余拍写「小节内第几拍」，标签太密就只留小节号。
 			if is_bar:
 				if bar_index % label_step == 0:
-					draw_string(font, Vector2(1, y + 4), str(bar_index + 1), HORIZONTAL_ALIGNMENT_RIGHT, 24, 11, Color(1, 1, 1, label_alpha))
+					_str(font, Vector2(1, y + 4), str(bar_index + 1), HORIZONTAL_ALIGNMENT_RIGHT, 24, 11, Color(1, 1, 1, label_alpha))
 			elif beat_px >= 24.0:
 				# 拍内序号只在放得下时才写：12px/拍 时 9px 字号会糊成一列，白算 0.3ms。
-				draw_string(font, Vector2(6, y + 3), str(int(entry["unit"])), HORIZONTAL_ALIGNMENT_RIGHT, 19, 9, Color(1, 1, 1, label_alpha * 0.8))
+				_str(font, Vector2(6, y + 3), str(line_units[i]), HORIZONTAL_ALIGNMENT_RIGHT, 19, 9, Color(1, 1, 1, label_alpha * 0.8))
 	elif uniform_bar > 0.0:
 		# 只留小节线时不必逐拍走 beat_lines（每拍一个字典）。同一小节号区间直接算。
 		_draw_bar_lines_only(plot, top_beat, bottom_beat, uniform_bar, emphasize, label_step, font)
 	else:
-		for entry in chart.timing.beat_lines(top_beat, bottom_beat):
-			if not entry["bar_line"]:
+		var packed := chart.timing.beat_lines_packed(top_beat, bottom_beat)
+		var line_beats: PackedFloat64Array = packed[0]
+		var line_bars: PackedInt32Array = packed[1]
+		var line_flags: PackedByteArray = packed[4]
+		for i in line_beats.size():
+			if line_flags[i] == 0:
 				continue
-			var beat := float(entry["beat"])
-			var y := _beat_to_y(beat)
+			var y := y_base + y_sign * (line_beats[i] - scroll_beat) * beat_px
 			if y < plot.position.y - 2.0 or y > plot.end.y + 2.0:
 				continue
-			var bar_index: int = entry["bar"]
+			var bar_index := line_bars[i]
 			var accent := uniform_bar > 0.0 and bar_index % BAR_ACCENT_EVERY == 0
 			var width := 3.2 if accent else beat_line_width(true, emphasize)
 			var beat_alpha := (0.55 if accent else 0.38) if emphasize else 0.17
 			var label_alpha := (0.92 if accent else 0.78) if emphasize else 0.62
 			draw_line(Vector2(plot.position.x, y), Vector2(plot.end.x, y), Color(1, 1, 1, beat_alpha), width)
 			if bar_index % label_step == 0:
-				draw_string(font, Vector2(1, y + 4), str(bar_index + 1), HORIZONTAL_ALIGNMENT_RIGHT, 24, 11, Color(1, 1, 1, label_alpha))
-	draw_string(font, Vector2(2, plot.position.y - 8), "小节", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.45))
+				_str(font, Vector2(1, y + 4), str(bar_index + 1), HORIZONTAL_ALIGNMENT_RIGHT, 24, 11, Color(1, 1, 1, label_alpha))
+	_str(font, Vector2(2, plot.position.y - 8), "小节", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.45))
 	if audio_end > 0.0:
 		var ay := _beat_to_y(audio_end)
 		if ay > plot.position.y - 1.0 and ay < plot.end.y + 1.0:
 			draw_dashed_line(Vector2(plot.position.x, ay), Vector2(plot.end.x, ay), Color(UITheme.CORAL.r, UITheme.CORAL.g, UITheme.CORAL.b, 0.65), 1.0, 5.0)
-			draw_string(font, Vector2(plot.end.x - 52, ay - 6), "音频结束", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(UITheme.CORAL.r, UITheme.CORAL.g, UITheme.CORAL.b, 0.85))
+			_str(font, Vector2(plot.end.x - 52, ay - 6), "音频结束", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(UITheme.CORAL.r, UITheme.CORAL.g, UITheme.CORAL.b, 0.85))
 	var limit_y := _beat_to_y(limit_beat)
 	if limit_y > plot.position.y - 1.0 and limit_y < plot.end.y + 1.0:
 		draw_line(Vector2(plot.position.x, limit_y), Vector2(plot.end.x, limit_y), Color(1, 1, 1, 0.22), 1.5)
@@ -904,7 +925,7 @@ func _draw_grid(plot: Rect2) -> void:
 		var text := "BPM %.1f" % point.bpm
 		var text_width := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, 10).x
 		draw_rect(Rect2(Vector2(plot.position.x + 4, y + 1), Vector2(text_width + 6, 14)), Color(0.05, 0.06, 0.08, 0.85))
-		draw_string(font, Vector2(plot.position.x + 7, y + 12), text, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, UITheme.GOLD)
+		_str(font, Vector2(plot.position.x + 7, y + 12), text, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, UITheme.GOLD)
 
 
 ## 低缩放的快路径：只画小节线，按小节号直接算，不再逐拍建字典。
@@ -926,7 +947,7 @@ func _draw_bar_lines_only(plot: Rect2, top_beat: float, bottom_beat: float, unif
 			normal.append(Vector2(plot.end.x, y))
 		if bar % label_step == 0:
 			var label_alpha := (0.92 if accent else 0.78) if emphasize else 0.62
-			draw_string(font, Vector2(1, y + 4), str(bar + 1),
+			_str(font, Vector2(1, y + 4), str(bar + 1),
 				HORIZONTAL_ALIGNMENT_RIGHT, 24, 11, Color(1, 1, 1, label_alpha))
 	var width := beat_line_width(true, emphasize)
 	if normal.size() > 1:
@@ -953,12 +974,16 @@ func _draw_beat_subdivisions(plot: Rect2, emphasize: bool) -> void:
 	var points := PackedVector2Array()
 	var eighths := PackedVector2Array()
 	var timing: TimingMap = _app.chart.timing if _app.chart != null else null
+	var px := _effective_px_per_beat()
+	var y_base := plot.position.y if flow_down else plot.end.y
+	var y_sign := 1.0 if flow_down else -1.0
 	for beat in range(first_beat, last_beat + 1):
+		var beat_y := y_base + y_sign * (float(beat) - scroll_beat) * px
 		for offset in offsets:
 			# 分母拍线（6/8 的每个八分）已经由主网格画出，细分线不要叠上去。
 			if timing != null and timing.is_signature_line(float(beat) + offset):
 				continue
-			var y := _beat_to_y(float(beat) + offset)
+			var y := beat_y + y_sign * offset * px
 			if y < plot.position.y - 0.5 or y > plot.end.y + 0.5:
 				continue
 			# 4/4 谱的半拍线单独抽出来画红：其余细分线保持极淡。
@@ -1021,7 +1046,7 @@ func _draw_regions(plot: Rect2) -> void:
 			var rect := Rect2(Vector2(x0, top), Vector2(maxf(2.0, x1 - x0), height))
 			draw_rect(rect, Color(color.r, color.g, color.b, 0.16))
 			_draw_rect_outline(rect, Color(color.r, color.g, color.b, 0.55), 1.0)
-			draw_string(UITheme.mono_font(), Vector2(x0 + 4, top + 12), "LIMIT %d" % region.id, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, color)
+			_str(UITheme.mono_font(), Vector2(x0 + 4, top + 12), "LIMIT %d" % region.id, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, color)
 		if _is_region_selected(region.id):
 			_draw_rect_outline(Rect2(Vector2(_u_to_x(0.0), top), Vector2(plot.size.x, height)), Color(1, 1, 1, 0.35), 1.0)
 			# 宽度手柄：上下两条边上各画一对，抓到任意一条都能改宽度。
@@ -1052,7 +1077,7 @@ func _draw_events(plot: Rect2) -> void:
 		draw_rect(rect, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.07))
 		_draw_rect_outline(rect, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.30), 1.0)
 		if height > 14.0:
-			draw_string(UITheme.mono_font(), Vector2(x0 + 3, top + 10), "%s → %s" % [event.from_shape, event.to_shape], HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.7))
+			_str(UITheme.mono_font(), Vector2(x0 + 3, top + 10), "%s → %s" % [event.from_shape, event.to_shape], HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.7))
 
 
 func _draw_notes(plot: Rect2) -> void:
@@ -1063,6 +1088,10 @@ func _draw_notes(plot: Rect2) -> void:
 		return
 	var first_beat := scroll_beat - 2.0
 	var last_beat := scroll_beat + _visible_beats() + 2.0
+	# 轨迹点/撤销这类结构性改动会 bump version：缓存整表作废。
+	if chart.version != _path_design_version:
+		_path_design_version = chart.version
+		_path_design_cache.clear()
 	# 拖动只改被拖那几颗的拍：二分索引对其它音符仍然成立，把它们单独补画就行。
 	# 以前拖动时整屏重扫 1 万音符（实测 4.8ms，走索引 1.1ms）。
 	var dragging: Array[Note] = []
@@ -1109,7 +1138,10 @@ func _draw_notes(plot: Rect2) -> void:
 			upper = probe + 1
 	var visible := upper - low
 	# 两个条件都会让逐音符细节失去意义：音符多到叠在一起，或者一行不到一个字形高。
-	var cheap := visible > NOTE_DETAIL_LIMIT or _effective_px_per_beat() < NOTE_CHEAP_PX
+	var eff_px := _effective_px_per_beat()
+	var cheap := visible > NOTE_DETAIL_LIMIT or eff_px < NOTE_CHEAP_PX
+	var top_y := plot.position.y if flow_down else plot.end.y
+	var sign := 1.0 if flow_down else -1.0
 	var step := 1
 	if cheap:
 		_dense_pts.clear()
@@ -1127,7 +1159,7 @@ func _draw_notes(plot: Rect2) -> void:
 		if note.group_id != chart.current_group:
 			_draw_other_group_note(note)
 		elif cheap:
-			_dense_note(note, plot)
+			_dense_note(note, plot, eff_px, top_y, sign)
 		else:
 			_draw_note(note, plot)
 	# 被拖出可见区间的音符（排序位置已经失效）在这里补一次。
@@ -1140,7 +1172,7 @@ func _draw_notes(plot: Rect2) -> void:
 		if note.group_id != chart.current_group:
 			_draw_other_group_note(note)
 		elif cheap:
-			_dense_note(note, plot)
+			_dense_note(note, plot, eff_px, top_y, sign)
 		else:
 			_draw_note(note, plot)
 	if cheap and _dense_pts.size() > 1:
@@ -1152,23 +1184,41 @@ func _draw_notes(plot: Rect2) -> void:
 
 
 ## 低缩放的音符：判定弧宽那一条横线按类型上色；Hold/Path 再补一条持续长度的竖线。
-func _dense_note(note: Note, plot: Rect2) -> void:
-	var y := _beat_to_y(note.beat)
+## px/top_y/sign 由调用方按帧算好传进来，一屏几百颗音符时省掉每颗三次映射调用。
+func _dense_note(note: Note, plot: Rect2, px: float, top_y: float, sign: float) -> void:
+	var y := top_y + sign * (note.beat - scroll_beat) * px
 	var tint := note_flat_colour(note)
-	for interval in _u_intervals(note.angle, note.arc_width()):
-		_dense_pts.append(Vector2(_u_to_x(interval.x), y))
-		_dense_pts.append(Vector2(_u_to_x(interval.y), y))
+	var left := plot.position.x
+	var width := plot.size.x
+	# 判定弧 → u 区间：低缩放一屏几百颗音符，不能每颗建两份 Array[Vector2]（实测占一半）。
+	var span := maxf(note.arc_width(), 0.0)
+	var half := span * 0.5
+	var full := span >= 360.0 or half >= 180.0
+	var u0 := fposmod(note.angle - half, 360.0) / 360.0
+	var u1 := fposmod(note.angle + half, 360.0) / 360.0
+	var wraps := not full and u0 > u1
+	var pieces := 2 if wraps else 1
+	var long_body := note.type in ["hold", "path"]
+	var y2 := 0.0
+	var top := y
+	var height := 0.0
+	if long_body:
+		y2 = top_y + sign * (note.end_beat - scroll_beat) * px
+		top = minf(y, y2)
+		height = maxf(2.0, absf(y2 - y))
+	for k in pieces:
+		var from_u := (0.0 if full else u0) if k == 0 else 0.0
+		var to_u := (1.0 if (full or wraps) else u1) if k == 0 else u1
+		var x0 := left + from_u * width
+		var x1 := left + to_u * width
+		_dense_pts.append(Vector2(x0, y))
+		_dense_pts.append(Vector2(x1, y))
 		_dense_colors.append(tint)
 		_dense_colors.append(tint)
-	# 长条/轨迹补一条本体：这个尺度上直接按判定弧宽铺成矩形，和逐音符绘制的本体同色。
-	if note.type in ["hold", "path"]:
-		var y2 := _beat_to_y(note.end_beat)
-		var top := minf(y, y2)
-		var height := maxf(2.0, absf(y2 - y))
-		for interval in _u_intervals(note.angle, note.arc_width()):
-			var rect := Rect2(Vector2(_u_to_x(interval.x), top),
-				Vector2(maxf(1.0, _u_to_x(interval.y) - _u_to_x(interval.x)), height))
-			draw_rect(rect, Color(tint.r, tint.g, tint.b, 0.32))
+		# 长条/轨迹补一条本体：这个尺度上直接按判定弧宽铺成矩形，和逐音符绘制的本体同色。
+		if long_body:
+			draw_rect(Rect2(Vector2(x0, top), Vector2(maxf(1.0, x1 - x0), height)),
+				Color(tint.r, tint.g, tint.b, 0.32))
 
 
 ## 低缩放下每类音符的代表色（和逐音符绘制的主色一致）。
@@ -1305,6 +1355,31 @@ static func _path_seam_gap(a: Vector2, b: Vector2, plot_width: float) -> bool:
 	return absf(a.x - b.x) > maxf(1.0, plot_width) * 0.5
 
 
+## Path 的设计坐标采样（只跟音符几何有关，和滚动/缩放无关）。一帧 30 条 Path
+## 要取近 400 个点，每次现算 trace 插值实测吃掉 0.9ms；按音符存一份，滚动/缩放
+## 时照样命中。谱面版本变了（改轨迹点/撤销）整表作废，拖动只改拍/角度由每条的戳挡住。
+var _path_design_cache: Dictionary = {}
+var _path_design_version := -1
+
+
+func _path_design(note: Note, steps: int) -> PackedVector2Array:
+	if _path_design_cache.has(note):
+		var cached: Array = _path_design_cache[note]
+		if int(cached[0]) == steps and cached[1] == note.beat \
+				and cached[2] == note.end_beat and cached[3] == note.angle \
+				and cached[4] == note.tail_angle:
+			return cached[5]
+	var total := maxf(0.001, note.duration())
+	var points := PackedVector2Array()
+	points.resize(steps)
+	for i in steps:
+		points[i] = note.path_local_at(total * float(i) / float(steps - 1))
+	if _path_design_cache.size() > 4096:
+		_path_design_cache.clear()
+	_path_design_cache[note] = [steps, note.beat, note.end_beat, note.angle, note.tail_angle, points]
+	return points
+
+
 func _draw_path(note: Note) -> void:
 	var total := maxf(0.001, note.duration())
 	var y0 := _beat_to_y(note.beat)
@@ -1328,7 +1403,14 @@ func _draw_path(note: Note) -> void:
 	var run := PackedVector2Array()
 	# 采样点数按屏幕长度走：缩小看时 41 点已经是每像素一个点，白算。
 	var steps := clampi(int(absf(y1 - y0) / 5.0) + 2, 8, 41)
-	var plot_width := _plot_rect().size.x
+	var plot := _plot_rect()
+	var plot_width := plot.size.x
+	# 采样点只跟几何有关：缓存设计坐标，滚动/缩放的每帧只做一次映射。
+	var design := _path_design(note, steps)
+	var px := _effective_px_per_beat()
+	var base_y := plot.position.y if flow_down else plot.end.y
+	var down := 1.0 if flow_down else -1.0
+	var note_beat := note.beat
 	for i in steps:
 		var local := total * float(i) / float(steps - 1)
 		if note.erased_at(local):
@@ -1336,7 +1418,11 @@ func _draw_path(note: Note) -> void:
 				runs.append(run)
 			run = PackedVector2Array()
 			continue
-		var point := _path_screen_point(note, local)
+		var p := design[i]
+		var angle := rad_to_deg(atan2(p.y, p.x))
+		var point := Vector2(
+			plot.position.x + clampf(fposmod(angle, 360.0) / 360.0, 0.0, 1.0) * plot_width,
+			base_y + down * (note_beat + local - scroll_beat) * px)
 		if run.size() > 0 and _path_seam_gap(run[run.size() - 1], point, plot_width):
 			if run.size() > 1:
 				runs.append(run)
@@ -1517,7 +1603,7 @@ func _draw_anchor(note: Note) -> void:
 	draw_line(p + Vector2(0, -2), p + Vector2(0, 4), tint, 1.2, true)
 	draw_line(p + Vector2(0, 4), p + Vector2(4, 6), tint, 1.2, true)
 	if not note.pair_id.is_empty():
-		draw_string(UITheme.mono_font(), p + Vector2(9, 12), "A %s" % note.pair_id, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(tint.r, tint.g, tint.b, 0.85))
+		_str(UITheme.mono_font(), p + Vector2(9, 12), "A %s" % note.pair_id, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(tint.r, tint.g, tint.b, 0.85))
 	if _show_type_label(note):
 		_draw_type_label("ANCHOR", p + Vector2(9, -9), tint)
 
@@ -1562,7 +1648,7 @@ func _show_type_label(note: Note) -> bool:
 
 
 func _draw_type_label(text: String, pos: Vector2, color: Color) -> void:
-	draw_string(UITheme.mono_font(), pos, text, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(color.r, color.g, color.b, 0.9))
+	_str(UITheme.mono_font(), pos, text, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(color.r, color.g, color.b, 0.9))
 
 
 func _draw_star(p: Vector2, r: float, color: Color) -> void:
@@ -1677,7 +1763,7 @@ func _draw_legend(plot: Rect2) -> void:
 				_draw_dot(p, 1.5, color)
 			"limit":
 				draw_arc(p, 4.0, -PI * 0.8, PI * 0.2, 12, color, 3.0, true)
-		draw_string(UITheme.mono_font(), Vector2(x + 9, y + 4), String(entry["label"]), HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.48))
+		_str(UITheme.mono_font(), Vector2(x + 9, y + 4), String(entry["label"]), HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.48))
 		x += 88.0
 
 
