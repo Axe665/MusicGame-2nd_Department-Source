@@ -67,6 +67,8 @@ var _max_len_cache: float = 0.0
 var _duration_cache: float = 0.0
 var _content_end_cache: float = 0.0
 var _anchor_index: Dictionary = {}
+## 双押索引里每颗 Anchor 落桶时用的拍：live 拖动后只按这几颗换桶，不必全表重建。
+var _anchor_note_beats: Dictionary = {}
 
 
 func mark_dirty() -> void:
@@ -82,6 +84,27 @@ func mark_dirty() -> void:
 	_stamp_by_id = -1
 	_stamp_roots = -1
 	_stamp_max_len = -1
+
+
+## live 拖动：只有 moved 里的几颗音符变了。note_version / version 都不动——1 万音符的
+## 排序、时长、路径、id 表都还有效，只给双押索引换桶。位置由 Note 对象实时读取，
+## 路径笔画的几何缓存在 _on_chart_live_changed 里按需清掉。
+func mark_note_live(moved: Array) -> void:
+	if _stamp_anchors != _note_stamp():
+		return
+	for note in moved:
+		if not note is Note or note.type != "anchor" or note.pair_id.is_empty():
+			continue
+		if not _anchor_note_beats.has(note):
+			continue
+		var old_key := "%s|%d" % [note.pair_id, roundi(float(_anchor_note_beats[note]) * 10000.0)]
+		var bucket: Array = _anchor_index.get(old_key, [])
+		bucket.erase(note)
+		var new_key := "%s|%d" % [note.pair_id, roundi(note.beat * 10000.0)]
+		if not _anchor_index.has(new_key):
+			_anchor_index[new_key] = []
+		(_anchor_index[new_key] as Array).append(note)
+		_anchor_note_beats[note] = note.beat
 
 
 ## 只动形状/镜头：音符缓存保持有效，拖关键帧时不会每帧重排 1 万音符。
@@ -123,6 +146,7 @@ func anchor_partner(note: Note) -> Note:
 	if stamp != _stamp_anchors:
 		_stamp_anchors = stamp
 		_anchor_index.clear()
+		_anchor_note_beats.clear()
 		for other in notes:
 			if other.type != "anchor" or other.pair_id.is_empty():
 				continue
@@ -130,6 +154,7 @@ func anchor_partner(note: Note) -> Note:
 			if not _anchor_index.has(key):
 				_anchor_index[key] = []
 			(_anchor_index[key] as Array).append(other)
+			_anchor_note_beats[other] = other.beat
 	var base := roundi(note.beat * 10000.0)
 	for delta in [-1, 0, 1]:
 		var bucket: Array = _anchor_index.get("%s|%d" % [note.pair_id, base + delta], [])

@@ -198,6 +198,11 @@ var _ring_live_pending: bool = false
 var ring_editor_open: bool = false
 ## 拖音符时 preview 不重建 1 万音符排序缓存，改用线性窗口扫描；松手后一次重建。
 var note_drag_active: bool = false
+## 本次 live 变更实际改动过的音符（拖动时只有几颗）。preview 只修补这几颗，
+## 不必让 1 万音符的排序/路径/双押缓存整表失效。
+var live_moved_notes: Array[Note] = []
+## 有一次 live 变更没报告改动音符（区域拖动、检查器），preview 退回整表失效。
+var live_change_full: bool = false
 var _validation_pending: bool = false
 var _validation_timer: float = 0.0
 var _validated_chart: Chart
@@ -1445,13 +1450,22 @@ func _after_change(ring_only: bool = false) -> void:
 		autosave()
 
 
-func touch_chart() -> void:
+func touch_chart(moved: Array = []) -> void:
 	## Emit live updates during a drag; the undo entry is recorded on finish_edit().
 	# Mouse input may arrive several times per rendered frame. Full validation
 	# belongs to the committed edit, not to every intermediate mouse position.
 	_live_change_pending = true
+	if moved.is_empty():
+		live_change_full = true
+	else:
+		for note in moved:
+			if note is Note and not live_moved_notes.has(note):
+				live_moved_notes.append(note)
 	if chart != null:
-		chart.mark_dirty()
+		if moved.is_empty():
+			chart.mark_dirty()
+		else:
+			chart.mark_note_live(moved)
 
 
 ## 拖形状/镜头帧：只标形状脏，音符排序/路径缓存保持有效。
@@ -1471,6 +1485,8 @@ func _flush_live_change() -> void:
 		ring_live_changed.emit()
 	else:
 		chart_live_changed.emit()
+	live_moved_notes.clear()
+	live_change_full = false
 	status_changed.emit()
 
 

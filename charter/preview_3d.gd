@@ -2169,15 +2169,25 @@ func _on_chart_changed() -> void:
 
 
 func _on_chart_live_changed() -> void:
-	_sorted_notes_chart = null
-	path_cuts.clear()
-	path_sector_cuts.clear()
-	_path_sector_cache.clear()
-	_path_head_state.clear()
-	path_cut_versions.clear()
-	_invalidate_path_index()
-	_boundary_frame_cache = null
-	_path_local_cache.clear()
+	var moved: Array = [] if _app == null else _app.live_moved_notes
+	var full: bool = _app == null or _app.live_change_full or moved.is_empty()
+	var path_moved := full
+	for note in moved:
+		if note is Note and note.type == "path":
+			path_moved = true
+			break
+	# 只有被拖的那几颗变了：排序缓存按新拍就地换位，1 万音符的整表重排留在松手后。
+	if not full and _apply_live_moved_notes(moved):
+		_sorted_notes_stamp = get_chart()._note_stamp()
+	if path_moved:
+		path_cuts.clear()
+		path_sector_cuts.clear()
+		_path_sector_cache.clear()
+		_path_head_state.clear()
+		path_cut_versions.clear()
+		_invalidate_path_index()
+		_boundary_frame_cache = null
+		_path_local_cache.clear()
 	# Note/region drags only change the overlay. Boundary dragging marks the
 	# mesh dirty in _update_drag(), where the actual geometry is edited.
 	if _mesh_dirty:
@@ -5398,12 +5408,13 @@ func _invalidate_path_index() -> void:
 
 func _update_path_index(chart: Chart) -> void:
 	var roots: Array[Note] = chart.path_roots()
-	if chart == _indexed_path_chart and chart.version == _indexed_path_version and is_same(roots, _indexed_path_roots):
+	var stamp := chart.note_version
+	if chart == _indexed_path_chart and stamp == _indexed_path_version and is_same(roots, _indexed_path_roots):
 		return
 	_invalidate_path_index()
 	_path_local_cache.clear()
 	_indexed_path_chart = chart
-	_indexed_path_version = chart.version
+	_indexed_path_version = stamp
 	_indexed_path_roots = roots
 	var by_id := chart.notes_by_id()
 	for root in roots:
@@ -10077,9 +10088,36 @@ func _beat_index(cache: Array[Note], value: float, after: bool) -> int:
 	return low
 
 
+## live 拖动：只把 changed 里的几颗从旧位置摘下，按新拍插回去（O(k·N) 的数组搬移，
+## 但 k 是手指数）。返回 false 表示缓存还不存在，交给 _ensure_sorted_notes 全量建。
+func _apply_live_moved_notes(moved: Array) -> bool:
+	var chart := get_chart()
+	if chart == null or _sorted_notes_chart != chart \
+			or _sorted_notes_cache.size() != chart.notes.size():
+		return false
+	var cache := _sorted_notes_cache
+	var changed: Array[Note] = []
+	for note in moved:
+		if not note is Note:
+			continue
+		if cache.find(note) < 0:
+			return false
+		changed.append(note)
+	for note in changed:
+		var at := cache.find(note)
+		cache.remove_at(at)
+		_sorted_notes_beats.remove_at(at)
+	for note in changed:
+		var at := _beat_index(cache, note.beat, true)
+		cache.insert(at, note)
+		_sorted_notes_beats.insert(at, note.beat)
+	return true
+
+
 ## 保证 _sorted_notes_cache 与谱面一致。
-## 拖音符时 note_version 每帧都变；在 1 万音符上重建排序要 20ms+，而拖动实际只改
-## 几颗音符的拍号，所以拖动期间只把这几颗挪到正确位置，松手后再一次性重建。
+## 全表重排在 1 万音符上要 20ms+；拖动只改几颗音符的拍号，所以拖动期间只修补这几颗
+## （画布拖动在 _on_chart_live_changed 里按 moved 列表修补，未报告改动音符的 live
+## 变更在这里线性扫一遍），松手提交后再一次性重建。
 func _ensure_sorted_notes(chart: Chart) -> void:
 	var stamp := chart._note_stamp()
 	if _sorted_notes_chart == chart and _sorted_notes_stamp == stamp:
