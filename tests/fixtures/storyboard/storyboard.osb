@@ -1,0 +1,641 @@
+[Events]
+Sprite,Background,Centre,"a.png",40,40
+ F,0,0,4000,,0.45
+ M,0,0,4000,40,40,80,52
+Sprite,Background,Centre,"a.png",96,40
+ F,0,0,4000,,0.45
+ M,0,0,4000,96,40,136,52
+Sprite,Background,Centre,"a.png",152,40
+ F,0,0,4000,,0.45
+ M,0,0,4000,152,40,192,52
+Sprite,Background,Centre,"a.png",208,40
+ F,0,0,4000,,0.45
+ M,0,0,4000,208,40,248,52
+Sprite,Background,Centre,"a.png",264,40
+ F,0,0,4000,,0.45
+ M,0,0,4000,264,40,304,52
+Sprite,Background,Centre,"a.png",320,40
+ F,0,0,4000,,0.45
+ M,0,0,4000,320,40,360,52
+Sprite,Background,Centre,"a.png",376,40
+ F,0,0,4000,,0.45
+ M,0,0,4000,376,40,416,52
+Sprite,Background,Centre,"a.png",432,40
+ F,0,0,4000,,0.45
+ M,0,0,4000,432,40,472,52
+Sprite,Background,Centre,"a.png",488,40
+ F,0,0,4000,,0.45
+ M,0,0,4000,488,40,528,52
+Sprite,Background,Centre,"a.png",544,40
+ F,0,0,4000,,0.45
+ M,0,0,4000,544,40,584,52
+Sprite,Background,Centre,"a.png",40,90
+ F,0,0,4000,,0.45
+ M,0,0,4000,40,90,80,102
+Sprite,Background,Centre,"a.png",96,90
+ F,0,0,4000,,0.45
+ M,0,0,4000,96,90,136,102
+Sprite,Background,Centre,"a.png",152,90
+ F,0,0,4000,,0.45
+ M,0,0,4000,152,90,192,102
+Sprite,Background,Centre,"a.png",208,90
+ F,0,0,4000,,0.45
+ M,0,0,4000,208,90,248,102
+Sprite,Background,Centre,"a.png",264,90
+ F,0,0,4000,,0.45
+ M,0,0,4000,264,90,304,102
+Sprite,Background,Centre,"a.png",320,90
+ F,0,0,4000,,0.45
+ M,0,0,4000,320,90,360,102
+Sprite,Background,Centre,"a.png",376,90
+ F,0,0,4000,,0.45
+ M,0,0,4000,376,90,416,102
+Sprite,Background,Centre,"a.png",432,90
+ F,0,0,4000,,0.45
+ M,0,0,4000,432,90,472,102
+Sprite,Background,Centre,"a.png",488,90
+ F,0,0,4000,,0.45
+ M,0,0,4000,488,90,528,102
+Sprite,Background,Centre,"a.png",544,90
+ F,0,0,4000,,0.45
+ M,0,0,4000,544,90,584,102
+Sprite,Background,Centre,"a.png",40,140
+ F,0,0,4000,,0.45
+ M,0,0,4000,40,140,80,152
+Sprite,Background,Centre,"a.png",96,140
+ F,0,0,4000,,0.45
+ M,0,0,4000,96,140,136,152
+Sprite,Background,Centre,"a.png",152,140
+ F,0,0,4000,,0.45
+ M,0,0,4000,152,140,192,152
+Sprite,Background,Centre,"a.png",208,140
+ F,0,0,4000,,0.45
+ M,0,0,4000,208,140,248,152
+Sprite,Background,Centre,"a.png",264,140
+ F,0,0,4000,,0.45
+ M,0,0,4000,264,140,304,152
+Sprite,Background,Centre,"a.png",320,140
+ F,0,0,4000,,0.45
+ M,0,0,4000,320,140,360,152
+Sprite,Background,Centre,"a.png",376,140
+ F,0,0,4000,,0.45
+ M,0,0,4000,376,140,416,152
+Sprite,Background,Centre,"a.png",432,140
+ F,0,0,4000,,0.45
+ M,0,0,4000,432,140,472,152
+Sprite,Background,Centre,"a.png",488,140
+ F,0,0,4000,,0.45
+ M,0,0,4000,488,140,528,152
+Sprite,Background,Centre,"a.png",544,140
+ F,0,0,4000,,0.45
+ M,0,0,4000,544,140,584,152
+Sprite,Background,Centre,"a.png",40,190
+ F,0,0,4000,,0.45
+ M,0,0,4000,40,190,80,202
+Sprite,Background,Centre,"a.png",96,190
+ F,0,0,4000,,0.45
+ M,0,0,4000,96,190,136,202
+Sprite,Background,Centre,"a.png",152,190
+ F,0,0,4000,,0.45
+ M,0,0,4000,152,190,192,202
+Sprite,Background,Centre,"a.png",208,190
+ F,0,0,4000,,0.45
+ M,0,0,4000,208,190,248,202
+Sprite,Background,Centre,"a.png",264,190
+ F,0,0,4000,,0.45
+ M,0,0,4000,264,190,304,202
+Sprite,Background,Centre,"a.png",320,190
+ F,0,0,4000,,0.45
+ M,0,0,4000,320,190,360,202
+Sprite,Background,Centre,"a.png",376,190
+ F,0,0,4000,,0.45
+ M,0,0,4000,376,190,416,202
+Sprite,Background,Centre,"a.png",432,190
+ F,0,0,4000,,0.45
+ M,0,0,4000,432,190,472,202
+Sprite,Background,Centre,"a.png",488,190
+ F,0,0,4000,,0.45
+ M,0,0,4000,488,190,528,202
+Sprite,Background,Centre,"a.png",544,190
+ F,0,0,4000,,0.45
+ M,0,0,4000,544,190,584,202
+Sprite,Background,Centre,"a.png",40,240
+ F,0,0,4000,,0.45
+ M,0,0,4000,40,240,80,252
+Sprite,Background,Centre,"a.png",96,240
+ F,0,0,4000,,0.45
+ M,0,0,4000,96,240,136,252
+Sprite,Background,Centre,"a.png",152,240
+ F,0,0,4000,,0.45
+ M,0,0,4000,152,240,192,252
+Sprite,Background,Centre,"a.png",208,240
+ F,0,0,4000,,0.45
+ M,0,0,4000,208,240,248,252
+Sprite,Background,Centre,"a.png",264,240
+ F,0,0,4000,,0.45
+ M,0,0,4000,264,240,304,252
+Sprite,Background,Centre,"a.png",320,240
+ F,0,0,4000,,0.45
+ M,0,0,4000,320,240,360,252
+Sprite,Background,Centre,"a.png",376,240
+ F,0,0,4000,,0.45
+ M,0,0,4000,376,240,416,252
+Sprite,Background,Centre,"a.png",432,240
+ F,0,0,4000,,0.45
+ M,0,0,4000,432,240,472,252
+Sprite,Background,Centre,"a.png",488,240
+ F,0,0,4000,,0.45
+ M,0,0,4000,488,240,528,252
+Sprite,Background,Centre,"a.png",544,240
+ F,0,0,4000,,0.45
+ M,0,0,4000,544,240,584,252
+Sprite,Background,Centre,"a.png",40,290
+ F,0,0,4000,,0.45
+ M,0,0,4000,40,290,80,302
+Sprite,Background,Centre,"a.png",96,290
+ F,0,0,4000,,0.45
+ M,0,0,4000,96,290,136,302
+Sprite,Background,Centre,"a.png",152,290
+ F,0,0,4000,,0.45
+ M,0,0,4000,152,290,192,302
+Sprite,Background,Centre,"a.png",208,290
+ F,0,0,4000,,0.45
+ M,0,0,4000,208,290,248,302
+Sprite,Background,Centre,"a.png",264,290
+ F,0,0,4000,,0.45
+ M,0,0,4000,264,290,304,302
+Sprite,Background,Centre,"a.png",320,290
+ F,0,0,4000,,0.45
+ M,0,0,4000,320,290,360,302
+Sprite,Background,Centre,"a.png",376,290
+ F,0,0,4000,,0.45
+ M,0,0,4000,376,290,416,302
+Sprite,Background,Centre,"a.png",432,290
+ F,0,0,4000,,0.45
+ M,0,0,4000,432,290,472,302
+Sprite,Background,Centre,"a.png",488,290
+ F,0,0,4000,,0.45
+ M,0,0,4000,488,290,528,302
+Sprite,Background,Centre,"a.png",544,290
+ F,0,0,4000,,0.45
+ M,0,0,4000,544,290,584,302
+Sprite,Background,Centre,"a.png",40,340
+ F,0,0,4000,,0.45
+ M,0,0,4000,40,340,80,352
+Sprite,Background,Centre,"a.png",96,340
+ F,0,0,4000,,0.45
+ M,0,0,4000,96,340,136,352
+Sprite,Background,Centre,"a.png",152,340
+ F,0,0,4000,,0.45
+ M,0,0,4000,152,340,192,352
+Sprite,Background,Centre,"a.png",208,340
+ F,0,0,4000,,0.45
+ M,0,0,4000,208,340,248,352
+Sprite,Background,Centre,"a.png",264,340
+ F,0,0,4000,,0.45
+ M,0,0,4000,264,340,304,352
+Sprite,Background,Centre,"a.png",320,340
+ F,0,0,4000,,0.45
+ M,0,0,4000,320,340,360,352
+Sprite,Background,Centre,"a.png",376,340
+ F,0,0,4000,,0.45
+ M,0,0,4000,376,340,416,352
+Sprite,Background,Centre,"a.png",432,340
+ F,0,0,4000,,0.45
+ M,0,0,4000,432,340,472,352
+Sprite,Background,Centre,"a.png",488,340
+ F,0,0,4000,,0.45
+ M,0,0,4000,488,340,528,352
+Sprite,Background,Centre,"a.png",544,340
+ F,0,0,4000,,0.45
+ M,0,0,4000,544,340,584,352
+Sprite,Background,Centre,"a.png",40,390
+ F,0,0,4000,,0.45
+ M,0,0,4000,40,390,80,402
+Sprite,Background,Centre,"a.png",96,390
+ F,0,0,4000,,0.45
+ M,0,0,4000,96,390,136,402
+Sprite,Background,Centre,"a.png",152,390
+ F,0,0,4000,,0.45
+ M,0,0,4000,152,390,192,402
+Sprite,Background,Centre,"a.png",208,390
+ F,0,0,4000,,0.45
+ M,0,0,4000,208,390,248,402
+Sprite,Background,Centre,"a.png",264,390
+ F,0,0,4000,,0.45
+ M,0,0,4000,264,390,304,402
+Sprite,Background,Centre,"a.png",320,390
+ F,0,0,4000,,0.45
+ M,0,0,4000,320,390,360,402
+Sprite,Background,Centre,"a.png",376,390
+ F,0,0,4000,,0.45
+ M,0,0,4000,376,390,416,402
+Sprite,Background,Centre,"a.png",432,390
+ F,0,0,4000,,0.45
+ M,0,0,4000,432,390,472,402
+Sprite,Background,Centre,"a.png",488,390
+ F,0,0,4000,,0.45
+ M,0,0,4000,488,390,528,402
+Sprite,Background,Centre,"a.png",544,390
+ F,0,0,4000,,0.45
+ M,0,0,4000,544,390,584,402
+Sprite,Background,Centre,"b.png",60,60
+ F,0,0,4000,,0.50
+ M,0,0,4000,60,60,100,72
+ P,0,0,4000,A
+Sprite,Background,Centre,"b.png",112,60
+ F,0,0,4000,,0.50
+ M,0,0,4000,112,60,152,72
+ P,0,0,4000,A
+Sprite,Background,Centre,"b.png",164,60
+ F,0,0,4000,,0.50
+ M,0,0,4000,164,60,204,72
+ P,0,0,4000,A
+Sprite,Background,Centre,"b.png",216,60
+ F,0,0,4000,,0.50
+ M,0,0,4000,216,60,256,72
+ P,0,0,4000,A
+Sprite,Background,Centre,"b.png",268,60
+ F,0,0,4000,,0.50
+ M,0,0,4000,268,60,308,72
+ P,0,0,4000,A
+Sprite,Background,Centre,"b.png",320,60
+ F,0,0,4000,,0.50
+ M,0,0,4000,320,60,360,72
+ P,0,0,4000,A
+Sprite,Background,Centre,"b.png",372,60
+ F,0,0,4000,,0.50
+ M,0,0,4000,372,60,412,72
+ P,0,0,4000,A
+Sprite,Background,Centre,"b.png",424,60
+ F,0,0,4000,,0.50
+ M,0,0,4000,424,60,464,72
+ P,0,0,4000,A
+Sprite,Background,Centre,"b.png",476,60
+ F,0,0,4000,,0.50
+ M,0,0,4000,476,60,516,72
+ P,0,0,4000,A
+Sprite,Background,Centre,"b.png",528,60
+ F,0,0,4000,,0.50
+ M,0,0,4000,528,60,568,72
+ P,0,0,4000,A
+Sprite,Background,Centre,"b.png",60,230
+ F,0,0,4000,,0.50
+ M,0,0,4000,60,230,100,242
+ P,0,0,4000,A
+Sprite,Background,Centre,"b.png",112,230
+ F,0,0,4000,,0.50
+ M,0,0,4000,112,230,152,242
+ P,0,0,4000,A
+Sprite,Background,Centre,"b.png",164,230
+ F,0,0,4000,,0.50
+ M,0,0,4000,164,230,204,242
+ P,0,0,4000,A
+Sprite,Background,Centre,"b.png",216,230
+ F,0,0,4000,,0.50
+ M,0,0,4000,216,230,256,242
+ P,0,0,4000,A
+Sprite,Background,Centre,"b.png",268,230
+ F,0,0,4000,,0.50
+ M,0,0,4000,268,230,308,242
+ P,0,0,4000,A
+Sprite,Background,Centre,"b.png",320,230
+ F,0,0,4000,,0.50
+ M,0,0,4000,320,230,360,242
+ P,0,0,4000,A
+Sprite,Background,Centre,"b.png",372,230
+ F,0,0,4000,,0.50
+ M,0,0,4000,372,230,412,242
+ P,0,0,4000,A
+Sprite,Background,Centre,"b.png",424,230
+ F,0,0,4000,,0.50
+ M,0,0,4000,424,230,464,242
+ P,0,0,4000,A
+Sprite,Background,Centre,"b.png",476,230
+ F,0,0,4000,,0.50
+ M,0,0,4000,476,230,516,242
+ P,0,0,4000,A
+Sprite,Background,Centre,"b.png",528,230
+ F,0,0,4000,,0.50
+ M,0,0,4000,528,230,568,242
+ P,0,0,4000,A
+Sprite,Pass,Centre,"a.png",80,120
+ F,0,0,4000,,0.35
+ M,0,0,4000,80,120,120,132
+Sprite,Pass,Centre,"a.png",142,120
+ F,0,0,4000,,0.35
+ M,0,0,4000,142,120,182,132
+Sprite,Pass,Centre,"a.png",204,120
+ F,0,0,4000,,0.35
+ M,0,0,4000,204,120,244,132
+Sprite,Pass,Centre,"a.png",266,120
+ F,0,0,4000,,0.35
+ M,0,0,4000,266,120,306,132
+Sprite,Pass,Centre,"a.png",328,120
+ F,0,0,4000,,0.35
+ M,0,0,4000,328,120,368,132
+Sprite,Pass,Centre,"a.png",390,120
+ F,0,0,4000,,0.35
+ M,0,0,4000,390,120,430,132
+Sprite,Pass,Centre,"a.png",452,120
+ F,0,0,4000,,0.35
+ M,0,0,4000,452,120,492,132
+Sprite,Pass,Centre,"a.png",514,120
+ F,0,0,4000,,0.35
+ M,0,0,4000,514,120,554,132
+Sprite,Pass,Centre,"a.png",80,190
+ F,0,0,4000,,0.35
+ M,0,0,4000,80,190,120,202
+Sprite,Pass,Centre,"a.png",142,190
+ F,0,0,4000,,0.35
+ M,0,0,4000,142,190,182,202
+Sprite,Pass,Centre,"a.png",204,190
+ F,0,0,4000,,0.35
+ M,0,0,4000,204,190,244,202
+Sprite,Pass,Centre,"a.png",266,190
+ F,0,0,4000,,0.35
+ M,0,0,4000,266,190,306,202
+Sprite,Pass,Centre,"a.png",328,190
+ F,0,0,4000,,0.35
+ M,0,0,4000,328,190,368,202
+Sprite,Pass,Centre,"a.png",390,190
+ F,0,0,4000,,0.35
+ M,0,0,4000,390,190,430,202
+Sprite,Pass,Centre,"a.png",452,190
+ F,0,0,4000,,0.35
+ M,0,0,4000,452,190,492,202
+Sprite,Pass,Centre,"a.png",514,190
+ F,0,0,4000,,0.35
+ M,0,0,4000,514,190,554,202
+Sprite,Pass,Centre,"a.png",80,260
+ F,0,0,4000,,0.35
+ M,0,0,4000,80,260,120,272
+Sprite,Pass,Centre,"a.png",142,260
+ F,0,0,4000,,0.35
+ M,0,0,4000,142,260,182,272
+Sprite,Pass,Centre,"a.png",204,260
+ F,0,0,4000,,0.35
+ M,0,0,4000,204,260,244,272
+Sprite,Pass,Centre,"a.png",266,260
+ F,0,0,4000,,0.35
+ M,0,0,4000,266,260,306,272
+Sprite,Pass,Centre,"a.png",328,260
+ F,0,0,4000,,0.35
+ M,0,0,4000,328,260,368,272
+Sprite,Pass,Centre,"a.png",390,260
+ F,0,0,4000,,0.35
+ M,0,0,4000,390,260,430,272
+Sprite,Pass,Centre,"a.png",452,260
+ F,0,0,4000,,0.35
+ M,0,0,4000,452,260,492,272
+Sprite,Pass,Centre,"a.png",514,260
+ F,0,0,4000,,0.35
+ M,0,0,4000,514,260,554,272
+Sprite,Pass,Centre,"a.png",80,330
+ F,0,0,4000,,0.35
+ M,0,0,4000,80,330,120,342
+Sprite,Pass,Centre,"a.png",142,330
+ F,0,0,4000,,0.35
+ M,0,0,4000,142,330,182,342
+Sprite,Pass,Centre,"a.png",204,330
+ F,0,0,4000,,0.35
+ M,0,0,4000,204,330,244,342
+Sprite,Pass,Centre,"a.png",266,330
+ F,0,0,4000,,0.35
+ M,0,0,4000,266,330,306,342
+Sprite,Pass,Centre,"a.png",328,330
+ F,0,0,4000,,0.35
+ M,0,0,4000,328,330,368,342
+Sprite,Pass,Centre,"a.png",390,330
+ F,0,0,4000,,0.35
+ M,0,0,4000,390,330,430,342
+Sprite,Pass,Centre,"a.png",452,330
+ F,0,0,4000,,0.35
+ M,0,0,4000,452,330,492,342
+Sprite,Pass,Centre,"a.png",514,330
+ F,0,0,4000,,0.35
+ M,0,0,4000,514,330,554,342
+Sprite,Pass,Centre,"a.png",80,400
+ F,0,0,4000,,0.35
+ M,0,0,4000,80,400,120,412
+Sprite,Pass,Centre,"a.png",142,400
+ F,0,0,4000,,0.35
+ M,0,0,4000,142,400,182,412
+Sprite,Pass,Centre,"a.png",204,400
+ F,0,0,4000,,0.35
+ M,0,0,4000,204,400,244,412
+Sprite,Pass,Centre,"a.png",266,400
+ F,0,0,4000,,0.35
+ M,0,0,4000,266,400,306,412
+Sprite,Pass,Centre,"a.png",328,400
+ F,0,0,4000,,0.35
+ M,0,0,4000,328,400,368,412
+Sprite,Pass,Centre,"a.png",390,400
+ F,0,0,4000,,0.35
+ M,0,0,4000,390,400,430,412
+Sprite,Pass,Centre,"a.png",452,400
+ F,0,0,4000,,0.35
+ M,0,0,4000,452,400,492,412
+Sprite,Pass,Centre,"a.png",514,400
+ F,0,0,4000,,0.35
+ M,0,0,4000,514,400,554,412
+Sprite,Foreground,Centre,"b.png",100,180
+ F,0,0,4000,,0.45
+ M,0,0,4000,100,180,140,192
+ P,0,0,4000,A
+Sprite,Foreground,Centre,"b.png",145,180
+ F,0,0,4000,,0.45
+ M,0,0,4000,145,180,185,192
+ P,0,0,4000,A
+Sprite,Foreground,Centre,"b.png",190,180
+ F,0,0,4000,,0.45
+ M,0,0,4000,190,180,230,192
+ P,0,0,4000,A
+Sprite,Foreground,Centre,"b.png",235,180
+ F,0,0,4000,,0.45
+ M,0,0,4000,235,180,275,192
+ P,0,0,4000,A
+Sprite,Foreground,Centre,"b.png",280,180
+ F,0,0,4000,,0.45
+ M,0,0,4000,280,180,320,192
+ P,0,0,4000,A
+Sprite,Foreground,Centre,"b.png",325,180
+ F,0,0,4000,,0.45
+ M,0,0,4000,325,180,365,192
+ P,0,0,4000,A
+Sprite,Foreground,Centre,"b.png",370,180
+ F,0,0,4000,,0.45
+ M,0,0,4000,370,180,410,192
+ P,0,0,4000,A
+Sprite,Foreground,Centre,"b.png",415,180
+ F,0,0,4000,,0.45
+ M,0,0,4000,415,180,455,192
+ P,0,0,4000,A
+Sprite,Foreground,Centre,"b.png",460,180
+ F,0,0,4000,,0.45
+ M,0,0,4000,460,180,500,192
+ P,0,0,4000,A
+Sprite,Foreground,Centre,"b.png",505,180
+ F,0,0,4000,,0.45
+ M,0,0,4000,505,180,545,192
+ P,0,0,4000,A
+Sprite,Foreground,Centre,"b.png",100,300
+ F,0,0,4000,,0.45
+ M,0,0,4000,100,300,140,312
+ P,0,0,4000,A
+Sprite,Foreground,Centre,"b.png",145,300
+ F,0,0,4000,,0.45
+ M,0,0,4000,145,300,185,312
+ P,0,0,4000,A
+Sprite,Foreground,Centre,"b.png",190,300
+ F,0,0,4000,,0.45
+ M,0,0,4000,190,300,230,312
+ P,0,0,4000,A
+Sprite,Foreground,Centre,"b.png",235,300
+ F,0,0,4000,,0.45
+ M,0,0,4000,235,300,275,312
+ P,0,0,4000,A
+Sprite,Foreground,Centre,"b.png",280,300
+ F,0,0,4000,,0.45
+ M,0,0,4000,280,300,320,312
+ P,0,0,4000,A
+Sprite,Foreground,Centre,"b.png",325,300
+ F,0,0,4000,,0.45
+ M,0,0,4000,325,300,365,312
+ P,0,0,4000,A
+Sprite,Foreground,Centre,"b.png",370,300
+ F,0,0,4000,,0.45
+ M,0,0,4000,370,300,410,312
+ P,0,0,4000,A
+Sprite,Foreground,Centre,"b.png",415,300
+ F,0,0,4000,,0.45
+ M,0,0,4000,415,300,455,312
+ P,0,0,4000,A
+Sprite,Foreground,Centre,"b.png",460,300
+ F,0,0,4000,,0.45
+ M,0,0,4000,460,300,500,312
+ P,0,0,4000,A
+Sprite,Foreground,Centre,"b.png",505,300
+ F,0,0,4000,,0.45
+ M,0,0,4000,505,300,545,312
+ P,0,0,4000,A
+Sprite,Foreground,Centre,"a.png",120,240
+ F,0,0,4000,,0.30
+ M,0,0,4000,120,240,160,252
+Sprite,Foreground,Centre,"a.png",210,240
+ F,0,0,4000,,0.30
+ M,0,0,4000,210,240,250,252
+Sprite,Foreground,Centre,"a.png",300,240
+ F,0,0,4000,,0.30
+ M,0,0,4000,300,240,340,252
+Sprite,Foreground,Centre,"a.png",390,240
+ F,0,0,4000,,0.30
+ M,0,0,4000,390,240,430,252
+Sprite,Foreground,Centre,"a.png",480,240
+ F,0,0,4000,,0.30
+ M,0,0,4000,480,240,520,252
+Sprite,Foreground,Centre,"a.png",120,295
+ F,0,0,4000,,0.30
+ M,0,0,4000,120,295,160,307
+Sprite,Foreground,Centre,"a.png",210,295
+ F,0,0,4000,,0.30
+ M,0,0,4000,210,295,250,307
+Sprite,Foreground,Centre,"a.png",300,295
+ F,0,0,4000,,0.30
+ M,0,0,4000,300,295,340,307
+Sprite,Foreground,Centre,"a.png",390,295
+ F,0,0,4000,,0.30
+ M,0,0,4000,390,295,430,307
+Sprite,Foreground,Centre,"a.png",480,295
+ F,0,0,4000,,0.30
+ M,0,0,4000,480,295,520,307
+Sprite,Foreground,Centre,"a.png",120,350
+ F,0,0,4000,,0.30
+ M,0,0,4000,120,350,160,362
+Sprite,Foreground,Centre,"a.png",210,350
+ F,0,0,4000,,0.30
+ M,0,0,4000,210,350,250,362
+Sprite,Foreground,Centre,"a.png",300,350
+ F,0,0,4000,,0.30
+ M,0,0,4000,300,350,340,362
+Sprite,Foreground,Centre,"a.png",390,350
+ F,0,0,4000,,0.30
+ M,0,0,4000,390,350,430,362
+Sprite,Foreground,Centre,"a.png",480,350
+ F,0,0,4000,,0.30
+ M,0,0,4000,480,350,520,362
+Sprite,Foreground,Centre,"a.png",120,405
+ F,0,0,4000,,0.30
+ M,0,0,4000,120,405,160,417
+Sprite,Foreground,Centre,"a.png",210,405
+ F,0,0,4000,,0.30
+ M,0,0,4000,210,405,250,417
+Sprite,Foreground,Centre,"a.png",300,405
+ F,0,0,4000,,0.30
+ M,0,0,4000,300,405,340,417
+Sprite,Foreground,Centre,"a.png",390,405
+ F,0,0,4000,,0.30
+ M,0,0,4000,390,405,430,417
+Sprite,Foreground,Centre,"a.png",480,405
+ F,0,0,4000,,0.30
+ M,0,0,4000,480,405,520,417
+Sprite,Overlay,Centre,"b.png",160,300
+ F,0,0,4000,,0.35
+ M,0,0,4000,160,300,200,312
+Sprite,Overlay,Centre,"b.png",200,300
+ F,0,0,4000,,0.35
+ M,0,0,4000,200,300,240,312
+Sprite,Overlay,Centre,"b.png",240,300
+ F,0,0,4000,,0.35
+ M,0,0,4000,240,300,280,312
+Sprite,Overlay,Centre,"b.png",280,300
+ F,0,0,4000,,0.35
+ M,0,0,4000,280,300,320,312
+Sprite,Overlay,Centre,"b.png",320,300
+ F,0,0,4000,,0.35
+ M,0,0,4000,320,300,360,312
+Sprite,Overlay,Centre,"b.png",360,300
+ F,0,0,4000,,0.35
+ M,0,0,4000,360,300,400,312
+Sprite,Overlay,Centre,"b.png",400,300
+ F,0,0,4000,,0.35
+ M,0,0,4000,400,300,440,312
+Sprite,Overlay,Centre,"b.png",440,300
+ F,0,0,4000,,0.35
+ M,0,0,4000,440,300,480,312
+Sprite,Overlay,Centre,"b.png",480,300
+ F,0,0,4000,,0.35
+ M,0,0,4000,480,300,520,312
+Sprite,Overlay,Centre,"b.png",520,300
+ F,0,0,4000,,0.35
+ M,0,0,4000,520,300,560,312
+Sprite,Overlay,Centre,"b.png",160,390
+ F,0,0,4000,,0.35
+ M,0,0,4000,160,390,200,402
+Sprite,Overlay,Centre,"b.png",200,390
+ F,0,0,4000,,0.35
+ M,0,0,4000,200,390,240,402
+Sprite,Overlay,Centre,"b.png",240,390
+ F,0,0,4000,,0.35
+ M,0,0,4000,240,390,280,402
+Sprite,Overlay,Centre,"b.png",280,390
+ F,0,0,4000,,0.35
+ M,0,0,4000,280,390,320,402
+Sprite,Overlay,Centre,"b.png",320,390
+ F,0,0,4000,,0.35
+ M,0,0,4000,320,390,360,402
+Sprite,Overlay,Centre,"b.png",360,390
+ F,0,0,4000,,0.35
+ M,0,0,4000,360,390,400,402
+Sprite,Overlay,Centre,"b.png",400,390
+ F,0,0,4000,,0.35
+ M,0,0,4000,400,390,440,402
+Sprite,Overlay,Centre,"b.png",440,390
+ F,0,0,4000,,0.35
+ M,0,0,4000,440,390,480,402
+Sprite,Overlay,Centre,"b.png",480,390
+ F,0,0,4000,,0.35
+ M,0,0,4000,480,390,520,402
+Sprite,Overlay,Centre,"b.png",520,390
+ F,0,0,4000,,0.35
+ M,0,0,4000,520,390,560,402

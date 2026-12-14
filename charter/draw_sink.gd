@@ -224,6 +224,17 @@ func _forward_or_plain(draw: Callable) -> void:
 		draw.call()
 
 
+## 一批整张贴图的四边形（故事板 sprite）：points 每 4 个一张，colors 每 4 个一份。
+## 旋转/非等比缩放的角点由调用方算好；同一贴图连续调用会合批，换贴图先 flush，顺序不变。
+## 没有原生批次时返回 false，调用方按原来的 draw_set_transform + draw_texture 逐张画。
+func sprites(points: PackedVector2Array, colors: PackedColorArray, texture: Texture2D) -> bool:
+	if _batch == null or _moved or points.size() < 4 or texture == null:
+		return false
+	_bind(texture)
+	_batch.quads(points, colors, Vector2.ZERO, Vector2.ONE)
+	return true
+
+
 ## 一组四边形（箭头/履带纹），colors 每 4 个一份（每张图一个颜色）。
 func quads(points: PackedVector2Array, colors: PackedColorArray, section: String) -> bool:
 	if _batch == null or _moved or points.size() < 4:

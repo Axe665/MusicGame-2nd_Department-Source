@@ -13685,15 +13685,16 @@ func test_storyboard_sample_ownership() -> bool:
 	var lifetime: WeakRef = weakref(sprite)
 	var canvas := StoryboardCanvas.new()
 	canvas.set_board(board, "user://")
-	canvas._items = board.sample(100.0)
-	eq(canvas._items.size(), 1, "first visible frame keeps a reference for editing")
+	var frame := board.sample_flat(100.0)
+	eq(frame.count, 1, "first visible frame keeps a reference for editing")
 	canvas.set_playhead(150.0)
-	eq(board.sample(100.0).size(), 1, "seeking does not clear the storyboard sample")
-	eq(board.sample(200.0).size(), 1, "last visible frame stays in the time index")
-	eq(board.sample(201.0).size(), 0, "the storyboard stops sampling outside visibility")
+	eq(board.sample_flat(100.0).count, 1, "seeking does not clear the storyboard sample")
+	eq(board.sample_flat(200.0).count, 1, "last visible frame stays in the time index")
+	eq(board.sample_flat(201.0).count, 0, "the storyboard stops sampling outside visibility")
 	canvas.free()
 	board = null
 	sprite = null
+	frame = null
 	ok(lifetime.get_ref() == null, "cached endpoint states do not keep their sprite alive")
 	return true
 
