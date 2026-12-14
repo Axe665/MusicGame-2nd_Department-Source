@@ -3835,8 +3835,14 @@ func _update_bar_multimesh(chart: Chart, beat: float, shape_key: String) -> void
 		# 纯白在深色背景上太抢眼，压一层浅灰；和判定环的冷白区分开。
 		var color := Color(0.82, 0.85, 0.89, alpha)
 		var previous := Vector2(INF, INF)
+		# 整条边界一次投影，不再逐点跨语言调用。
+		var scaled := PackedVector2Array()
+		scaled.resize(145)
 		for i in 145:
-			var point := project_design(boundary[i] * progress)
+			scaled[i] = boundary[i] * progress
+		var projected := _project_design_points_keep(scaled)
+		for i in 145:
+			var point := projected[i] if i < projected.size() else Vector2.INF
 			if gaps[i] != 0 or not _valid_point(point):
 				previous = Vector2(INF, INF)
 				continue
@@ -5351,41 +5357,109 @@ func _draw_path_trail(canvas: DrawSink, chart: Chart, note: Note, t: float, proj
 			chevron_spacing *= 3.0 + clampf(float(visible_count - 24) * 0.08, 0.0, 4.0)
 	var future := Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.98 * trail_dim)
 	var passed := Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.14 * trail_dim)
+	var edge_width := band_width * 1.7 + 4.0
+	var edge_color := Color(1, 1, 1, trail_dim)
+	var upper_color := Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim)
+	# 整条轨迹的条带一次提交：每条 run 依次 edge →（可选 glow）→ core。
+	# 缺口切开的 run 在屏幕空间互不相交，先画完所有条带不影响先后关系。
+	var native := canvas.atlas.size() > 0
+	var outline_native := native
+	var outline_color := Color(1, 1, 1, 0.34 * trail_dim)
+	if native:
+		var flat := PackedVector2Array()
+		var offsets := PackedInt32Array([0])
+		var halves := PackedFloat64Array()
+		var colors := PackedColorArray()
+		var us := PackedFloat64Array()
+		var vms := PackedFloat64Array()
+		var vps := PackedFloat64Array()
+		var edge_u := canvas.section_u("path_edge")
+		var edge_v := canvas.section_v("path_edge")
+		var white := canvas.white_uv()
+		var white_v := canvas.section_v("white")
+		var ribbon := path_style == "ribbon"
+		for i in runs.size():
+			var piece: PackedVector2Array = runs[i]
+			if piece.size() < 2:
+				continue
+			flat.append_array(piece)
+			offsets.append(flat.size())
+			halves.append(edge_width * 0.5)
+			colors.append(edge_color)
+			us.append(edge_u)
+			vms.append(edge_v.x)
+			vps.append(edge_v.y)
+			if ribbon:
+				flat.append_array(piece)
+				offsets.append(flat.size())
+				halves.append(band_width * 1.55 * 0.5)
+				colors.append(Color(trail_accent.r, trail_accent.g, trail_accent.b,
+					0.40 * trail_dim))
+				us.append(white.x)
+				vms.append(white_v.x)
+				vps.append(white_v.y)
+				flat.append_array(piece)
+				offsets.append(flat.size())
+				halves.append(band_width * 0.42 * 0.5)
+				colors.append(upper_color)
+				us.append(white.x)
+				vms.append(white_v.x)
+				vps.append(white_v.y)
+			else:
+				flat.append_array(piece)
+				offsets.append(flat.size())
+				halves.append(band_width * 1.7 * 0.5)
+				colors.append(upper_color)
+				us.append(white.x)
+				vms.append(white_v.x)
+				vps.append(white_v.y)
+		if visible_count > 1:
+			# 重叠时统一加一圈白描边；活跃 Path 不再额外加亮加宽。
+			var outline_points := PackedVector2Array()
+			var outline_offsets := PackedInt32Array([0])
+			var outline_widths := PackedFloat64Array()
+			var outline_colors := PackedColorArray()
+			for piece: PackedVector2Array in runs:
+				if piece.size() < 2:
+					continue
+				outline_points.append_array(piece)
+				outline_offsets.append(outline_points.size())
+				outline_widths.append(band_width * 1.7 + 8.0)
+				outline_colors.append(outline_color)
+			outline_native = canvas.polylines_runs(outline_points, outline_offsets,
+				outline_widths, outline_colors, true)
+		if not canvas.band_runs(flat, offsets, halves, colors, us, vms, vps):
+			native = false
 	for i in runs.size():
 		var piece: PackedVector2Array = runs[i]
 		if piece.size() < 2:
 			continue
 		var run_offset: float = run_offsets[i] if i < run_offsets.size() else 0.0
-		if visible_count > 1:
-			# 重叠时统一加一圈白描边；活跃 Path 不再额外加亮加宽。
-			canvas.draw_polyline(piece, Color(1, 1, 1, 0.34 * trail_dim),
-				band_width * 1.7 + 8.0, true)
-		var edge_width := band_width * 1.7 + 4.0
-		var edge_band := _path_band(stroke, i, piece, edge_width)
-		var edge_color := Color(1, 1, 1, trail_dim)
-		if not canvas.strip(edge_band, "path_edge", edge_color):
-			canvas.flush()
-			NoteBand.draw_strip(canvas.direct(), edge_band, NoteSkin.path_edge(edge_width), edge_color)
-		if path_style == "ribbon":
-			var glow_color := Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.40 * trail_dim)
-			if not canvas.strip(_path_band(stroke, i, piece, band_width * 1.55), "white", glow_color):
+		if visible_count > 1 and not outline_native:
+			canvas.draw_polyline(piece, outline_color, band_width * 1.7 + 8.0, true)
+		if not native:
+			var edge_band := _path_band(stroke, i, piece, edge_width)
+			if not canvas.strip(edge_band, "path_edge", edge_color):
 				canvas.flush()
-				NoteBand.draw_strip(canvas.direct(), _path_band(stroke, i, piece, band_width * 1.55),
-					NoteSkin.band_core(), glow_color)
-			var core_color := Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim)
-			var core_band := _path_band(stroke, i, piece, band_width * 0.42)
-			if not canvas.strip(core_band, "white", core_color):
-				canvas.flush()
-				NoteBand.draw_strip(canvas.direct(), core_band, NoteSkin.band_core(), core_color)
-		else:
-			var core_color := Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim)
-			var core_band := _path_band(stroke, i, piece, band_width * 1.7)
-			if not canvas.strip(core_band, "white", core_color):
-				canvas.flush()
-				NoteBand.draw_strip(canvas.direct(), core_band, NoteSkin.band_core(), core_color)
-			if not dense_paths:
-				_draw_tread_marks(stroke, i, piece, band_width * 1.7,
-					Color(0.04, 0.05, 0.08, 0.45 * trail_dim), run_offset, stroke_total)
+				NoteBand.draw_strip(canvas.direct(), edge_band, NoteSkin.path_edge(edge_width), edge_color)
+			if path_style == "ribbon":
+				var glow_color := Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.40 * trail_dim)
+				if not canvas.strip(_path_band(stroke, i, piece, band_width * 1.55), "white", glow_color):
+					canvas.flush()
+					NoteBand.draw_strip(canvas.direct(), _path_band(stroke, i, piece, band_width * 1.55),
+						NoteSkin.band_core(), glow_color)
+				var core_band := _path_band(stroke, i, piece, band_width * 0.42)
+				if not canvas.strip(core_band, "white", upper_color):
+					canvas.flush()
+					NoteBand.draw_strip(canvas.direct(), core_band, NoteSkin.band_core(), upper_color)
+			else:
+				var core_band := _path_band(stroke, i, piece, band_width * 1.7)
+				if not canvas.strip(core_band, "white", upper_color):
+					canvas.flush()
+					NoteBand.draw_strip(canvas.direct(), core_band, NoteSkin.band_core(), upper_color)
+		if path_style != "ribbon" and not dense_paths:
+			_draw_tread_marks(stroke, i, piece, band_width * 1.7,
+				Color(0.04, 0.05, 0.08, 0.45 * trail_dim), run_offset, stroke_total)
 		var chevron_list := _path_chevron_samples(stroke, i, piece, chevron_spacing,
 			chevron_size * 1.9, run_offset, stroke_total, chevron_size)
 		if chevron_list.is_empty():
@@ -5396,17 +5470,22 @@ func _draw_path_trail(canvas: DrawSink, chart: Chart, note: Note, t: float, proj
 			stroke.chevrons[i]["quads"] = chevron_quads
 		var groups: Array = []
 		var tints := PackedColorArray()
-		var quad_at := 0
-		for sample in chevron_list:
-			var color := future if playtest_mode else (passed if sample.fraction < progress else future)
-			if groups.is_empty() or tints[tints.size() - 1] != color:
-				groups.append(Vector2i(quad_at, quad_at + 1))
-				tints.append(color)
-			else:
-				var last: Vector2i = groups[groups.size() - 1]
-				last.y += 1
-				groups[groups.size() - 1] = last
-			quad_at += 1
+		if playtest_mode:
+			# 试玩里所有箭头同色，整段就是一个颜色组，不再逐只比较。
+			groups.append(Vector2i(0, chevron_list.size()))
+			tints.append(future)
+		else:
+			var quad_at := 0
+			for sample in chevron_list:
+				var color := passed if sample.fraction < progress else future
+				if groups.is_empty() or tints[tints.size() - 1] != color:
+					groups.append(Vector2i(quad_at, quad_at + 1))
+					tints.append(color)
+				else:
+					var last: Vector2i = groups[groups.size() - 1]
+					last.y += 1
+					groups[groups.size() - 1] = last
+				quad_at += 1
 		var cbase := _chevron_points.size() / 4
 		_chevron_points.append_array(chevron_quads)
 		var at := 0
@@ -6612,12 +6691,36 @@ func _draw_hold_cap_band(canvas: DrawSink, band_a: Vector2, band_b: Vector2, fad
 	var edge := 6.0 * ns * 0.5
 	var a := fade * strength
 	var cap_color := Color(1, 1, 1, a)
+	var core_color := Color(tint.r, tint.g, tint.b, 0.95 * a)
+	if canvas.atlas.size() > 0:
+		# 白边 + 色芯两条横截面一次提交；端点圆头用同图集图块各一次。
+		var cap_v := canvas.section_v("hold_cap")
+		var white := canvas.white_uv()
+		var white_v := canvas.section_v("white")
+		var outer_w := NoteSkin.hold_cap_outer(band_w, edge)
+		if canvas.band_runs(PackedVector2Array([band_a, band_b, band_a, band_b]),
+				PackedInt32Array([0, 2, 4]),
+				PackedFloat64Array([outer_w * 0.5, band_w * 0.31]),
+				PackedColorArray([cap_color, core_color]),
+				PackedFloat64Array([canvas.section_u("hold_cap"), white.x]),
+				PackedFloat64Array([cap_v.x, white_v.x]),
+				PackedFloat64Array([cap_v.y, white_v.y])):
+			# 两个端点的盘/环按点交错画：端点靠得很近时，先盘后环的顺序不能变。
+			for point in [band_a, band_b]:
+				_blit_sized(canvas, NoteSkin.dot_core(), point, band_w,
+					Color(tint.r, tint.g, tint.b, 0.95 * a))
+				_blit_sized(canvas, NoteSkin.ring_line(), point, band_w,
+					Color(1, 1, 1, 0.92 * a))
+			canvas.lines(PackedVector2Array([
+				band_a + Vector2(0, -band_w * 0.18), band_b + Vector2(0, -band_w * 0.18)]),
+				PackedFloat64Array([band_w * 0.18]),
+				PackedColorArray([Color(1, 1, 0.94, 0.45 * a)]))
+			return
 	if not canvas.section_band(PackedVector2Array([band_a, band_b]),
 			NoteSkin.hold_cap_outer(band_w, edge), "hold_cap", cap_color):
 		canvas.flush()
 		NoteBand.draw(canvas.direct(), PackedVector2Array([band_a, band_b]),
 			NoteSkin.hold_cap_outer(band_w, edge), NoteSkin.hold_cap_edge(band_w, edge), cap_color)
-	var core_color := Color(tint.r, tint.g, tint.b, 0.95 * a)
 	if not canvas.section_band(PackedVector2Array([band_a, band_b]), band_w * 0.62, "white",
 			core_color):
 		canvas.flush()
@@ -6660,12 +6763,29 @@ func _draw_hold_sector(canvas: DrawSink, chart: Chart, note: Note, t: float, pre
 		inner = cached["points_inner"]
 	else:
 		if _ring_arc_ready(chart, t):
-			var outs := _ring_arc_runs(chart, t, note.angle - half, width, steps, 1.0, outer_scale, false)
-			var ins := _ring_arc_runs(chart, t, note.angle - half, width, steps, 1.0, inner_scale, false)
-			if not outs.is_empty() and not ins.is_empty():
-				outer = outs[0]
-				inner = ins[0]
+			# 外缘 + 内缘一次采样；split=false 时缺口点跳过、各保持一段。
+			var layer := NativeDraw.arc_runs_layer(_fx_table_points, _fx_table_gaps,
+				PackedFloat64Array([note.angle - half, note.angle - half]),
+				PackedFloat64Array([width, width]), PackedInt32Array([steps, steps]),
+				PackedFloat64Array([1.0, 1.0]),
+				PackedFloat64Array([outer_scale, inner_scale]), false,
+				_ring_root.transform, _camera.get_camera_transform(),
+				_camera.get_camera_projection(),
+				_camera.get_viewport().get_visible_rect().size)
+			if not layer.is_empty():
+				var lpts: PackedVector2Array = layer["points"]
+				var loffs: PackedInt32Array = layer["offsets"]
+				var lruns: PackedInt32Array = layer["runs"]
+				for r in lruns.size():
+					if loffs[r + 1] - loffs[r] < 2:
+						continue
+					if lruns[r] == 0:
+						outer = lpts.slice(loffs[r], loffs[r + 1])
+					else:
+						inner = lpts.slice(loffs[r], loffs[r + 1])
 		if outer.is_empty():
+			outer = PackedVector2Array()
+			inner = PackedVector2Array()
 			var center := project_design(Vector2.ZERO)
 			for i in steps + 1:
 				var angle := note.angle - half + width * float(i) / float(steps)
@@ -6682,6 +6802,43 @@ func _draw_hold_sector(canvas: DrawSink, chart: Chart, note: Note, t: float, pre
 	if part == 0:
 		# 身体是一张内暗外亮的横截面贴图，一条三角带画完；颜色和淡出走顶点色。
 		var body_color := Color(tint.r, tint.g, tint.b, fade)
+		var native_body := false
+		if canvas.atlas.size() > 0 and inner.size() >= 2:
+			native_body = canvas.pairs_runs(inner, PackedInt32Array([0, inner.size()]),
+				outer, PackedInt32Array([0, outer.size()]),
+				PackedColorArray([body_color]), "hold_grad")
+		if native_body:
+			var flat := PackedVector2Array()
+			var offsets := PackedInt32Array([0])
+			var widths := PackedFloat64Array()
+			var cols := PackedColorArray()
+			flat.append_array(outer)
+			offsets.append(flat.size())
+			widths.append(2.0)
+			cols.append(Color(1, 1, 1, 0.72 * fade))
+			flat.append_array(outer)
+			offsets.append(flat.size())
+			widths.append(1.0)
+			cols.append(Color(tint.r, tint.g, tint.b, 0.95 * fade))
+			var tail := inner.size() > 1 and inner_scale > 0.002
+			var tail_alpha := 0.0
+			if tail:
+				tail_alpha = lerpf(0.35, 1.0, clampf(inner_scale, 0.0, 1.0))
+				flat.append_array(inner)
+				offsets.append(flat.size())
+				widths.append(3.0)
+				cols.append(Color(tint.r, tint.g, tint.b, tail_alpha * fade))
+				flat.append_array(inner)
+				offsets.append(flat.size())
+				widths.append(1.2)
+				cols.append(Color(1, 1, 1, 0.28 * tail_alpha * fade))
+			canvas.polylines_runs(flat, offsets, widths, cols, false)
+			if outer.size() == inner.size() and outer.size() > 1:
+				var edge_alpha := 0.30 * fade
+				canvas.lines(PackedVector2Array([outer[0], inner[0], outer[-1], inner[-1]]),
+					PackedFloat64Array([1.0, 1.0]),
+					PackedColorArray([Color(1, 1, 1, edge_alpha), Color(1, 1, 1, edge_alpha)]))
+			return
 		if not canvas.pairs(inner, outer, "hold_grad", body_color):
 			canvas.flush()
 			NoteBand.draw_pairs(canvas.direct(), inner, outer, NoteSkin.hold_gradient(), body_color)
@@ -6701,8 +6858,14 @@ func _draw_hold_sector(canvas: DrawSink, chart: Chart, note: Note, t: float, pre
 		return
 	# 头部：圆角金条 + 白色内高光（世界计划式的圆润端头）；尾部虚化。
 	if outer.size() > 1 and not hide_head:
-		if highlight:
+		if highlight and canvas.atlas.size() > 0:
 			# 下一颗要按的 Hold：头带外再垫一层柔光，叠在一起时先看它。
+			canvas.lines(PackedVector2Array([outer[0], outer[outer.size() - 1],
+				outer[0], outer[outer.size() - 1]]),
+				PackedFloat64Array([30.0 * _note_scale(), 24.0 * _note_scale()]),
+				PackedColorArray([Color(tint.r, tint.g, tint.b, 0.22 * fade),
+					Color(1, 1, 1, 0.30 * fade)]))
+		elif highlight:
 			canvas.draw_line(outer[0], outer[outer.size() - 1], Color(tint.r, tint.g, tint.b, 0.22 * fade), 30.0 * _note_scale(), false)
 			canvas.draw_line(outer[0], outer[outer.size() - 1], Color(1, 1, 1, 0.30 * fade), 24.0 * _note_scale(), false)
 		_draw_hold_cap_band(canvas, outer[0], outer[outer.size() - 1], fade, tint)
@@ -6784,6 +6947,8 @@ func _draw_notes(canvas: DrawSink, chart: Chart, t: float, pre: float) -> void:
 	visible.clear()
 	# 试玩里音符留到判定出来为止（MISS 窗口最长 0.3s），编辑器预览仍只多留 0.3 拍。
 	_collect_draw_notes(chart, t, 2.0 if playtest_mode else 0.3, visible)
+	if _draw_notes_layer(canvas, chart, t, visible):
+		return
 	for note in visible:
 		if note_is_retired(note_state(note.id)):
 			continue
@@ -6794,6 +6959,244 @@ func _draw_notes(canvas: DrawSink, chart: Chart, t: float, pre: float) -> void:
 				_draw_anchor(canvas, chart, note, t)
 			"bell":
 				_draw_bell(canvas, chart, note, t)
+
+
+## 整层几何的参数缓冲：一次 arc_runs_layer + 每组一次 band_merged_runs。
+var _note_layer_points := PackedVector2Array()
+var _note_layer_offsets := PackedInt32Array()
+var _note_run_first := PackedInt32Array()
+var _note_run_last := PackedInt32Array()
+var _note_layer_notes: Array[Note] = []
+var _note_center := PackedVector2Array()
+
+
+## 原生路径：返回 false 时调用方逐颗回退（没有原生库/相机或宽度为 0 的例外）。
+func _draw_notes_layer(canvas: DrawSink, chart: Chart, t: float,
+		visible: Array[Note]) -> bool:
+	if canvas.atlas.is_empty() or not _ring_arc_ready(chart, t):
+		return false
+	var ns := _note_scale()
+	var skin := _skin()
+	var band_width := 18.0 * ns * float(skin["scale"]) * float(skin["band"])
+	var core_half := maxf(3.0, band_width * 0.62) * 0.5
+	var edge_half := NoteSkin.band_outer(skin, band_width) * 0.5
+	var glow := float(skin["glow"])
+	var cap_scale := ns * float(skin["scale"])
+	var white := canvas.white_uv()
+	var edge_v := canvas.section_v("note_edge")
+	var edge_u := canvas.section_u("note_edge")
+	var notes: Array[Note] = []
+	var kinds := PackedInt32Array()
+	var starts := PackedFloat64Array()
+	var spans := PackedFloat64Array()
+	var steps := PackedInt32Array()
+	var scales := PackedFloat64Array()
+	var tints := PackedColorArray()
+	var alphas := PackedFloat64Array()
+	var elem_of_visible := PackedInt32Array()
+	elem_of_visible.resize(visible.size())
+	elem_of_visible.fill(-1)
+	for vi in visible.size():
+		var note: Note = visible[vi]
+		if note_is_retired(note_state(note.id)):
+			continue
+		var kind := 0
+		var angle := note.angle
+		var width := 0.0
+		match note.type:
+			"tap":
+				width = note.arc_width()
+			"anchor":
+				kind = 1
+				width = note.anchor_width()
+			"bell":
+				kind = 2
+				angle = note.center_u * 360.0
+				width = note.bell_width()
+			_:
+				continue
+		# 零宽 Tap 只画一个点，保留旧的单颗路径。
+		if width <= 0.05:
+			continue
+		var tint: Color = UITheme.PINK
+		match kind:
+			1:
+				tint = note.resolved_color(chart, UITheme.VIOLET)
+			2:
+				tint = note.resolved_color(chart, UITheme.KEY_YELLOW)
+		var alpha: float = chart.group_alpha(note.group_id) / 255.0
+		# 旧路径里 Anchor 落点无效（缺口/零透明度）时整颗不画；保持同样的取舍。
+		if kind == 1 and (alpha <= 0.001 or not _valid_point(_anchor_screen_point(chart, note, t))):
+			continue
+		elem_of_visible[vi] = notes.size()
+		notes.append(note)
+		kinds.append(kind)
+		starts.append(angle - width * 0.5)
+		spans.append(width)
+		steps.append(clampi(int(width / (4.0 if note_detail_fine else 6.0)), 16, 96))
+		scales.append(_note_visual_radius(note, t))
+		tints.append(tint)
+		alphas.append(alpha)
+	if notes.is_empty():
+		return false
+	var arcs := NativeDraw.arc_runs_layer(_fx_table_points, _fx_table_gaps, starts, spans, steps,
+		scales, PackedFloat64Array(), true, _ring_root.transform, _camera.get_camera_transform(),
+		_camera.get_camera_projection(), _camera.get_viewport().get_visible_rect().size)
+	if arcs.is_empty():
+		return false
+	_note_layer_points = arcs["points"]
+	_note_layer_offsets = arcs["offsets"]
+	var runs: PackedInt32Array = arcs["runs"]
+	_note_run_first.resize(notes.size())
+	_note_run_first.fill(-1)
+	_note_run_last.resize(notes.size())
+	_note_run_last.fill(-1)
+	for r in runs.size():
+		var e := runs[r]
+		if _note_run_first[e] < 0:
+			_note_run_first[e] = r
+		_note_run_last[e] = r
+	_note_layer_notes = notes
+	_note_center.resize(notes.size())
+	_note_center.fill(Vector2(INF, INF))
+	var group: Array[int] = []
+	for vi in visible.size():
+		var e := elem_of_visible[vi]
+		if e < 0:
+			var special: Note = visible[vi]
+			if note_is_retired(note_state(special.id)):
+				continue
+			if not group.is_empty():
+				_draw_note_group(canvas, group, alphas, tints, core_half, edge_half,
+					band_width, glow, white, edge_u, edge_v, cap_scale, kinds)
+				group.clear()
+			match special.type:
+				"tap":
+					_draw_tap_note(canvas, chart, special, t, 0.0)
+				"anchor":
+					_draw_anchor(canvas, chart, special, t)
+				"bell":
+					_draw_bell(canvas, chart, special, t)
+			continue
+		if kinds[e] == 0:
+			group.append(e)
+			continue
+		if not group.is_empty():
+			_draw_note_group(canvas, group, alphas, tints, core_half, edge_half,
+				band_width, glow, white, edge_u, edge_v, cap_scale, kinds)
+			group.clear()
+		var note: Note = notes[e]
+		var tint: Color = tints[e]
+		var alpha: float = alphas[e]
+		if kinds[e] == 1:
+			# 双押线在条带下面：先画线，再提交这颗的条带，最后压菱形。
+			var partner: Note = chart.anchor_partner(note)
+			if partner != null and note.id < partner.id 					and not note_is_retired(note_state(partner.id)):
+				var landing: Vector2 = _anchor_screen_point(chart, note, t)
+				var partner_point: Vector2 = _anchor_screen_point(chart, partner, t)
+				var offset: Vector2 = partner_point - landing
+				if _valid_point(landing) and _valid_point(partner_point) 						and offset.length_squared() > 4.0:
+					var inset: Vector2 = offset.limit_length(68.0 * maxf(1.0, ns)) * 0.25
+					var start: Vector2 = landing + inset
+					var end: Vector2 = partner_point - inset
+					var line_alpha: float = minf(alpha,
+						chart.group_alpha(partner.group_id) / 255.0)
+					var tip: Color = Color(tint, 0.80 * line_alpha)
+					var middle: Color = Color(tint, 0.24 * line_alpha)
+					canvas.draw_polyline_colors(PackedVector2Array([start,
+						start.lerp(end, 0.20), start.lerp(end, 0.80), end]),
+						PackedColorArray([tip, middle, middle, tip]), ANCHOR_LINK_WIDTH * ns, true)
+			var one: Array[int] = [e]
+			_draw_note_group(canvas, one, alphas, tints, core_half, edge_half, band_width,
+				glow, white, edge_u, edge_v, cap_scale, kinds)
+			var center: Vector2 = _note_center[e]
+			if _valid_point(center):
+				# Anchor 用 maxf(1.0, ns) 的半径（缩到很小时不再变小），和旧路径一致。
+				_draw_anchor_diamond(canvas, center, 9.0 * maxf(1.0, ns), tint, alpha)
+		else:
+			var one: Array[int] = [e]
+			_draw_note_group(canvas, one, alphas, tints, core_half, edge_half, band_width,
+				glow, white, edge_u, edge_v, cap_scale, kinds)
+			var center: Vector2 = _note_center[e]
+			if not _valid_point(center):
+				continue
+			_draw_anchor_diamond(canvas, center, 9.0 * ns, tint, alpha)
+			if bool(path_judgement_states.get(note.id, {}).get("sweep_chain", false)):
+				var halo := _bell_ring_point(chart, note.center_u * 360.0, t,
+					_note_visual_radius(note, t))
+				if halo.is_finite():
+					canvas.draw_arc(halo, BELL_CHAIN_TOLERANCE * ns, 0.0, TAU, 64,
+						Color(tint.r, tint.g, tint.b, 0.2 * alpha), 1.6, true)
+	if not group.is_empty():
+		_draw_note_group(canvas, group, alphas, tints, core_half, edge_half, band_width,
+			glow, white, edge_u, edge_v, cap_scale, kinds)
+	return true
+
+
+## 一组同款“长度条”音符一次提交：可选底光 + 色芯 + 白边。
+func _draw_note_group(canvas: DrawSink, group: Array[int], alphas: PackedFloat64Array,
+		tints: PackedColorArray, core_half: float, edge_half: float, band_width: float,
+		glow: float, white: Vector2, edge_u: float, edge_v: Vector2, cap_scale: float,
+		kinds: PackedInt32Array) -> void:
+	var flat := PackedVector2Array()
+	var offsets := PackedInt32Array([0])
+	var core_colors := PackedColorArray()
+	var edge_colors := PackedColorArray()
+	var glow_widths := PackedFloat64Array()
+	var glow_colors := PackedColorArray()
+	var centers: Array[Vector2] = []
+	var glow_mul := 0.35 if note_glow else 0.0
+	var has_glow := glow > 0.01 and glow_mul > 0.01
+	var glow_width := band_width + 18.0 * glow_mul if has_glow else 0.0
+	for e in group:
+		var tint: Color = tints[e]
+		var alpha: float = alphas[e]
+		var first := _note_run_first[e]
+		var last := _note_run_last[e]
+		var longest_start := 0
+		var longest_count := 0
+		if first < 0:
+			# 整段落在缺口里：旧路径什么也不画。
+			centers.append(Vector2(INF, INF))
+			_note_center[e] = Vector2(INF, INF)
+			continue
+		for r in range(first, last + 1):
+			var a := _note_layer_offsets[r]
+			var b := _note_layer_offsets[r + 1]
+			var count := b - a
+			if count < 2:
+				continue
+			flat.append_array(_note_layer_points.slice(a, b))
+			offsets.append(flat.size())
+			core_colors.append(Color(tint.r, tint.g, tint.b, 0.94 * alpha))
+			edge_colors.append(Color(1, 1, 1, alpha))
+			glow_widths.append(glow_width)
+			glow_colors.append(Color(tint.r, tint.g, tint.b,
+				0.10 * glow * glow_mul * alpha))
+			_queue_cap(_note_layer_points[a], 12.0 * cap_scale, tint, alpha)
+			_queue_cap(_note_layer_points[b - 1], 12.0 * cap_scale, tint, alpha)
+			if count > longest_count:
+				longest_count = count
+				longest_start = a
+		var center := Vector2(INF, INF)
+		if longest_count > 0:
+			center = _note_layer_points[longest_start + longest_count / 2]
+		centers.append(center)
+		_note_center[e] = center
+		_queue_cap(center, 8.0 * cap_scale, tint, alpha)
+	if offsets.size() > 1:
+		canvas.band_merged_runs(flat, offsets, PackedFloat64Array([core_half]),
+			PackedFloat64Array([edge_half]), core_colors, edge_colors, glow_widths,
+			glow_colors, white.x, white.y, edge_u, edge_v.x, edge_v.y)
+	for i in group.size():
+		var e := group[i]
+		if show_debug and kinds[e] == 0 and _valid_point(centers[i]):
+			var tint: Color = tints[e]
+			canvas.draw_string(UITheme.bold_font(), centers[i] + Vector2(-12, -22),
+				"TAP %.0f°%s" % [_note_layer_notes[e].arc_width(),
+				" ×l %.2f" % _note_layer_notes[e].size_ratio
+				if _note_layer_notes[e].sized else ""],
+				HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(tint.r, tint.g, tint.b, 0.85))
 
 
 ## Tap/Anchor/Bell 的可见集合：按拍降序遍历排序缓存；同拍插到层级较低的音符后面，
@@ -7466,23 +7869,27 @@ func _draw_segment_highlight(canvas: Control, segment: BoundarySegment, _index: 
 func _draw_cursor(canvas: Control, chart: Chart, t: float) -> void:
 	if not custom_cursor_visible or (not mouse_inside and not playtest_mode):
 		return
-	_draw_player_cursor(canvas)
-	if playtest_mode:
-		return
-	var p := project_u(cursor_u, t)
-	if cursor_valid and _valid_point(p):
-		canvas.draw_circle(p, 7.0, Color(UITheme.CORAL.r, UITheme.CORAL.g, UITheme.CORAL.b, 0.22))
-		canvas.draw_arc(p, 6.5, 0.0, TAU, 24, UITheme.CORAL, 1.6, false)
-		canvas.draw_circle(p, 1.8, UITheme.CORAL)
-		if show_debug:
-			canvas.draw_string(UITheme.mono_font(), p + Vector2(12, 22), "u %.1f°" % (cursor_u * 360.0), HORIZONTAL_ALIGNMENT_LEFT, -1, 11, UITheme.MUTED)
+	var sink := DrawSink.create(canvas, _draw_atlas())
+	_draw_player_cursor(sink)
+	if not playtest_mode:
+		var p := project_u(cursor_u, t)
+		if cursor_valid and _valid_point(p):
+			sink.draw_circle(p, 7.0, Color(UITheme.CORAL.r, UITheme.CORAL.g, UITheme.CORAL.b, 0.22))
+			sink.draw_arc(p, 6.5, 0.0, TAU, 24, UITheme.CORAL, 1.6, false)
+			sink.draw_circle(p, 1.8, UITheme.CORAL)
+			if show_debug:
+				sink.draw_string(UITheme.mono_font(), p + Vector2(12, 22), "u %.1f°" % (cursor_u * 360.0), HORIZONTAL_ALIGNMENT_LEFT, -1, 11, UITheme.MUTED)
+	sink.flush()
 
 
-func _draw_player_cursor(canvas: Control) -> void:
+func _draw_player_cursor(canvas: DrawSink) -> void:
 	var accent := UITheme.CYAN if cursor_valid or playtest_mode else UITheme.MUTED
 	var cs := clampf(cursor_scale, 0.5, 2.0)
 	var trail_life := maxf(0.001, _trail_life)
 	# osu 风格拖尾：连续线段填补采样空隙，越靠近光标越大、越亮，停手后自然消失。
+	var line_points := PackedVector2Array()
+	var line_widths := PackedFloat64Array()
+	var line_colors := PackedColorArray()
 	for i in range(1, _cursor_trail.size()):
 		var previous: Dictionary = _cursor_trail[i - 1]
 		var current: Dictionary = _cursor_trail[i]
@@ -7490,7 +7897,15 @@ func _draw_player_cursor(canvas: Control) -> void:
 		if life <= 0.01:
 			continue
 		var ratio := float(i) / float(maxi(1, _cursor_trail.size() - 1))
-		canvas.draw_line(previous["pos"], current["pos"], Color(accent.r, accent.g, accent.b, 0.10 * life), lerpf(2.5, 9.0, ratio) * cs, false)
+		line_points.append(previous["pos"])
+		line_points.append(current["pos"])
+		line_widths.append(lerpf(2.5, 9.0, ratio) * cs)
+		line_colors.append(Color(accent.r, accent.g, accent.b, 0.10 * life))
+	if not line_points.is_empty():
+		canvas.lines(line_points, line_widths, line_colors)
+	var centers := PackedVector2Array()
+	var radii := PackedFloat64Array()
+	var colors := PackedColorArray()
 	for i in _cursor_trail.size():
 		var item: Dictionary = _cursor_trail[i]
 		var age := float(item.get("age", 0.0))
@@ -7500,22 +7915,65 @@ func _draw_player_cursor(canvas: Control) -> void:
 		var ratio := float(i + 1) / float(maxi(1, _cursor_trail.size()))
 		var point: Vector2 = item["pos"]
 		var radius := lerpf(3.0, 10.5, ratio) * cs
-		canvas.draw_circle(point, radius, Color(accent.r, accent.g, accent.b, 0.26 * life))
-		canvas.draw_circle(point, radius * 0.45, Color(1, 1, 1, 0.16 * life))
+		centers.append(point)
+		radii.append(radius)
+		colors.append(Color(accent.r, accent.g, accent.b, 0.26 * life))
+		centers.append(point)
+		radii.append(radius * 0.45)
+		colors.append(Color(1, 1, 1, 0.16 * life))
 	var m := mouse_screen
 	var spin := _anim_ms() / 1000.0 * 2.2
-	canvas.draw_circle(m, 27.0 * cs, Color(accent.r, accent.g, accent.b, 0.035))
-	canvas.draw_circle(m, 20.0 * cs, Color(accent.r, accent.g, accent.b, 0.06))
-	canvas.draw_arc(m, 19.5 * cs, spin, spin + PI * 0.85, 22, Color(accent.r, accent.g, accent.b, 0.72), 1.7 * cs, false)
-	canvas.draw_arc(m, 19.5 * cs, spin + PI, spin + PI * 1.75, 22, Color(accent.r, accent.g, accent.b, 0.34), 1.2 * cs, false)
-	canvas.draw_arc(m, CURSOR_MAIN_RADIUS * cs, 0.0, TAU, 48, Color(0, 0, 0, 0.62), 5.4 * cs, false)
-	canvas.draw_arc(m, CURSOR_MAIN_RADIUS * cs, 0.0, TAU, 48, Color(1, 1, 1, 0.96), CURSOR_MAIN_STROKE * cs, false)
-	canvas.draw_arc(m, 9.2 * cs, 0.0, TAU, 36, Color(accent.r, accent.g, accent.b, 0.95), 2.0 * cs, false)
-	canvas.draw_circle(m, 4.4 * cs, Color(0, 0, 0, 0.78))
-	canvas.draw_circle(m, 2.5 * cs, Color(1, 1, 1, 0.98))
+	# 圆点/弧/刻度各一次提交（同层同图集），不再逐个 draw_circle/draw_arc。
+	centers.append(m)
+	radii.append(27.0 * cs)
+	colors.append(Color(accent.r, accent.g, accent.b, 0.035))
+	centers.append(m)
+	radii.append(20.0 * cs)
+	colors.append(Color(accent.r, accent.g, accent.b, 0.06))
+	centers.append(m)
+	radii.append(4.4 * cs)
+	colors.append(Color(0, 0, 0, 0.78))
+	centers.append(m)
+	radii.append(2.5 * cs)
+	colors.append(Color(1, 1, 1, 0.98))
+	canvas.circles(centers, radii, colors)
+	var arc_centers := PackedVector2Array()
+	var arc_radii := PackedFloat64Array()
+	var arc_starts := PackedFloat64Array()
+	var arc_ends := PackedFloat64Array()
+	var arc_counts := PackedInt32Array()
+	var arc_widths := PackedFloat64Array()
+	var arc_colors := PackedColorArray()
+	for spec in [
+		[19.5 * cs, spin, spin + PI * 0.85, 22, 1.7 * cs,
+			Color(accent.r, accent.g, accent.b, 0.72)],
+		[19.5 * cs, spin + PI, spin + PI * 1.75, 22, 1.2 * cs,
+			Color(accent.r, accent.g, accent.b, 0.34)],
+		[CURSOR_MAIN_RADIUS * cs, 0.0, TAU, 48, 5.4 * cs, Color(0, 0, 0, 0.62)],
+		[CURSOR_MAIN_RADIUS * cs, 0.0, TAU, 48, CURSOR_MAIN_STROKE * cs,
+			Color(1, 1, 1, 0.96)],
+		[9.2 * cs, 0.0, TAU, 36, 2.0 * cs,
+			Color(accent.r, accent.g, accent.b, 0.95)],
+	]:
+		arc_centers.append(m)
+		arc_radii.append(spec[0])
+		arc_starts.append(spec[1])
+		arc_ends.append(spec[2])
+		arc_counts.append(spec[3])
+		arc_widths.append(spec[4])
+		arc_colors.append(spec[5])
+	canvas.arcs(arc_centers, arc_radii, arc_starts, arc_ends, arc_counts, arc_widths,
+		arc_colors, false)
+	var tick_points := PackedVector2Array()
+	var tick_widths := PackedFloat64Array()
+	var tick_colors := PackedColorArray()
 	for k in 4:
 		var direction := Vector2.from_angle(float(k) * PI * 0.5)
-		canvas.draw_line(m + direction * 15.5 * cs, m + direction * 19.0 * cs, Color(1, 1, 1, 0.42), 1.2 * cs, false)
+		tick_points.append(m + direction * 15.5 * cs)
+		tick_points.append(m + direction * 19.0 * cs)
+		tick_widths.append(1.2 * cs)
+		tick_colors.append(Color(1, 1, 1, 0.42))
+	canvas.lines(tick_points, tick_widths, tick_colors)
 	if not cursor_valid and playtest_mode and show_debug:
 		canvas.draw_string(UITheme.mono_font(), m + Vector2(18, -16), "环外", HORIZONTAL_ALIGNMENT_LEFT, -1, 11, UITheme.MUTED)
 
@@ -9167,11 +9625,18 @@ func _chevron_add_span(start: int, count: int, color: Color) -> void:
 func _flush_chevrons(canvas: DrawSink) -> void:
 	if _chevron_points.is_empty():
 		return
-	var colors := NoteBand.quad_colors(_chevron_groups, _chevron_tints, _chevron_points.size() / 4)
-	if not canvas.quads(_chevron_points, colors, "chevron"):
-		canvas.flush()
-		NoteBand.draw_quads_flat_groups(canvas.direct(), _chevron_points, _chevron_groups,
-			_chevron_tints, NoteSkin.chevron())
+	var counts := PackedInt32Array()
+	counts.resize(_chevron_groups.size())
+	for gi in _chevron_groups.size():
+		var span: Vector2i = _chevron_groups[gi]
+		counts[gi] = span.y - span.x
+	if not canvas.quads_spans(_chevron_points, counts, _chevron_tints, "chevron"):
+		var colors := NoteBand.quad_colors(_chevron_groups, _chevron_tints,
+			_chevron_points.size() / 4)
+		if not canvas.quads(_chevron_points, colors, "chevron"):
+			canvas.flush()
+			NoteBand.draw_quads_flat_groups(canvas.direct(), _chevron_points, _chevron_groups,
+				_chevron_tints, NoteSkin.chevron())
 	# 重新分配而不是 clear()：Packed 数组和批次里的那份共享缓冲，clear() 会把
 	# 还没提交的几何清空（flush 在 _draw 末尾）。
 	_chevron_points = PackedVector2Array()

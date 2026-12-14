@@ -26,6 +26,7 @@ Godot 4.7 GDExtension：把编辑器/试玩每帧重建的绘制几何和故事�
 | `.set_textures(textures, sizes, boost, version)` / `.draw_layer(canvas, indices, ms, ...)` | 直接向 CanvasItem 提交一层故事板 | `Preview3D._draw_storyboard_layers` 的原生直绘 |
 | `local_points(ring, gaps, locals, ring_xform, camera_xform, projection, viewport)` | `PackedVector2Array` 屏幕点（Path 本地极坐标 → 设计 → 相机） | `Preview3D._path_local_design` + `project_design` 逐点 |
 | `arc_runs(ring, gaps, start_deg, span_deg, steps, scale, pull, split, ring_xform, camera_xform, projection, viewport)` | `Array[PackedVector2Array]`，按缺口切段（`split=false` 时跳过缺口保持一段） | `Preview3D._arc_point_scaled` 循环 + 屏幕中心 lerp |
+| `arc_runs_layer(ring, gaps, starts, spans, steps, scales, pulls, split, ...)` | `{points, offsets, runs}`：整层一次采样，offsets 是每段起止，runs 把段映射回元素 | Tap/Hold 层一次取完所有弧 |
 | `circle_points(radius, start_rad, span_rad, steps, ring_xform, camera_xform, projection, viewport)` | `PackedVector2Array` 理想圆屏幕点 | `Preview3D._draw_seek_warning_arc` |
 | `affine_arc(center, x_axis, y_axis, radius, start_rad, span_rad, steps)` | `PackedVector2Array` 屏幕仿射弧 | `Preview3D._draw_affine_arcs` / `_draw_bezel` |
 | `pairs(inner, outer)` | `{points, uvs, indices}` | `NoteBand.draw_pairs` |
@@ -47,6 +48,8 @@ Godot 4.7 GDExtension：把编辑器/试玩每帧重建的绘制几何和故事�
 | `TamakiDrawBatch`（`NativeDraw.new_batch()`） | 有状态批次：每个图元一次调用、只传 Packed 数组，`submit(canvas_item, texture)` 在原生层直接提交 | `DrawSink` 里的逐图元 Dictionary + 一次 `draw_batch` |
 | `.polyline(points, color, width, aa)` / `.polyline_colors(...)` / `.polyline_stack(points, widths, colors)` | 折线（AA 三带）追加进批次 | `draw_polyline` / `draw_polyline_colors` / 逐条 `aa_stack` |
 | `.band(points, half, u, v0, v1, color)` / `.pairs(inner, outer, u, v0, v1, color)` / `.strip(points, uvs, indices, u, v0, v1, color)` | 横截面带 / 成对条带 / 已缓存条带 | `NoteBand.draw` / `draw_pairs` / `draw_strip` |
+| `.band_runs(...)` / `.band_merged_runs(...)` / `.pairs_runs(...)` | 整层条带：每段从 points 直接建 strip，不再逐段回传 uvs/indices | Path 轨迹、Hold 身体、Tap 条带 |
+| `.polylines_runs(...)` / `.lines(...)` / `.arcs(...)` / `.quads_spans(...)` | 整层折线 / 线段 / 弧 / 每组一色的四边形 | Path 外描边、Hold 边线、光标 |
 | `.quads(points, colors, uv_min, uv_max)` / `.quad(points, uvs, color)` / `.quad_transformed(center, size, angle, uv, color)` | 四边形贴图片 / 单个四边形 / 旋转四边形（Path 箭头） | `draw_quads_flat*` / `draw_texture_rect` / `draw_set_transform`+`draw_texture_rect` |
 | `.polygon(points, color)` / `.circles(centers, radii, colors)` / `.arc(center, r, a0, a1, n, w, color, aa)` / `.chevrons(points, directions, sizes, colors, uv_min, uv_max)` | 多边形 / 一批圆 / 弧 / 一小组箭头（角点在原生层展开） | `draw_colored_polygon` / 逐圆 `draw_circle` / `draw_arc` / `draw_set_transform`+`draw_texture_rect` |
 | `.set_white_uv(u, v)` / `.clear()` / `.size()` / `.to_arrays()` | 纯色图元采样点 / 清空 / 已生成三角形数 / 取数组（测试用） | — |

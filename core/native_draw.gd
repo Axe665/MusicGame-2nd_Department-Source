@@ -85,6 +85,20 @@ static func arc_runs(ring: PackedVector2Array, gaps: PackedByteArray, start_deg:
 		ring_transform, camera_transform, projection, viewport_size)
 
 
+## 整层一次采样：逐元素 starts/spans/steps/scales/pulls，返回
+## {points, offsets, runs}；offsets 是每段起止，runs 把段映射回元素下标。
+## 缺口切段与 arc_runs(split) 相同。不可用时返回空字典，调用方走逐元素回退。
+static func arc_runs_layer(ring: PackedVector2Array, gaps: PackedByteArray,
+		starts: PackedFloat64Array, spans: PackedFloat64Array, steps: PackedInt32Array,
+		scales: PackedFloat64Array, pulls: PackedFloat64Array, split: bool,
+		ring_transform: Transform3D, camera_transform: Transform3D, projection: Projection,
+		viewport_size: Vector2) -> Dictionary:
+	if not available() or not _backend.has_method("arc_runs_layer"):
+		return {}
+	return _backend.arc_runs_layer(ring, gaps, starts, spans, steps, scales, pulls, split,
+		ring_transform, camera_transform, projection, viewport_size)
+
+
 ## 理想圆（设计半径）投影：Seek 预警弧、Bezel 圆环。
 static func circle_points(radius: float, start_rad: float, span_rad: float, steps: int,
 		ring_transform: Transform3D, camera_transform: Transform3D, projection: Projection,

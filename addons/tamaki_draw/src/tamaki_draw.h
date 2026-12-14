@@ -57,6 +57,16 @@ public:
 			bool p_split, const Transform3D &p_ring_transform, const Transform3D &p_camera_transform,
 			const Projection &p_projection, const Vector2 &p_viewport_size) const;
 
+	// 整层一次：angles/spans/steps/scales/pulls 逐元素对应，返回
+	// {points, offsets, runs}——offsets 是每段起止，runs 把段映射回元素下标。
+	// 缺口切段与 arc_runs(split) 完全相同；split=false 时缺口点跳过、保持一段。
+	Dictionary arc_runs_layer(const PackedVector2Array &p_ring, const PackedByteArray &p_gaps,
+			const PackedFloat64Array &p_starts, const PackedFloat64Array &p_spans,
+			const PackedInt32Array &p_steps, const PackedFloat64Array &p_scales,
+			const PackedFloat64Array &p_pulls, bool p_split,
+			const Transform3D &p_ring_transform, const Transform3D &p_camera_transform,
+			const Projection &p_projection, const Vector2 &p_viewport_size) const;
+
 	PackedVector2Array circle_points(double p_radius, double p_start_rad, double p_span_rad,
 			int p_steps, const Transform3D &p_ring_transform, const Transform3D &p_camera_transform,
 			const Projection &p_projection, const Vector2 &p_viewport_size) const;
@@ -162,8 +172,38 @@ public:
 	void strip(const PackedVector2Array &p_points, const PackedVector2Array &p_uvs,
 			const PackedInt32Array &p_indices, double p_u, double p_vm, double p_vp,
 			const Color &p_color);
+	// 整层条带：offsets 是每段的起止（band 数 = offsets.size()-1），
+	// 每段从 points 直接建 strip，不再逐段把 uvs/indices 传过来。
+	void band_runs(const PackedVector2Array &p_points, const PackedInt32Array &p_offsets,
+			const PackedFloat64Array &p_halves, const PackedColorArray &p_colors,
+			const PackedFloat64Array &p_us, const PackedFloat64Array &p_vms,
+			const PackedFloat64Array &p_vps);
+	// band_merged 的整层版：每段一条可选底光 + 色芯 + 白边，顺序与逐段调用相同。
+	void band_merged_runs(const PackedVector2Array &p_points,
+			const PackedInt32Array &p_offsets, const PackedFloat64Array &p_core_halves,
+			const PackedFloat64Array &p_edge_halves, const PackedColorArray &p_core_colors,
+			const PackedColorArray &p_edge_colors, const PackedFloat64Array &p_glow_widths,
+			const PackedColorArray &p_glow_colors, double p_core_u, double p_core_v,
+			double p_edge_u, double p_edge_vm, double p_edge_vp);
+	void pairs_runs(const PackedVector2Array &p_inner, const PackedInt32Array &p_inner_offsets,
+			const PackedVector2Array &p_outer, const PackedInt32Array &p_outer_offsets,
+			const PackedColorArray &p_colors, double p_u, double p_vm, double p_vp);
+	void polylines_runs(const PackedVector2Array &p_points, const PackedInt32Array &p_offsets,
+			const PackedFloat64Array &p_widths, const PackedColorArray &p_colors,
+			bool p_antialiased);
+	void lines(const PackedVector2Array &p_points, const PackedFloat64Array &p_widths,
+			const PackedColorArray &p_colors);
+	void arcs(const PackedVector2Array &p_centers, const PackedFloat64Array &p_radii,
+			const PackedFloat64Array &p_starts, const PackedFloat64Array &p_ends,
+			const PackedInt32Array &p_counts, const PackedFloat64Array &p_widths,
+			const PackedColorArray &p_colors, bool p_antialiased);
 	void quads(const PackedVector2Array &p_points, const PackedColorArray &p_colors,
 			const Vector2 &p_uv_min, const Vector2 &p_uv_max);
+	// 一层的四边形按“每组一种颜色”提交：counts/colors 每组一项，顺序就是绘制顺序。
+	// 省掉调用方为每张四边形展开 4 份颜色的 GDScript 循环。
+	void quads_spans(const PackedVector2Array &p_points, const PackedInt32Array &p_counts,
+			const PackedColorArray &p_colors, const Vector2 &p_uv_min,
+			const Vector2 &p_uv_max);
 	void quad(const PackedVector2Array &p_points, const PackedVector2Array &p_uvs,
 			const Color &p_color);
 	void quad_transformed(const Vector2 &p_center, const Vector2 &p_size, double p_angle,
