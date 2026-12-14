@@ -17,7 +17,8 @@ jobs:
   # 只上传 artifact，不自动提交；要更新仓库里的 dll 就下载后手动替换。
   native-windows:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 容器里要 apt 装 mingw 再编 4 组目标，30 分钟不够。
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -38,10 +39,10 @@ jobs:
             apt-get install -y -qq --no-install-recommends python3 scons g++-mingw-w64-x86-64-posix >/dev/null
             update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
             update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
+            # 只编 release：CI 的用途是证明源码能在 windows 交叉编译，调试版在本地用 docker 编。
             for addon in tamaki_draw tamaki_hitmix; do
-              scons -C "addons/$addon/godot-cpp" platform=windows target=template_debug arch=x86_64 use_mingw=yes -j4
               scons -C "addons/$addon/godot-cpp" platform=windows target=template_release arch=x86_64 use_mingw=yes -j4
-              (cd "addons/$addon" && scons platform=windows target=template_debug arch=x86_64 use_mingw=yes -j4 && scons platform=windows target=template_release arch=x86_64 use_mingw=yes -j4)
+              (cd "addons/$addon" && scons platform=windows target=template_release arch=x86_64 use_mingw=yes -j4)
             done
           '
 
