@@ -86,6 +86,7 @@ func _initialize() -> void:
 		"test_native_aa_batch_diff",
 		"test_native_band_merge",
 		"test_native_draw_batch",
+		"test_native_draw_batch_object",
 		"test_native_rects",
 		"test_audio_duck_sources",
 		"test_prewarm_visuals",
@@ -2447,6 +2448,111 @@ func test_native_draw_batch() -> bool:
 			in_range = false
 			break
 	ok(in_range, "draw_batch: polygon indices reference its own vertices")
+	return true
+
+
+## 有状态的图元批（TamakiDrawBatch）与参考实现 draw_batch(ops) 逐元素相同：
+## 一层里的图元改走「一次调用 + Packed 数组」后，几何不能有任何变化。
+func test_native_draw_batch_object() -> bool:
+	ok(NativeDraw.batch_class(), "native draw extension exposes TamakiDrawBatch")
+	var batch := NativeDraw.new_batch()
+	ok(batch != null, "TamakiDrawBatch can be instantiated")
+	if batch == null:
+		return true
+	var points := PackedVector2Array()
+	for i in 7:
+		var a := -0.5 + float(i) * 0.18
+		points.append(Vector2(cos(a) * 300.0, sin(a) * 180.0) + Vector2(800, 450))
+	var inner := PackedVector2Array()
+	var outer := PackedVector2Array()
+	for i in 5:
+		inner.append(Vector2(700.0 + float(i) * 10.0, 400.0))
+		outer.append(Vector2(700.0 + float(i) * 10.0, 460.0))
+	var quads := PackedVector2Array([Vector2(0, 0), Vector2(10, 0), Vector2(10, 10), Vector2(0, 10),
+		Vector2(20, 0), Vector2(30, 0), Vector2(30, 10), Vector2(20, 10)])
+	var quad_colors := PackedColorArray()
+	for i in 8:
+		quad_colors.append(Color(1, 0.5, 0.25, 0.8))
+	var centers := PackedVector2Array([Vector2(10, 20), Vector2(40, 50)])
+	var radii := PackedFloat64Array([6.0, 3.5])
+	var circle_colors := PackedColorArray([Color(0.4, 0.5, 0.6, 0.7), Color(1, 1, 1, 0.9)])
+	var star := NativeDraw.spiky(Vector2(50, 50), -PI * 0.5, 20.0, 9.0, 5)
+	var widths := PackedFloat64Array([7.0, 3.0])
+	var stack_colors := PackedColorArray([Color(0, 0, 0, 0.5), Color(1, 1, 1, 0.9)])
+	var core := Color(1, 0.2, 0.3, 0.94)
+	var edge := Color(1, 1, 1, 0.8)
+
+	batch.set_white_uv(0.25, 0.4)
+	batch.polyline(points, Color(0.2, 0.9, 0.9, 0.94), 9.0, false)
+	batch.polyline_colors(points, PackedColorArray([Color(1, 0.2, 0.3, 1), Color(0.2, 0.9, 0.9, 1),
+		Color(1, 1, 1, 1), Color(1, 0.2, 0.3, 1), Color(0.2, 0.9, 0.9, 1), Color(1, 1, 1, 1),
+		Color(1, 1, 1, 1)]), 4.0, true)
+	batch.polyline_stack(points, widths, stack_colors)
+	batch.band(points, 5.0, 0.31, 0.0, 1.0, core)
+	batch.pairs(inner, outer, 0.5, 0.25, 0.75, edge)
+	batch.quads(quads, quad_colors, Vector2(0.1, 0.2), Vector2(0.4, 0.6))
+	batch.quad(PackedVector2Array([Vector2(0, 0), Vector2(8, 0), Vector2(8, 8), Vector2(0, 8)]),
+		PackedVector2Array([Vector2(0.1, 0.2), Vector2(0.3, 0.2), Vector2(0.3, 0.6),
+			Vector2(0.1, 0.6)]), Color(1, 1, 1, 1))
+	batch.polygon(star, Color(1, 0.8, 0.2, 0.9))
+	batch.circles(centers, radii, circle_colors)
+	batch.arc(Vector2(100, 100), 40.0, 0.0, TAU, 32, 2.4, Color(1, 1, 1, 0.8), false)
+	var expected := NativeDraw.draw_batch([
+		{"t": "poly", "p": points, "c": Color(0.2, 0.9, 0.9, 0.94), "w": 9.0, "aa": false},
+		{"t": "polyc", "p": points, "c": PackedColorArray([Color(1, 0.2, 0.3, 1),
+			Color(0.2, 0.9, 0.9, 1), Color(1, 1, 1, 1), Color(1, 0.2, 0.3, 1),
+			Color(0.2, 0.9, 0.9, 1), Color(1, 1, 1, 1), Color(1, 1, 1, 1)]), "w": 4.0, "aa": true},
+		{"t": "poly", "p": points, "c": stack_colors[0], "w": widths[0], "aa": true},
+		{"t": "poly", "p": points, "c": stack_colors[1], "w": widths[1], "aa": true},
+		{"t": "band", "p": points, "half": 5.0, "vm": 0.0, "vp": 1.0, "u": 0.31, "c": core},
+		{"t": "pairs", "a": inner, "b": outer, "u": 0.5, "vm": 0.25, "vp": 0.75, "c": edge},
+		{"t": "quads", "p": quads, "c": quad_colors, "uvmin": Vector2(0.1, 0.2),
+			"uvmax": Vector2(0.4, 0.6)},
+		{"t": "quad", "p": PackedVector2Array([Vector2(0, 0), Vector2(8, 0), Vector2(8, 8),
+			Vector2(0, 8)]), "uv": PackedVector2Array([Vector2(0.1, 0.2), Vector2(0.3, 0.2),
+			Vector2(0.3, 0.6), Vector2(0.1, 0.6)]), "c": Color(1, 1, 1, 1)},
+		{"t": "polygon", "p": star, "c": Color(1, 0.8, 0.2, 0.9)},
+		{"t": "circle", "at": centers[0], "r": radii[0], "c": circle_colors[0]},
+		{"t": "circle", "at": centers[1], "r": radii[1], "c": circle_colors[1]},
+		{"t": "arc", "at": Vector2(100, 100), "r": 40.0, "a0": 0.0, "a1": TAU, "n": 32,
+			"w": 2.4, "c": Color(1, 1, 1, 0.8), "aa": false},
+	], 0.25, 0.4)
+	var got: Dictionary = batch.to_arrays()
+	var gp: PackedVector2Array = got["points"]
+	var ep: PackedVector2Array = expected["points"]
+	eq(gp.size(), ep.size(), "draw_batch object: same vertex count as draw_batch(ops)")
+	eq((got["uvs"] as PackedVector2Array).size(), gp.size(),
+		"draw_batch object: one uv per vertex")
+	eq((got["indices"] as PackedInt32Array), (expected["indices"] as PackedInt32Array),
+		"draw_batch object: identical index buffer")
+	var same := gp.size() == ep.size()
+	if same:
+		var gc: PackedColorArray = got["colors"]
+		var ec: PackedColorArray = expected["colors"]
+		var gu: PackedVector2Array = got["uvs"]
+		var eu: PackedVector2Array = expected["uvs"]
+		for i in gp.size():
+			if gp[i] != ep[i] or gc[i] != ec[i] or gu[i] != eu[i]:
+				same = false
+				break
+	ok(same, "draw_batch object: vertices, colors and uvs match draw_batch(ops)")
+	batch.clear()
+	eq(int(batch.size()), 0, "draw_batch object: clear() empties the batch")
+	# 旋转贴图块：4 个角点 = Transform2D(angle, center) 作用在 size 的方块上。
+	batch.quad_transformed(Vector2(100, 50), Vector2(20, 20), 0.7, Rect2(0.1, 0.2, 0.3, 0.4),
+		Color(1, 1, 1, 1))
+	var rotated: PackedVector2Array = batch.to_arrays()["points"]
+	var xform := Transform2D(0.7, Vector2(100, 50))
+	var corners := PackedVector2Array([xform * Vector2(-10, -10), xform * Vector2(10, -10),
+		xform * Vector2(10, 10), xform * Vector2(-10, 10)])
+	var corners_ok := rotated.size() == 4
+	if corners_ok:
+		for i in 4:
+			if rotated[i].distance_to(corners[i]) > 0.001:
+				corners_ok = false
+				break
+	ok(corners_ok, "draw_batch object: quad_transformed matches Transform2D on the corners")
+	batch.clear()
 	return true
 
 

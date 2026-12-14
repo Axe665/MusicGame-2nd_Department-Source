@@ -43,7 +43,13 @@ Godot 4.7 GDExtension：把编辑器/试玩每帧重建的绘制几何和故事�
 | `aa_stack(points, widths, colors)` | 同上，所有描边共用同一串点 | 同一段弧上的描边/芯/高光 |
 | `glow_lines_aa(projected, steps, light_alpha, light_colors, band_lighten, band_alpha, band_widths)` | `{points, colors, indices}` 轨道光带的 AA 合批 | `NativeDraw.glow_lines` + 逐条 `draw_polyline_colors` |
 | `band_merge(points, core_half, edge_half, core_color, edge_color, core_u, edge_u, glow_width, glow_color)` | `{points, colors, uvs, indices}` 音符条带的底光 + 色芯 + 白边 | `NoteBand.draw` 的两次提交 + 一条底光折线 |
-| `draw_batch(ops, uv_u, uv_v)` | `{points, colors, uvs, indices}` 一层 2D 图元按顺序整批；`ops` 见下 | 一层里几十次 `draw_polyline` / `draw_arc` / `draw_circle` / `draw_colored_polygon` / `draw_texture_rect` / `NoteBand.*` |
+| `draw_batch(ops, uv_u, uv_v)` | `{points, colors, uvs, indices}` 一层 2D 图元按顺序整批；`ops` 见下 | 一层里几十次 `draw_polyline` / `draw_arc` / `draw_circle` / `draw_colored_polygon` / `draw_texture_rect` / `NoteBand.*`（参考实现，测试用） |
+| `TamakiDrawBatch`（`NativeDraw.new_batch()`） | 有状态批次：每个图元一次调用、只传 Packed 数组，`submit(canvas_item, texture)` 在原生层直接提交 | `DrawSink` 里的逐图元 Dictionary + 一次 `draw_batch` |
+| `.polyline(points, color, width, aa)` / `.polyline_colors(...)` / `.polyline_stack(points, widths, colors)` | 折线（AA 三带）追加进批次 | `draw_polyline` / `draw_polyline_colors` / 逐条 `aa_stack` |
+| `.band(points, half, u, v0, v1, color)` / `.pairs(inner, outer, u, v0, v1, color)` / `.strip(points, uvs, indices, u, v0, v1, color)` | 横截面带 / 成对条带 / 已缓存条带 | `NoteBand.draw` / `draw_pairs` / `draw_strip` |
+| `.quads(points, colors, uv_min, uv_max)` / `.quad(points, uvs, color)` / `.quad_transformed(center, size, angle, uv, color)` | 四边形贴图片 / 单个四边形 / 旋转四边形（Path 箭头） | `draw_quads_flat*` / `draw_texture_rect` / `draw_set_transform`+`draw_texture_rect` |
+| `.polygon(points, color)` / `.circles(centers, radii, colors)` / `.arc(center, r, a0, a1, n, w, color, aa)` / `.chevrons(points, directions, sizes, colors, uv_min, uv_max)` | 多边形 / 一批圆 / 弧 / 一小组箭头（角点在原生层展开） | `draw_colored_polygon` / 逐圆 `draw_circle` / `draw_arc` / `draw_set_transform`+`draw_texture_rect` |
+| `.set_white_uv(u, v)` / `.clear()` / `.size()` / `.to_arrays()` | 纯色图元采样点 / 清空 / 已生成三角形数 / 取数组（测试用） | — |
 
 ### 图元批（`draw_batch`）
 
@@ -67,7 +73,12 @@ draw call。`draw_batch` 把这些图元按提交顺序展开成**一份**索引
 | `{"t":"arc","at","r","a0","a1","n","w","c","aa"}` | `draw_arc`（`draw_ellipse_arc` 的点 + `draw_polyline`） |
 
 `uv_u`/`uv_v` 是纯色图元（折线/圆/多边形）采样的白色纹素位置，必须是图集里的纯白点。
-`test_native_draw_batch` 逐元素比较 band=strip、circle=circles、poly=aa_stack。
+`test_native_draw_batch` 逐元素比较 band=strip、circle=circles、poly=aa_stack；
+`test_native_draw_batch_object` 逐元素比较 `TamakiDrawBatch` 与 `draw_batch(ops)` 的
+顶点/颜色/uv/索引，并验证 `quad_transformed` 的四个角点等于 `Transform2D` 作用在方块上。
+
+`TamakiDrawBatch` 的 `submit()` 在原生层调 `canvas_item_add_triangle_array`，几何数组不再
+回传 GDScript（省掉每层一次的大数组往返）。`DrawSink.flush()` 只调用一次 `submit`。
 
 ### 一层一张图集（`NoteSkin.draw_atlas`）
 

@@ -2,6 +2,7 @@
 #define TAMAKI_DRAW_H
 
 #include <godot_cpp/classes/object.hpp>
+#include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
@@ -128,6 +129,59 @@ public:
 
 	TamakiDraw();
 	~TamakiDraw();
+};
+
+
+// 一层的 2D 图元批：每个图元一次跨语言调用、只传 Packed 数组（没有逐图元 Dictionary），
+// submit() 在原生层直接调 canvas_item_add_triangle_array，几何数组不再回传 GDScript。
+// 几何与 TamakiDraw.draw_batch(ops) 逐元素相同（后者保留为参考实现与测试用）。
+class TamakiDrawBatch : public RefCounted {
+	GDCLASS(TamakiDrawBatch, RefCounted)
+
+	// BatchState 定义在 .cpp 里（复用 draw_batch 的 DrawBatch 与引擎公式移植）。
+	void *state = nullptr;
+
+protected:
+	static void _bind_methods();
+
+public:
+	void set_white_uv(double p_u, double p_v);
+	void clear();
+	int64_t size() const;
+
+	void polyline(const PackedVector2Array &p_points, const Color &p_color, double p_width,
+			bool p_antialiased);
+	void polyline_colors(const PackedVector2Array &p_points, const PackedColorArray &p_colors,
+			double p_width, bool p_antialiased);
+	void polyline_stack(const PackedVector2Array &p_points, const PackedFloat64Array &p_widths,
+			const PackedColorArray &p_colors);
+	void band(const PackedVector2Array &p_points, double p_half, double p_u, double p_vm,
+			double p_vp, const Color &p_color);
+	void pairs(const PackedVector2Array &p_inner, const PackedVector2Array &p_outer, double p_u,
+			double p_vm, double p_vp, const Color &p_color);
+	void strip(const PackedVector2Array &p_points, const PackedVector2Array &p_uvs,
+			const PackedInt32Array &p_indices, double p_u, double p_vm, double p_vp,
+			const Color &p_color);
+	void quads(const PackedVector2Array &p_points, const PackedColorArray &p_colors,
+			const Vector2 &p_uv_min, const Vector2 &p_uv_max);
+	void quad(const PackedVector2Array &p_points, const PackedVector2Array &p_uvs,
+			const Color &p_color);
+	void quad_transformed(const Vector2 &p_center, const Vector2 &p_size, double p_angle,
+			const Rect2 &p_uv, const Color &p_color);
+	void polygon(const PackedVector2Array &p_points, const Color &p_color);
+	void circles(const PackedVector2Array &p_centers, const PackedFloat64Array &p_radii,
+			const PackedColorArray &p_colors);
+	void arc(const Vector2 &p_center, double p_radius, double p_start, double p_end, int p_count,
+			double p_width, const Color &p_color, bool p_antialiased);
+	void chevrons(const PackedVector2Array &p_points, const PackedVector2Array &p_directions,
+			const PackedFloat64Array &p_sizes, const PackedColorArray &p_colors,
+			const Vector2 &p_uv_min, const Vector2 &p_uv_max);
+
+	Dictionary to_arrays() const;
+	void submit(const RID &p_canvas, const RID &p_texture);
+
+	TamakiDrawBatch();
+	~TamakiDrawBatch();
 };
 
 } // namespace godot

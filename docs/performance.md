@@ -134,7 +134,12 @@ HUD 两层同样按显示值重画（`Preview3D.invalidate_hud_if_changed()`，�
 
 **不要**在 GDScript 里直接写 `TamakiDraw.xxx`：扩展缺失时那是解析错误，回退代码根本跑不到。
 
-### 2D 图元批（2026-12，Path / Hold / Notes / 爆点）
+### 2D 图元批（2026-12，Path / Hold / Notes / 爆点 / HUD 仪表）
+
+第二批（phase 2）：逐图元的 `Dictionary` 换成原生 `TamakiDrawBatch`（Packed 数组入参、
+`submit()` 在 C++ 里直接提交），圆的扇形/弧采样/箭头展开都在原生层；旋转贴图块
+（Path 箭头）不再 `draw_set_transform`，改成把仿射算进 4 个角点；HUD 的进度/准度四条 AA 弧
++ 两个圆合成一次提交。`--scenario=playtest` 的 draw call 35 → 23，`playtest_fx` 81 → 69。
 
 同一个问题在 2D 侧更严重：引擎的 canvas 批处理只合并相邻的**同贴图四边形**命令，
 折线 / 弧 / 圆 / 多边形各自是独立命令或 triangle strip，一层里几十个图元就是几十个 draw call。

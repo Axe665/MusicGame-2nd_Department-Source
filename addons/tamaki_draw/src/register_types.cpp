@@ -15,6 +15,7 @@ void initialize_tamaki_draw(ModuleInitializationLevel p_level) {
 	}
 	ClassDB::register_class<TamakiDraw>();
 	ClassDB::register_class<TamakiStoryboardSampler>();
+	ClassDB::register_class<TamakiDrawBatch>();
 	TamakiDraw::get_singleton();
 }
 
