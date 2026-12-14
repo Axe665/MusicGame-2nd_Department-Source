@@ -8578,7 +8578,7 @@ func _pop_circle(canvas: Control, native: bool, centers: PackedVector2Array,
 
 
 ## 一批小圆一次提交。原生层不可用或返回空时逐圆 draw_circle（画面不变）。
-func _flush_circles(canvas: Control, centers: PackedVector2Array,
+static func _flush_circles(canvas: CanvasItem, centers: PackedVector2Array,
 		radii: PackedFloat64Array, colors: PackedColorArray) -> void:
 	if centers.is_empty():
 		return

@@ -14,8 +14,11 @@ class LabelCache:
 	func draw(canvas: CanvasItem, font: Font, pos: Vector2, text: String, font_size: int,
 			color: Color, alignment: HorizontalAlignment = HORIZONTAL_ALIGNMENT_LEFT,
 			width: float = -1.0) -> void:
-		var by_size: Dictionary = _fonts.get(font.get_instance_id(), {})
-		var by_key: Dictionary = by_size.get(font_size, {})
+		var font_key := font.get_instance_id()
+		var by_size: Dictionary = _fonts.get(font_key, {})
+		var by_align: Dictionary = by_size.get(font_size, {})
+		var by_width: Dictionary = by_align.get(alignment, {})
+		var by_key: Dictionary = by_width.get(width, {})
 		var key := text
 		var entry: Array = by_key.get(key, [])
 		var line: TextLine
@@ -24,18 +27,24 @@ class LabelCache:
 			if _count > 2048:
 				_fonts.clear()
 				by_size.clear()
+				by_align.clear()
+				by_width.clear()
 				by_key.clear()
 				_count = 0
 			line = TextLine.new()
 			# 语言/宽度/对齐必须和 draw_string 内部一致：CJK 的排版宽度跟语言有关，
-			# 差一点就会让最后一个字被裁掉。
+			# 差一点就会让最后一个字被裁掉。宽度/对齐变了要另排一份，不能共用。
+			# draw_string 建 TextLine 时会设 OVERRUN_TRIM_CHAR（按宽度裁掉放不下的字）。
+			line.text_overrun_behavior = TextServer.OVERRUN_TRIM_CHAR
 			line.add_string(text, font, font_size, TranslationServer.get_tool_locale())
 			line.width = width
 			line.alignment = alignment
 			ascent = line.get_line_ascent()
 			by_key[key] = [line, ascent]
-			by_size[font_size] = by_key
-			_fonts[font.get_instance_id()] = by_size
+			by_width[width] = by_key
+			by_align[alignment] = by_width
+			by_size[font_size] = by_align
+			_fonts[font_key] = by_size
 			_count += 1
 		else:
 			line = entry[0]

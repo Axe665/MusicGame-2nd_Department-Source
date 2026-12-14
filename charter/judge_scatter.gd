@@ -82,14 +82,24 @@ func _draw() -> void:
 			high = maxf(high, t)
 		span = maxf(1.0, high - low)
 	var sum := 0.0
-	for hit in hits:
+	var centers := PackedVector2Array()
+	var radii := PackedFloat64Array()
+	var colors := PackedColorArray()
+	centers.resize(hits.size())
+	radii.resize(hits.size())
+	colors.resize(hits.size())
+	for i in hits.size():
+		var hit: Dictionary = hits[i]
 		var offset := clampf(float(hit.get("offset", 0.0)), -SPAN_MS, SPAN_MS)
 		sum += offset
 		var time_ms := clampf(float(hit.get("time", 0.0)), 0.0, span)
 		var x := left + time_ms / span * (right - left)
 		var y := mid - offset / SPAN_MS * half_height
 		var color := tier_color(String(hit.get("tier", "")))
-		draw_circle(Vector2(x, y), DOT_RADIUS, Color(color.r, color.g, color.b, 0.9))
+		centers[i] = Vector2(x, y)
+		radii[i] = DOT_RADIUS
+		colors[i] = Color(color.r, color.g, color.b, 0.9)
+	Preview3D._flush_circles(self, centers, radii, colors)
 	# 平均偏移：一条横线
 	var mean := sum / float(hits.size())
 	var mean_y := mid - clampf(mean, -SPAN_MS, SPAN_MS) / SPAN_MS * half_height

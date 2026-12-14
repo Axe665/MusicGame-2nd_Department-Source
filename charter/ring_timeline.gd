@@ -754,18 +754,14 @@ func _border_add(canvas: CanvasItem, rect: Rect2, color: Color, width: float) ->
 		Vector2(w, maxf(0.0, rect.size.y - w))), color)
 
 
-## 标签统一入口：无宽度的标签走 TextLine 缓存（排版结果和 draw_string 逐像素相同）。
-## 带 width 的标签仍然交给 draw_string：它按宽度裁剪，而 TextLine 设了宽度会把放不下
-## 的字换成「…」，两者长相不同——这类标签只占少数，先不动画面。
+## 标签统一入口：带不带宽度都走 TextLine 缓存（按文字+字号+对齐+宽度缓存；
+## 排版结果和 draw_string 逐像素相同）。
 var _text := DrawSink.LabelCache.new()
 
 
 func _str(canvas: CanvasItem, font: Font, pos: Vector2, text: String,
 		alignment: HorizontalAlignment = HORIZONTAL_ALIGNMENT_LEFT, width: float = -1.0,
 		font_size: int = 16, modulate: Color = Color(1, 1, 1, 1)) -> void:
-	if width >= 0.0:
-		canvas.draw_string(font, pos, text, alignment, width, font_size, modulate)
-		return
 	_text.draw(canvas, font, pos, text, font_size, modulate, alignment, width)
 
 
