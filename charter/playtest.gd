@@ -2529,7 +2529,9 @@ func _auto_step(ms: float, beat: float, delta: float) -> void:
 		return
 	var target := _auto_cursor_target(ms, beat)
 	if _auto_glide and delta > 0.0 and not _auto_cursor.is_zero_approx():
-		_auto_cursor = _auto_cursor.move_toward(target, AUTO_GLIDE_PX_PER_S * delta)
+		# 滑行路径也可能穿过红区：每帧对滑行后的点再避一次，目标本身已避过。
+		var glided := _auto_cursor.move_toward(target, AUTO_GLIDE_PX_PER_S * delta)
+		_auto_cursor = _auto_avoid_red(glided, beat, _auto_center())
 	else:
 		# 精确目标（或刚开局还没有起点）：直接贴上去。
 		_auto_cursor = target
@@ -2603,11 +2605,16 @@ func _auto_release_holds(ms: float) -> void:
 
 ## AUTO 光标往哪放：窄 Seek 与 Bell 必须精确贴住（判定要位置），Path 贴着身体走，
 ## Tap/Hold 只是演示位（判定只认按键时刻和角度），其余时间回待机位。
-func _auto_cursor_target(ms: float, beat: float) -> Vector2:
-	_auto_glide = false
+func _auto_center() -> Vector2:
 	var center: Vector2 = _preview.project_design(Vector2.ZERO)
 	if not center.is_finite():
 		center = Vector2.ZERO
+	return center
+
+
+func _auto_cursor_target(ms: float, beat: float) -> Vector2:
+	_auto_glide = false
+	var center := _auto_center()
 	var body := Vector2.INF
 	var bell_point := Vector2.INF
 	var seek_point := Vector2.INF

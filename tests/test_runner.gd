@@ -348,6 +348,7 @@ func _initialize() -> void:
 		"test_bpm_detect_87",
 		"test_bpm_detect_silence",
 		"test_auto_play",
+		"test_auto_glide_avoids_red",
 		"test_visual_clock_catchup",
 		"test_auto_resume_index_and_media_jobs",
 		"test_note_retire_state",
@@ -10098,6 +10099,53 @@ func test_auto_play() -> bool:
 	return true
 
 
+## AUTO 滑行路径也可能穿过红区：每帧对滑行后的点再避一次，且正常滑行仍按速度上限走。
+func test_auto_glide_avoids_red() -> bool:
+	var chart := DemoChart.make_empty({"title": "auto-red", "bpm": 120.0})
+	chart.notes.clear()
+	var region := Region.new(1, 0.0, 8.0)
+	region.width = 90.0
+	chart.regions = [region]
+	var preview := RedStripPreview.new()
+	preview.size = Vector2(1600, 900)
+	preview.chart_override = chart
+	preview.playtest_mode = true
+	var beat := 2.0
+	preview.prepare_playtest_frame(beat, 0.0)
+	# 待机点在 (859.4, 450)，竖直红带横在滑行路径中间。
+	preview.polygon = PackedVector2Array([
+		Vector2(700, 0), Vector2(760, 0), Vector2(760, 900), Vector2(700, 900)])
+	var run := Playtest.new()
+	run.chart = chart
+	run._preview = preview
+	var start := Vector2(600, 450)
+	var target: Vector2 = run._auto_cursor_target(chart.timing.beat_to_chart_ms(beat), beat)
+	var direct_crossed := false
+	for i in 100:
+		if run._inside_red(start.lerp(target, float(i) / 99.0), beat):
+			direct_crossed = true
+	ok(direct_crossed, "the straight glide path crosses the synthetic red strip")
+	run._auto_cursor = start
+	var delta := 1.0 / 60.0
+	var ms := chart.timing.beat_to_chart_ms(beat)
+	var stayed_out := true
+	for i in 120:
+		run._auto_step(ms, beat, delta)
+		if run._inside_red(run._auto_cursor, beat):
+			stayed_out = false
+	ok(stayed_out, "the glided cursor never enters the red strip")
+	ok(run._auto_cursor.distance_to(target) < 0.01, "the glided cursor still reaches the target")
+	# 没有红区时滑行仍是每帧 3600/60 = 60px，不因避红逻辑而卡住或跳变。
+	preview.polygon = PackedVector2Array()
+	run._auto_cursor = start
+	run._auto_step(ms, beat, delta)
+	ok(absf(run._auto_cursor.distance_to(start) - Playtest.AUTO_GLIDE_PX_PER_S * delta) < 0.01,
+		"a red-free glide keeps its per-frame speed")
+	run.free()
+	preview.free()
+	return true
+
+
 ## Path 尾判：短滑条的尾判半径必须跟着缩，而且要求真的滑到后段。
 ## 45° 的滑条头尾直线只有 0.765R，固定 160px 半径会让“刚摸到头”就被判成尾巴（BAD）。
 func test_path_tail_judge() -> bool:
@@ -12018,6 +12066,14 @@ class FlatPreview extends Preview3D:
 
 	func pulse_track_press(_angle_deg: float) -> void:
 		pass
+
+
+## 可注入任意红区多边形的平面预览：只验证 AUTO 避红路径，不依赖真实边界采样。
+class RedStripPreview extends FlatPreview:
+	var polygon := PackedVector2Array()
+
+	func red_region_polygon(_region: Region, _beat: float) -> PackedVector2Array:
+		return polygon
 
 
 ## 记录 seek 重算实际调用的判定时刻：用来证明重算走的是 4.17ms 子步。
