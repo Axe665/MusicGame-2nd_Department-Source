@@ -988,10 +988,13 @@ func test_background_chart_snapshot() -> bool:
 	var copy: Chart = app._copy_chart_for_worker(chart, chart.version)
 	eq(Validator.validate(copy), Validator.validate(chart), "background validation sees the exact draft")
 	eq(ChartIO.to_json(copy), ChartIO.to_json(chart), "background autosave uses the same chart data")
+	var light: Chart = app._copy_chart_for_worker(chart, chart.version, true)
+	eq(Validator.validate(light), Validator.validate(chart), "validation-only snapshot matches full validation")
 	note.trace_pts[0]["x"] = 0.7
 	chart.timing.points[0].bpm = 180.0
 	eq(copy.notes[-1].trace_pts[0]["x"], 0.5, "live geometry does not mutate the worker snapshot")
 	ok(copy.timing.points[0].bpm != 180.0, "timing points are detached from the worker snapshot")
+	eq(light.notes[-1].trace_pts[0]["x"], 0.5, "light snapshot detaches trace points")
 	app.free()
 	return true
 
