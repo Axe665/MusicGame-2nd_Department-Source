@@ -69,6 +69,11 @@ var _filter_menu: PopupMenu
 var _filter_menu_beat := 0.0
 var _filter_menu_names: Array[String] = []
 var _content_draws := 0
+## 拍 → x：窗口起点和每拍像素，在每层绘制入口刷新，不在 _x_for 里现查。
+var _x_origin := 0.0
+var _x_span := 1.0
+var _x_scale := 1.0
+var _x_stale := true
 var _content_invalidations := 0
 
 ## 每轨绘制暂存：同类命令攒到一起提交。一屏 400 个关键帧时，原来每个关键帧
@@ -236,6 +241,7 @@ func _on_menu(id: int) -> void:
 
 func invalidate() -> void:
 	_content_invalidations += 1
+	_x_stale = true
 	var lanes := _active_drag_lanes()
 	var lane_changed := lanes != _drag_lanes
 	_drag_lanes = lanes
@@ -494,12 +500,26 @@ func _sync_app_selection(kind: String, id: int) -> void:
 # ---------------------------------------------------------------- 几何
 
 
+## 拍 → x 的换算系数。每帧重绘要算两千多次（标尺每小节一次、每轨每关键帧两次），
+## 每次现查 workspace 的两个函数实测 0.6ms；缓存到窗口/缩放变化为止（invalidate 置脏，
+## 每层绘制入口也刷一次，命中测试这类不走绘制的路径靠这个脏标记拿到新值）。
+func _refresh_view_cache() -> void:
+	_x_origin = workspace.window_start()
+	_x_span = maxf(0.001, workspace.view_beats())
+	_x_scale = (size.x - GUTTER) / _x_span
+	_x_stale = false
+
+
 func _x_for(beat: float) -> float:
-	return GUTTER + (beat - workspace.window_start()) / maxf(0.001, workspace.view_beats()) * (size.x - GUTTER)
+	if _x_stale:
+		_refresh_view_cache()
+	return GUTTER + (beat - _x_origin) * _x_scale
 
 
 func _beat_at(x: float) -> float:
-	return workspace.window_start() + ((x - GUTTER) / maxf(1.0, size.x - GUTTER)) * workspace.view_beats()
+	if _x_stale:
+		_refresh_view_cache()
+	return _x_origin + ((x - GUTTER) / maxf(1.0, size.x - GUTTER)) * _x_span
 
 
 func _lane_top(lane: int) -> float:
@@ -637,6 +657,13 @@ func _beat_of(item) -> float:
 	return float((item as Object).get("beat"))
 
 
+## 关键帧 id：形状帧是字典，镜头帧是对象。
+func _item_id(item) -> int:
+	if item is Dictionary:
+		return int(item.get("id", 0))
+	return int(item.get("id"))
+
+
 func _easing_of(item) -> String:
 	if item is Dictionary:
 		return String(item.get("easing", "in-out"))
@@ -664,13 +691,40 @@ func _key_token(lane: int, item) -> String:
 
 
 func _is_selected(lane: int, item) -> bool:
+	# 空选中集是最常见的情况：先判空，省掉每个关键帧一次 "shape:%d" 字符串拼接。
+	if _selected.is_empty():
+		return false
 	var token := _key_token(lane, item)
 	return not token.is_empty() and _selected.has(token)
 
 
 func _is_segment(lane: int, item) -> bool:
+	if _segment.is_empty():
+		return false
 	var token := _key_token(lane, item)
 	return not token.is_empty() and _segment == token
+
+
+## 选中令牌 → id 集合。逐关键帧拼一次令牌字符串实测每轨每帧 0.26ms；
+## 选中集通常只有 0~2 个，反过来遍历它、循环里只比 int 便宜得多。
+func _selected_ids(lane: int) -> Dictionary:
+	var ids: Dictionary = {}
+	var prefix := "shape:" if lane == LANE_SHAPE else ("view:" if lane == LANE_CAMERA else "")
+	if prefix.is_empty():
+		return ids
+	for token in _selected:
+		var text := String(token)
+		if text.begins_with(prefix):
+			ids[int(text.substr(prefix.length()))] = true
+	return ids
+
+
+## 段选中的目标帧 id；没选中或不是这一轨时返回 -1。
+func _segment_id(lane: int) -> int:
+	var prefix := "shape:" if lane == LANE_SHAPE else ("view:" if lane == LANE_CAMERA else "")
+	if prefix.is_empty() or not _segment.begins_with(prefix):
+		return -1
+	return int(_segment.substr(prefix.length()))
 
 
 # ---------------------------------------------------------------- 绘制
@@ -729,10 +783,13 @@ func _lane_flush(canvas: CanvasItem, color: Color) -> void:
 		canvas.draw_multiline(_lane_cut_thin, Color(color.r, color.g, color.b, 0.85), 1.0)
 	if _lane_white.size() > 1:
 		canvas.draw_multiline(_lane_white, Color(1, 1, 1, 0.32), 1.0)
+	# 窄段（< 26 px）没有缓动曲线，_easing_points 会返回空数组，画 polyline 会报错。
 	for pts in _lane_easing:
-		canvas.draw_polyline(pts, Color(color.r, color.g, color.b, 0.72), 1.2, true)
+		if pts.size() > 1:
+			canvas.draw_polyline(pts, Color(color.r, color.g, color.b, 0.72), 1.2, true)
 	for pts in _lane_thumb:
-		canvas.draw_polyline(pts, Color(color.r, color.g, color.b, 0.8), 1.0, true)
+		if pts.size() > 1:
+			canvas.draw_polyline(pts, Color(color.r, color.g, color.b, 0.8), 1.0, true)
 	if not _lane_tris.is_empty():
 		RenderingServer.canvas_item_add_triangle_array(canvas.get_canvas_item(),
 			_lane_tri_indices, _lane_tris, _lane_tri_colors)
@@ -753,6 +810,7 @@ func _lane_flush(canvas: CanvasItem, color: Color) -> void:
 
 func _draw_content(canvas: CanvasItem) -> void:
 	_content_draws += 1
+	_refresh_view_cache()
 	var chart: Chart = workspace.chart()
 	canvas.draw_rect(Rect2(Vector2.ZERO, size), Color("#0B0D12"))
 	canvas.draw_rect(Rect2(Vector2(0, 0), Vector2(size.x, HEADER_H)), Color("#10131B"))
@@ -791,6 +849,7 @@ func _draw_content(canvas: CanvasItem) -> void:
 
 ## 拖动期间只画变化的那条轨；图层头/页脚是静态的，走 ChromeLayer 缓存。
 func _draw_drag_lane(canvas: CanvasItem) -> void:
+	_refresh_view_cache()
 	var chart: Chart = workspace.chart()
 	if chart == null or _drag_lanes.is_empty():
 		return
@@ -806,6 +865,7 @@ func _draw_drag_lane(canvas: CanvasItem) -> void:
 
 ## 拖动中盖在动态轨道上的静态部分；没有拖动时整层不画。
 func _draw_chrome(canvas: CanvasItem) -> void:
+	_refresh_view_cache()
 	var chart: Chart = workspace.chart()
 	if chart == null or _drag_lanes.is_empty():
 		return
@@ -1059,6 +1119,9 @@ func _draw_lane(canvas: CanvasItem, lane: int, items: Array, chart: Chart, bpb: 
 	var beats: Array[float] = []
 	for item in items:
 		beats.append(_beat_of(item))
+	# 选中/段选中每帧转成 id 集合：循环里只比 int，不再逐帧拼 "shape:%d"。
+	var selected_ids := _selected_ids(lane)
+	var segment_id := _segment_id(lane)
 	_lane_reset()
 	# 第一帧之前：0 拍到第一帧的「基础圆 → 第一帧」带，过渡归目标帧。
 	if lane == LANE_SHAPE and beats[0] > 0.001:
@@ -1078,7 +1141,7 @@ func _draw_lane(canvas: CanvasItem, lane: int, items: Array, chart: Chart, bpb: 
 		var key_visible := x0 >= GUTTER - 0.5
 		x0 = clampf(x0, GUTTER + 1.0, size.x - 1.0)
 		x1 = clampf(x1, GUTTER + 1.0, size.x - 1.0)
-		var selected := _is_selected(lane, items[i])
+		var selected := not selected_ids.is_empty() and selected_ids.has(_item_id(items[i]))
 		var hovered := _hover_lane == lane and _hover_index == i
 		var seg_hovered := _hover_lane == lane and _hover_segment == i + 1
 		var fill_alpha := 0.24 if selected else (0.18 if (hovered or seg_hovered) else 0.12)
@@ -1090,14 +1153,10 @@ func _draw_lane(canvas: CanvasItem, lane: int, items: Array, chart: Chart, bpb: 
 		var clipped_end: bool = x1 >= size.x - 2.0
 		var has_target := i + 1 < items.size()
 		var morph := span_beats
-		var easing := "linear"
-		var curve: Array = []
 		var target: Variant = items[i + 1] if has_target else null
 		if has_target:
 			morph = _lane_morph(lane, target, span_beats)
-			easing = _easing_of(target)
-			curve = _curve_of(target)
-		var transition_selected := has_target and _is_segment(lane, target)
+		var transition_selected := has_target and segment_id >= 0 and _item_id(target) == segment_id
 		# 保持段压暗、过渡段提亮：过渡只发生在目标帧前的 morph 拍内。
 		canvas.draw_rect(rect, Color(color.r, color.g, color.b, fill_alpha))
 		var transition_x := x1
@@ -1112,8 +1171,11 @@ func _draw_lane(canvas: CanvasItem, lane: int, items: Array, chart: Chart, bpb: 
 			if tail_w > 0.5:
 				canvas.draw_rect(Rect2(Vector2(transition_x, top), Vector2(tail_w, bar_h)),
 					Color(color.r, color.g, color.b, 0.26 if not selected else 0.34))
-				_lane_easing.append(_easing_points(
-					Rect2(Vector2(transition_x, top), Vector2(tail_w, bar_h)), easing, curve))
+				# _easing_points 在 < 26 px 时直接返回空数组：先判宽，省掉两条取样曲线。
+				if tail_w >= 26.0:
+					_lane_easing.append(_easing_points(
+						Rect2(Vector2(transition_x, top), Vector2(tail_w, bar_h)),
+						_easing_of(target), _curve_of(target)))
 			if morph <= 0.0001:
 				# 硬切：在目标帧处画一条亮线，表示到这一拍才切换。
 				_lane_cut_wide.append(Vector2(x1, top))
@@ -1501,6 +1563,7 @@ func _draw_footer(canvas: CanvasItem, chart: Chart) -> void:
 
 
 func _draw_overlay(canvas: CanvasItem) -> void:
+	_refresh_view_cache()
 	var chart: Chart = workspace.chart()
 	if chart == null:
 		return
