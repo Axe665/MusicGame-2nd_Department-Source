@@ -3415,16 +3415,22 @@ func invalidate_hud_if_changed(chart: Chart, t: float) -> void:
 		_hud_state_key = ""
 		_invalidate_hud()
 		return
-	var progress := clampf(t / maxf(1.0, chart.duration_beats()), 0.0, 1.0)
-	var key := "%d|%d|%s|%s|%s|%s|%d|%d|%d|%d|%dx%d" % [
-		roundi(progress * 1000.0), roundi(hud_accuracy * 100.0), hud_rating, hud_title,
-		hud_difficulty, str(hud_options), int(hud_auto), int(show_hud),
-		int(maxf(0.0, hud_ms) / 1000.0), int(maxf(0.0, hud_total_ms) / 1000.0),
-		int(size.x), int(size.y)]
+	var key := hud_state_key(chart, t)
 	if key == _hud_state_key:
 		return
 	_hud_state_key = key
 	_invalidate_hud()
+
+
+## HUD 显示值签名：数值 + 环的倾斜。进度环/准度弧是按环的投影画的，
+## 鼠标倾斜变化也必须重画，否则环会「卡」在旧的倾角上。
+func hud_state_key(chart: Chart, t: float) -> String:
+	var progress := clampf(t / maxf(1.0, chart.duration_beats()), 0.0, 1.0)
+	return "%d|%d|%s|%s|%s|%s|%d|%d|%d|%d|%dx%d|%d|%d" % [
+		roundi(progress * 1000.0), roundi(hud_accuracy * 100.0), hud_rating, hud_title,
+		hud_difficulty, str(hud_options), int(hud_auto), int(show_hud),
+		int(maxf(0.0, hud_ms) / 1000.0), int(maxf(0.0, hud_total_ms) / 1000.0),
+		int(size.x), int(size.y), roundi(_tilt.x * 1000.0), roundi(_tilt.y * 1000.0)]
 
 
 func _invalidate_layers(layers: Array) -> void:

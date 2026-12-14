@@ -105,6 +105,7 @@ func _initialize() -> void:
 		"test_style_presets",
 		"test_hud_visible_persists",
 		"test_hud_label_clip",
+		"test_hud_key_tracks_tilt",
 		"test_hud_redraws_only_when_values_change",
 		"test_hud_bake_rect_and_key",
 		"test_position_judgement",
@@ -3100,6 +3101,20 @@ func test_hud_label_clip() -> bool:
 
 
 ## 试玩 HUD 只在显示值变化时重画：改变的当帧就画，静止帧不画；连击在单独的 combo 层。
+## 进度环按环的投影画：鼠标倾斜变了必须重画 HUD，否则环会卡在旧倾角。
+func test_hud_key_tracks_tilt() -> bool:
+	var preview := Preview3D.new()
+	var chart := DemoChart.make_empty({"title": "tilt", "bpm": 120.0})
+	preview._tilt = Vector2.ZERO
+	var flat := preview.hud_state_key(chart, 4.0)
+	preview._tilt = Vector2(0.4, -0.2)
+	var tilted := preview.hud_state_key(chart, 4.0)
+	ok(flat != tilted, "a tilt change invalidates the HUD key")
+	eq(preview.hud_state_key(chart, 4.0), tilted, "the same tilt keeps the key stable")
+	preview.free()
+	return true
+
+
 func test_hud_redraws_only_when_values_change() -> bool:
 	var chart := Chart.new()
 	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
