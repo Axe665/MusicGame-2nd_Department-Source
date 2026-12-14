@@ -12,6 +12,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # 原生扩展的 Windows 二进制在 windows-latest 上编：本机没有 mingw 时也不会再落后。
+  # 只上传 artifact，不自动提交；需要更新仓库里的 dll 时下载后手动替换。
+  native-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install scons
+        run: pip install scons
+      - name: Build tamaki_draw
+        working-directory: addons/tamaki_draw
+        run: |
+          scons platform=windows target=template_debug arch=x86_64 use_mingw=yes -j4
+          scons platform=windows target=template_release arch=x86_64 use_mingw=yes -j4
+      - name: Build tamaki_hitmix
+        working-directory: addons/tamaki_hitmix
+        run: |
+          scons platform=windows target=template_debug arch=x86_64 use_mingw=yes -j4
+          scons platform=windows target=template_release arch=x86_64 use_mingw=yes -j4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-windows
+          path: |
+            addons/tamaki_draw/bin/*windows*.dll
+            addons/tamaki_hitmix/bin/*windows*.dll
+
   tests:
     runs-on: ubuntu-latest
     timeout-minutes: 20
