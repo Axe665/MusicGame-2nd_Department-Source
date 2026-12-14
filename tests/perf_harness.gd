@@ -117,6 +117,9 @@ const BASELINE_EXTRA_KEYS := ["editor_idle.nodes", "ring_idle.nodes", "editor_id
 ## 摆动了一个数量级（work_p50 0.4 vs 2.6ms，work_p90 0.42 vs 1.83ms），40 帧窗口
 ## 下任何分位都不可靠；它照常打印，只是不当门禁。
 const BASELINE_SKIP := ["playtest_swipe.work_p50_ms", "playtest_swipe.work_p90_ms"]
+## 基线本身低于这个值的键不设门禁：pause / calibration / browser 这类场景只有 0.03–0.1ms，
+## headless 与真机的绝对差（实测 0.09 vs 0.63ms）就能让它红，测的不是性能而是噪声。
+const BASELINE_MIN_GATE_MS := 0.25
 
 
 func _ready() -> void:
@@ -1037,7 +1040,7 @@ func _compare_baseline() -> void:
 		if not _metrics.has(key) or BASELINE_SKIP.has(key):
 			continue
 		var base := float(rows[key])
-		if base <= 0.0:
+		if base <= 0.0 or base < BASELINE_MIN_GATE_MS:
 			continue
 		# 单指标可覆盖容差：UI 帧时间在 CI 上的抖动远大于 JSON 序列化标定。
 		var tolerance := float(overrides.get(key, baseline.get("tolerance", 1.5)))
