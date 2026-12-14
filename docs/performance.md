@@ -729,3 +729,23 @@ CI 的 `native-windows` job 只用 mingw 编 release 并上传 artifact，不启
 `[native-probe] draw=true batch=true hitmix=true` —— `tamaki_draw`、`TamakiDrawBatch`、
 `tamaki_hitmix`/`tamaki_storyboard_sampler` 全部加载成功，日志无 GDExtension 报错。
 这条只覆盖「扩展能否被 Windows 版 Godot 加载」，不覆盖真实 Windows 上的渲染与音频设备行为。
+
+## 2026-12-14：再试一次矩形批与原生 beat line —— 仍然更慢
+
+在 playtest 全面原生化之后重测了这条线，并先试了**复用现有接口**（`TamakiDrawBatch.quads()` 配白色纹素
+画实心矩形、`lines()` 画拍线），最后才加最小的 `rects(PackedFloat32Array, PackedColorArray)`：
+
+| 候选 | 落点 | 结果 |
+|---|---|---|
+| 引擎 `draw_rect`（基线） | 环 shape lane 的 key 方块/边框 | `ring_all_zoom` 2.46ms / 306 调用 |
+| 现有 `quads()` | 同上 | 2.51ms —— GDScript 打包成本，回退 |
+| 现有 `lines()` | 画布拍线 | `editor_zoom` 1.92ms，网格 0.26→0.32ms —— 回退 |
+| 新 `rects()` | 同上 | 2.44ms，与引擎打平，**没有接线** |
+| `rects()` + 跳过 <2px 段落的 4 条边框（可见 LOD） | 同上 | 2.32ms，画面差 0.47%（Δ159）——未采用 |
+
+分项计时：1400 条 `draw_rect` 只要 **0.054ms**；200 条 15 点抗锯齿折线要 **3.58ms**。
+所以 `ring_all_zoom` 的成本是**每个 key 的 GDScript 状态与文字/AA 几何**，不是矩形提交。
+`ring_all_zoom` 的实测下限约 2.43ms（不含可见 LOD），要到 2.0 只能把整段布局搬进原生层或隐藏边框/刻度。
+
+`rects()` 与 `test_native_rects` 属于 2026-12-10 就在的 API，这次没有新增调用点；
+树的其余部分与 2.46ms 基线一致（像素 0 差）。
