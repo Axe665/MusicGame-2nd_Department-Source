@@ -6501,9 +6501,7 @@ func _aa_stack(canvas, points: PackedVector2Array, widths: PackedFloat64Array,
 		colors: PackedColorArray) -> void:
 	# 合批层里逐条攒进同一份几何（原生 aa_stack 的几何完全相同）；否则走原生整批提交。
 	if canvas is DrawSink:
-		if points.size() >= 2:
-			for i in widths.size():
-				canvas.draw_polyline(points, colors[i], widths[i], true)
+		canvas.polyline_stack(points, widths, colors)
 		return
 	if points.size() >= 2:
 		var batch := NativeDraw.aa_stack(points, widths, colors)
@@ -7857,17 +7855,29 @@ func _draw_note_pops(target: Control) -> void:
 			PackedFloat64Array([width + 5.0 * pop_scale, width, maxf(3.0, width * 0.62)]),
 			PackedColorArray([Color(0, 0, 0, 0.55 * alpha), Color(1, 1, 1, 0.92 * alpha),
 				Color(color.r, color.g, color.b, 0.94 * alpha)]))
-		for endpoint in [scaled[0], scaled[-1]]:
-			canvas.draw_circle(endpoint, cap * 2.0, Color(0, 0, 0, 0.66 * alpha))
-			canvas.draw_circle(endpoint, cap * 1.58, Color(1, 1, 1, 0.94 * alpha))
-			canvas.draw_circle(endpoint, cap, Color(color.r, color.g, color.b, 0.95 * alpha))
+		var centers := PackedVector2Array([scaled[0], scaled[0], scaled[0], scaled[-1],
+			scaled[-1], scaled[-1]])
+		var radii := PackedFloat64Array([cap * 2.0, cap * 1.58, cap, cap * 2.0, cap * 1.58, cap])
+		var tints := PackedColorArray([
+			Color(0, 0, 0, 0.66 * alpha), Color(1, 1, 1, 0.94 * alpha),
+			Color(color.r, color.g, color.b, 0.95 * alpha),
+			Color(0, 0, 0, 0.66 * alpha), Color(1, 1, 1, 0.94 * alpha),
+			Color(color.r, color.g, color.b, 0.95 * alpha)])
 		var middle := scaled[scaled.size() / 2]
 		if String(pop.get("kind", "")) in ["anchor", "bell"]:
+			canvas.circles(centers, radii, tints)
 			_draw_anchor_diamond(canvas, middle, float(pop["marker"]) * pop_scale, color, alpha)
 		else:
-			canvas.draw_circle(middle, cap * 1.33, Color(0, 0, 0, 0.55 * alpha))
-			canvas.draw_circle(middle, cap, Color(1, 1, 1, 0.96 * alpha))
-			canvas.draw_circle(middle, cap * 0.5, Color(color.r, color.g, color.b, alpha))
+			centers.append(middle)
+			centers.append(middle)
+			centers.append(middle)
+			radii.append(cap * 1.33)
+			radii.append(cap)
+			radii.append(cap * 0.5)
+			tints.append(Color(0, 0, 0, 0.55 * alpha))
+			tints.append(Color(1, 1, 1, 0.96 * alpha))
+			tints.append(Color(color.r, color.g, color.b, alpha))
+			canvas.circles(centers, radii, tints)
 		if flash > 0.0:
 			canvas.draw_polyline(scaled, Color(1, 1, 1, 0.50 * flash), maxf(2.0, width * 0.30), true)
 	canvas.flush()
@@ -8789,9 +8799,12 @@ func _hud_small(s: float) -> int:
 
 
 ## 环量表：底轨 + 8px 进度带 + 亮点；准度 2px 在外侧。
-func _draw_ring_gauge(canvas: Control, progress: float, accuracy: float, s: float, op: float) -> void:
+func _draw_ring_gauge(target: Control, progress: float, accuracy: float, s: float, op: float) -> void:
 	if _max_design_radius <= 0.0 or String(hud_options.get("progress_style", "ring")) != "ring":
 		return
+	# 进度带 + 准度弧 + 头部圆点：四条 AA 弧和两个圆合成一次提交
+	# （每条 AA 折线在引擎里是 3 个 draw，原来这一层光这里就 14 个）。
+	var canvas := DrawSink.create(target, _draw_atlas())
 	var affine := _screen_affine()
 	var band_r := _max_design_radius / PLAY_RING_SCALE * 1.012
 	_hud_arc(canvas, affine, 0.0, 360.0, band_r, _hud_tint(Color(1, 1, 1, 0.10), op), 8.0 * s)
@@ -8809,6 +8822,7 @@ func _draw_ring_gauge(canvas: Control, progress: float, accuracy: float, s: floa
 		var acc_ratio := clampf(accuracy / 100.0, 0.0, 1.0)
 		_hud_arc(canvas, affine, 90.0, 90.0 + 360.0 * acc_ratio, acc_r,
 			_hud_tint(Color(cyan.r, cyan.g, cyan.b, 0.55), op), 2.0 * s)
+	canvas.flush()
 
 
 ## 准度弧半径：保持外圈 1.045R，但压到窗口内；环太大放不下时贴到白带内缘。
@@ -8923,7 +8937,7 @@ func _draw_hud_text(canvas: Control, key: String, font: Font, pos: Vector2, text
 
 
 ## 环外仪表弧：按屏幕弧长取点，画满 360° 也不会堆出几千个点。
-func _hud_arc(canvas: Control, affine: Array, from_deg: float, to_deg: float, radius: float, color: Color, width: float) -> void:
+func _hud_arc(canvas, affine: Array, from_deg: float, to_deg: float, radius: float, color: Color, width: float) -> void:
 	var span := deg_to_rad(absf(to_deg - from_deg))
 	if span < 0.01:
 		return

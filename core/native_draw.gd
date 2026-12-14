@@ -280,6 +280,21 @@ static func draw_batch(ops: Array, uv_u: float = 0.5, uv_v: float = 0.5) -> Dict
 	return _backend.draw_batch(ops, uv_u, uv_v)
 
 
+## 有状态的图元批（TamakiDrawBatch）：一层里每个图元一次调用、只传 Packed 数组，
+## submit() 在原生层直接提交。旧库没有这个类时返回 null，调用方走逐条绘制。
+static func batch_class() -> bool:
+	return available() and ClassDB.class_exists("TamakiDrawBatch")
+
+
+static func new_batch() -> Object:
+	if not batch_class():
+		return null
+	var batch: Object = ClassDB.instantiate("TamakiDrawBatch")
+	if batch == null or not batch.has_method("submit"):
+		return null
+	return batch
+
+
 ## storyboard 逐帧状态求值器（TamakiStoryboardSampler）。旧库没有这个类时返回 null，
 ## 调用方回退到 GDScript 的 sample_flat()。
 static func storyboard_sampler() -> Object:

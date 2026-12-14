@@ -8,6 +8,7 @@
 
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/geometry2d.hpp>
+#include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/core/defs.hpp>
 #include <godot_cpp/variant/packed_vector3_array.hpp>
@@ -107,6 +108,7 @@ struct DrawBatch {
 	void add_polyline(const Vector2 *p_points, int p_count, const Color *p_colors,
 			int p_color_count, real_t p_width, bool p_aa);
 	Dictionary to_dict() const;
+	void clear_all();
 };
 
 int DrawBatch::append_verts(const StripBuf &p_strip) {
@@ -154,6 +156,15 @@ void DrawBatch::add_band(const StripBuf &p_strip) {
 		idx.push_back(b + 3);
 		idx.push_back(b + 2);
 	}
+}
+
+void DrawBatch::clear_all() {
+	pts.clear();
+	cols.clear();
+	uvs.clear();
+	idx.clear();
+	uv_u = 0.5f;
+	uv_v = 0.0f;
 }
 
 Dictionary DrawBatch::to_dict() const {
@@ -1475,6 +1486,353 @@ Dictionary TamakiDraw::draw_batch(const Array &p_ops, double p_uv_u, double p_uv
 	}
 	return batch.to_dict();
 }
+
+
+// ── 有状态的图元批（一层一次提交）─────────────────────────────────
+// 每个方法只接收 Packed 数组，几何直接追加到 DrawBatch；submit() 在原生层提交，
+// 不再把顶点/索引数组回传 GDScript。与 draw_batch(ops) 的逐图元代码一一对应。
+struct BatchState {
+	DrawBatch batch;
+};
+
+TamakiDrawBatch::TamakiDrawBatch() {
+	state = memnew(BatchState);
+}
+
+TamakiDrawBatch::~TamakiDrawBatch() {
+	if (state != nullptr) {
+		memdelete(static_cast<BatchState *>(state));
+		state = nullptr;
+	}
+}
+
+BatchState *batch_state(void *p_state) {
+	return static_cast<BatchState *>(p_state);
+}
+
+void TamakiDrawBatch::set_white_uv(double p_u, double p_v) {
+	BatchState *s = batch_state(state);
+	s->batch.uv_u = (real_t)p_u;
+	s->batch.uv_v = (real_t)p_v;
+}
+
+void TamakiDrawBatch::clear() {
+	batch_state(state)->batch.clear_all();
+}
+
+int64_t TamakiDrawBatch::size() const {
+	const BatchState *s = static_cast<const BatchState *>(state);
+	return (int64_t)s->batch.idx.size() / 3;
+}
+
+void TamakiDrawBatch::polyline(const PackedVector2Array &p_points, const Color &p_color,
+		double p_width, bool p_antialiased) {
+	if (p_points.size() < 2) {
+		return;
+	}
+	batch_state(state)->batch.add_polyline(p_points.ptr(), p_points.size(), &p_color, 1,
+			(real_t)p_width, p_antialiased);
+}
+
+void TamakiDrawBatch::polyline_colors(const PackedVector2Array &p_points,
+		const PackedColorArray &p_colors, double p_width, bool p_antialiased) {
+	if (p_points.size() < 2) {
+		return;
+	}
+	batch_state(state)->batch.add_polyline(p_points.ptr(), p_points.size(), p_colors.ptr(),
+			p_colors.size(), (real_t)p_width, p_antialiased);
+}
+
+void TamakiDrawBatch::polyline_stack(const PackedVector2Array &p_points,
+		const PackedFloat64Array &p_widths, const PackedColorArray &p_colors) {
+	if (p_points.size() < 2) {
+		return;
+	}
+	DrawBatch &b = batch_state(state)->batch;
+	const int strokes = MIN(p_widths.size(), p_colors.size());
+	for (int i = 0; i < strokes; ++i) {
+		b.add_polyline(p_points.ptr(), p_points.size(), p_colors.ptr() + i, 1,
+				(real_t)p_widths[i], true);
+	}
+}
+
+void TamakiDrawBatch::band(const PackedVector2Array &p_points, double p_half, double p_u,
+		double p_vm, double p_vp, const Color &p_color) {
+	if (p_points.size() < 2) {
+		return;
+	}
+	StripBuf buf;
+	build_band_strip(p_points, (real_t)p_half, false, (real_t)p_vp, (real_t)p_vm, (real_t)p_u, buf);
+	buf.cols.assign(buf.pts.size(), p_color);
+	batch_state(state)->batch.add_band(buf);
+}
+
+void TamakiDrawBatch::pairs(const PackedVector2Array &p_inner, const PackedVector2Array &p_outer,
+		double p_u, double p_vm, double p_vp, const Color &p_color) {
+	const int count = MIN(p_inner.size(), p_outer.size());
+	if (count < 2) {
+		return;
+	}
+	DrawBatch &b = batch_state(state)->batch;
+	const Vector2 uv_in((real_t)p_u, (real_t)p_vm);
+	const Vector2 uv_out((real_t)p_u, (real_t)p_vp);
+	const int base = (int)b.pts.size();
+	for (int k = 0; k < count; ++k) {
+		b.pts.push_back(p_inner[k]);
+		b.pts.push_back(p_outer[k]);
+		b.cols.push_back(p_color);
+		b.cols.push_back(p_color);
+		b.uvs.push_back(uv_in);
+		b.uvs.push_back(uv_out);
+	}
+	for (int k = 0; k < count - 1; ++k) {
+		const int q = base + k * 2;
+		b.idx.push_back(q);
+		b.idx.push_back(q + 1);
+		b.idx.push_back(q + 2);
+		b.idx.push_back(q + 1);
+		b.idx.push_back(q + 3);
+		b.idx.push_back(q + 2);
+	}
+}
+
+void TamakiDrawBatch::strip(const PackedVector2Array &p_points, const PackedVector2Array &p_uvs,
+		const PackedInt32Array &p_indices, double p_u, double p_vm, double p_vp,
+		const Color &p_color) {
+	if (p_points.is_empty() || p_uvs.size() != p_points.size() || p_indices.is_empty()) {
+		return;
+	}
+	DrawBatch &b = batch_state(state)->batch;
+	const real_t u = (real_t)p_u;
+	const real_t vm = (real_t)p_vm;
+	const real_t range = (real_t)p_vp - vm;
+	const int base = (int)b.pts.size();
+	for (int k = 0; k < p_points.size(); ++k) {
+		b.pts.push_back(p_points[k]);
+		b.cols.push_back(p_color);
+		b.uvs.push_back(Vector2(u, vm + p_uvs[k].y * range));
+	}
+	for (int k = 0; k < p_indices.size(); ++k) {
+		b.idx.push_back(base + p_indices[k]);
+	}
+}
+
+void TamakiDrawBatch::quads(const PackedVector2Array &p_points, const PackedColorArray &p_colors,
+		const Vector2 &p_uv_min, const Vector2 &p_uv_max) {
+	const int count = p_points.size() / 4;
+	if (count < 1) {
+		return;
+	}
+	DrawBatch &b = batch_state(state)->batch;
+	const int base = (int)b.pts.size();
+	for (int k = 0; k < count; ++k) {
+		const int at = k * 4;
+		b.pts.push_back(p_points[at]);
+		b.pts.push_back(p_points[at + 1]);
+		b.pts.push_back(p_points[at + 2]);
+		b.pts.push_back(p_points[at + 3]);
+		b.uvs.push_back(Vector2(p_uv_min.x, p_uv_min.y));
+		b.uvs.push_back(Vector2(p_uv_max.x, p_uv_min.y));
+		b.uvs.push_back(Vector2(p_uv_max.x, p_uv_max.y));
+		b.uvs.push_back(Vector2(p_uv_min.x, p_uv_max.y));
+		for (int c = 0; c < 4; ++c) {
+			b.cols.push_back(at + c < p_colors.size() ? p_colors[at + c] : Color(1, 1, 1, 1));
+		}
+		b.idx.push_back(base + at);
+		b.idx.push_back(base + at + 1);
+		b.idx.push_back(base + at + 2);
+		b.idx.push_back(base + at);
+		b.idx.push_back(base + at + 2);
+		b.idx.push_back(base + at + 3);
+	}
+}
+
+void TamakiDrawBatch::quad(const PackedVector2Array &p_points, const PackedVector2Array &p_uvs,
+		const Color &p_color) {
+	if (p_points.size() != 4 || p_uvs.size() != 4) {
+		return;
+	}
+	DrawBatch &b = batch_state(state)->batch;
+	const int base = (int)b.pts.size();
+	for (int k = 0; k < 4; ++k) {
+		b.pts.push_back(p_points[k]);
+		b.cols.push_back(p_color);
+		b.uvs.push_back(p_uvs[k]);
+	}
+	b.idx.push_back(base);
+	b.idx.push_back(base + 1);
+	b.idx.push_back(base + 2);
+	b.idx.push_back(base);
+	b.idx.push_back(base + 2);
+	b.idx.push_back(base + 3);
+}
+
+// 旋转/缩放的贴图块：Transform2D(angle, center) 作用在 size×size 的方块上。
+// 引擎走 canvas_item 的 draw_set_transform，等效于同一个仿射变换，所以像素不变。
+void TamakiDrawBatch::quad_transformed(const Vector2 &p_center, const Vector2 &p_size,
+		double p_angle, const Rect2 &p_uv, const Color &p_color) {
+	const real_t c = (real_t)Math::cos(p_angle);
+	const real_t s = (real_t)Math::sin(p_angle);
+	const Vector2 half = p_size * 0.5f;
+	const Vector2 local[4] = { Vector2(-half.x, -half.y), Vector2(half.x, -half.y),
+		Vector2(half.x, half.y), Vector2(-half.x, half.y) };
+	const Vector2 uv_end = p_uv.position + p_uv.size;
+	const Vector2 uv[4] = { p_uv.position, Vector2(uv_end.x, p_uv.position.y), uv_end,
+		Vector2(p_uv.position.x, uv_end.y) };
+	DrawBatch &b = batch_state(state)->batch;
+	const int base = (int)b.pts.size();
+	for (int k = 0; k < 4; ++k) {
+		const Vector2 scaled = Vector2(local[k].x * c - local[k].y * s,
+				local[k].x * s + local[k].y * c);
+		b.pts.push_back(p_center + scaled);
+		b.cols.push_back(p_color);
+		b.uvs.push_back(uv[k]);
+	}
+	b.idx.push_back(base);
+	b.idx.push_back(base + 1);
+	b.idx.push_back(base + 2);
+	b.idx.push_back(base);
+	b.idx.push_back(base + 2);
+	b.idx.push_back(base + 3);
+}
+
+void TamakiDrawBatch::polygon(const PackedVector2Array &p_points, const Color &p_color) {
+	if (p_points.size() < 3) {
+		return;
+	}
+	const PackedInt32Array triangles = Geometry2D::get_singleton()->triangulate_polygon(p_points);
+	if (triangles.is_empty()) {
+		return;
+	}
+	DrawBatch &b = batch_state(state)->batch;
+	const int base = (int)b.pts.size();
+	for (int k = 0; k < p_points.size(); ++k) {
+		b.pts.push_back(p_points[k]);
+		b.cols.push_back(p_color);
+		b.uvs.push_back(Vector2(b.uv_u, b.uv_v));
+	}
+	for (int k = 0; k < triangles.size(); ++k) {
+		b.idx.push_back(base + triangles[k]);
+	}
+}
+
+void TamakiDrawBatch::circles(const PackedVector2Array &p_centers,
+		const PackedFloat64Array &p_radii, const PackedColorArray &p_colors) {
+	DrawBatch &b = batch_state(state)->batch;
+	const int count = MIN(p_centers.size(), MIN(p_radii.size(), p_colors.size()));
+	for (int c = 0; c < count; ++c) {
+		batch_add_circle(b, p_centers[c], p_radii[c], p_colors[c]);
+	}
+}
+
+void TamakiDrawBatch::arc(const Vector2 &p_center, double p_radius, double p_start, double p_end,
+		int p_count, double p_width, const Color &p_color, bool p_antialiased) {
+	batch_add_arc(batch_state(state)->batch, p_center, p_radius, p_start, p_end, p_count, p_width,
+			p_color, p_antialiased);
+}
+
+// 一小组箭头/履带四边形：方向与尺寸在原生层展开成 4 个角点，uv 铺满给定图块。
+void TamakiDrawBatch::chevrons(const PackedVector2Array &p_points,
+		const PackedVector2Array &p_directions, const PackedFloat64Array &p_sizes,
+		const PackedColorArray &p_colors, const Vector2 &p_uv_min, const Vector2 &p_uv_max) {
+	const int count = MIN(p_points.size(), p_directions.size());
+	DrawBatch &b = batch_state(state)->batch;
+	for (int k = 0; k < count; ++k) {
+		const Vector2 dir = p_directions[k].normalized();
+		if (dir.length_squared() < 0.1) {
+			continue;
+		}
+		const real_t half = (real_t)(k < p_sizes.size() ? MAX(1.0, p_sizes[k]) : 1.0);
+		const Vector2 along = dir * half;
+		const Vector2 across = Vector2(-dir.y, dir.x) * half;
+		const Vector2 point = p_points[k];
+		const Color color = k < p_colors.size() ? p_colors[k] : Color(1, 1, 1, 1);
+		const int base = (int)b.pts.size();
+		b.pts.push_back(point - along - across);
+		b.pts.push_back(point + along - across);
+		b.pts.push_back(point + along + across);
+		b.pts.push_back(point - along + across);
+		b.uvs.push_back(Vector2(p_uv_min.x, p_uv_min.y));
+		b.uvs.push_back(Vector2(p_uv_max.x, p_uv_min.y));
+		b.uvs.push_back(Vector2(p_uv_max.x, p_uv_max.y));
+		b.uvs.push_back(Vector2(p_uv_min.x, p_uv_max.y));
+		for (int c = 0; c < 4; ++c) {
+			b.cols.push_back(color);
+		}
+		b.idx.push_back(base);
+		b.idx.push_back(base + 1);
+		b.idx.push_back(base + 2);
+		b.idx.push_back(base);
+		b.idx.push_back(base + 2);
+		b.idx.push_back(base + 3);
+	}
+}
+
+Dictionary TamakiDrawBatch::to_arrays() const {
+	return batch_state(state)->batch.to_dict();
+}
+
+void TamakiDrawBatch::submit(const RID &p_canvas, const RID &p_texture) {
+	BatchState *s = batch_state(state);
+	const int count = (int)s->batch.pts.size();
+	if (count == 0 || s->batch.idx.empty() || !p_canvas.is_valid()) {
+		s->batch.clear_all();
+		return;
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	if (rs == nullptr) {
+		s->batch.clear_all();
+		return;
+	}
+	PackedVector2Array points;
+	PackedColorArray colors;
+	PackedVector2Array uvs;
+	PackedInt32Array indices;
+	points.resize(count);
+	colors.resize(count);
+	uvs.resize(count);
+	indices.resize((int)s->batch.idx.size());
+	memcpy(points.ptrw(), s->batch.pts.data(), count * sizeof(Vector2));
+	memcpy(colors.ptrw(), s->batch.cols.data(), count * sizeof(Color));
+	memcpy(uvs.ptrw(), s->batch.uvs.data(), count * sizeof(Vector2));
+	memcpy(indices.ptrw(), s->batch.idx.data(), s->batch.idx.size() * sizeof(int32_t));
+	rs->canvas_item_add_triangle_array(p_canvas, indices, points, colors, uvs, PackedInt32Array(),
+			PackedFloat32Array(), p_texture);
+	s->batch.clear_all();
+}
+
+void TamakiDrawBatch::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("set_white_uv", "u", "v"), &TamakiDrawBatch::set_white_uv);
+	ClassDB::bind_method(D_METHOD("clear"), &TamakiDrawBatch::clear);
+	ClassDB::bind_method(D_METHOD("size"), &TamakiDrawBatch::size);
+	ClassDB::bind_method(D_METHOD("polyline", "points", "color", "width", "antialiased"),
+			&TamakiDrawBatch::polyline);
+	ClassDB::bind_method(D_METHOD("polyline_colors", "points", "colors", "width", "antialiased"),
+			&TamakiDrawBatch::polyline_colors);
+	ClassDB::bind_method(D_METHOD("polyline_stack", "points", "widths", "colors"),
+			&TamakiDrawBatch::polyline_stack);
+	ClassDB::bind_method(D_METHOD("band", "points", "half", "u", "vm", "vp", "color"),
+			&TamakiDrawBatch::band);
+	ClassDB::bind_method(D_METHOD("pairs", "inner", "outer", "u", "vm", "vp", "color"),
+			&TamakiDrawBatch::pairs);
+	ClassDB::bind_method(D_METHOD("strip", "points", "uvs", "indices", "u", "vm", "vp", "color"),
+			&TamakiDrawBatch::strip);
+	ClassDB::bind_method(D_METHOD("quads", "points", "colors", "uv_min", "uv_max"),
+			&TamakiDrawBatch::quads);
+	ClassDB::bind_method(D_METHOD("quad", "points", "uvs", "color"), &TamakiDrawBatch::quad);
+	ClassDB::bind_method(D_METHOD("quad_transformed", "center", "size", "angle", "uv", "color"),
+			&TamakiDrawBatch::quad_transformed);
+	ClassDB::bind_method(D_METHOD("polygon", "points", "color"), &TamakiDrawBatch::polygon);
+	ClassDB::bind_method(D_METHOD("circles", "centers", "radii", "colors"),
+			&TamakiDrawBatch::circles);
+	ClassDB::bind_method(D_METHOD("arc", "center", "radius", "start", "end", "count", "width",
+			"color", "antialiased"), &TamakiDrawBatch::arc);
+	ClassDB::bind_method(D_METHOD("chevrons", "points", "directions", "sizes", "colors", "uv_min",
+			"uv_max"), &TamakiDrawBatch::chevrons);
+	ClassDB::bind_method(D_METHOD("to_arrays"), &TamakiDrawBatch::to_arrays);
+	ClassDB::bind_method(D_METHOD("submit", "canvas", "texture"), &TamakiDrawBatch::submit);
+}
+
 
 void TamakiDraw::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("available"), &TamakiDraw::available);
