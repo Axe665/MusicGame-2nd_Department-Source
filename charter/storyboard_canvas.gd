@@ -323,11 +323,16 @@ func _texture(full: String) -> Texture2D:
 	return Preview3D.storyboard_texture(full)
 
 
+func _texture_entry(full: String) -> Dictionary:
+	return Preview3D.storyboard_texture_entry(full)
+
+
 func _remember_fit_texture_size(full: String) -> void:
-	var texture: Texture2D = _texture(full)
+	var entry := _texture_entry(full)
+	var texture: Texture2D = entry.get("tex")
 	# 保存设计尺寸，让贴图在其他异步加载完成前也可以被缓存淘汰。
 	var boost := float(Preview3D._tex_boost.get(full, 1.0))
-	_fit_texture_sizes[full] = texture.get_size() * boost if texture != null else Vector2.ZERO
+	_fit_texture_sizes[full] = entry.get("size", texture.get_size() if texture != null else Vector2.ZERO) * boost
 
 
 func _process(_delta: float) -> void:
@@ -363,10 +368,11 @@ func _process(_delta: float) -> void:
 ## 一个 State 的绘制参数（画、命中、框选共用一套）。
 func _item_geometry(state: Storyboard.State, layout: Dictionary) -> Dictionary:
 	var full: String = Preview3D.storyboard_asset_path(dir, state.path)
-	var texture := _texture(full)
-	if texture == null:
+	var entry := _texture_entry(full)
+	if entry.is_empty():
 		return {}
-	var sprite_size := Vector2(texture.get_width(), texture.get_height())
+	var texture: Texture2D = entry["tex"]
+	var sprite_size: Vector2 = entry["size"]
 	var scale: float = layout["scale"]
 	var offset: Vector2 = layout["offset"]
 	return {
@@ -442,7 +448,12 @@ func _draw_items(ci: Control, additive_only: bool) -> void:
 			continue
 		var points := PackedVector2Array()
 		var tints := PackedColorArray()
+		var uvs := PackedVector2Array()
 		var run_texture: Texture2D = null
+		var run_uv := Rect2()
+		var run_uv4 := PackedVector2Array()
+		var run_constant := true
+		var run_quads := 0
 		for k in frame.count:
 			var state := frame.states[k] as Storyboard.State
 			if state.layer != layer or state.additive != additive_only:
@@ -452,18 +463,26 @@ func _draw_items(ci: Control, additive_only: bool) -> void:
 			var texture: Texture2D
 			var sprite_size: Vector2
 			var boost: float
+			var uv_rect: Rect2
+			var region: Rect2i
+
 			if cached == null:
 				var full: String = Preview3D.storyboard_asset_path(dir, state.path)
-				texture = _texture(full)
+				var entry := _texture_entry(full)
+				texture = entry.get("tex")
 				if texture == null:
 					continue
-				sprite_size = Vector2(texture.get_width(), texture.get_height())
+				sprite_size = entry.get("size", Vector2(texture.get_width(), texture.get_height()))
 				boost = float(Preview3D._tex_boost.get(full, 1.0))
-				_draw_textures[state.path] = [texture, sprite_size, boost]
+				uv_rect = entry.get("uv", Rect2(0, 0, 1, 1))
+				region = entry.get("region", Rect2i())
+				_draw_textures[state.path] = [texture, sprite_size, boost, region, uv_rect]
 			else:
 				texture = cached[0]
 				sprite_size = cached[1]
 				boost = cached[2]
+				region = cached[3]
+				uv_rect = cached[4]
 			var sprite_scale: Vector2 = state.scale * scale * boost
 			var rot := deg_to_rad(state.rotation)
 			var anchor := Preview3D._storyboard_anchor(state.origin, sprite_size)
@@ -474,12 +493,17 @@ func _draw_items(ci: Control, additive_only: bool) -> void:
 				state.additive, sprite_size, sprite_scale, view)
 			if not batched:
 				ci.draw_set_transform(pos, rot, sprite_scale)
-				ci.draw_texture(texture, -anchor, tint)
+				ci.draw_texture_rect_region(texture, Rect2(-anchor, sprite_size), region, tint)
 				continue
 			if texture != run_texture:
-				_flush_sprites(sink, points, tints, run_texture)
+				_flush_sprites(sink, points, tints, uvs, run_constant, run_uv4, run_texture)
 				points = PackedVector2Array()
 				tints = PackedColorArray()
+				uvs = PackedVector2Array()
+				run_uv = Rect2()
+				run_uv4 = PackedVector2Array()
+				run_constant = true
+				run_quads = 0
 				run_texture = texture
 			var tl := Vector2(-anchor.x, -anchor.y) * sprite_scale
 			var tr := Vector2(sprite_size.x - anchor.x, -anchor.y) * sprite_scale
@@ -502,8 +526,24 @@ func _draw_items(ci: Control, additive_only: bool) -> void:
 			tints.append(tint)
 			tints.append(tint)
 			tints.append(tint)
+			if run_quads == 0:
+				run_uv = uv_rect
+				var uv_end := uv_rect.position + uv_rect.size
+				run_uv4 = PackedVector2Array([uv_rect.position,
+					Vector2(uv_end.x, uv_rect.position.y), uv_end,
+					Vector2(uv_rect.position.x, uv_end.y)])
+			elif run_constant and uv_rect != run_uv:
+				# 这一段从「同一 UV 矩形」变成混合素材：补出已攒的 UV，再逐张追加。
+				uvs = PackedVector2Array()
+				for q in run_quads:
+					uvs.append_array(run_uv4)
+				uvs.append_array(run_uv4)
+				run_constant = false
+			elif not run_constant:
+				uvs.append_array(run_uv4)
+			run_quads += 1
 		if batched:
-			_flush_sprites(sink, points, tints, run_texture)
+			_flush_sprites(sink, points, tints, uvs, run_constant, run_uv4, run_texture)
 	if batched:
 		sink.flush()
 	else:
@@ -511,10 +551,14 @@ func _draw_items(ci: Control, additive_only: bool) -> void:
 
 
 func _flush_sprites(sink: DrawSink, points: PackedVector2Array, tints: PackedColorArray,
+		uvs: PackedVector2Array, constant_uv: bool, uv4: PackedVector2Array,
 		texture: Texture2D) -> void:
 	if points.is_empty() or texture == null:
 		return
-	sink.sprites(points, tints, texture)
+	if constant_uv:
+		sink.quads_uv_rect(points, tints, uv4, texture)
+	else:
+		sink.quads_uv(points, tints, uvs, texture)
 
 
 ## 框外压暗 + 高亮安全框。

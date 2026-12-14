@@ -2307,6 +2307,53 @@ void TamakiDrawBatch::quads(const PackedVector2Array &p_points, const PackedColo
 	}
 }
 
+void TamakiDrawBatch::quads_uv(const PackedVector2Array &p_points,
+		const PackedColorArray &p_colors, const PackedVector2Array &p_uvs,
+		const RID &p_texture_rid) {
+	DrawBatch &b = batch_state(state)->batch;
+	const int count = MIN(p_points.size() / 4, MIN(p_colors.size() / 4, p_uvs.size() / 4));
+	for (int k = 0; k < count; ++k) {
+		const int at = k * 4;
+		const int base = (int)b.pts.size();
+		for (int c = 0; c < 4; ++c) {
+			b.pts.push_back(p_points[at + c]);
+			b.cols.push_back(p_colors[at + c]);
+			b.uvs.push_back(p_uvs[at + c]);
+		}
+		b.idx.push_back(base);
+		b.idx.push_back(base + 1);
+		b.idx.push_back(base + 2);
+		b.idx.push_back(base);
+		b.idx.push_back(base + 2);
+		b.idx.push_back(base + 3);
+	}
+}
+
+void TamakiDrawBatch::quads_uv_rect(const PackedVector2Array &p_points,
+		const PackedColorArray &p_colors, const PackedVector2Array &p_uv4,
+		const RID &p_texture_rid) {
+	if (p_uv4.size() < 4) {
+		return;
+	}
+	DrawBatch &b = batch_state(state)->batch;
+	const int count = MIN(p_points.size() / 4, p_colors.size() / 4);
+	for (int k = 0; k < count; ++k) {
+		const int at = k * 4;
+		const int base = (int)b.pts.size();
+		for (int c = 0; c < 4; ++c) {
+			b.pts.push_back(p_points[at + c]);
+			b.cols.push_back(p_colors[at + c]);
+			b.uvs.push_back(p_uv4[c]);
+		}
+		b.idx.push_back(base);
+		b.idx.push_back(base + 1);
+		b.idx.push_back(base + 2);
+		b.idx.push_back(base);
+		b.idx.push_back(base + 2);
+		b.idx.push_back(base + 3);
+	}
+}
+
 void TamakiDrawBatch::quads_spans(const PackedVector2Array &p_points,
 		const PackedInt32Array &p_counts, const PackedColorArray &p_colors,
 		const Vector2 &p_uv_min, const Vector2 &p_uv_max) {
@@ -2528,6 +2575,10 @@ void TamakiDrawBatch::_bind_methods() {
 			"widths", "colors", "antialiased"), &TamakiDrawBatch::arcs);
 	ClassDB::bind_method(D_METHOD("quads", "points", "colors", "uv_min", "uv_max"),
 			&TamakiDrawBatch::quads);
+	ClassDB::bind_method(D_METHOD("quads_uv", "points", "colors", "uvs", "texture_rid"),
+			&TamakiDrawBatch::quads_uv);
+	ClassDB::bind_method(D_METHOD("quads_uv_rect", "points", "colors", "uv4", "texture_rid"),
+			&TamakiDrawBatch::quads_uv_rect);
 	ClassDB::bind_method(D_METHOD("quads_spans", "points", "counts", "colors", "uv_min", "uv_max"),
 			&TamakiDrawBatch::quads_spans);
 	ClassDB::bind_method(D_METHOD("star", "point", "radius", "color", "alpha"),
