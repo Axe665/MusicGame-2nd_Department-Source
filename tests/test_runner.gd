@@ -87,6 +87,8 @@ func _initialize() -> void:
 		"test_native_band_merge",
 		"test_native_draw_batch",
 		"test_native_draw_batch_object",
+		"test_native_layer_calls",
+		"test_native_arc_runs_layer",
 		"test_native_rects",
 		"test_audio_duck_sources",
 		"test_prewarm_visuals",
@@ -2557,6 +2559,167 @@ func test_native_draw_batch_object() -> bool:
 
 
 ## 新增原生几何（弧采样/Path 本地点/成对条带/星形/箭头/轨迹分段）与 GDScript 逐元素一致。
+func _native_arrays_equal(a: Dictionary, b: Dictionary) -> bool:
+	for key in ["points", "colors", "uvs", "indices"]:
+		if a[key] != b[key]:
+			return false
+	return true
+
+
+## 整层调用与逐图元调用的几何必须逐元素相同（新的 layer 版只改调用次数）。
+func test_native_layer_calls() -> bool:
+	ok(NativeDraw.batch_class(), "native draw extension exposes TamakiDrawBatch")
+	var points := PackedVector2Array()
+	for i in 6:
+		var a := -0.4 + float(i) * 0.2
+		points.append(Vector2(cos(a) * 300.0, sin(a) * 180.0) + Vector2(800, 450))
+	var twice := PackedVector2Array()
+	twice.append_array(points)
+	twice.append_array(points)
+	var half := points.size()
+	var offsets := PackedInt32Array([0, half, half * 2])
+	var c1 := Color(1, 0.2, 0.3, 0.94)
+	var c2 := Color(1, 1, 1, 0.8)
+
+	var a := NativeDraw.new_batch()
+	a.set_white_uv(0.25, 0.4)
+	a.band_runs(twice, offsets, PackedFloat64Array([5.0, 8.0]), PackedColorArray([c1, c2]),
+		PackedFloat64Array([0.31, 0.62]), PackedFloat64Array([0.0, 0.5]),
+		PackedFloat64Array([1.0, 0.5]))
+	var b := NativeDraw.new_batch()
+	b.set_white_uv(0.25, 0.4)
+	b.band(points, 5.0, 0.31, 0.0, 1.0, c1)
+	b.band(points, 8.0, 0.62, 0.5, 0.5, c2)
+	ok(_native_arrays_equal(a.to_arrays(), b.to_arrays()), "band_runs matches repeated band calls")
+
+	a = NativeDraw.new_batch()
+	a.set_white_uv(0.25, 0.4)
+	a.band_merged_runs(points, PackedInt32Array([0, half]), PackedFloat64Array([5.0]),
+		PackedFloat64Array([8.0]), PackedColorArray([c1]), PackedColorArray([c2]),
+		PackedFloat64Array([12.0]), PackedColorArray([Color(0.2, 0.3, 0.4, 0.5)]),
+		0.25, 0.4, 0.62, 0.1, 0.9)
+	b = NativeDraw.new_batch()
+	b.set_white_uv(0.25, 0.4)
+	b.polyline(points, Color(0.2, 0.3, 0.4, 0.5), 12.0, false)
+	b.band(points, 5.0, 0.25, 0.4, 0.4, c1)
+	b.band(points, 8.0, 0.62, 0.1, 0.9, c2)
+	ok(_native_arrays_equal(a.to_arrays(), b.to_arrays()), "band_merged_runs matches polyline + two bands")
+
+	var inner := PackedVector2Array()
+	var outer := PackedVector2Array()
+	for i in 5:
+		inner.append(Vector2(700.0 + float(i) * 10.0, 400.0))
+		outer.append(Vector2(700.0 + float(i) * 10.0, 460.0))
+	a = NativeDraw.new_batch()
+	a.set_white_uv(0.25, 0.4)
+	a.pairs_runs(inner, PackedInt32Array([0, 5]), outer, PackedInt32Array([0, 5]),
+		PackedColorArray([c1]), 0.5, 0.25, 0.75)
+	b = NativeDraw.new_batch()
+	b.set_white_uv(0.25, 0.4)
+	b.pairs(inner, outer, 0.5, 0.25, 0.75, c1)
+	ok(_native_arrays_equal(a.to_arrays(), b.to_arrays()), "pairs_runs matches pairs")
+
+	a = NativeDraw.new_batch()
+	a.set_white_uv(0.25, 0.4)
+	a.polylines_runs(twice, offsets, PackedFloat64Array([7.0, 3.0]),
+		PackedColorArray([c1, c2]), true)
+	b = NativeDraw.new_batch()
+	b.set_white_uv(0.25, 0.4)
+	b.polyline(points, c1, 7.0, true)
+	b.polyline(points, c2, 3.0, true)
+	ok(_native_arrays_equal(a.to_arrays(), b.to_arrays()), "polylines_runs matches repeated polyline")
+
+	var line_points := PackedVector2Array([Vector2(0, 0), Vector2(10, 0),
+		Vector2(0, 10), Vector2(10, 10)])
+	a = NativeDraw.new_batch()
+	a.set_white_uv(0.25, 0.4)
+	a.lines(line_points, PackedFloat64Array([2.0, 4.0]), PackedColorArray([c1, c2]))
+	b = NativeDraw.new_batch()
+	b.set_white_uv(0.25, 0.4)
+	b.polyline(PackedVector2Array([Vector2(0, 0), Vector2(10, 0)]), c1, 2.0, false)
+	b.polyline(PackedVector2Array([Vector2(0, 10), Vector2(10, 10)]), c2, 4.0, false)
+	ok(_native_arrays_equal(a.to_arrays(), b.to_arrays()), "lines matches repeated two-point polyline")
+
+	var centers := PackedVector2Array([Vector2(100, 100), Vector2(300, 200)])
+	var radii := PackedFloat64Array([40.0, 12.0])
+	var starts := PackedFloat64Array([0.0, 0.5])
+	var ends := PackedFloat64Array([PI, PI * 1.5])
+	var counts := PackedInt32Array([32, 12])
+	var widths := PackedFloat64Array([2.4, 1.0])
+	var colors := PackedColorArray([c1, c2])
+	a = NativeDraw.new_batch()
+	a.set_white_uv(0.25, 0.4)
+	a.arcs(centers, radii, starts, ends, counts, widths, colors, false)
+	b = NativeDraw.new_batch()
+	b.set_white_uv(0.25, 0.4)
+	b.arc(centers[0], radii[0], starts[0], ends[0], counts[0], widths[0], c1, false)
+	b.arc(centers[1], radii[1], starts[1], ends[1], counts[1], widths[1], c2, false)
+	ok(_native_arrays_equal(a.to_arrays(), b.to_arrays()), "arcs matches repeated arc")
+
+	var quads := PackedVector2Array([Vector2(0, 0), Vector2(10, 0), Vector2(10, 10),
+		Vector2(0, 10), Vector2(20, 0), Vector2(30, 0), Vector2(30, 10), Vector2(20, 10)])
+	var expanded := PackedColorArray()
+	for i in 8:
+		expanded.append(c1 if i < 4 else c2)
+	a = NativeDraw.new_batch()
+	a.set_white_uv(0.25, 0.4)
+	a.quads_spans(quads, PackedInt32Array([1, 1]), PackedColorArray([c1, c2]),
+		Vector2(0.1, 0.2), Vector2(0.4, 0.6))
+	b = NativeDraw.new_batch()
+	b.set_white_uv(0.25, 0.4)
+	b.quads(quads, expanded, Vector2(0.1, 0.2), Vector2(0.4, 0.6))
+	ok(_native_arrays_equal(a.to_arrays(), b.to_arrays()), "quads_spans matches quads with expanded colors")
+	return true
+
+
+## 整层环采样与逐元素 arc_runs 的点/分段必须完全相同。
+func test_native_arc_runs_layer() -> bool:
+	var ring := PackedVector2Array()
+	for i in 360:
+		ring.append(Vector2(cos(TAU * float(i) / 360.0), sin(TAU * float(i) / 360.0)) * 300.0)
+	var gaps := PackedByteArray()
+	gaps.resize(360)
+	var xform := Transform3D.IDENTITY
+	var projection := Projection.IDENTITY
+	var viewport := Vector2(1600, 900)
+	var starts := PackedFloat64Array([0.0, 90.0, 220.0])
+	var spans := PackedFloat64Array([90.0, 45.0, 160.0])
+	var steps := PackedInt32Array([8, 4, 12])
+	var scales := PackedFloat64Array([1.0, 0.5, 0.8])
+	var pulls := PackedFloat64Array([1.0, 0.7, 0.0])
+	var layer := NativeDraw.arc_runs_layer(ring, gaps, starts, spans, steps, scales, pulls, true,
+		xform, xform, projection, viewport)
+	ok(not layer.is_empty(), "arc_runs_layer returns geometry")
+	var points: PackedVector2Array = layer["points"]
+	var offsets: PackedInt32Array = layer["offsets"]
+	var runs: PackedInt32Array = layer["runs"]
+	var flat := PackedVector2Array()
+	var expected_offsets := PackedInt32Array([0])
+	for e in starts.size():
+		var ref := NativeDraw.arc_runs(ring, gaps, starts[e], spans[e], steps[e], scales[e],
+			pulls[e], true, xform, xform, projection, viewport)
+		for piece: PackedVector2Array in ref:
+			flat.append_array(piece)
+			expected_offsets.append(flat.size())
+	eq(points, flat, "arc_runs_layer concatenates the same points")
+	eq(offsets, expected_offsets, "arc_runs_layer offsets match the per-element runs")
+	eq(runs.size(), expected_offsets.size() - 1, "one run id per piece")
+	# 缺口：split=true 切段，split=false 跳过缺口点保持一段（和 arc_runs 相同）。
+	gaps[90] = 1
+	var split := NativeDraw.arc_runs_layer(ring, gaps, starts, spans, steps, scales, pulls, true,
+		xform, xform, projection, viewport)
+	var merged := NativeDraw.arc_runs_layer(ring, gaps, starts, spans, steps, scales, pulls, false,
+		xform, xform, projection, viewport)
+	var split_points: PackedVector2Array = split["points"]
+	var merged_points: PackedVector2Array = merged["points"]
+	ok((split["offsets"] as PackedInt32Array).size()
+		>= (merged["offsets"] as PackedInt32Array).size(),
+		"split=true produces at least as many pieces as split=false")
+	ok((split_points as PackedVector2Array).size() <= merged_points.size(),
+		"split=true drops the one-point fragment at the gap")
+	return true
+
+
 func test_native_rects() -> bool:
 	ok(NativeDraw.available(), "native draw extension is loaded for rect batching")
 	# 4 顶点 / 6 索引的实心四边形，顺序与 CanvasItem.draw_rect 的四边形一致。

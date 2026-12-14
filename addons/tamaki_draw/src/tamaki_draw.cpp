@@ -365,9 +365,8 @@ void DrawBatch::add_polyline(const Vector2 *p_points, int p_count, const Color *
 }
 
 // 与 NoteBand.strip 逐位相同：等宽折线扩成四边形带，v_plus/v_minus 是两侧的采样行。
-void build_band_strip(const PackedVector2Array &p_points, real_t p_half, bool p_closed,
+void build_band_strip_raw(const Vector2 *p_points, int count, real_t p_half, bool p_closed,
 		real_t p_v_plus, real_t p_v_minus, real_t p_u, StripBuf &r_strip) {
-	const int count = p_points.size();
 	if (count < 2) {
 		return;
 	}
@@ -404,6 +403,12 @@ void build_band_strip(const PackedVector2Array &p_points, real_t p_half, bool p_
 		r_strip.uvs[i * 2] = Vector2((real_t)u, p_v_plus);
 		r_strip.uvs[i * 2 + 1] = Vector2((real_t)u, p_v_minus);
 	}
+}
+
+void build_band_strip(const PackedVector2Array &p_points, real_t p_half, bool p_closed,
+		real_t p_v_plus, real_t p_v_minus, real_t p_u, StripBuf &r_strip) {
+	build_band_strip_raw(p_points.ptr(), p_points.size(), p_half, p_closed, p_v_plus,
+			p_v_minus, p_u, r_strip);
 }
 
 // ── 通用 2D 图元批 ────────────────────────────────────────────────
@@ -764,6 +769,78 @@ Array TamakiDraw::arc_runs(const PackedVector2Array &p_ring, const PackedByteArr
 		}
 		out.push_back(piece);
 	}
+	return out;
+}
+
+Dictionary TamakiDraw::arc_runs_layer(const PackedVector2Array &p_ring,
+		const PackedByteArray &p_gaps, const PackedFloat64Array &p_starts,
+		const PackedFloat64Array &p_spans, const PackedInt32Array &p_steps,
+		const PackedFloat64Array &p_scales, const PackedFloat64Array &p_pulls, bool p_split,
+		const Transform3D &p_ring_transform, const Transform3D &p_camera_transform,
+		const Projection &p_projection, const Vector2 &p_viewport_size) const {
+	const int elements = MIN(p_starts.size(), p_spans.size());
+	std::vector<Vector2> points;
+	std::vector<int32_t> offsets;
+	std::vector<int32_t> runs;
+	offsets.push_back(0);
+	std::vector<Vector2> run;
+	const Transform3D camera_inv = p_camera_transform.affine_inverse();
+	const Vector2 center = project_world(p_ring_transform.xform(Vector3(0, 0, 0)), camera_inv,
+			p_projection, p_viewport_size);
+	const auto flush_run = [&](int p_element) {
+		if (run.size() >= 2) {
+			points.insert(points.end(), run.begin(), run.end());
+			offsets.push_back((int32_t)points.size());
+			runs.push_back(p_element);
+		}
+		run.clear();
+	};
+	for (int e = 0; e < elements; ++e) {
+		const int steps = MAX(p_steps.size() > e ? p_steps[e] : 1, 1);
+		const double scale = p_scales.size() > e ? p_scales[e] : 1.0;
+		const double pull = p_pulls.size() > e ? p_pulls[e] : 1.0;
+		for (int i = 0; i <= steps; ++i) {
+			const double angle = p_starts[e] + p_spans[e] * (double)i / (double)steps;
+			Vector2 design;
+			bool valid = sample_ring(p_ring, p_gaps, angle, scale, design);
+			Vector2 point = Vector2(INFINITY, INFINITY);
+			if (valid) {
+				const Vector3 world = p_ring_transform.xform(Vector3(design.x, design.y, 0.0));
+				point = project_world(world, camera_inv, p_projection, p_viewport_size);
+				valid = Math::is_finite(point.x) && Math::is_finite(point.y);
+			}
+			if (!valid) {
+				if (p_split) {
+					flush_run(e);
+				}
+				continue;
+			}
+			if (pull != 1.0) {
+				point = center.lerp(point, (real_t)pull);
+			}
+			run.push_back(point);
+		}
+		flush_run(e);
+	}
+	PackedVector2Array out_points;
+	out_points.resize((int)points.size());
+	if (!points.empty()) {
+		memcpy(out_points.ptrw(), points.data(), points.size() * sizeof(Vector2));
+	}
+	PackedInt32Array out_offsets;
+	out_offsets.resize((int)offsets.size());
+	if (!offsets.empty()) {
+		memcpy(out_offsets.ptrw(), offsets.data(), offsets.size() * sizeof(int32_t));
+	}
+	PackedInt32Array out_runs;
+	out_runs.resize((int)runs.size());
+	if (!runs.empty()) {
+		memcpy(out_runs.ptrw(), runs.data(), runs.size() * sizeof(int32_t));
+	}
+	Dictionary out;
+	out["points"] = out_points;
+	out["offsets"] = out_offsets;
+	out["runs"] = out_runs;
 	return out;
 }
 
@@ -1617,9 +1694,161 @@ void TamakiDrawBatch::strip(const PackedVector2Array &p_points, const PackedVect
 	}
 }
 
+void TamakiDrawBatch::band_runs(const PackedVector2Array &p_points,
+		const PackedInt32Array &p_offsets, const PackedFloat64Array &p_halves,
+		const PackedColorArray &p_colors, const PackedFloat64Array &p_us,
+		const PackedFloat64Array &p_vms, const PackedFloat64Array &p_vps) {
+	DrawBatch &b = batch_state(state)->batch;
+	const int bands = MAX(0, p_offsets.size() - 1);
+	for (int i = 0; i < bands; ++i) {
+		const int start = CLAMP(p_offsets[i], 0, p_points.size());
+		const int end = CLAMP(p_offsets[i + 1], start, p_points.size());
+		const int count = end - start;
+		if (count < 2) {
+			continue;
+		}
+		StripBuf buf;
+		build_band_strip_raw(p_points.ptr() + start, count,
+				(real_t)(p_halves.is_empty() ? 1.0 : p_halves[MIN(i, p_halves.size() - 1)]), false,
+				(real_t)(p_vps.is_empty() ? 1.0 : p_vps[MIN(i, p_vps.size() - 1)]),
+				(real_t)(p_vms.is_empty() ? 0.0 : p_vms[MIN(i, p_vms.size() - 1)]),
+				(real_t)(p_us.is_empty() ? -1.0 : p_us[MIN(i, p_us.size() - 1)]), buf);
+		buf.cols.assign(buf.pts.size(),
+				p_colors.is_empty() ? Color(1, 1, 1, 1) : p_colors[MIN(i, p_colors.size() - 1)]);
+		b.add_band(buf);
+	}
+}
+
+void TamakiDrawBatch::band_merged_runs(const PackedVector2Array &p_points,
+		const PackedInt32Array &p_offsets, const PackedFloat64Array &p_core_halves,
+		const PackedFloat64Array &p_edge_halves, const PackedColorArray &p_core_colors,
+		const PackedColorArray &p_edge_colors, const PackedFloat64Array &p_glow_widths,
+		const PackedColorArray &p_glow_colors, double p_core_u, double p_core_v,
+		double p_edge_u, double p_edge_vm, double p_edge_vp) {
+	DrawBatch &b = batch_state(state)->batch;
+	const int runs = MAX(0, p_offsets.size() - 1);
+	for (int i = 0; i < runs; ++i) {
+		const int start = CLAMP(p_offsets[i], 0, p_points.size());
+		const int end = CLAMP(p_offsets[i + 1], start, p_points.size());
+		const int count = end - start;
+		if (count < 2) {
+			continue;
+		}
+		const Color core_color = p_core_colors.is_empty() ? Color(1, 1, 1, 1)
+				: p_core_colors[MIN(i, p_core_colors.size() - 1)];
+		const Color edge_color = p_edge_colors.is_empty() ? Color(1, 1, 1, 1)
+				: p_edge_colors[MIN(i, p_edge_colors.size() - 1)];
+		const double glow_width = p_glow_widths.is_empty() ? 0.0
+				: p_glow_widths[MIN(i, p_glow_widths.size() - 1)];
+		if (glow_width > 0.0) {
+			const Color glow_color = p_glow_colors.is_empty() ? Color(0, 0, 0, 0)
+					: p_glow_colors[MIN(i, p_glow_colors.size() - 1)];
+			b.add_polyline(p_points.ptr() + start, count, &glow_color, 1, (real_t)glow_width, false);
+		}
+		StripBuf buf;
+		build_band_strip_raw(p_points.ptr() + start, count,
+				(real_t)(p_core_halves.is_empty() ? 1.0
+						: p_core_halves[MIN(i, p_core_halves.size() - 1)]), false,
+				(real_t)p_core_v, (real_t)p_core_v, (real_t)p_core_u, buf);
+		buf.cols.assign(buf.pts.size(), core_color);
+		b.add_band(buf);
+		build_band_strip_raw(p_points.ptr() + start, count,
+				(real_t)(p_edge_halves.is_empty() ? 1.0
+						: p_edge_halves[MIN(i, p_edge_halves.size() - 1)]), false,
+				(real_t)p_edge_vp, (real_t)p_edge_vm, (real_t)p_edge_u, buf);
+		buf.cols.assign(buf.pts.size(), edge_color);
+		b.add_band(buf);
+	}
+}
+
+void TamakiDrawBatch::pairs_runs(const PackedVector2Array &p_inner,
+		const PackedInt32Array &p_inner_offsets, const PackedVector2Array &p_outer,
+		const PackedInt32Array &p_outer_offsets, const PackedColorArray &p_colors, double p_u,
+		double p_vm, double p_vp) {
+	DrawBatch &b = batch_state(state)->batch;
+	const int runs = MAX(0, MIN(p_inner_offsets.size(), p_outer_offsets.size()) - 1);
+	const Vector2 uv_in((real_t)p_u, (real_t)p_vm);
+	const Vector2 uv_out((real_t)p_u, (real_t)p_vp);
+	for (int i = 0; i < runs; ++i) {
+		const int inner_start = CLAMP(p_inner_offsets[i], 0, p_inner.size());
+		const int inner_end = CLAMP(p_inner_offsets[i + 1], inner_start, p_inner.size());
+		const int outer_start = CLAMP(p_outer_offsets[i], 0, p_outer.size());
+		const int outer_end = CLAMP(p_outer_offsets[i + 1], outer_start, p_outer.size());
+		const int count = MIN(inner_end - inner_start, outer_end - outer_start);
+		if (count < 2) {
+			continue;
+		}
+		const Color color = i < p_colors.size() ? p_colors[i] : Color(1, 1, 1, 1);
+		const int base = (int)b.pts.size();
+		for (int k = 0; k < count; ++k) {
+			b.pts.push_back(p_inner[inner_start + k]);
+			b.pts.push_back(p_outer[outer_start + k]);
+			b.cols.push_back(color);
+			b.cols.push_back(color);
+			b.uvs.push_back(uv_in);
+			b.uvs.push_back(uv_out);
+		}
+		for (int k = 0; k < count - 1; ++k) {
+			const int q = base + k * 2;
+			b.idx.push_back(q);
+			b.idx.push_back(q + 1);
+			b.idx.push_back(q + 2);
+			b.idx.push_back(q + 1);
+			b.idx.push_back(q + 3);
+			b.idx.push_back(q + 2);
+		}
+	}
+}
+
+void TamakiDrawBatch::polylines_runs(const PackedVector2Array &p_points,
+		const PackedInt32Array &p_offsets, const PackedFloat64Array &p_widths,
+		const PackedColorArray &p_colors, bool p_antialiased) {
+	DrawBatch &b = batch_state(state)->batch;
+	const int lines = MAX(0, p_offsets.size() - 1);
+	for (int i = 0; i < lines; ++i) {
+		const int start = CLAMP(p_offsets[i], 0, p_points.size());
+		const int end = CLAMP(p_offsets[i + 1], start, p_points.size());
+		const int count = end - start;
+		if (count < 2) {
+			continue;
+		}
+		const Color color = i < p_colors.size() ? p_colors[i] : Color(1, 1, 1, 1);
+		b.add_polyline(p_points.ptr() + start, count, &color, 1,
+				(real_t)(i < p_widths.size() ? p_widths[i] : 1.0), p_antialiased);
+	}
+}
+
+void TamakiDrawBatch::lines(const PackedVector2Array &p_points,
+		const PackedFloat64Array &p_widths, const PackedColorArray &p_colors) {
+	DrawBatch &b = batch_state(state)->batch;
+	const int count = p_points.size() / 2;
+	for (int i = 0; i < count; ++i) {
+		const Color color = i < p_colors.size() ? p_colors[i] : Color(1, 1, 1, 1);
+		b.add_polyline(p_points.ptr() + i * 2, 2, &color, 1,
+				(real_t)(i < p_widths.size() ? p_widths[i] : 1.0), false);
+	}
+}
+
+void TamakiDrawBatch::arcs(const PackedVector2Array &p_centers,
+		const PackedFloat64Array &p_radii, const PackedFloat64Array &p_starts,
+		const PackedFloat64Array &p_ends, const PackedInt32Array &p_counts,
+		const PackedFloat64Array &p_widths, const PackedColorArray &p_colors,
+		bool p_antialiased) {
+	DrawBatch &b = batch_state(state)->batch;
+	const int count = p_centers.size();
+	for (int i = 0; i < count; ++i) {
+		if (i >= p_radii.size() || i >= p_starts.size() || i >= p_ends.size()) {
+			break;
+		}
+		const Color color = i < p_colors.size() ? p_colors[i] : Color(1, 1, 1, 1);
+		batch_add_arc(b, p_centers[i], p_radii[i], p_starts[i], p_ends[i],
+				i < p_counts.size() ? p_counts[i] : 16,
+				(real_t)(i < p_widths.size() ? p_widths[i] : -1.0), color, p_antialiased);
+	}
+}
+
 void TamakiDrawBatch::quads(const PackedVector2Array &p_points, const PackedColorArray &p_colors,
-		const Vector2 &p_uv_min, const Vector2 &p_uv_max) {
-	const int count = p_points.size() / 4;
+		const Vector2 &p_uv_min, const Vector2 &p_uv_max) {	const int count = p_points.size() / 4;
 	if (count < 1) {
 		return;
 	}
@@ -1644,6 +1873,41 @@ void TamakiDrawBatch::quads(const PackedVector2Array &p_points, const PackedColo
 		b.idx.push_back(base + at);
 		b.idx.push_back(base + at + 2);
 		b.idx.push_back(base + at + 3);
+	}
+}
+
+void TamakiDrawBatch::quads_spans(const PackedVector2Array &p_points,
+		const PackedInt32Array &p_counts, const PackedColorArray &p_colors,
+		const Vector2 &p_uv_min, const Vector2 &p_uv_max) {
+	DrawBatch &b = batch_state(state)->batch;
+	int at = 0;
+	const int total = p_points.size() / 4;
+	for (int g = 0; g < p_counts.size(); ++g) {
+		const Color color = p_colors.is_empty() ? Color(1, 1, 1, 1)
+				: p_colors[MIN(g, p_colors.size() - 1)];
+		const int quads = MIN(p_counts[g], total - at);
+		for (int k = 0; k < quads; ++k) {
+			const int base = at * 4;
+			b.pts.push_back(p_points[base]);
+			b.pts.push_back(p_points[base + 1]);
+			b.pts.push_back(p_points[base + 2]);
+			b.pts.push_back(p_points[base + 3]);
+			b.uvs.push_back(Vector2(p_uv_min.x, p_uv_min.y));
+			b.uvs.push_back(Vector2(p_uv_max.x, p_uv_min.y));
+			b.uvs.push_back(Vector2(p_uv_max.x, p_uv_max.y));
+			b.uvs.push_back(Vector2(p_uv_min.x, p_uv_max.y));
+			for (int c = 0; c < 4; ++c) {
+				b.cols.push_back(color);
+			}
+			const int vbase = (int)b.pts.size() - 4;
+			b.idx.push_back(vbase);
+			b.idx.push_back(vbase + 1);
+			b.idx.push_back(vbase + 2);
+			b.idx.push_back(vbase);
+			b.idx.push_back(vbase + 2);
+			b.idx.push_back(vbase + 3);
+			++at;
+		}
 	}
 }
 
@@ -1817,8 +2081,24 @@ void TamakiDrawBatch::_bind_methods() {
 			&TamakiDrawBatch::pairs);
 	ClassDB::bind_method(D_METHOD("strip", "points", "uvs", "indices", "u", "vm", "vp", "color"),
 			&TamakiDrawBatch::strip);
+	ClassDB::bind_method(D_METHOD("band_runs", "points", "offsets", "halves", "colors", "us",
+			"vms", "vps"), &TamakiDrawBatch::band_runs);
+	ClassDB::bind_method(D_METHOD("band_merged_runs", "points", "offsets", "core_halves",
+			"edge_halves", "core_colors", "edge_colors", "glow_widths", "glow_colors",
+			"core_u", "core_v", "edge_u", "edge_vm", "edge_vp"),
+			&TamakiDrawBatch::band_merged_runs);
+	ClassDB::bind_method(D_METHOD("pairs_runs", "inner", "inner_offsets", "outer",
+			"outer_offsets", "colors", "u", "vm", "vp"), &TamakiDrawBatch::pairs_runs);
+	ClassDB::bind_method(D_METHOD("polylines_runs", "points", "offsets", "widths", "colors",
+			"antialiased"), &TamakiDrawBatch::polylines_runs);
+	ClassDB::bind_method(D_METHOD("lines", "points", "widths", "colors"),
+			&TamakiDrawBatch::lines);
+	ClassDB::bind_method(D_METHOD("arcs", "centers", "radii", "starts", "ends", "counts",
+			"widths", "colors", "antialiased"), &TamakiDrawBatch::arcs);
 	ClassDB::bind_method(D_METHOD("quads", "points", "colors", "uv_min", "uv_max"),
 			&TamakiDrawBatch::quads);
+	ClassDB::bind_method(D_METHOD("quads_spans", "points", "counts", "colors", "uv_min", "uv_max"),
+			&TamakiDrawBatch::quads_spans);
 	ClassDB::bind_method(D_METHOD("quad", "points", "uvs", "color"), &TamakiDrawBatch::quad);
 	ClassDB::bind_method(D_METHOD("quad_transformed", "center", "size", "angle", "uv", "color"),
 			&TamakiDrawBatch::quad_transformed);
@@ -1850,6 +2130,9 @@ void TamakiDraw::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("arc_runs", "ring", "gaps", "start_deg", "span_deg", "steps",
 			"scale", "pull", "split", "ring_transform", "camera_transform", "projection",
 			"viewport_size"), &TamakiDraw::arc_runs);
+	ClassDB::bind_method(D_METHOD("arc_runs_layer", "ring", "gaps", "starts", "spans", "steps",
+			"scales", "pulls", "split", "ring_transform", "camera_transform", "projection",
+			"viewport_size"), &TamakiDraw::arc_runs_layer);
 	ClassDB::bind_method(D_METHOD("circle_points", "radius", "start_rad", "span_rad", "steps",
 			"ring_transform", "camera_transform", "projection", "viewport_size"),
 			&TamakiDraw::circle_points);

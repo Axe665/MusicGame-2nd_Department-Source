@@ -234,6 +234,17 @@ func quads(points: PackedVector2Array, colors: PackedColorArray, section: String
 	return true
 
 
+## 一层四边形按“每组一种颜色”提交（counts/colors 每组一项）。
+func quads_spans(points: PackedVector2Array, counts: PackedInt32Array,
+		colors: PackedColorArray, section: String) -> bool:
+	if _batch == null or _moved or points.size() < 4 or counts.is_empty():
+		return false
+	var tile := _section(section)
+	_bind(atlas["tex"])
+	_batch.quads_spans(points, counts, colors, tile.position, tile.end)
+	return true
+
+
 ## 一小组箭头（位置 + 方向 + 尺寸）：4 个角点在原生层展开。
 func chevrons(points: PackedVector2Array, directions: PackedVector2Array,
 		sizes: PackedFloat64Array, colors: PackedColorArray) -> bool:
@@ -290,6 +301,117 @@ func strip(band: Dictionary, section: String, color: Color) -> bool:
 	_batch.strip(band["points"], band["uvs"], band["indices"], tile.get_center().x,
 		tile.position.y, tile.end.y, color)
 	return true
+
+
+## 整层条带：每段从 points 直接建 strip（不再传 uvs/indices）。
+## offsets 是每段起止；halves/colors/us 逐段对应。
+func band_runs(points: PackedVector2Array, offsets: PackedInt32Array,
+		halves: PackedFloat64Array, colors: PackedColorArray, us: PackedFloat64Array,
+		vms: PackedFloat64Array, vps: PackedFloat64Array) -> bool:
+	if _batch == null or _moved or points.is_empty() or offsets.size() < 2:
+		return false
+	_bind(atlas["tex"])
+	_batch.band_runs(points, offsets, halves, colors, us, vms, vps)
+	return true
+
+
+## band_merged 的整层版：每段一条可选底光 + 色芯 + 白边。
+func band_merged_runs(points: PackedVector2Array, offsets: PackedInt32Array,
+		core_halves: PackedFloat64Array, edge_halves: PackedFloat64Array,
+		core_colors: PackedColorArray, edge_colors: PackedColorArray,
+		glow_widths: PackedFloat64Array, glow_colors: PackedColorArray,
+		core_u: float, core_v: float, edge_u: float, edge_vm: float,
+		edge_vp: float) -> bool:
+	if _batch == null or _moved or points.is_empty() or offsets.size() < 2:
+		return false
+	_bind(atlas["tex"])
+	_batch.band_merged_runs(points, offsets, core_halves, edge_halves, core_colors,
+		edge_colors, glow_widths, glow_colors, core_u, core_v, edge_u, edge_vm, edge_vp)
+	return true
+
+
+## 整层内外成对条带（Hold 身体）：每段 inner/outer 点数相同。
+func pairs_runs(inner: PackedVector2Array, inner_offsets: PackedInt32Array,
+		outer: PackedVector2Array, outer_offsets: PackedInt32Array,
+		colors: PackedColorArray, section: String) -> bool:
+	if _batch == null or _moved or inner.is_empty() or outer.is_empty():
+		return false
+	if inner_offsets.size() < 2 or inner_offsets.size() != outer_offsets.size():
+		return false
+	var tile := _section(section)
+	_bind(atlas["tex"])
+	_batch.pairs_runs(inner, inner_offsets, outer, outer_offsets, colors,
+		tile.get_center().x, tile.position.y, tile.end.y)
+	return true
+
+
+## 整层折线：offsets 是每条折线的起止，宽度/颜色逐条对应。
+func polylines_runs(points: PackedVector2Array, offsets: PackedInt32Array,
+		widths: PackedFloat64Array, colors: PackedColorArray, antialiased: bool) -> bool:
+	if _batch == null or _moved or points.is_empty() or offsets.size() < 2:
+		return false
+	_bind(atlas["tex"])
+	_batch.polylines_runs(points, offsets, widths, colors, antialiased)
+	return true
+
+
+## 整层线段（每 2 个点一条）。
+func lines(points: PackedVector2Array, widths: PackedFloat64Array,
+		colors: PackedColorArray) -> bool:
+	if points.size() < 2:
+		return false
+	if _batch == null or _moved:
+		if _moved:
+			_forward_transformed(func() -> void:
+				for i in points.size() / 2:
+					target.draw_line(points[i * 2], points[i * 2 + 1],
+						colors[mini(i, colors.size() - 1)], widths[mini(i, widths.size() - 1)], false))
+		else:
+			for i in points.size() / 2:
+				target.draw_line(points[i * 2], points[i * 2 + 1],
+					colors[mini(i, colors.size() - 1)], widths[mini(i, widths.size() - 1)], false)
+		return true
+	_bind(atlas["tex"])
+	_batch.lines(points, widths, colors)
+	return true
+
+
+## 整层圆弧（每项中心/半径/起止角/段数/宽度/颜色）。
+func arcs(centers: PackedVector2Array, radii: PackedFloat64Array,
+		starts: PackedFloat64Array, ends: PackedFloat64Array, counts: PackedInt32Array,
+		widths: PackedFloat64Array, colors: PackedColorArray,
+		antialiased: bool) -> bool:
+	if centers.is_empty():
+		return false
+	if _batch == null or _moved:
+		var draw := func() -> void:
+			for i in centers.size():
+				target.draw_arc(centers[i], radii[mini(i, radii.size() - 1)],
+					starts[mini(i, starts.size() - 1)], ends[mini(i, ends.size() - 1)],
+					counts[mini(i, counts.size() - 1)], colors[mini(i, colors.size() - 1)],
+					widths[mini(i, widths.size() - 1)], antialiased)
+		if _moved:
+			_forward_transformed(draw)
+		else:
+			draw.call()
+		return true
+	_bind(atlas["tex"])
+	_batch.arcs(centers, radii, starts, ends, counts, widths, colors, antialiased)
+	return true
+
+
+## 当前图集里某段的 u 中心 / v 区间（整层条带调用方取采样列）。
+func section_u(section: String) -> float:
+	return _section(section).get_center().x
+
+
+func section_v(section: String) -> Vector2:
+	var tile := _section(section)
+	return Vector2(tile.position.y, tile.end.y)
+
+
+func white_uv() -> Vector2:
+	return _white().get_center()
 
 
 ## 内外两条边已知的带（Hold 身体）：v 从内缘 0 到外缘 1。

@@ -17,11 +17,26 @@ var t_other: int = 0
 ## 每帧一次的分母：各层不是同频重绘，_perf_frames 还会被调试打印清零；
 ## 这里按引擎帧累计，sections 才是“每帧成本”。
 var bench_frames: int = 0
+## 分层整段耗时（含 sink 创建/提交）：draw 阶段的剩余成本都在这里。
+var layer_us: Dictionary = {}
+var t_bars: int = 0
 
 
 func _process(delta: float) -> void:
 	bench_frames += 1
 	super._process(delta)
+
+
+func draw_layer(layer: String, canvas: Control) -> void:
+	var s := Time.get_ticks_usec()
+	super.draw_layer(layer, canvas)
+	layer_us[layer] = int(layer_us.get(layer, 0)) + Time.get_ticks_usec() - s
+
+
+func _update_bar_multimesh(chart: Chart, beat: float, shape_key: String) -> void:
+	var s := Time.get_ticks_usec()
+	super._update_bar_multimesh(chart, beat, shape_key)
+	t_bars += Time.get_ticks_usec() - s
 
 
 func draw_overlay(canvas: Control) -> void:
@@ -115,12 +130,20 @@ func reset_bench() -> void:
 	draw_count = 0
 	total_us = 0
 	bench_frames = 0
+	layer_us.clear()
+	t_bars = 0
 
 
 func summary() -> String:
 	var f := float(maxi(1, bench_frames)) * 1000.0
-	return "paths=%.2f holds=%.2f notes=%.2f fx=%.2f hits=%.2f pops=%.2f pulses=%.2f hud=%.2f cursor=%.2f track=%.2f" % [
+	var parts := PackedStringArray()
+	var keys: Array = layer_us.keys()
+	keys.sort()
+	for key in keys:
+		parts.append("%s=%.2f" % [key, float(layer_us[key]) / f])
+	return "paths=%.2f holds=%.2f notes=%.2f fx=%.2f hits=%.2f pops=%.2f pulses=%.2f hud=%.2f cursor=%.2f track=%.2f bars=%.2f [%s]" % [
 		float(t_paths) / f, float(t_holds) / f, float(t_notes) / f, float(t_fx) / f,
 		float(t_fx_hits) / f, float(t_fx_pops) / f, float(t_fx_pulses) / f,
-		float(t_hud) / f, float(t_cursor) / f, float(t_track) / f,
+		float(t_hud) / f, float(t_cursor) / f, float(t_track) / f, float(t_bars) / f,
+		" ".join(parts),
 	]
