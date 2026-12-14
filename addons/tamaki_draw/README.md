@@ -43,6 +43,47 @@ Godot 4.7 GDExtension：把编辑器/试玩每帧重建的绘制几何和故事�
 | `aa_stack(points, widths, colors)` | 同上，所有描边共用同一串点 | 同一段弧上的描边/芯/高光 |
 | `glow_lines_aa(projected, steps, light_alpha, light_colors, band_lighten, band_alpha, band_widths)` | `{points, colors, indices}` 轨道光带的 AA 合批 | `NativeDraw.glow_lines` + 逐条 `draw_polyline_colors` |
 | `band_merge(points, core_half, edge_half, core_color, edge_color, core_u, edge_u, glow_width, glow_color)` | `{points, colors, uvs, indices}` 音符条带的底光 + 色芯 + 白边 | `NoteBand.draw` 的两次提交 + 一条底光折线 |
+| `draw_batch(ops, uv_u, uv_v)` | `{points, colors, uvs, indices}` 一层 2D 图元按顺序整批；`ops` 见下 | 一层里几十次 `draw_polyline` / `draw_arc` / `draw_circle` / `draw_colored_polygon` / `draw_texture_rect` / `NoteBand.*` |
+
+### 图元批（`draw_batch`）
+
+一层（Path / Hold / Notes / 爆点）里每个图元各自提交时，引擎的 canvas 批处理只在贴图相同、
+且是四边形命令时才合并；折线、弧、圆、多边形都是 triangle strip / 独立命令，几十个就是几十个
+draw call。`draw_batch` 把这些图元按提交顺序展开成**一份**索引三角形，最后一次
+`canvas_item_add_triangle_array` 提交。每种图元的顶点、颜色、uv、索引都和对应的引擎命令
+逐位相同：
+
+| op | 对应引擎命令 |
+|---|---|
+| `{"t":"poly","p","c","w","aa"}` | `draw_polyline`（AA 三带与 `aa_stack` 同一份公式） |
+| `{"t":"polyc","p","c"(数组),"w","aa"}` | `draw_polyline_colors` |
+| `{"t":"band","p","half","vm","vp","u","c"}` | `NoteBand.strip` + 指定的 v 区间（图集列） |
+| `{"t":"pairs","a","b","u","vm","vp","c"}` | `NoteBand.draw_pairs` |
+| `{"t":"strip","p","uvs","i","u","vm","vp","c"}` | 已缓存的条带，v 从 0..1 重映射到图集行区间 |
+| `{"t":"quads","p","c","uvmin","uvmax"}` | `NoteBand.draw_quads_flat_groups` |
+| `{"t":"quad","p"(4),"uv"(4),"c"}` | `draw_texture_rect`（整张图） |
+| `{"t":"polygon","p","c"}` | `draw_colored_polygon`（用引擎自己的 `Geometry2D::triangulate_polygon`） |
+| `{"t":"circle","at","r","c"}` | `draw_circle`（`canvas_item_add_ellipse`，64 段 + 圆心） |
+| `{"t":"arc","at","r","a0","a1","n","w","c","aa"}` | `draw_arc`（`draw_ellipse_arc` 的点 + `draw_polyline`） |
+
+`uv_u`/`uv_v` 是纯色图元（折线/圆/多边形）采样的白色纹素位置，必须是图集里的纯白点。
+`test_native_draw_batch` 逐元素比较 band=strip、circle=circles、poly=aa_stack。
+
+### 一层一张图集（`NoteSkin.draw_atlas`）
+
+一层的图元要进同一份 triangle array，就必须共用一张贴图。`draw_atlas` 把 5 个横截面
+（`band_edge` / `path_edge` / `hold_gradient` / `hold_cap_edge` / 纯白，按列铺满 64 列）和
+7 个字形（`dot_core` / `ring_line` / `soft_dot` / `path_ball_base` / `path_ball_ring` /
+`path_arrow` / `chevron`）以及两个菱形（`diamond_fill` / `diamond_shell`）并排放在一张
+64 行高的图里：
+
+- 每个图块**底部对齐**、上/左/右各补 1 纹素复制边，所以 v 区间
+  `(64-h)/64..1` 采样到的行和单独一张 h 行贴图**逐行相同**，越过边界的采样采到复制纹素
+  （等价 clamp）；
+- 横向按整数纹素偏移，u 区间同样逐纹素对齐。
+
+这两条保证「同一份顶点、颜色、混合顺序」下逐像素不变。`tests/test_runner.gd` 的
+`test_native_draw_batch` 与离屏逐像素对比都守这条约束。
 
 ### 抗锯齿折线合批
 
@@ -128,5 +169,9 @@ docker run --rm -v "$PWD/addons/tamaki_draw":/work -v /path/to/godot-cpp:/work/g
   字体排版和判定逻辑仍留在 GDScript。
 - `strip` / `chevrons` 只在 Path 重新投影（环变形、镜头旋转/缩放）时被调用；静止时沿用
   `PathStroke` 的缓存，原生层不参与。
+- `draw_batch` 的图元顺序就是绘制顺序；调用方在切换到「引擎直接绘制」的图元（文字、
+  带旋转的贴图）之前必须先 `flush()`，否则顺序会变。
+- 合批图集按皮肤/缩放取整缓存；横截面宽度变化超出图集宽度时会退回逐条绘制
+  （例如 Seek 条的厚度动画）。
 - 这些函数按主线程设计，没有锁，也不要从工作线程调用。
 - 每次 Godot 升级 minor 版本都要重新编译扩展；Linux 二进制要求 glibc ≥ 2.34。

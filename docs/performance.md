@@ -134,6 +134,50 @@ HUD 两层同样按显示值重画（`Preview3D.invalidate_hud_if_changed()`，�
 
 **不要**在 GDScript 里直接写 `TamakiDraw.xxx`：扩展缺失时那是解析错误，回退代码根本跑不到。
 
+### 2D 图元批（2026-12，Path / Hold / Notes / 爆点）
+
+同一个问题在 2D 侧更严重：引擎的 canvas 批处理只合并相邻的**同贴图四边形**命令，
+折线 / 弧 / 圆 / 多边形各自是独立命令或 triangle strip，一层里几十个图元就是几十个 draw call。
+`DrawSink`（`charter/draw_sink.gd`）把一层的绘制按顺序攒成一份几何，`flush()` 时一次
+`canvas_item_add_triangle_array`；合批图集（`NoteSkin.draw_atlas`）让横截面、字形、菱形共用
+一张贴图。方法名和签名与 `CanvasItem.draw_*` 一致，所以层里的绘制代码只是把 `canvas`
+换成 sink；原生批次不可用时 sink 逐个转发给 CanvasItem，等同旧路径。
+
+`perf_harness --gpu` 的 `draw_calls_2d`（同一台机器，`--scenario=playtest` / `playtest_fx`）：
+
+| 层 | 改前 | 改后 |
+|---|---|---|
+| paths | 43 | 2 |
+| holds | 24 | 1 |
+| notes（含字形/菱形） | 13 | 6 |
+| 爆点（fx） | ~100（14 个爆点） | 2 |
+| HUD 文字 | 16 | 16（`TextLine` 逐行，未动） |
+| **playtest 合计** | **112** | **52** |
+| **playtest_fx 合计** | **211** | **92** |
+
+sections 每帧（`--scenario=playtest`）：paths 0.28ms、holds 0.05ms、notes 0.17ms（改前
+paths 6.39ms、holds 0.97ms、notes 2.35ms —— 差值主要来自逐条 `canvas_item_add_*` 的跨语言
+与命令分配开销）。
+
+逐像素：合批图集把横截面按列铺满、字形/菱形底部对齐并四周补 1 纹素复制边，v 区间映射到
+图块自己的行，所以采样与单独贴图逐行对齐；`test_native_draw_batch` 逐元素比较 band=strip、
+circle=circles、poly=aa_stack。同拍离屏 A/B（1600×900、`--fixed-fps 60`、24 帧覆盖
+Path/Hold/字形/爆点，基线连跑两次逐位相同）：
+
+| 渲染后端 | 24 帧差异像素 | 单帧最多 | 最大通道差 |
+|---|---|---|---|
+| Vulkan（默认 Forward Mobile） | 2036 / 34.6M（0.0059 %） | 168 | 90（路径箭头四边形边缘） |
+| OpenGL（`--rendering-driver opengl3`） | 3 | 3 | 8 |
+
+回退（`NativeDraw._backend = null`，纯 GDScript）与基线 **逐位相同（0 像素）**。
+差距全部落在两张「按图块采样」的图元上：关掉 `quads`（箭头/履带纹四边形）后 24 帧差异
+归零（0 像素）；关掉贴图四边形（字形）后剩 1757。同样的四边形在离屏单测里与单独贴图逐位一致、图集图块
+与原贴图逐像素一致、uv 也是整数纹素对齐，所以这是 Vulkan 采样一张约 1000×64 贴图里
+64×64 图块时的过滤精度差异（同一帧 OpenGL 只差 3 像素），把箭头放回独立贴图能归零但要
+多 44 个 draw call（39 → 83），因此保留合批、记录为已知差异。测量时基线要与待测版本
+在**同一负载下背靠背渲染**：预览的取帧相位会随机器负载轻微漂移（同一棵树不同负载下也能差
+整屏），不是本改动引入的。
+
 **不要**再按「小节线只在拍线上变化」去缓存它的几何：`TimingMap.approach()` 按毫秒连续推进，
 小节线每帧都在从圆心往外飞，能缓存的只有环的设计坐标采样。
 `MultiMesh.buffer` 整缓冲提交在本项目实测比逐实例写入慢约 23%（见下节），也不要用。

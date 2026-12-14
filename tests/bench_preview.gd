@@ -32,19 +32,19 @@ func draw_overlay(canvas: Control) -> void:
 	draw_count += 1
 
 
-func _draw_paths(canvas: Control, chart: Chart, t: float, pre: float) -> void:
+func _draw_paths(canvas: DrawSink, chart: Chart, t: float, pre: float) -> void:
 	var s := Time.get_ticks_usec()
 	super._draw_paths(canvas, chart, t, pre)
 	t_paths += Time.get_ticks_usec() - s
 
 
-func _draw_holds(canvas: Control, chart: Chart, t: float, pre: float) -> void:
+func _draw_holds(canvas: DrawSink, chart: Chart, t: float, pre: float) -> void:
 	var s := Time.get_ticks_usec()
 	super._draw_holds(canvas, chart, t, pre)
 	t_holds += Time.get_ticks_usec() - s
 
 
-func _draw_notes(canvas: Control, chart: Chart, t: float, pre: float) -> void:
+func _draw_notes(canvas: DrawSink, chart: Chart, t: float, pre: float) -> void:
 	var s := Time.get_ticks_usec()
 	super._draw_notes(canvas, chart, t, pre)
 	t_notes += Time.get_ticks_usec() - s

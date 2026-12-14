@@ -58,8 +58,7 @@ static func band_core() -> Texture2D:
 	return white()
 
 
-## 色芯 + 白边合批用的图集：按列拼，不按行拼——横截面的 64 行和 v=0..1 都保持原样，
-## 所以白边每个像素采样到的纹素和单独一张 1×64 贴图逐位相同（按行拼会多出半纹素偏差）。
+## 色芯 + 白边合批用的图集：按列拼，不按行拼——横截面的 64 行和 v=0..1 都保持原样，## 所以白边每个像素采样到的纹素和单独一张 1×64 贴图逐位相同（按行拼会多出半纹素偏差）。
 ## 0..3 列纯白（色芯/底光），4..7 列是 band_edge 的横截面。
 ## 返回 [texture, core_u, edge_u]：u 取各自列的中心，v 不变。
 const ATLAS_COLS := 8
@@ -84,6 +83,114 @@ static func band_atlas(skin: Dictionary, width: float) -> Array:
 	var out := [tex, 1.5 / float(ATLAS_COLS), (float(ATLAS_WHITE_COLS) + 1.5) / float(ATLAS_COLS)]
 	_cache[key] = out
 	return out
+
+
+# ── 合批图集（一层一次提交用） ─────────────────────────────────────
+# 一层 2D 几何要合成一个 triangle array 就只能用一张贴图。这里把横截面（1×64，按列
+# 铺满 64 列，u 取列中心）和字形（64×64 或 18×18 的菱形）并排放在一张 64 行高的图里。
+# 每个图块**底部对齐**、四周各补一圈复制纹素（上、左、右各 1 纹素；h=64 的图块没有上边
+# 因为图块本身就贴着图集上沿），所以：
+#   - v 区间映射到该图块自己的行：v0=(64-h)/64、v1=1，采样行和单独一张 h 行贴图逐位相同，
+#     越过边界的采样采到的是复制纹素，等于 clamp；
+#   - 横向按整数纹素偏移，u 区间同样逐纹素对齐。
+# 因此图集采样逐像素不变。
+const DRAW_TILE := 64
+
+
+static func draw_atlas(skin: Dictionary, widths: Dictionary) -> Dictionary:
+	var note_w := float(widths.get("note", 18.0))
+	var path_w := float(widths.get("path", 12.0))
+	var hold_w := float(widths.get("hold", 16.0))
+	var anchor_r := float(widths.get("anchor", 9.0))
+	var bell_r := float(widths.get("bell", anchor_r))
+	var key := "atlas2:%s:%d:%d:%d:%d:%d" % [String(skin.get("id", "sticker")),
+		roundi(note_w * 2.0), roundi(path_w * 2.0), roundi(hold_w * 2.0), roundi(anchor_r * 2.0),
+		roundi(bell_r * 2.0)]
+	if _cache.has(key):
+		return _cache[key]
+	var dot := dot_core()
+	var ring := ring_line()
+	var soft := soft_dot()
+	var ball := path_ball_base()
+	var ball_ring := path_ball_ring()
+	var arrow := path_arrow()
+	var mark := chevron()
+	var diamond := diamond_fill(anchor_r * 0.40)
+	var shell := diamond_shell(anchor_r)
+	var diamond_b := diamond_fill(bell_r * 0.40)
+	var shell_b := diamond_shell(bell_r)
+	var note_tex := band_edge(skin, note_w)
+	var path_tex := path_edge(path_w)
+	var hold_tex := hold_gradient()
+	var cap_tex := hold_cap_edge(hold_w, 0.0)
+	var limit_in := limit_body_inner()
+	var limit_out := limit_body_outer()
+	var tiles := [
+		["white", _solid_tile(), null],
+		["note_edge", _section_tile(note_tex), note_tex],
+		["path_edge", _section_tile(path_tex), path_tex],
+		["hold_grad", _section_tile(hold_tex), hold_tex],
+		["hold_cap", _section_tile(cap_tex), cap_tex],
+		["limit_inner", _section_tile(limit_in), limit_in],
+		["limit_outer", _section_tile(limit_out), limit_out],
+		["dot_core", dot.get_image(), dot],
+		["ring_line", ring.get_image(), ring],
+		["soft_dot", soft.get_image(), soft],
+		["path_ball_base", ball.get_image(), ball],
+		["path_ball_ring", ball_ring.get_image(), ball_ring],
+		["path_arrow", arrow.get_image(), arrow],
+		["chevron", mark.get_image(), mark],
+		["diamond_fill", diamond.get_image(), diamond],
+		["diamond_shell", shell.get_image(), shell],
+		["diamond_fill_bell", diamond_b.get_image(), diamond_b],
+		["diamond_shell_bell", shell_b.get_image(), shell_b],
+	]
+	var atlas_w := 1
+	for entry in tiles:
+		atlas_w += (entry[1] as Image).get_width() + 2
+	var img := Image.create(atlas_w, DRAW_TILE, false, Image.FORMAT_RGBA8)
+	var inv_w := 1.0 / float(atlas_w)
+	var uv := {}
+	var tile := {}
+	var x := 1
+	for entry in tiles:
+		var block: Image = entry[1]
+		var w := block.get_width()
+		var h := block.get_height()
+		var y := DRAW_TILE - h
+		img.blit_rect(block, Rect2i(0, 0, w, h), Vector2i(x, y))
+		img.blit_rect(block, Rect2i(0, 0, 1, h), Vector2i(x - 1, y))
+		img.blit_rect(block, Rect2i(w - 1, 0, 1, h), Vector2i(x + w, y))
+		if y > 0:
+			img.blit_rect(block, Rect2i(0, 0, w, 1), Vector2i(x, y - 1))
+			img.set_pixel(x - 1, y - 1, block.get_pixel(0, 0))
+			img.set_pixel(x + w, y - 1, block.get_pixel(w - 1, 0))
+		var rect := Rect2(float(x) * inv_w, float(y) / float(DRAW_TILE), float(w) * inv_w,
+			float(h) / float(DRAW_TILE))
+		tile[entry[0]] = rect
+		if entry[2] != null:
+			uv[entry[2]] = rect
+		x += w + 2
+	var tex := ImageTexture.create_from_image(img)
+	var out := {"tex": tex, "tile": tile, "uv": uv,
+		"width": {"note_edge": note_w, "path_edge": path_w, "hold_cap": hold_w}}
+	_cache[key] = out
+	return out
+
+
+static func _solid_tile() -> Image:
+	var img := Image.create(DRAW_TILE, DRAW_TILE, false, Image.FORMAT_RGBA8)
+	img.fill(Color(1, 1, 1, 1))
+	return img
+
+
+## 1×64 横截面铺成 64×64（每一列相同）：u 取列中心时采样和单列贴图一致，v 仍是 0..1。
+static func _section_tile(texture: Texture2D) -> Image:
+	var column := texture.get_image()
+	var img := Image.create(DRAW_TILE, DRAW_TILE, false, Image.FORMAT_RGBA8)
+	for x in DRAW_TILE:
+		img.blit_rect(column, Rect2i(0, 0, 1, BAND_H), Vector2i(x, 0))
+	return img
 
 
 # ── 静态字形 ─────────────────────────────────────────────────────
