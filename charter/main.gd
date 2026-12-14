@@ -218,6 +218,8 @@ var _editor_flow_spin: SpinBox = null
 ## 制谱界面保留的「星显」输入框，和试玩设置共用同一个值。
 var _cursor_u: float = 0.0
 var _issues: Array = []
+var _error_count: int = 0
+var _warning_count: int = 0
 var _validation_target: String = ""
 var _validation_popup_layer: Control = null
 var _validation_popups: Array[Dictionary] = []
@@ -2572,12 +2574,10 @@ func _update_status() -> void:
 		_status_snap.text = "吸附 " + GridDivisions.label(_app.snap_division) + ("" if _app.time_flows_down else "（反向）")
 		_status_sel.text = "选中 %d" % _app.selected_notes.size()
 		_status_shape.text = "边界 " + _app.chart.default_shape_id
-		var errors: Array = Validator.errors(_issues)
-		var warnings: Array = Validator.warnings(_issues)
-		if not errors.is_empty():
-			_tint_label(_status_error, UITheme.RED, "校验 %d 错误" % errors.size())
-		elif not warnings.is_empty():
-			_tint_label(_status_error, UITheme.GOLD, "校验 %d 警告" % warnings.size())
+		if _error_count > 0:
+			_tint_label(_status_error, UITheme.RED, "校验 %d 错误" % _error_count)
+		elif _warning_count > 0:
+			_tint_label(_status_error, UITheme.GOLD, "校验 %d 警告" % _warning_count)
 		else:
 			_tint_label(_status_error, UITheme.GREEN, "校验通过")
 	_update_transport(true)
@@ -2585,10 +2585,12 @@ func _update_status() -> void:
 
 func _update_validation(issues: Array) -> void:
 	_issues = issues
+	var errors: Array = Validator.errors(issues)
+	var warnings: Array = Validator.warnings(issues)
+	_error_count = errors.size()
+	_warning_count = warnings.size()
 	if _validation_label == null:
 		return
-	var errors: Array = issues.filter(func(item: Dictionary) -> bool: return item.get("level", "") == "error")
-	var warnings: Array = issues.filter(func(item: Dictionary) -> bool: return item.get("level", "") == "warning")
 	_validation_target = ""
 	var shown: Dictionary = {}
 	if not errors.is_empty():
