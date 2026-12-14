@@ -1122,6 +1122,9 @@ func _prebuild_note_page() -> void:
 	var dummy := Note.new("tap", 0.0, 0.0, 60.0)
 	dummy.id = -1
 	_build_note_page_for(host, dummy)
+	# 这一页有几百个带中文的控件，直接带文本进树会同步排版整页（实测 2.2 秒）；
+	# 和 _rebuild 同一个办法：先清空文本进树，排版完再让引擎还原。
+	UITheme.defer_tree_text(host)
 	page.add_child(host)
 	_note_single_host = host
 	_note_page_ready = true

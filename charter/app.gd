@@ -1479,9 +1479,16 @@ func _flush_live_change() -> void:
 var mouse_poll_hz: int = 0
 var _poll_events: int = 0
 var _poll_since_usec: int = 0
+## 最近一次输入的时刻：自动保存的快照拷贝避开连续操作。
+var _last_activity_ms: int = 0
+const IDLE_BEFORE_AUTOSAVE_MS := 500
+## 快照拷贝每帧的预算。1 万音符约 26ms，原来按 1800µs 切片，
+## 相当于每帧丢 1.8ms；切小后单帧影响落在噪声里。
+const CHART_COPY_SLICE_USEC := 600
 
 
 func _input(event: InputEvent) -> void:
+	_last_activity_ms = Time.get_ticks_msec()
 	if event is InputEventMouseMotion:
 		var now := Time.get_ticks_usec()
 		if _poll_since_usec == 0:
@@ -1504,6 +1511,10 @@ func _process(delta: float) -> void:
 	var validate: bool = _validation_pending and _validation_timer <= 0.0
 	var save: bool = _autosave_pending and dirty
 	if validate or save:
+		# 自动保存可以等用户停手：1 万音符的快照要分几十帧拷，别插在连续操作里。
+		# 校验不推迟——试玩按钮最多等 8 秒就退回同步校验。
+		if not validate and Time.get_ticks_msec() - _last_activity_ms < IDLE_BEFORE_AUTOSAVE_MS:
+			return
 		_begin_chart_work(validate, save)
 
 
@@ -1589,7 +1600,7 @@ func _copy_chart_for_worker(source: Chart, version: int) -> Chart:
 		data[&"trace_pts"] = note.trace_pts.duplicate(true)
 		data[&"visual_pts"] = note.visual_pts.duplicate(true)
 		copy.notes.append(dict_to_inst(data))
-		if is_inside_tree() and Time.get_ticks_usec() - slice_start >= 1800:
+		if is_inside_tree() and Time.get_ticks_usec() - slice_start >= CHART_COPY_SLICE_USEC:
 			await get_tree().process_frame
 			if chart != source or source.version != version:
 				return null

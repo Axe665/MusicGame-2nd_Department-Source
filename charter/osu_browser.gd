@@ -1510,7 +1510,32 @@ class BeatmapCard extends Control:
 	var direct: Dictionary = {}
 	var cover: Texture2D = null
 	var _hover: bool = false
-	var _bg: StyleBoxFlat
+	## 卡片/胶囊/药丸的样式盒按状态缓存：以前每次 _draw 都新建（每卡每帧几个对象）。
+	var _bg_styles: Array[StyleBoxFlat] = []
+	var _chip_styles: Array[StyleBoxFlat] = []
+	static var _pill_styles: Dictionary = {}
+
+	func _bg_style() -> StyleBoxFlat:
+		if _bg_styles.is_empty():
+			for hovered in [false, true]:
+				var style := StyleBoxFlat.new()
+				style.bg_color = UITheme.RAISED_HOVER if hovered else UITheme.RAISED
+				style.border_color = UITheme.BORDER_BRIGHT if hovered else UITheme.BORDER
+				style.set_border_width_all(1)
+				style.set_corner_radius_all(12)
+				_bg_styles.append(style)
+		return _bg_styles[1 if _hover else 0]
+
+	func _chip_style() -> StyleBoxFlat:
+		if _chip_styles.is_empty():
+			for hovered in [false, true]:
+				var style := StyleBoxFlat.new()
+				style.bg_color = Color(0.24, 0.27, 0.34) if hovered else Color(0.18, 0.20, 0.26)
+				style.border_color = UITheme.BORDER_BRIGHT
+				style.set_border_width_all(1)
+				style.set_corner_radius_all(6)
+				_chip_styles.append(style)
+		return _chip_styles[1 if _hover else 0]
 
 	func setup(entry: Dictionary, is_favorite: bool) -> void:
 		set_id = int(entry.get("id", 0))
@@ -1573,12 +1598,7 @@ class BeatmapCard extends Control:
 	func _draw() -> void:
 		var rect := Rect2(Vector2.ZERO, size)
 		_chip_rect = Rect2()
-		_bg = StyleBoxFlat.new()
-		_bg.bg_color = UITheme.RAISED_HOVER if _hover else UITheme.RAISED
-		_bg.border_color = UITheme.BORDER_BRIGHT if _hover else UITheme.BORDER
-		_bg.set_border_width_all(1)
-		_bg.set_corner_radius_all(12)
-		draw_style_box(_bg, rect)
+		draw_style_box(_bg_style(), rect)
 		# 封面
 		var cover_rect := Rect2(Vector2(14, 14), Vector2(88, 88))
 		if cover != null:
@@ -1610,12 +1630,7 @@ class BeatmapCard extends Control:
 				pill_x = text_x
 				pill_y += PILL_H + PILL_GAP
 			_chip_rect = Rect2(Vector2(pill_x, pill_y), Vector2(CHIP_W, PILL_H))
-			var chip_style := StyleBoxFlat.new()
-			chip_style.bg_color = Color(0.18, 0.20, 0.26) if not _hover else Color(0.24, 0.27, 0.34)
-			chip_style.border_color = UITheme.BORDER_BRIGHT
-			chip_style.set_border_width_all(1)
-			chip_style.set_corner_radius_all(6)
-			draw_style_box(chip_style, _chip_rect)
+			draw_style_box(_chip_style(), _chip_rect)
 			var chip_text := "收起 ▴" if expanded else "+%d ▾" % hidden
 			draw_string(UITheme.bold_font(), Vector2(pill_x, pill_y + 25), chip_text, HORIZONTAL_ALIGNMENT_CENTER, CHIP_W, 12, UITheme.INK)
 		# 展开时按实际宽度算行数，卡片高度跟着长
@@ -1638,12 +1653,20 @@ class BeatmapCard extends Control:
 	func _draw_pill(x: float, y: float, entry: Dictionary) -> void:
 		var stars := float(entry.get("stars", 0.0))
 		var name := String(entry.get("name", ""))
-		var style := StyleBoxFlat.new()
-		style.bg_color = OsuBrowser.star_color(stars)
-		style.set_corner_radius_all(6)
-		draw_style_box(style, Rect2(Vector2(x, y), Vector2(PILL_W, PILL_H)))
+		draw_style_box(_pill_style(OsuBrowser.star_color(stars)),
+			Rect2(Vector2(x, y), Vector2(PILL_W, PILL_H)))
 		draw_string(UITheme.bold_font(), Vector2(x, y + 16), "%.1f" % stars, HORIZONTAL_ALIGNMENT_CENTER, PILL_W, 13, Color(0.06, 0.08, 0.10))
 		draw_string(UITheme.mono_font(), Vector2(x, y + 32), _elide(name, PILL_W - 6.0, 9), HORIZONTAL_ALIGNMENT_CENTER, PILL_W, 9, Color(0.06, 0.08, 0.10, 0.85))
+
+	## 星数配色只有几档，样式盒按颜色复用。
+	static func _pill_style(color: Color) -> StyleBoxFlat:
+		if _pill_styles.has(color):
+			return _pill_styles[color]
+		var style := StyleBoxFlat.new()
+		style.bg_color = color
+		style.set_corner_radius_all(6)
+		_pill_styles[color] = style
+		return style
 
 	func _layout_height() -> void:
 		if not expanded:
