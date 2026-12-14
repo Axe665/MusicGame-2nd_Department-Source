@@ -990,10 +990,12 @@ func _update_readout(ms: float = -1.0) -> void:
 	var count := 0
 	var total := 0
 	if _board != null:
-		for item in _board.sample(at):
-			if _canvas == null or not _canvas.hidden_layers.has(String(item["layer"])):
+		var frame := _board.sample_flat(at)
+		total = frame.count
+		for k in frame.count:
+			var state := frame.states[k] as Storyboard.State
+			if _canvas == null or not _canvas.hidden_layers.has(state.layer):
 				count += 1
-			total += 1
 	var zoom: float = _canvas.zoom if _canvas != null else 1.0
 	var mouse_text := "x — y —"
 	if _canvas != null and _canvas.mouse_design.x >= 0.0:

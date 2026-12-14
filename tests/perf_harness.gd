@@ -26,6 +26,8 @@ extends Control
 ## 两段相加。不含引擎主循环的地板，也不含系统调度等待——所以不会被偶发卡顿放大。
 
 const PerfChart = preload("res://tests/perf_chart.gd")
+## 200 个 sprite（普通 + 加色）的 .osb 夹具：故事板画布的重采样/合批回归。
+const STORYBOARD_FIXTURE := "res://tests/fixtures/storyboard"
 
 
 ## 在 _draw 里把 5 个 storyboard 图层各画一遍并计时（draw_* 只能在 _draw 内调）。
@@ -189,7 +191,7 @@ func _scenario_list() -> Array[String]:
 		if text.begins_with("--scenario="):
 			requested = text.split("=", true, 1)[1]
 	if requested == "all":
-		return ["editor_idle", "ring_idle", "ring_scrub", "ring_playback", "ring_all_zoom", "ring_key_drag", "playtest", "playtest_swipe", "playtest_fx"]
+		return ["editor_idle", "ring_idle", "ring_scrub", "ring_playback", "ring_all_zoom", "ring_key_drag", "playtest", "playtest_swipe", "playtest_fx", "storyboard"]
 	var result: Array[String] = []
 	for name in requested.split(",", false):
 		result.append(name)
@@ -259,6 +261,10 @@ func _run(scenario: String) -> void:
 			await _with_playtest_swipe()
 		"playtest_fx":
 			await _with_playtest_fx()
+		"storyboard":
+			await _with_storyboard()
+		"storyboard_editor":
+			await _with_storyboard_editor()
 		_:
 			print("PERF_SKIP unknown scenario %s" % scenario)
 	_print_render_delta(scenario, before)
@@ -392,6 +398,58 @@ func _with_ring(mode: String) -> void:
 				await _sample("ring_key_drag")
 		_:
 			await _sample("ring_idle")
+	_main.queue_free()
+	_main = null
+	await _frames(4)
+
+
+## 故事板编辑器画布：加载 200 sprite 夹具，逐帧移动播放头。
+## 量的是 sample_flat() + 合批之后的绘制路径，没有全编辑器 UI 的干扰。
+func _with_storyboard() -> void:
+	var board: Storyboard = Storyboard.load_file(STORYBOARD_FIXTURE.path_join("storyboard.osb"))
+	if board == null or board.sprites.is_empty():
+		print("PERF_FAIL storyboard fixture failed to load")
+		return
+	var canvas := StoryboardCanvas.new()
+	add_child(canvas)
+	canvas.size = Vector2(1280, 720)
+	canvas.set_chart(Chart.new())
+	canvas.set_board(board, STORYBOARD_FIXTURE)
+	canvas.fit_field()
+	# 贴图是后台解码的：采样前必须都进缓存，否则量的是空画布。
+	var a_full := Preview3D.storyboard_asset_path(STORYBOARD_FIXTURE, "a.png")
+	var b_full := Preview3D.storyboard_asset_path(STORYBOARD_FIXTURE, "b.png")
+	for i in 600:
+		if Preview3D._tex_cache.has(a_full) and Preview3D._tex_cache.has(b_full):
+			break
+		await get_tree().process_frame
+	await _frames(_warmup)
+	await _sample("storyboard", func(index: int) -> void:
+		canvas.set_playhead(fposmod(float(index) * 37.0, 4000.0)))
+	print("PERF storyboard.sprites=%d textures=%d" % [board.sprites.size(), Preview3D._tex_cache.size()])
+	canvas.queue_free()
+	await _frames(4)
+
+
+## 真实故事板编辑器：打开夹具、拖播放头，量含读数与时间轴在内的整帧。
+func _with_storyboard_editor() -> void:
+	var app := get_node_or_null("/root/App")
+	var chart := _chart()
+	chart.metadata["storyboard"] = STORYBOARD_FIXTURE
+	app.chart = chart
+	app.chart_path = ""
+	_main = load("res://charter/main.tscn").instantiate()
+	add_child(_main)
+	await _frames(_warmup)
+	await _main._open_storyboard_editor()
+	var editor = _main._sb_editor
+	if editor == null:
+		print("PERF_FAIL storyboard editor did not open")
+		_main.queue_free()
+		return
+	await _frames(_warmup)
+	await _sample("storyboard_editor", func(index: int) -> void:
+		editor._seek_to(fposmod(float(index) * 37.0, 4000.0)))
 	_main.queue_free()
 	_main = null
 	await _frames(4)
