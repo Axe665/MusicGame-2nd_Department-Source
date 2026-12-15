@@ -264,6 +264,11 @@ func _initialize() -> void:
 		"test_storyboard_editor_copy_flattens_subdirs",
 		"test_storyboard_flip_commands",
 		"test_storyboard_loop_indent_scope",
+		"test_storyboard_duplicate_preserves_blocks",
+		"test_storyboard_drag_persists_blocks",
+		"test_storyboard_delete_command_blocks",
+		"test_storyboard_save_marks_dirty",
+		"test_storyboard_preview_cache_refresh",
 		"test_replay_normalized_coords",
 		"test_video_export_frame_total",
 		"test_video_export_frame_cap_restore",
@@ -3538,10 +3543,10 @@ func test_hud_redraws_only_when_values_change() -> bool:
 	eq(preview.hud_invalidations, 1, "first HUD frame draws")
 	preview.invalidate_hud_if_changed(chart, 0.4)
 	eq(preview.hud_invalidations, 1, "unchanged HUD values do not redraw")
+	preview.invalidate_hud_if_changed(chart, 0.40001)
+	eq(preview.hud_invalidations, 1, "sub-pixel progress keeps the gauge cached")
 	preview.invalidate_hud_if_changed(chart, 0.4002)
-	eq(preview.hud_invalidations, 1, "sub-0.1% progress keeps the gauge cached")
-	preview.invalidate_hud_if_changed(chart, 0.402)
-	eq(preview.hud_invalidations, 2, "0.2% progress redraws the gauge")
+	eq(preview.hud_invalidations, 2, "visible progress motion redraws the gauge")
 	preview.hud_accuracy = 99.5
 	preview.invalidate_hud_if_changed(chart, 0.402)
 	eq(preview.hud_invalidations, 3, "a judgement redraws the HUD on the same frame")
@@ -6669,6 +6674,13 @@ static func _storyboard_close_dialogs(editor: StoryboardEditor) -> Array:
 	return found
 
 
+static func _wait_storyboard_cached(dir: String) -> void:
+	var deadline := Time.get_ticks_msec() + 3000
+	while not Preview3D._board_cache.has(dir) and Time.get_ticks_msec() < deadline:
+		Preview3D._finish_storyboard_parses()
+		OS.delay_msec(1)
+
+
 ## 眼睛/锁必须可逆：第二次点击要恢复。旧实现写入 false 但 has() 仍为真，永远取消不掉。
 func test_storyboard_layer_toggle_reversible() -> bool:
 	var editor := _storyboard_editor_for_test()
@@ -7017,6 +7029,254 @@ Sprite,Foreground,TopLeft,"p.png",0,0
 		if not (command as Storyboard.Command).in_block:
 			visible += 1
 	eq(visible, 1, "editor only lists commands outside loop blocks")
+	return true
+
+
+func test_storyboard_duplicate_preserves_blocks() -> bool:
+	var editor := _storyboard_editor_for_test()
+	var board := Storyboard.parse("""[Events]
+Animation,Foreground,Centre,"a0.png",320,240,2,2,1
+ F,0,0,100,1,0
+ L,200,2
+  M,0,0,500,0,0,100,100
+ T,BlueSky,0,1000
+  F,0,0,500,1,0
+""", "dup.osb")
+	editor._board = board
+	editor._refresh_objects()
+	editor._select_sprite(0)
+	editor._on_duplicate_sprite()
+	eq(editor._board.sprites.size(), 2, "duplicate sprite appended")
+	var source := editor._board.sprites[0] as Storyboard.Sprite
+	var copy := editor._board.sprites[1] as Storyboard.Sprite
+	ok(copy.animation, "duplicate keeps Animation type")
+	eq(copy.frames, 2, "duplicate keeps animation frame count")
+	near(copy.frame_delay, 2.0, 0.001, "duplicate keeps frame delay")
+	eq(copy.loop_type, 1, "duplicate keeps loop type")
+	eq(copy.loops.size(), 1, "duplicate keeps loop block")
+	eq(copy.blocks.size(), source.blocks.size(), "duplicate keeps every block")
+	var out := editor._board.to_osb_text()
+	eq(out.count("Animation,Foreground"), 2, "both animations serialize")
+	ok(out.contains(" L,200,2"), "duplicate loop serializes")
+	ok(out.contains(" T,BlueSky,0,1000"), "duplicate trigger serializes")
+	var reloaded := Storyboard.parse(out, "dup_out.osb")
+	eq(reloaded.sprites.size(), 2, "duplicated board reparses")
+	if reloaded.sprites.size() == 2:
+		var parsed_copy := reloaded.sprites[1] as Storyboard.Sprite
+		ok(parsed_copy.animation, "reparsed copy stays Animation")
+		eq(parsed_copy.frames, 2, "reparsed copy keeps frames")
+		eq(parsed_copy.loops.size(), 1, "reparsed copy keeps loop")
+		var has_trigger := false
+		for block in parsed_copy.blocks:
+			if String((block as Dictionary).get("kind", "")) == "trigger":
+				has_trigger = true
+		ok(has_trigger, "reparsed copy keeps trigger")
+	editor.free()
+	return true
+
+
+func test_storyboard_drag_persists_blocks() -> bool:
+	var editor := _storyboard_editor_for_test()
+	var board := Storyboard.parse("""[Events]
+Sprite,Foreground,Centre,"m.png",320,240
+ F,0,0,100,1,1
+ L,0,2
+  M,0,0,500,0,0,100,100
+ T,BlueSky,0,1000
+  M,0,0,1000,0,0,50,50
+""", "drag.osb")
+	editor._board = board
+	editor._refresh_objects()
+	editor._select_sprite(0)
+	editor._timeline.playhead_ms = 750.0
+	var sprite := board.sprites[0] as Storyboard.Sprite
+	editor._shift_sprite(sprite, Vector2(10.0, 20.0))
+	var out := board.to_osb_text()
+	var reloaded := Storyboard.parse(out, "drag_out.osb")
+	eq(reloaded.sprites.size(), 1, "dragged sprite reparses")
+	if reloaded.sprites.size() == 1:
+		var parsed := reloaded.sprites[0] as Storyboard.Sprite
+		var loop_cmd: Storyboard.Command = null
+		var trigger_cmd: Storyboard.Command = null
+		for block in parsed.blocks:
+			var entry := block as Dictionary
+			match String(entry.get("kind", "")):
+				"loop":
+					loop_cmd = (entry["loop"]["commands"] as Array)[0] as Storyboard.Command
+				"trigger":
+					trigger_cmd = (entry["trigger"]["commands"] as Array)[0] as Storyboard.Command
+		ok(loop_cmd != null, "loop command survives")
+		if loop_cmd != null:
+			near(float(loop_cmd.from[0]), 10.0, 0.001, "loop shift persists x from")
+			near(float(loop_cmd.from[1]), 20.0, 0.001, "loop shift persists y from")
+			near(float(loop_cmd.to[0]), 110.0, 0.001, "loop shift persists x to")
+			near(float(loop_cmd.to[1]), 120.0, 0.001, "loop shift persists y to")
+		ok(trigger_cmd != null, "trigger command survives")
+		if trigger_cmd != null:
+			near(float(trigger_cmd.from[0]), 10.0, 0.001, "trigger shift persists x from")
+			near(float(trigger_cmd.to[0]), 60.0, 0.001, "trigger shift persists x to")
+		var expanded := parsed.timeline.get("move", []) as Array
+		ok(expanded.size() >= 2, "loop render copies rebuilt")
+		if expanded.size() >= 2:
+			var first := expanded[0] as Storyboard.Command
+			near(float(first.from[0]), 10.0, 0.001, "rebuilt loop render copy shifted")
+	editor.free()
+	return true
+
+
+func test_storyboard_delete_command_blocks() -> bool:
+	var editor := _storyboard_editor_for_test()
+	var board := Storyboard.parse("""[Events]
+Sprite,Foreground,Centre,"d.png",320,240
+ F,0,0,1000,0,1
+ L,0,2
+  M,0,0,500,0,0,100,100
+ T,BlueSky,0,1000
+  S,0,0,500,1,2
+""", "del.osb")
+	editor._board = board
+	editor._refresh_objects()
+	editor._select_sprite(0)
+	eq(editor._commands.item_count, 1, "only the top-level command is listed")
+	editor._commands.select(0)
+	editor._on_remove_command()
+	var out := board.to_osb_text()
+	ok(not out.contains("F,0,0,1000,0,1"), "deleted top-level command is not serialized")
+	ok(out.contains(" L,0,2"), "loop block still serialized")
+	ok(out.contains(" T,BlueSky,0,1000"), "trigger block still serialized")
+	var sprite := board.sprites[0] as Storyboard.Sprite
+	var loop_cmd := ((sprite.loops[0] as Dictionary)["commands"] as Array)[0] as Storyboard.Command
+	Storyboard.remove_command(sprite, loop_cmd)
+	sprite.build()
+	var out2 := board.to_osb_text()
+	ok(not out2.contains("M,0,0,500,0,0,100,100"), "deleted loop command is not serialized")
+	var trigger_cmd: Storyboard.Command = null
+	for block in sprite.blocks:
+		if String((block as Dictionary).get("kind", "")) == "trigger":
+			trigger_cmd = ((block as Dictionary)["trigger"]["commands"] as Array)[0] as Storyboard.Command
+	ok(trigger_cmd != null, "trigger command found")
+	if trigger_cmd != null:
+		Storyboard.remove_command(sprite, trigger_cmd)
+		sprite.build()
+	var out3 := board.to_osb_text()
+	ok(not out3.contains("S,0,0,500,1,2"), "deleted trigger command is not serialized")
+	var reloaded := Storyboard.parse(out3, "del_out.osb")
+	eq(reloaded.sprites.size(), 1, "board still parses after deletions")
+	if reloaded.sprites.size() == 1:
+		var parsed := reloaded.sprites[0] as Storyboard.Sprite
+		eq(parsed.commands.size(), 0, "no stale commands resurrect after roundtrip")
+	editor.free()
+	return true
+
+
+func test_storyboard_save_marks_dirty() -> bool:
+	var root_dir := "user://storyboard_save_dirty_test"
+	_remove_test_tree(ProjectSettings.globalize_path(root_dir))
+	var sb_dir := root_dir + "/sb"
+	var project_dir := root_dir + "/project"
+	var chart := DemoChart.make_empty({"title": "故事板保存", "bpm": 120.0})
+	var app: App = load("res://charter/app.gd").new()
+	app.chart = chart
+	app.chart_path = project_dir
+	var main: Control = MainScript.new()
+	main._app = app
+	var preview := Preview3D.new()
+	preview._background_image = TextureRect.new()
+	preview.add_child(preview._background_image)
+	preview._video = VideoStreamPlayer.new()
+	preview.add_child(preview._video)
+	preview._overlay = Control.new()
+	preview.add_child(preview._overlay)
+	main._preview = preview
+	var changed := [0]
+	app.chart_changed.connect(func() -> void: changed[0] += 1)
+	var editor := StoryboardEditor.new()
+	root.add_child(editor)
+	editor._chart = chart
+	editor._board = Storyboard.create_blank()
+	var sprite := editor._board.add_sprite("a.png", "Background", 4, Vector2(320, 240))
+	editor._board.add_command(sprite, "alpha", 0, 0.0, 1000.0, [0.0], [1.0])
+	editor._dir = sb_dir
+	editor.saved.connect(main._on_storyboard_saved)
+	editor._on_save()
+	eq(String(chart.metadata.get("storyboard", "")), sb_dir, "save attaches storyboard dir")
+	ok(FileAccess.file_exists(sb_dir.path_join("storyboard.osb")), "storyboard.osb written")
+	ok(app.dirty, "storyboard save marks chart dirty")
+	eq(changed[0], 1, "storyboard save emits chart_changed once")
+	_wait_storyboard_cached(sb_dir)
+	ok(app.save_chart(), "project saves with storyboard metadata")
+	var loaded := ChartIO.load_project(project_dir)
+	ok(bool(loaded.get("ok", false)), "project loads after storyboard save")
+	if bool(loaded.get("ok", false)):
+		var loaded_chart: Chart = loaded["entries"][0]["chart"]
+		var loaded_sb := String(loaded_chart.metadata.get("storyboard", ""))
+		ok(FileAccess.file_exists(loaded_sb.path_join("storyboard.osb")), "storyboard metadata persisted into project")
+	var changed_before: int = changed[0]
+	main._on_storyboard_saved(sb_dir.path_join("storyboard.osb"))
+	_wait_storyboard_cached(sb_dir)
+	ok(not app.dirty, "re-saving unchanged storyboard stays clean")
+	eq(changed[0], changed_before, "unchanged storyboard save does not emit chart_changed")
+	editor.free()
+	preview.free()
+	main.free()
+	app.free()
+	_remove_test_tree(ProjectSettings.globalize_path(root_dir))
+	return true
+
+
+func test_storyboard_preview_cache_refresh() -> bool:
+	var chart := DemoChart.make_empty({"title": "sb preview", "bpm": 120.0})
+	chart.metadata["background"] = "bg.png"
+	var app: App = load("res://charter/app.gd").new()
+	app.chart = chart
+	var main: Control = MainScript.new()
+	main._app = app
+	var preview := Preview3D.new()
+	preview.chart_override = chart
+	preview.size = Vector2(640, 480)
+	preview._background_image = TextureRect.new()
+	preview.add_child(preview._background_image)
+	preview._video = VideoStreamPlayer.new()
+	preview.add_child(preview._video)
+	preview._overlay = Control.new()
+	preview.add_child(preview._overlay)
+	main._preview = preview
+	var editor := StoryboardEditor.new()
+	editor._chart = chart
+	main._sb_editor = editor
+	var board := Storyboard.parse("""[Events]
+Sprite,Background,Centre,"bg.png",320,240
+ F,0,0,1000,,1
+""", "preview.osb")
+	editor._board = board
+	editor._dir = "user://sb_preview_refresh"
+	preview._storyboard_replaces_background = false
+	preview._sb_wide_detected = false
+	preview._sb_layer_items["Background"] = [1]
+	preview._sb_native_draw = true
+	preview._sb_layer_indices["Stale"] = PackedInt32Array([9])
+	main._on_storyboard_edited()
+	ok(preview._storyboard == board, "edited board is pushed to preview")
+	ok(preview._storyboard_replaces_background, "background replacement flag refreshed")
+	eq(preview._sb_wide_detected, Preview3D._detect_wide(board), "wide detection refreshed")
+	ok(preview._sb_layer_items.is_empty(), "cached layer items cleared")
+	ok(not preview._sb_layer_indices.has("Stale"), "stale layer indices cleared")
+	eq(preview._sb_layer_indices.get("Background"), PackedInt32Array([0]), "layer indices rebuilt")
+	eq(preview._sb_native_draw, preview._use_native_storyboard_draw and board.has_native_draw(),
+		"native draw flag rebuilt")
+	board.add_sprite("fg.png", "Foreground", 4, Vector2(100, 100))
+	main._on_storyboard_edited()
+	eq(preview._sb_layer_indices.get("Foreground"), PackedInt32Array([1]), "added sprite enters layer indices")
+	board.sprites.remove_at(0)
+	board.invalidate()
+	main._on_storyboard_edited()
+	ok(not preview._sb_layer_indices.has("Background"), "removed background sprite leaves indices")
+	ok(not preview._storyboard_replaces_background, "background replacement flag clears")
+	eq(preview._sb_layer_indices.get("Foreground"), PackedInt32Array([0]), "remaining sprite index rebuilt")
+	editor.free()
+	preview.free()
+	main.free()
+	app.free()
 	return true
 
 

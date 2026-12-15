@@ -1033,6 +1033,51 @@ static func _expand_loops(sprite: Sprite) -> void:
 				sprite.add_render_only(copy)
 
 
+## 编辑改完 L 块的原始命令后重建展开副本（保留非块内命令）。
+static func rebuild_loop_commands(sprite: Sprite) -> void:
+	var kept: Array = []
+	for entry in sprite.commands:
+		var c := entry as Command
+		if not c.in_block:
+			kept.append(c)
+	sprite.commands = kept
+	_expand_loops(sprite)
+
+
+## 删除一条命令时同步移掉 blocks/loops 里的引用，否则保存会把删掉的命令写回去。
+static func remove_command(sprite: Sprite, command: Command) -> void:
+	sprite.commands.erase(command)
+	var kept_blocks: Array = []
+	var loop_changed := false
+	for block in sprite.blocks:
+		var entry := block as Dictionary
+		match String(entry.get("kind", "")):
+			"cmd":
+				if entry.get("command") != command:
+					kept_blocks.append(entry)
+			"loop":
+				var commands: Array = (entry["loop"] as Dictionary)["commands"]
+				if commands.has(command):
+					commands.erase(command)
+					loop_changed = true
+				kept_blocks.append(entry)
+			"trigger":
+				var commands: Array = (entry["trigger"] as Dictionary)["commands"]
+				if commands.has(command):
+					commands.erase(command)
+				kept_blocks.append(entry)
+			_:
+				kept_blocks.append(entry)
+	sprite.blocks = kept_blocks
+	for loop in sprite.loops:
+		var commands: Array = (loop as Dictionary)["commands"]
+		if commands.has(command):
+			commands.erase(command)
+			loop_changed = true
+	if loop_changed:
+		rebuild_loop_commands(sprite)
+
+
 static func _parse_command(parts: PackedStringArray) -> Command:
 	if parts.size() < 4:
 		return null

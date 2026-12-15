@@ -1157,13 +1157,35 @@ func _shift_sprite(sprite: Storyboard.Sprite, delta: Vector2) -> void:
 	for command in sprite.commands:
 		var c := command as Storyboard.Command
 		# 解析器写入的是 "move"/"x"/"y"，不是文件名里的大写命令字母。
-		if not (c.kind_name in ["move", "x", "y"]):
+		if c.in_block or not (c.kind_name in ["move", "x", "y"]):
 			continue
 		if ms < c.start - 0.5 or ms > c.end + 0.5:
 			continue
 		c.from = _shift_values(c.from, delta, c.kind_name)
 		c.to = _shift_values(c.to, delta, c.kind_name)
 		touched = true
+	# L / T 块里的原始命令不在 sprite.commands 的顶层对象里：也要一起改，否则保存重建后拖动丢失。
+	var loop_touched := false
+	for block in sprite.blocks:
+		var kind := String((block as Dictionary).get("kind", ""))
+		if kind == "loop":
+			var loop: Dictionary = (block as Dictionary)["loop"]
+			if _shift_loop_commands(loop, ms, delta):
+				touched = true
+				loop_touched = true
+		elif kind == "trigger":
+			var trigger: Dictionary = (block as Dictionary)["trigger"]
+			for command in trigger["commands"]:
+				var tc := command as Storyboard.Command
+				if not (tc.kind_name in ["move", "x", "y"]):
+					continue
+				if ms < tc.start - 0.5 or ms > tc.end + 0.5:
+					continue
+				tc.from = _shift_values(tc.from, delta, tc.kind_name)
+				tc.to = _shift_values(tc.to, delta, tc.kind_name)
+				touched = true
+	if loop_touched:
+		Storyboard.rebuild_loop_commands(sprite)
 	if not touched:
 		# 播放头处没有移动关键帧：就地补一条零时长 M，否则改了 pos 也会被 M 覆盖、画面不动。
 		var pos := sprite.pos
@@ -1171,7 +1193,38 @@ func _shift_sprite(sprite: Storyboard.Sprite, delta: Vector2) -> void:
 			pos = sprite.sample_vec2("move", ms, pos)
 		_board.add_command(sprite, "move", 0, ms, ms,
 			[pos.x, pos.y], [pos.x + delta.x, pos.y + delta.y])
+		return
 	sprite.build()
+
+
+## 循环块里的原始命令时间是相对循环起始的；播放头落在任意一轮区间里就平移。
+func _shift_loop_commands(loop: Dictionary, ms: float, delta: Vector2) -> bool:
+	var commands: Array = loop["commands"]
+	if commands.is_empty() or int(loop["count"]) <= 0:
+		return false
+	var length := 0.0
+	for command in commands:
+		length = maxf(length, (command as Storyboard.Command).end)
+	if length <= 0.0:
+		return false
+	var loop_start := float(loop["start"])
+	var touched := false
+	for command in commands:
+		var c := command as Storyboard.Command
+		if not (c.kind_name in ["move", "x", "y"]):
+			continue
+		var active := false
+		for iteration in int(loop["count"]):
+			var offset := loop_start + float(iteration) * length
+			if ms >= c.start + offset - 0.5 and ms <= c.end + offset + 0.5:
+				active = true
+				break
+		if not active:
+			continue
+		c.from = _shift_values(c.from, delta, c.kind_name)
+		c.to = _shift_values(c.to, delta, c.kind_name)
+		touched = true
+	return touched
 
 func _add_anchor() -> void:
 	if _board == null or _selected < 0 or _selected >= _board.sprites.size():
@@ -1213,7 +1266,7 @@ func _remove_anchor() -> void:
 		_status.text = "%.0fms 附近没有 %s 锚点" % [ms, kind]
 		return
 	_push_undo()
-	sprite.commands.remove_at(best)
+	Storyboard.remove_command(sprite, sprite.commands[best] as Storyboard.Command)
 	sprite.build()
 	_board.invalidate()
 	_refresh_commands()
@@ -1341,9 +1394,21 @@ func _on_duplicate_sprite() -> void:
 	_push_undo()
 	var source := _board.sprites[_selected] as Storyboard.Sprite
 	var copy := _board.add_sprite(source.path, source.layer, source.origin, source.pos)
-	for command in source.commands:
-		var c := command as Storyboard.Command
-		copy.add(c.duplicate())
+	copy.animation = source.animation
+	copy.frames = source.frames
+	copy.frame_delay = source.frame_delay
+	copy.loop_type = source.loop_type
+	copy.blocks.clear()
+	copy.loops.clear()
+	for block in source.blocks:
+		copy.blocks.append(_clone_block(block))
+	for block in copy.blocks:
+		match String((block as Dictionary).get("kind", "")):
+			"cmd":
+				copy.commands.append((block as Dictionary)["command"])
+			"loop":
+				copy.loops.append((block as Dictionary)["loop"])
+	Storyboard._expand_loops(copy)
 	copy.build()
 	_board.invalidate()
 	_selected = _board.sprites.size() - 1
@@ -1351,6 +1416,40 @@ func _on_duplicate_sprite() -> void:
 	_select_sprite(_selected)
 	_set_dirty(true)
 	edited.emit()
+
+
+static func _clone_command(source: Storyboard.Command) -> Storyboard.Command:
+	var copy := Storyboard.Command.new()
+	copy.kind_name = source.kind_name
+	copy.start = source.start
+	copy.end = source.end
+	copy.easing = source.easing
+	copy.from = source.from.duplicate()
+	copy.to = source.to.duplicate()
+	copy.in_block = source.in_block
+	return copy
+
+
+static func _clone_block(block: Dictionary) -> Dictionary:
+	match String(block.get("kind", "")):
+		"cmd":
+			return {"kind": "cmd", "command": _clone_command(block["command"] as Storyboard.Command)}
+		"loop":
+			var source_loop: Dictionary = block["loop"]
+			var loop := {"start": float(source_loop.get("start", 0.0)),
+				"count": int(source_loop.get("count", 0)), "commands": []}
+			for command in source_loop["commands"]:
+				(loop["commands"] as Array).append(_clone_command(command as Storyboard.Command))
+			return {"kind": "loop", "loop": loop}
+		"trigger":
+			var source_trigger: Dictionary = block["trigger"]
+			var trigger := {"header": String(source_trigger.get("header", "")), "commands": []}
+			for command in source_trigger["commands"]:
+				(trigger["commands"] as Array).append(_clone_command(command as Storyboard.Command))
+			return {"kind": "trigger", "trigger": trigger}
+		"raw":
+			return {"kind": "raw", "text": String(block.get("text", ""))}
+	return block.duplicate(true)
 
 
 func _on_remove_sprite() -> void:
@@ -1538,7 +1637,7 @@ func _on_remove_command() -> void:
 		return
 	_push_undo()
 	var sprite := _board.sprites[_selected] as Storyboard.Sprite
-	sprite.commands.remove_at(_cmd_map[picked[0]])
+	Storyboard.remove_command(sprite, sprite.commands[_cmd_map[picked[0]]] as Storyboard.Command)
 	sprite.build()
 	_board.invalidate()
 	_refresh_commands()
@@ -1711,8 +1810,6 @@ func _on_save() -> void:
 		return
 	file.store_string(_board.to_osb_text())
 	file.close()
-	if _chart != null:
-		_chart.metadata["storyboard"] = _dir
 	_set_dirty(false)
 	saved.emit(path)
 	_refresh_library()

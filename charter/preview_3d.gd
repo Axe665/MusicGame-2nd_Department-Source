@@ -3498,7 +3498,8 @@ var _hud_state_key := ""
 
 
 ## 试玩 HUD 只在显示的东西变了才重画（不是降频：改的当帧就画）。
-## 进度带按 0.1% 量化——弧长是 1/1000 圈，肉眼看不出台阶；文字/准度/评级按显示精度比较。
+## 进度带按屏幕像素精度量化（环上每步不超过约 1 设计像素），避免 0.1% 量化造成的低刷新台阶；
+## 文字/准度/评级仍按显示精度比较。
 ## 编辑器预览的 hud_live 层还画洋葱皮和边界手柄，跟播放头/选择耦合，保持同帧重画。
 func invalidate_hud_if_changed(chart: Chart, t: float) -> void:
 	if not playtest_mode:
@@ -3517,8 +3518,10 @@ func invalidate_hud_if_changed(chart: Chart, t: float) -> void:
 ## 鼠标倾斜变化也必须重画，否则环会「卡」在旧的倾角上。
 func hud_state_key(chart: Chart, t: float) -> String:
 	var progress := clampf(t / maxf(1.0, chart.duration_beats()), 0.0, 1.0)
+	# 进度环半径随视口缩放，步数按短边像素取，保证头部圆点每步移动不足 1px。
+	var progress_steps := maxf(4000.0, TAU * minf(size.x, size.y))
 	return "%d|%d|%s|%s|%s|%s|%d|%d|%d|%d|%dx%d|%d|%d" % [
-		roundi(progress * 1000.0), roundi(hud_accuracy * 100.0), hud_rating, hud_title,
+		roundi(progress * progress_steps), roundi(hud_accuracy * 100.0), hud_rating, hud_title,
 		hud_difficulty, str(hud_options), int(hud_auto), int(show_hud),
 		int(maxf(0.0, hud_ms) / 1000.0), int(maxf(0.0, hud_total_ms) / 1000.0),
 		int(size.x), int(size.y), roundi(_tilt.x * 1000.0), roundi(_tilt.y * 1000.0)]
