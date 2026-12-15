@@ -320,8 +320,6 @@ static func parse_osu(text: String, source_name: String = "") -> Dictionary:
 		"widescreen": String(general.get("WidescreenStoryboard", "0")).strip_edges() == "1",
 	}
 	var chart := DemoChart.make_empty(meta)
-	# make_empty 只拷通用字段；宽屏故事板坐标场标记必须留给预览/编辑器/存盘。
-	chart.metadata["widescreen"] = bool(meta.get("widescreen", false))
 	chart.timing.points.clear()
 	var red_points: Array[Dictionary] = []
 	for entry in timing_raw:
@@ -978,28 +976,22 @@ static func _extract_assets(zip: ZIPReader, files: PackedStringArray, chart: Cha
 				chart.video_path = target
 				report.append("视频：%s（直接解码）" % target)
 			break
-	# ── storyboard：内联 [Events]（primary）和共享 .osb 都要解析并合并 ──
+	# ── storyboard：包里 .osb 优先，否则用 .osu 内联的 [Events] ──────────
 	var sb_text := ""
 	var sb_name := ""
-	var osb_text := ""
 	for name in files:
 		if name.get_extension().to_lower() == "osb":
 			sb_name = name
-			osb_text = zip.read_file(name).get_string_from_utf8()
+			sb_text = zip.read_file(name).get_string_from_utf8()
 			break
-	var inline_text := _inline_storyboard(text)
-	if not inline_text.is_empty() and not osb_text.is_empty():
-		sb_text = inline_text + "\n" + osb_text
-	elif not inline_text.is_empty():
-		sb_text = inline_text
-	else:
-		sb_text = osb_text
+	if sb_text.is_empty():
+		sb_text = _inline_storyboard(text)
 	var sb_dir := target_dir + "/sb"
 	if sb_name.is_empty():
 		# 内联 [Events] 可能每个难度都不一样：单独放，免得共用目录里互相覆盖。
 		sb_dir = "%s/sb_%s" % [target_dir, chosen.md5_text().substr(0, 8)]
 	if not sb_text.is_empty():
-		var board := Storyboard.parse(sb_text, sb_name, _osu_format_version(text))
+		var board := Storyboard.parse(sb_text, sb_name)
 		if not board.sprites.is_empty():
 			DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(sb_dir))
 			var copied := 0
@@ -1020,37 +1012,23 @@ static func _extract_assets(zip: ZIPReader, files: PackedStringArray, chart: Cha
 	return report
 
 
-## 从 .osu 的内联 [Events] / [Variables] 抽出整个故事板块（声明 + 命令 + 背景行）。
+## 从 .osu 的内联 [Events] 抽出整个故事板块（声明 + 命令 + 背景行）。
 ## 只挑 Sprite/Animation 行会丢掉所有命令，导入后对象就永远不可见。
 static func _inline_storyboard(text: String) -> String:
 	var lines: Array[String] = []
 	var section := ""
-	var emitted := ""
 	for raw_line in text.split("\n"):
 		var line := raw_line.rstrip("\r")
 		var stripped := line.strip_edges()
 		if stripped.begins_with("[") and stripped.ends_with("]"):
 			section = stripped.substr(1, stripped.length() - 2).to_lower()
 			continue
-		if section != "events" and section != "variables":
+		if section != "events":
 			continue
 		if stripped.is_empty():
 			continue
-		if section != emitted:
-			lines.append("[%s]" % ("Events" if section == "events" else "Variables"))
-			emitted = section
 		lines.append(line)
 	return "\n".join(lines)
-
-
-static func _osu_format_version(text: String) -> int:
-	for raw_line in text.split("\n"):
-		var line := raw_line.strip_edges().to_lower()
-		if line.begins_with("osu file format v"):
-			return int(line.substr("osu file format v".length()))
-		if line.begins_with("["):
-			break
-	return 0
 
 
 static func _find_file(files: PackedStringArray, wanted: String) -> String:

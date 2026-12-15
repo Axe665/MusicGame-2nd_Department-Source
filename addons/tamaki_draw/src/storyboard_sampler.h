@@ -39,8 +39,6 @@ public:
 		Color colour = Color(1, 1, 1);
 		int frame = 0;
 		bool additive = false;
-		bool anchor_h = false;
-		bool anchor_v = false;
 	};
 
 private:
@@ -56,13 +54,9 @@ private:
 		double last_ms = 0.0;
 		double first_alpha = 1.0;
 		double last_alpha = 1.0;
-		double earliest_ms = 0.0;
 		int frames = 0;
 		double frame_delay = 0.0;
 		int loop_type = 0;
-		bool flag_permanent[11] = { false };
-		std::vector<int> texture_slots;
-		int base_texture_index = -1;
 		int offset[11] = { 0 };
 		int count[11] = { 0 };
 		int cursor[11] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
@@ -84,18 +78,13 @@ private:
 	PackedColorArray out_colours;
 	PackedInt32Array out_frames;
 	PackedByteArray out_additive;
-	PackedByteArray out_anchors;
 	// 贴图按去重后的素材编号缓存；纹理代次变化时由 set_textures() 整体刷新。
 	std::vector<RID> texture_rids;
 	std::vector<Vector2> texture_sizes;
 	std::vector<real_t> texture_boost;
-	// 每张素材在图集里的归一化 UV 位置/尺寸。
-	std::vector<Vector2> texture_uv_pos;
-	std::vector<Vector2> texture_uv_size;
 	int texture_version = -1;
 
 	const Command *command_at(Sprite &p_sprite, int p_kind, double p_ms) const;
-	bool flag_active(Sprite &p_sprite, int p_kind, double p_ms) const;
 	State sample_state(Sprite &p_sprite, double p_ms, bool &r_visible) const;
 	void fill_state(Sprite &p_sprite, double p_ms, double p_alpha, State &r_out) const;
 	static double sample_float(const Command &p_command, double p_ms, double p_fallback);
@@ -113,21 +102,14 @@ protected:
 
 public:
 	bool setup(const Array &p_sprites, const PackedInt32Array &p_texture_index = PackedInt32Array());
-	bool setup_frames(const Array &p_sprites, const PackedInt32Array &p_texture_index = PackedInt32Array());
 	Dictionary sample(double p_ms);
 	// 贴图数组和尺寸只在纹理代次变化时刷新，draw_layer 不再逐 sprite 查 Resource。
 	bool set_textures(const Array &p_textures, const PackedVector2Array &p_sizes,
-			const PackedFloat64Array &p_boost, int p_version,
-			const PackedVector2Array &p_uv_pos = PackedVector2Array(),
-			const PackedVector2Array &p_uv_size = PackedVector2Array());
+			const PackedFloat64Array &p_boost, int p_version);
 	// 直接向 CanvasItem 提交一层故事板：C++ 里完成求值、剔除、变换和贴图。
-	// 顶点颜色 alpha 为负表示 P,A 加色，配合预乘混合着色器保持同层文件顺序。
-	int draw_layers(const RID &p_canvas, const PackedInt32Array &p_indices, double p_ms,
-			real_t p_field_scale, Vector2 p_field_offset, Vector2 p_view_size);
 	int draw_layer(const RID &p_canvas, const PackedInt32Array &p_indices, double p_ms,
 			real_t p_field_scale, Vector2 p_field_offset, bool p_additive_only,
 			Vector2 p_view_size);
-	bool setup_impl(const Array &p_sprites, const PackedInt32Array &p_texture_index);
 	int sprite_count() const;
 	void clear();
 

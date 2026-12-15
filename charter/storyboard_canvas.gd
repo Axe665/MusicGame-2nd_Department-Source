@@ -34,10 +34,11 @@ var _bounds_cache := Rect2()
 var _bounds_valid := false
 
 var _index_of: Dictionary = {}
+var _items: Array[Dictionary] = []
+var _normal_items: Dictionary = {}
+var _additive_items: Dictionary = {}
 var _texture_generation: int = -1
 var _texture_keepalive_ms: int = -500
-## path → [texture, 尺寸, boost]：绘制时不再每帧做路径拼接和贴图查表。
-var _draw_textures: Dictionary = {}
 var _fit_pending: Dictionary = {}
 var _fit_texture_sizes: Dictionary[String, Vector2] = {}
 var _fit_ms: float = 0.0
@@ -55,10 +56,8 @@ var _pending := false
 var _press_point := Vector2.ZERO
 var _pressed_hit := -1
 var _pressed_additive := false
-## 静态层：背景 + 网格。只有一个 CanvasItem 能画在所有子节点下面，所以放在最前。
-var _static_layer: Control = null
-## 故事板层：随播放头重画，静态层不用陪着重画；普通/加色靠预乘着色器混在同一层。
-var _sprite_layer: Control = null
+## 加色层：同一 CanvasItem 不能混两种混合模式，所以 P,A 单独一个 ADD 子节点。
+var _add_layer: Control = null
 ## 蒙版层：框外压暗；在加色层上面，保证框外的加色元素也一起暗掉。
 var _mask_layer: Control = null
 ## 选择框/框选层：在蒙版上面。
@@ -70,17 +69,6 @@ var _pan_origin := Vector2.ZERO
 var mouse_design := Vector2(-1, -1)
 ## 悬停变化（编辑器更新读数用）。
 var _on_hover_changed: Callable = Callable()
-## 采样结果按 (图层, 加色) 归一次桶：普通/加色两遍合成、6 个图层各扫一遍全是白跑。
-## 键 = 谱面代数 + 播放头 + state 数；invalidate() 会把代数 +1。
-var _bucket_board: Storyboard = null
-var _bucket_generation := -1
-var _bucket_ms := -INF
-var _bucket_count := -1
-var _buckets: Array = []
-## 图层名 → 序号（顺序必须和 Storyboard.LAYERS 一致；每条 state 一次 find 会是 200 次字符串比较）。
-const LAYER_INDEX := {
-	"Video": 0, "Background": 1, "Fail": 2, "Pass": 3, "Foreground": 4, "Overlay": 5,
-}
 
 
 func _init() -> void:
@@ -91,19 +79,11 @@ func _init() -> void:
 
 
 func _ready() -> void:
-	resized.connect(queue_redraw)
-	_static_layer = StaticLayer.new()
-	_static_layer.canvas = self
-	_static_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	add_child(_static_layer)
-	_static_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-
-	_sprite_layer = SpriteLayer.new()
-	_sprite_layer.canvas = self
-	_sprite_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_sprite_layer.material = Preview3D.storyboard_blend_material()
-	add_child(_sprite_layer)
-	_sprite_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var layer := AdditiveLayer.new()
+	layer.canvas = self
+	add_child(layer)
+	layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_add_layer = layer
 
 	_mask_layer = MaskLayer.new()
 	_mask_layer.canvas = self
@@ -185,13 +165,13 @@ func _compute_content_bounds(field_bounds_in: Rect2, ms: float) -> Rect2:
 	if board == null or dir.is_empty():
 		return bounds
 	var limit := Rect2(field_bounds_in.position - field_bounds_in.size, field_bounds_in.size * 3.0)
-	var frame := board.sample_flat(ms)
-	for k in frame.count:
-		var state := frame.states[k] as Storyboard.State
-		var sprite := frame.sprites[k] as Storyboard.Sprite
-		if state.alpha <= 0.004 or sprite == null or state.layer == "Fail":
+	for item in board.sample(ms):
+		if float(item.get("alpha", 0.0)) <= 0.004:
 			continue
-		var full: String = _state_asset_path(state)
+		var sprite = item.get("sprite")
+		if sprite == null:
+			continue
+		var full: String = Preview3D.storyboard_asset_path(dir, String(item["path"]))
 		if not _fit_texture_sizes.has(full):
 			if not Preview3D._tex_cache.has(full):
 				Preview3D.request_storyboard_texture(full)
@@ -201,16 +181,16 @@ func _compute_content_bounds(field_bounds_in: Rect2, ms: float) -> Rect2:
 		var size_design: Vector2 = _fit_texture_sizes[full]
 		if size_design == Vector2.ZERO:
 			continue
-		var anchor := Preview3D._storyboard_anchor(state.origin, size_design, state.anchor_h, state.anchor_v)
-		var sprite_scale: Vector2 = state.scale
-		var pos: Vector2 = state.pos
+		var anchor := Preview3D._storyboard_anchor(int(item["origin"]), size_design)
+		var sprite_scale: Vector2 = item["scale"]
+		var pos: Vector2 = item["pos"]
 		var corners := [
 			Vector2(-anchor.x, -anchor.y) * sprite_scale,
 			Vector2(size_design.x - anchor.x, -anchor.y) * sprite_scale,
 			Vector2(size_design.x - anchor.x, size_design.y - anchor.y) * sprite_scale,
 			Vector2(-anchor.x, size_design.y - anchor.y) * sprite_scale,
 		]
-		var rot := deg_to_rad(state.rotation)
+		var rot := deg_to_rad(float(item["rotation"]))
 		var box := Rect2(pos, Vector2.ZERO)
 		for corner in corners:
 			box = box.expand(pos + (corner as Vector2).rotated(rot))
@@ -267,8 +247,8 @@ func set_board(value: Storyboard, path: String) -> void:
 	board = value
 	dir = path
 	_index_of.clear()
-	_draw_textures.clear()
 	_wide_cache = -1
+	_items = []
 	_fit_pending.clear()
 	_fit_texture_sizes.clear()
 	_bounds_valid = false
@@ -282,11 +262,8 @@ func set_playhead(ms: float) -> void:
 	if playhead_ms == ms:
 		return
 	playhead_ms = ms
-	# 静态层/蒙版只跟布局走；播放头移动只重画会动的层。
-	if _sprite_layer != null:
-		_sprite_layer.queue_redraw()
-	if _ui_layer != null and (not selected_items.is_empty() or _marquee_active):
-		_ui_layer.queue_redraw()
+	_items = []
+	queue_redraw()
 
 
 func set_selected(index: int) -> void:
@@ -321,29 +298,15 @@ func set_layer_locked(layer: String, locked: bool) -> void:
 	queue_redraw()
 
 
-## 动画帧文件缺失时回退到基础图。
-func _state_asset_path(state: Storyboard.State) -> String:
-	var ref := Storyboard.frame_reference(state.path, state.animation, state.frame)
-	var full: String = Preview3D.storyboard_asset_path(dir, ref)
-	if state.animation and not FileAccess.file_exists(full):
-		full = Preview3D.storyboard_asset_path(dir, state.path)
-	return full
-
-
 func _texture(full: String) -> Texture2D:
 	return Preview3D.storyboard_texture(full)
 
 
-func _texture_entry(full: String) -> Dictionary:
-	return Preview3D.storyboard_texture_entry(full)
-
-
 func _remember_fit_texture_size(full: String) -> void:
-	var entry := _texture_entry(full)
-	var texture: Texture2D = entry.get("tex")
+	var texture: Texture2D = _texture(full)
 	# 保存设计尺寸，让贴图在其他异步加载完成前也可以被缓存淘汰。
 	var boost := float(Preview3D._tex_boost.get(full, 1.0))
-	_fit_texture_sizes[full] = entry.get("size", texture.get_size() if texture != null else Vector2.ZERO) * boost
+	_fit_texture_sizes[full] = texture.get_size() * boost if texture != null else Vector2.ZERO
 
 
 func _process(_delta: float) -> void:
@@ -352,17 +315,12 @@ func _process(_delta: float) -> void:
 	var now: int = Time.get_ticks_msec()
 	if now - _texture_keepalive_ms >= 500:
 		_texture_keepalive_ms = now
-		var frame := board.sample_flat(playhead_ms)
-		for k in frame.count:
-			var state := frame.states[k] as Storyboard.State
-			if not hidden_layers.has(state.layer) and state.layer != "Fail":
-				Preview3D.keep_storyboard_texture(_state_asset_path(state), now)
-				if state.animation:
-					Preview3D.keep_storyboard_texture(Preview3D.storyboard_asset_path(dir, state.path), now)
+		for item in _items:
+			if not hidden_layers.has(String(item["layer"])):
+				Preview3D.keep_storyboard_texture(Preview3D.storyboard_asset_path(dir, String(item["path"])), now)
 	Preview3D.pump_storyboard_textures()
 	if _texture_generation != Preview3D._tex_generation:
 		_texture_generation = Preview3D._tex_generation
-		_draw_textures.clear()
 		queue_redraw()
 	if _fit_pending.is_empty():
 		return
@@ -378,233 +336,95 @@ func _process(_delta: float) -> void:
 	queue_redraw()
 
 
-## 一个 State 的绘制参数（画、命中、框选共用一套）。
-func _item_geometry(state: Storyboard.State, layout: Dictionary) -> Dictionary:
-	var full: String = _state_asset_path(state)
-	var entry := _texture_entry(full)
-	if entry.is_empty():
+## 一个 item 的绘制参数（画、命中、框选共用一套）。
+func _item_geometry(item: Dictionary, layout: Dictionary) -> Dictionary:
+	var full: String = Preview3D.storyboard_asset_path(dir, String(item["path"]))
+	var texture := _texture(full)
+	if texture == null:
 		return {}
-	var texture: Texture2D = entry["tex"]
-	var sprite_size: Vector2 = entry["size"]
+	var sprite_size := Vector2(texture.get_width(), texture.get_height())
 	var scale: float = layout["scale"]
 	var offset: Vector2 = layout["offset"]
 	return {
 		"texture": texture,
 		"size": sprite_size,
-		"anchor": Preview3D._storyboard_anchor(state.origin, sprite_size, state.anchor_h, state.anchor_v),
-		"pos": offset + state.pos * scale,
-		"scale": state.scale * scale * float(Preview3D._tex_boost.get(full, 1.0)),
-		"rotation": deg_to_rad(state.rotation),
-		"colour": state.colour,
-		"alpha": state.alpha,
+		"anchor": Preview3D._storyboard_anchor(int(item["origin"]), sprite_size),
+		"pos": offset + (item["pos"] as Vector2) * scale,
+		"scale": item["scale"] * scale * float(Preview3D._tex_boost.get(full, 1.0)),
+		"rotation": deg_to_rad(float(item["rotation"])),
+		"colour": item["colour"],
+		"alpha": float(item["alpha"]),
 	}
 
 
-## 父节点自己不画：一次整面重画（缩放/换谱/外部 queue_redraw）要求所有层跟着重画。
 func _draw() -> void:
-	if _static_layer != null:
-		_static_layer.queue_redraw()
-	if _sprite_layer != null:
-		_sprite_layer.queue_redraw()
+	draw_rect(Rect2(Vector2.ZERO, size), Color(0.03, 0.04, 0.06))
+	_normal_items.clear()
+	_additive_items.clear()
+	if board == null or dir.is_empty():
+		return
+	var layout := _layout()
+	var scale: float = layout["scale"]
+	var offset: Vector2 = layout["offset"]
+	# 网格和场框画在故事板下面，和 osu 的 Design 页一样每 32 设计像素一条。
+	if show_grid:
+		var step := 32.0 * scale
+		if step >= 4.0:
+			var field := field_bounds()
+			var grid_colour := Color(1, 1, 1, 0.05)
+			var x0: float = offset.x + field.position.x * scale
+			var y0: float = offset.y + field.position.y * scale
+			var x1: float = x0 + field.size.x * scale
+			var y1: float = y0 + field.size.y * scale
+			var x := x0
+			while x <= x1 + 0.5:
+				draw_line(Vector2(x, y0), Vector2(x, y1), grid_colour, 1.0)
+				x += step
+			var y := y0
+			while y <= y1 + 0.5:
+				draw_line(Vector2(x0, y), Vector2(x1, y), grid_colour, 1.0)
+				y += step
+	_items = board.sample(playhead_ms)
+	for item in _items:
+		var layer: String = item["layer"]
+		var layers: Dictionary = _additive_items if bool(item.get("additive", false)) else _normal_items
+		if not layers.has(layer):
+			layers[layer] = []
+		(layers[layer] as Array).append(item)
+	_draw_items(self, false)
+	if _add_layer != null:
+		(_add_layer as AdditiveLayer).queue_redraw()
 	if _mask_layer != null:
 		_mask_layer.queue_redraw()
 	if _ui_layer != null:
 		_ui_layer.queue_redraw()
 
 
-## 背景 + 网格。只随布局/网格开关变化，播放头移动时不再重画。
-func _draw_static(ci: Control) -> void:
-	ci.draw_rect(Rect2(Vector2.ZERO, ci.size), Color(0.03, 0.04, 0.06))
-	if not show_grid or board == null or dir.is_empty():
-		return
+## 一遍只画一种混合：加色元素交给 ADD 子节点（和 Preview3D 的分层方式一致）。
+func _draw_items(ci: Control, additive_only: bool) -> void:
 	var layout := _layout()
-	var scale: float = layout["scale"]
-	var offset: Vector2 = layout["offset"]
-	# 网格和场框画在故事板下面，和 osu 的 Design 页一样每 32 设计像素一条。
-	var step := 32.0 * scale
-	if step < 4.0:
-		return
-	var field := field_bounds()
-	var grid_colour := Color(1, 1, 1, 0.05)
-	var x0: float = offset.x + field.position.x * scale
-	var y0: float = offset.y + field.position.y * scale
-	var x1: float = x0 + field.size.x * scale
-	var y1: float = y0 + field.size.y * scale
-	var x := x0
-	while x <= x1 + 0.5:
-		ci.draw_line(Vector2(x, y0), Vector2(x, y1), grid_colour, 1.0)
-		x += step
-	var y := y0
-	while y <= y1 + 0.5:
-		ci.draw_line(Vector2(x0, y), Vector2(x1, y), grid_colour, 1.0)
-		y += step
-
-
-## 同一层里普通/加色按文件顺序绘制；着色器按顶点颜色 alpha 正负区分混合。
-## 同图层里相邻、同贴图的 sprite 合成一次三角形提交；顺序和混合方式不变。
-func _draw_items(ci: Control) -> void:
-	if board == null or dir.is_empty():
-		return
-	var frame := board.sample_flat(playhead_ms)
-	var layout := _layout()
-	var scale: float = layout["scale"]
-	var offset: Vector2 = layout["offset"]
 	var view := ci.size
-	# 原生批次可用时把同贴图的 sprite 攒成一次提交；旧平台（macOS）退回逐张绘制。
-	var sink := DrawSink.create(ci, {"tile": {"white": Rect2(0.0, 0.0, 1.0, 1.0)}})
-	var batched := sink._batch != null
-	# 先画的在下：Video → Background → Pass → Foreground → Overlay（Fail 层隐藏）。
-	var buckets := _buckets_for(frame)
+	var groups: Dictionary = _additive_items if additive_only else _normal_items
+	# 先画的在下：Video → Background → Fail → Pass → Foreground → Overlay。
 	for layer in Storyboard.LAYERS:
-		if hidden_layers.has(layer) or layer == "Fail":
+		if hidden_layers.has(layer):
 			continue
-		var points := PackedVector2Array()
-		var tints := PackedColorArray()
-		var run := QuadUvRun.new()
-		var run_texture: Texture2D = null
-		for k in (buckets[int(LAYER_INDEX.get(layer, 1))] as Array[int]):
-			var state := frame.states[k] as Storyboard.State
-			var ref := Storyboard.frame_reference(state.path, state.animation, state.frame)
-			var cached = _draw_textures.get(ref)
-			var texture: Texture2D
-			var sprite_size: Vector2
-			var boost: float
-			var uv_rect: Rect2
-			var region: Rect2i
-
-			if cached == null:
-				var full: String = Preview3D.storyboard_asset_path(dir, ref)
-				var entry := _texture_entry(full)
-				texture = entry.get("tex")
-				if texture == null and state.animation:
-					full = Preview3D.storyboard_asset_path(dir, state.path)
-					entry = _texture_entry(full)
-					texture = entry.get("tex")
-				if texture == null:
-					continue
-				sprite_size = entry.get("size", Vector2(texture.get_width(), texture.get_height()))
-				boost = float(Preview3D._tex_boost.get(full, 1.0))
-				uv_rect = entry.get("uv", Rect2(0, 0, 1, 1))
-				region = entry.get("region", Rect2i())
-				_draw_textures[ref] = [texture, sprite_size, boost, region, uv_rect]
-			else:
-				texture = cached[0]
-				sprite_size = cached[1]
-				boost = cached[2]
-				region = cached[3]
-				uv_rect = cached[4]
-			var sprite_scale: Vector2 = state.scale * scale * boost
-			var rot := deg_to_rad(state.rotation)
-			var anchor := Preview3D._storyboard_anchor(state.origin, sprite_size,
-				state.anchor_h, state.anchor_v)
-			var pos: Vector2 = offset + state.pos * scale
+		for item: Dictionary in groups.get(layer, []):
+			var geo := _item_geometry(item, layout)
+			if geo.is_empty():
+				continue
+			var pos: Vector2 = geo["pos"]
+			var sprite_size: Vector2 = geo["size"]
+			var sprite_scale: Vector2 = geo["scale"]
+			var rot: float = geo["rotation"]
+			var anchor: Vector2 = geo["anchor"]
 			if not Preview3D.storyboard_sprite_intersects(view, pos, sprite_size, anchor, sprite_scale, rot):
 				continue
-			var tint := Preview3D.storyboard_item_colour(state.colour, state.alpha,
-				state.additive, sprite_size, sprite_scale, view)
-			if not batched:
-				ci.draw_set_transform(pos, rot, sprite_scale)
-				ci.draw_texture_rect_region(texture, Rect2(-anchor, sprite_size), region,
-					Preview3D.storyboard_draw_colour(tint, state.additive))
-				continue
-			if texture != run_texture:
-				_flush_sprites(sink, points, tints, run, run_texture)
-				points = PackedVector2Array()
-				tints = PackedColorArray()
-				run = QuadUvRun.new()
-				run_texture = texture
-			var tl := Vector2(-anchor.x, -anchor.y) * sprite_scale
-			var tr := Vector2(sprite_size.x - anchor.x, -anchor.y) * sprite_scale
-			var br := Vector2(sprite_size.x - anchor.x, sprite_size.y - anchor.y) * sprite_scale
-			var bl := Vector2(-anchor.x, sprite_size.y - anchor.y) * sprite_scale
-			if rot == 0.0:
-				points.append(pos + tl)
-				points.append(pos + tr)
-				points.append(pos + br)
-				points.append(pos + bl)
-			else:
-				# 四个角共用一次 sin/cos：以前每个角都调 rotated()，一帧 800 次三角函数。
-				var c := cos(rot)
-				var s := sin(rot)
-				points.append(pos + Vector2(tl.x * c - tl.y * s, tl.x * s + tl.y * c))
-				points.append(pos + Vector2(tr.x * c - tr.y * s, tr.x * s + tr.y * c))
-				points.append(pos + Vector2(br.x * c - br.y * s, br.x * s + br.y * c))
-				points.append(pos + Vector2(bl.x * c - bl.y * s, bl.x * s + bl.y * c))
-			var draw_tint := Preview3D.storyboard_draw_colour(tint, state.additive)
-			tints.append(draw_tint)
-			tints.append(draw_tint)
-			tints.append(draw_tint)
-			tints.append(draw_tint)
-			run.add(uv_rect)
-		if batched:
-			_flush_sprites(sink, points, tints, run, run_texture)
-	if batched:
-		sink.flush()
-	else:
-		ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
-
-
-## 同一贴图连续四边形共用 UV 矩形；切到不同 UV 时补出前面每张的 UV，
-## 并保证当前这张也追加它自己的 UV（以前复用了第一张，图集里后面全画错）。
-class QuadUvRun:
-	var constant := true
-	var uv := Rect2()
-	var uv4 := PackedVector2Array()
-	var quads := 0
-	var uvs := PackedVector2Array()
-
-	func add(uv_rect: Rect2) -> void:
-		var current := _uv4(uv_rect)
-		if quads == 0:
-			uv = uv_rect
-			uv4 = current
-		elif constant and uv_rect != uv:
-			uvs = PackedVector2Array()
-			for q in quads:
-				uvs.append_array(uv4)
-			uvs.append_array(current)
-			constant = false
-			uv4 = current
-		elif not constant:
-			uvs.append_array(current)
-		quads += 1
-
-	static func _uv4(uv_rect: Rect2) -> PackedVector2Array:
-		var uv_end := uv_rect.position + uv_rect.size
-		return PackedVector2Array([uv_rect.position,
-			Vector2(uv_end.x, uv_rect.position.y), uv_end,
-			Vector2(uv_rect.position.x, uv_end.y)])
-
-
-## (图层) 索引桶，保留文件顺序。每次采样只归一次，播放头移动时复用。
-func _buckets_for(frame: Storyboard.Frame) -> Array:
-	if board == _bucket_board and _bucket_generation == board.generation \
-			and _bucket_ms == playhead_ms and _bucket_count == frame.count:
-		return _buckets
-	_bucket_board = board
-	_bucket_generation = board.generation
-	_bucket_ms = playhead_ms
-	_bucket_count = frame.count
-	_buckets = []
-	_buckets.resize(Storyboard.LAYERS.size())
-	for i in _buckets.size():
-		var bucket: Array[int] = []
-		_buckets[i] = bucket
-	for k in frame.count:
-		var state := frame.states[k] as Storyboard.State
-		var slot := int(LAYER_INDEX.get(state.layer, 1))
-		(_buckets[slot] as Array[int]).append(k)
-	return _buckets
-
-
-func _flush_sprites(sink: DrawSink, points: PackedVector2Array, tints: PackedColorArray,
-		run: QuadUvRun, texture: Texture2D) -> void:
-	if points.is_empty() or texture == null:
-		return
-	if run.constant:
-		sink.quads_uv_rect(points, tints, run.uv4, texture)
-	else:
-		sink.quads_uv(points, tints, run.uvs, texture)
+			var colour := Preview3D.storyboard_item_colour(item["colour"], float(item["alpha"]),
+				bool(item.get("additive", false)), sprite_size, sprite_scale, view)
+			ci.draw_set_transform(pos, rot, sprite_scale)
+			ci.draw_texture(geo["texture"], -anchor, colour)
+	ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 
 ## 框外压暗 + 高亮安全框。
@@ -631,20 +451,12 @@ func _draw_mask(ci: Control) -> void:
 
 ## 选中框 + 框选矩形。
 func _draw_ui(ci: Control) -> void:
-	if board != null and not selected_items.is_empty():
-		_draw_selection(ci, board.sample_flat(playhead_ms))
-	if _marquee_active and not (_marquee.size.x < 2.0 and _marquee.size.y < 2.0):
-		ci.draw_rect(_marquee, Color(0.37, 0.92, 0.86, 0.12))
-		ci.draw_rect(_marquee, Color(0.37, 0.92, 0.86, 0.85), false, 1.0)
-
-
-func _draw_selection(ci: Control, frame: Storyboard.Frame) -> void:
 	var layout := _layout()
-	for k in frame.count:
-		var sprite := frame.sprites[k] as Storyboard.Sprite
+	for item in _items:
+		var sprite = item.get("sprite")
 		if sprite == null or not selected_items.has(int(_index_of.get(sprite, -1))):
 			continue
-		var geo := _item_geometry(frame.states[k] as Storyboard.State, layout)
+		var geo := _item_geometry(item, layout)
 		if geo.is_empty():
 			continue
 		var scale: Vector2 = geo["scale"]
@@ -653,31 +465,32 @@ func _draw_selection(ci: Control, frame: Storyboard.Frame) -> void:
 		ci.draw_rect(Rect2(-(geo["anchor"] as Vector2), geo["size"]),
 			Color(1.0, 0.85, 0.2, 0.95), false, thin)
 		ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	if _marquee_active and not (_marquee.size.x < 2.0 and _marquee.size.y < 2.0):
+		ci.draw_rect(_marquee, Color(0.37, 0.92, 0.86, 0.12))
+		ci.draw_rect(_marquee, Color(0.37, 0.92, 0.86, 0.85), false, 1.0)
 
 
 ## 点在哪个对象上（逆序 = 最上层优先）；-1 表示空白或框外。
 func _hit(point: Vector2) -> int:
 	if not field_rect().has_point(point):
 		return -1
+	if _items.is_empty() and board != null:
+		_items = board.sample(playhead_ms)
 	var layout := _layout()
-	var frame := board.sample_flat(playhead_ms) if board != null else null
-	if frame == null:
-		return -1
 	# 从最上层往下找；同层里 order 最大的压在最上面，先命中它。
 	for layer_index in range(Storyboard.LAYERS.size() - 1, -1, -1):
 		var layer: String = Storyboard.LAYERS[layer_index]
-		if layer == "Fail" or hidden_layers.has(layer) or locked_layers.has(layer):
+		if hidden_layers.has(layer) or locked_layers.has(layer):
 			continue
 		var best := -1
 		var best_order := -1
-		for k in frame.count:
-			var state := frame.states[k] as Storyboard.State
-			if state.layer != layer:
+		for item in _items:
+			if String(item["layer"]) != layer:
 				continue
-			var sprite := frame.sprites[k] as Storyboard.Sprite
+			var sprite = item.get("sprite")
 			if sprite == null:
 				continue
-			var geo := _item_geometry(state, layout)
+			var geo := _item_geometry(item, layout)
 			if geo.is_empty():
 				continue
 			var local := (point - (geo["pos"] as Vector2)).rotated(-float(geo["rotation"]))
@@ -686,7 +499,7 @@ func _hit(point: Vector2) -> int:
 			local.y /= maxf(0.001, sprite_scale.y)
 			if not Rect2(-(geo["anchor"] as Vector2), geo["size"]).has_point(local):
 				continue
-			var order := int(sprite.order)
+			var order := int((sprite as Storyboard.Sprite).order)
 			if order >= best_order:
 				best_order = order
 				best = int(_index_of.get(sprite, -1))
@@ -696,8 +509,8 @@ func _hit(point: Vector2) -> int:
 
 
 ## 旋转后对象的轴对齐包围盒（框选用）。
-func _item_bounds(state: Storyboard.State, layout: Dictionary) -> Rect2:
-	var geo := _item_geometry(state, layout)
+func _item_bounds(item: Dictionary, layout: Dictionary) -> Rect2:
+	var geo := _item_geometry(item, layout)
 	if geo.is_empty():
 		return Rect2()
 	var anchor: Vector2 = geo["anchor"]
@@ -720,19 +533,16 @@ func _commit_marquee() -> void:
 		return
 	var layout := _layout()
 	var hits: Array[int] = []
-	var frame := board.sample_flat(playhead_ms) if board != null else null
-	if frame != null:
-		for k in frame.count:
-			var state := frame.states[k] as Storyboard.State
-			if state.layer == "Fail" or hidden_layers.has(state.layer) or locked_layers.has(state.layer):
-				continue
-			var sprite := frame.sprites[k] as Storyboard.Sprite
-			if sprite == null:
-				continue
-			if _marquee.intersects(_item_bounds(state, layout)):
-				var index := int(_index_of.get(sprite, -1))
-				if index >= 0 and not hits.has(index):
-					hits.append(index)
+	for item in _items:
+		if hidden_layers.has(String(item["layer"])) or locked_layers.has(String(item["layer"])):
+			continue
+		var sprite = item.get("sprite")
+		if sprite == null:
+			continue
+		if _marquee.intersects(_item_bounds(item, layout)):
+			var index := int(_index_of.get(sprite, -1))
+			if index >= 0 and not hits.has(index):
+				hits.append(index)
 	if not _marquee_additive:
 		selected_items.clear()
 	for index in hits:
@@ -875,20 +685,18 @@ func _toggle_or_select(hit: int, additive: bool) -> void:
 	queue_redraw()
 
 
-class StaticLayer extends Control:
+class AdditiveLayer extends Control:
 	var canvas = null
+
+	func _ready() -> void:
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var mat := CanvasItemMaterial.new()
+		mat.blend_mode = CanvasItemMaterial.BLEND_MODE_ADD
+		material = mat
 
 	func _draw() -> void:
 		if canvas != null:
-			canvas._draw_static(self)
-
-
-class SpriteLayer extends Control:
-	var canvas = null
-
-	func _draw() -> void:
-		if canvas != null:
-			canvas._draw_items(self)
+			canvas._draw_items(self, true)
 
 
 class MaskLayer extends Control:

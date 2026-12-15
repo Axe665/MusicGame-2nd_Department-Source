@@ -199,12 +199,6 @@ public:
 			const PackedColorArray &p_colors, bool p_antialiased);
 	void quads(const PackedVector2Array &p_points, const PackedColorArray &p_colors,
 			const Vector2 &p_uv_min, const Vector2 &p_uv_max);
-	// 一批带独立 UV 的贴图四边形（故事板图集）：每张 4 点/4 色/4 UV，6 索引。
-	void quads_uv(const PackedVector2Array &p_points, const PackedColorArray &p_colors,
-			const PackedVector2Array &p_uvs, const RID &p_texture_rid);
-	// 一段共用同一 UV 矩形的四边形（故事板按素材连续段）：4 个 UV 重复到每张。
-	void quads_uv_rect(const PackedVector2Array &p_points, const PackedColorArray &p_colors,
-			const PackedVector2Array &p_uv4, const RID &p_texture_rid);
 	// 一层的四边形按“每组一种颜色”提交：counts/colors 每组一项，顺序就是绘制顺序。
 	// 省掉调用方为每张四边形展开 4 份颜色的 GDScript 循环。
 	// 整层音符：一次采样 + 条带 + 菱形，返回需要 MultiMesh 提交的圆头参数。

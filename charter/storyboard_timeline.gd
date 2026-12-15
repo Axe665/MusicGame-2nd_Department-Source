@@ -77,7 +77,6 @@ var _drag_origin_end := 0.0
 var _drag_origin_x := 0.0
 var _drag_origin_view := 0.0
 var _drag_origin_scroll := 0.0
-var _text := DrawSink.LabelCache.new()
 
 
 func _init() -> void:
@@ -399,10 +398,11 @@ func _draw_playhead_overlay(canvas: CanvasItem) -> void:
 		# 原来底栏背景画在播放头之后；覆盖层最后绘制时重涂播放头端点，保持原来的遮挡。
 		canvas.draw_rect(Rect2(px - 1.0, _rows_bottom(), 2.0, FOOTER_H), Color(0.10, 0.11, 0.13, 1.0))
 	_draw_scrollbar(canvas)
-	_text.draw(canvas, UITheme.FONT_REGULAR, Vector2(8.0, _rows_bottom() + 16.0), _footer_text(),
-		10, Color(0.66, 0.7, 0.75, 1.0))
-	_text.draw(canvas, UITheme.FONT_REGULAR, Vector2(size.x - 250.0, _rows_bottom() + 16.0),
-		"滚轮滚动 Ctrl+滚轮缩放 Shift+滚轮平移", 9, Color(0.45, 0.49, 0.54, 1.0))
+	canvas.draw_string(UITheme.FONT_REGULAR, Vector2(8.0, _rows_bottom() + 16.0), _footer_text(),
+		HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(0.66, 0.7, 0.75, 1.0))
+	canvas.draw_string(UITheme.FONT_REGULAR, Vector2(size.x - 250.0, _rows_bottom() + 16.0),
+		"滚轮滚动 Ctrl+滚轮缩放 Shift+滚轮平移", HORIZONTAL_ALIGNMENT_LEFT, -1, 9,
+		Color(0.45, 0.49, 0.54, 1.0))
 
 
 func _draw_layer_row(data: Dictionary, row: int, y: float) -> void:

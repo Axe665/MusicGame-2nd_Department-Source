@@ -22,8 +22,8 @@ Godot 4.7 GDExtension：把编辑器/试玩每帧重建的绘制几何和故事�
 | `project_ring(ring, gaps, angles, scales, ring_xform, camera_xform, projection, viewport)` | `PackedVector2Array` 屏幕点（缺口为 `Vector2.INF`） | `Preview3D._fx_ring_point` + `project_design` |
 | `project_points(points, ring_xform, camera_xform, projection, viewport)` | `PackedVector2Array` 屏幕点（非有限输入为 `Vector2.INF`） | `Preview3D.project_design` 逐点 |
 | `sparks(ring, gaps, angles, radii, sizes, ages, lives, colors, octagon, ring_xform, camera_xform, projection, viewport)` | `{points, colors, indices}` | `Preview3D._draw_track_sparks` |
-| `TamakiStoryboardSampler.setup_frames(sprites, texture_index)` / `.sample(ms)` | `{count, indices, pos, scale, rotation, alpha, colour, frame, additive, anchor}` | `Storyboard.sample_flat()` 的逐帧状态求值（含动画帧槽位与锚点翻转位） |
-| `.set_textures(textures, sizes, boost, version)` / `.draw_layers(canvas, indices, ms, ...)` | 直接向 CanvasItem 提交一层故事板（按文件顺序，顶点颜色负 alpha 标记加色） | `Preview3D._draw_storyboard_layers` 的原生直绘 |
+| `TamakiStoryboardSampler.setup(sprites, texture_index)` / `.sample(ms)` | `{count, indices, pos, scale, rotation, alpha, colour, frame, additive}` | `Storyboard.sample_flat()` 的逐帧状态求值 |
+| `.set_textures(textures, sizes, boost, version)` / `.draw_layer(canvas, indices, ms, ...)` | 直接向 CanvasItem 提交一层故事板 | `Preview3D._draw_storyboard_layers` 的原生直绘 |
 | `local_points(ring, gaps, locals, ring_xform, camera_xform, projection, viewport)` | `PackedVector2Array` 屏幕点（Path 本地极坐标 → 设计 → 相机） | `Preview3D._path_local_design` + `project_design` 逐点 |
 | `arc_runs(ring, gaps, start_deg, span_deg, steps, scale, pull, split, ring_xform, camera_xform, projection, viewport)` | `Array[PackedVector2Array]`，按缺口切段（`split=false` 时跳过缺口保持一段） | `Preview3D._arc_point_scaled` 循环 + 屏幕中心 lerp |
 | `arc_runs_layer(ring, gaps, starts, spans, steps, scales, pulls, split, ...)` | `{points, offsets, runs}`：整层一次采样，offsets 是每段起止，runs 把段映射回元素 | Tap/Hold 层一次取完所有弧 |
@@ -53,7 +53,7 @@ Godot 4.7 GDExtension：把编辑器/试玩每帧重建的绘制几何和故事�
 | `.note_layer(...)` | 整层音符：采样条带 + 双押线 + 菱形；返回 MultiMesh 圆头参数 | Tap/Anchor/Bell 层 |
 | `.hold_body_layer(...)` / `.hold_cap_layer(...)` | 整层 Hold 身体 / 头尾（白边+色芯+盘环+高光） | Hold 层 |
 | `.pops_layer(...)` / `.star(...)` | 命中爆点胶囊 / Path 星头三层星形 | FX 爆点、Path 星头 |
-| `.quads(points, colors, uv_min, uv_max)` / `.quads_uv(points, colors, uvs, texture_rid)` / `.quad(points, uvs, color)` / `.quad_transformed(center, size, angle, uv, color)` | 四边形贴图片 / 每张独立 UV（故事板图集）/ 单个四边形 / 旋转四边形（Path 箭头） | `draw_quads_flat*` / 图集 `draw_texture_rect_region` / `draw_texture_rect` / `draw_set_transform`+`draw_texture_rect` |
+| `.quads(points, colors, uv_min, uv_max)` / `.quad(points, uvs, color)` / `.quad_transformed(center, size, angle, uv, color)` | 四边形贴图片 / 单个四边形 / 旋转四边形（Path 箭头） | `draw_quads_flat*` / `draw_texture_rect` / `draw_set_transform`+`draw_texture_rect` |
 | `.polygon(points, color)` / `.circles(centers, radii, colors)` / `.arc(center, r, a0, a1, n, w, color, aa)` / `.chevrons(points, directions, sizes, colors, uv_min, uv_max)` | 多边形 / 一批圆 / 弧 / 一小组箭头（角点在原生层展开） | `draw_colored_polygon` / 逐圆 `draw_circle` / `draw_arc` / `draw_set_transform`+`draw_texture_rect` |
 | `.set_white_uv(u, v)` / `.clear()` / `.size()` / `.to_arrays()` | 纯色图元采样点 / 清空 / 已生成三角形数 / 取数组（测试用） | — |
 

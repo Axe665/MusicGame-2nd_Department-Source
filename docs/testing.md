@@ -154,7 +154,6 @@ godot --headless --path . res://tests/perf_harness.tscn -- \
 
 `--scenario=playtest_swipe` 单独测快速划动：按住 + 粒子全开、每帧约 12°，额外输出 `track` 层耗时。
 `--scenario=playtest_fx` 测特效全开：PERFECT 光扇 + 命中脉冲 + 粒子，每帧都有命中（各项预算打满）。
-`--scenario=storyboard` 单独测故事板画布：加载 `tests/fixtures/storyboard/` 里的 200 sprite 夹具（2 张 PNG，普通层 + 加色层），逐帧移动播放头，量 `sample_flat()` + 合批后的绘制路径；`all` 也包含它。`--scenario=storyboard_editor` 打开真实故事板编辑器拖播放头（含读数、时间轴），量的是完整 scrub 帧；`all` 也包含它。
 
 其余用户可见表面也各有一个场景（都在 `all` 里）：
 
@@ -181,7 +180,6 @@ godot --headless --path . res://tests/perf_harness.tscn -- \
 | `editor_bench.tscn` | 编辑器性能基准 |
 | `input_audit.tscn` | 输入审计 |
 | `bench_canvas.gd` / `bench_preview.gd` | 画布 / 预览绘制基准 |
-| `fixtures/storyboard/` | 故事板画布夹具：200 sprite、2 PNG（普通 + 加色） |
 | `perf_harness.tscn` + `perf_baseline.json` | 回退门禁和基线 |
 
 ## 已做的性能优化
