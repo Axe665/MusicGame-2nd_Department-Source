@@ -1629,13 +1629,17 @@ func _update_transform(beat: float) -> bool:
 		tilt_y = 0.0
 		ellipse = 1.0
 	var key := "%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f" % [rotation, tilt_x, tilt_y, zoom, ellipse, dolly, _tilt.x, _tilt.y]
-	if key == _last_view_key:
-		return false
-	_last_view_key = key
-	_ring_root.transform = ring_transform(rotation, tilt_x, tilt_y, zoom * PLAY_RING_SCALE, ellipse, _tilt)
 	var fit_key := "%.3f|%.3f|%.3f|%d|%.0f|%.0f|%.1f" % [zoom, ellipse, dolly, 1 if playtest_mode else 0, size.x, size.y,
 		0.0]
-	if fit_key != _last_fit_key:
+	var view_changed := key != _last_view_key
+	var fit_changed := fit_key != _last_fit_key
+	if not view_changed and not fit_changed:
+		return false
+	if view_changed:
+		_last_view_key = key
+		_ring_root.transform = ring_transform(rotation, tilt_x, tilt_y, zoom * PLAY_RING_SCALE, ellipse, _tilt)
+	# 取景 key 也要单独触发：换谱/拖形状后 view key 可能不变，但最大半径已变。
+	if fit_changed:
 		_last_fit_key = fit_key
 		_update_camera_fit(chart, zoom, ellipse, dolly)
 	return true
@@ -8606,7 +8610,8 @@ func _draw_pop_old(canvas: DrawSink, pop: Dictionary) -> void:
 		Color(color.r, color.g, color.b, 0.95 * alpha),
 		Color(0, 0, 0, 0.66 * alpha), Color(1, 1, 1, 0.94 * alpha),
 		Color(color.r, color.g, color.b, 0.95 * alpha)])
-	var middle := scaled[scaled.size() / 2]
+	# 菱形跟着缩放中心走；采样数为奇数时数组中点会偏半格。
+	var middle := center
 	if String(pop.get("kind", "")) in ["anchor", "bell"]:
 		canvas.circles(centers, radii, tints)
 		_draw_anchor_diamond(canvas, middle, float(pop["marker"]) * pop_scale, color, alpha)
@@ -8883,17 +8888,27 @@ func _ring_judge_label_point(point: Vector2, bounds: Vector2, label: String, det
 	var center := project_design(Vector2.ZERO)
 	if not _valid_point(center):
 		center = bounds * 0.5
-	var offset := clampf(maxf(float(font_size) * 1.2, _avg_radius_cache * 0.08), 26.0, 90.0)
-	var anchor := judge_label_anchor(point, center, _avg_radius_cache, offset, outward, stack, ring_radius)
 	var width := UITheme.bold_font().get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
 	if not detail.is_empty():
 		width = maxf(width, UITheme.FONT_REGULAR.get_string_size(detail, HORIZONTAL_ALIGNMENT_LEFT, -1, detail_size).x)
-	var block_h := float(font_size) + float(detail_size) + 6.0
-	var pos := anchor - Vector2(width * 0.5, float(font_size) * 0.36)
+	var block_h := float(font_size) + (float(detail_size) + 2.0 if not detail.is_empty() else 0.0)
+	var dir := (point - center).normalized() if point.distance_to(center) > 4.0 else Vector2.UP
+	var offset := ring_label_offset(_avg_radius_cache, font_size, width, block_h, dir)
+	var anchor := judge_label_anchor(point, center, _avg_radius_cache, offset, outward, stack, ring_radius)
+	# pos 是基线；+0.36×字号把字形视觉中心落在 anchor 上（TextLine 还要再减 ascent）。
+	var pos := anchor + Vector2(-width * 0.5, float(font_size) * 0.36)
 	var margin := 8.0
 	pos.x = clampf(pos.x, margin, maxf(margin, bounds.x - width - margin))
 	pos.y = clampf(pos.y, float(font_size) * 0.8 + margin, maxf(float(font_size) * 0.8 + margin, bounds.y - block_h - margin))
 	return pos
+
+
+## 环内/外偏移：按标签在该方向上的半宽/半高再加 padding，保证字形边缘不压到判定环。
+static func ring_label_offset(avg_radius: float, font_size: int, width: float, block_h: float,
+		dir: Vector2) -> float:
+	var pad := clampf(maxf(float(font_size) * 0.5, avg_radius * 0.04), 12.0, 36.0)
+	var extent := absf(dir.x) * width * 0.5 + absf(dir.y) * block_h * 0.5
+	return clampf(maxf(extent + pad, avg_radius * 0.08), 26.0, 140.0)
 
 
 ## 当前拍、当前方向上判定环的真实屏幕半径；环形变/倾斜时跟着变。
@@ -8904,7 +8919,11 @@ func _ring_radius_toward(point: Vector2, beat: float) -> float:
 	var dir := point - center
 	if dir.length() < 4.0:
 		return _avg_radius_cache
+	# 屏幕方向不能直接当成分段参数 u：倾斜/椭圆/非圆边界下要用环平面反投影。
+	var design := _screen_to_ring_plane(point)
 	var u := fposmod(atan2(dir.y, dir.x) / TAU, 1.0)
+	if design.is_finite() and design.length() > 0.0001:
+		u = fposmod(atan2(design.y, design.x) / TAU, 1.0)
 	var ring := project_u(u, beat)
 	if not _valid_point(ring):
 		return _avg_radius_cache

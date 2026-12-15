@@ -1374,6 +1374,12 @@ func test_judge_label_geometry() -> bool:
 	var centered := Preview3D.center_judge_label_pos(Vector2(1600, 900), 120.0, 26, 12, true)
 	near(centered.x, 740.0, 0.001, "center mode centers the main label on screen x")
 	near(centered.y, 456.0, 0.001, "center mode centers the main+detail block on screen y")
+	near(Preview3D.ring_label_offset(313.0, 26, 115.0, 26.0, Vector2.RIGHT), 70.5, 0.01,
+		"ring-out offset clears the label's half-width plus padding")
+	near(Preview3D.ring_label_offset(313.0, 20, 50.0, 20.0, Vector2.RIGHT), 37.52, 0.01,
+		"smaller Path labels sit closer to the ring")
+	near(Preview3D.ring_label_offset(313.0, 26, 115.0, 26.0, Vector2.UP), 26.0, 0.01,
+		"top/bottom labels use the clamp floor, not the full half-width")
 	near(Preview3D.label_origin(Vector2(10.0, 40.0), 12.0).y, 28.0, 0.001,
 		"judge text subtracts the line ascent to match draw_string baseline")
 	return true

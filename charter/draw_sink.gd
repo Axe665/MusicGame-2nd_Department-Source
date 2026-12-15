@@ -64,6 +64,7 @@ var target: CanvasItem
 var atlas: Dictionary = {}
 var _batch: Object = null
 var _tex: Texture2D = null
+var _white_uv := Vector2(0.5, 0.0)
 var _xform := Transform2D.IDENTITY
 var _moved := false
 
@@ -75,8 +76,10 @@ static func create(canvas: CanvasItem, draw_atlas: Dictionary) -> DrawSink:
 	if sink._batch != null:
 		sink.atlas = draw_atlas
 		# 纯色图元（折线/圆/多边形）采样纯白图块的中心。
-		var white: Vector2 = (draw_atlas["tile"]["white"] as Rect2).get_center()
-		sink._batch.set_white_uv(white.x, white.y)
+		# 原生 submit/clear 会把 UV 重置成 (0.5,0)，每次 flush 后都要补回来，
+		# 否则后续 star/polyline_stack 会采到图集里的透明纹素。
+		sink._white_uv = (draw_atlas["tile"]["white"] as Rect2).get_center()
+		sink._restore_white_uv()
 	return sink
 
 
@@ -94,8 +97,15 @@ func flush() -> void:
 	_tex = null
 	if tex == null:
 		_batch.clear()
+		_restore_white_uv()
 		return
 	_batch.submit(target.get_canvas_item(), tex.get_rid())
+	_restore_white_uv()
+
+
+func _restore_white_uv() -> void:
+	if _batch != null:
+		_batch.set_white_uv(_white_uv.x, _white_uv.y)
 
 
 ## 还没合批的提交（NoteBand.*）用的 CanvasItem：原生不可用时就是 target 本身。
