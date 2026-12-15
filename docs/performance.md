@@ -749,3 +749,34 @@ CI 的 `native-windows` job 只用 mingw 编 release 并上传 artifact，不启
 
 `rects()` 与 `test_native_rects` 属于 2026-12-10 就在的 API，这次没有新增调用点；
 树的其余部分与 2.46ms 基线一致（像素 0 差）。
+
+## 2026-12-16：试玩不限帧主线程瓶颈（test.tmc / 2560×1440）
+
+桌面 `test.tmc`（ReDIVE NEURON，SING'S NEURAL，3936 个故事板 sprite，峰值 512 个同屏）
+在 RX 7600M XT / RADV / Vulkan Mobile 上用 `--bench --bench-unlimited --hitch-log` 实测：
+改前帧间隔 p50 约 1.95–2.03ms（约 500fps），主线程单核 90% 左右，GPU busy 约 50–58%；
+瓶颈在 CPU 逐帧提交而不是 GPU 光栅化。
+
+本轮改动与实测：
+
+| 项 | 说明 |
+|---|---|
+| 独立渲染线程 | `project.godot` 设 `rendering/driver/threads/thread_model=2`（Separate）：RenderingServer 的剔除/RD 提交搬到 Worker 线程（实测 22–30% 第二个核心），主线程 p50 降到 1.2–1.3ms |
+| 故事板采样间隔 | 不再每帧查 `DisplayServer.screen_get_refresh_rate()`（X11 往返实测 >0.1ms/帧），缓存 2 秒 |
+| 鼠标查询 | `_process` 只取一次本地鼠标位置，同时给倾斜和 `playtest.mouse_screen` |
+| `_mesh_key` | 按 chart/beat/ring_version 缓存，避免每帧拼 3–4 次字符串 |
+| HUD 刷新 | 试玩由 `Playtest._update_hud_state` 统一刷新，`Preview3D._process` 不再重复算一份键 |
+
+改后（同机同谱）：p50 **1.19–1.30ms（约 770–840fps）**，p95 **1.8–1.9ms**，主线程仍约
+93–95% 单核，渲染线程 22–30%，GPU busy **75–87%**。`test.tmc` 关闭故事板时 p50 1.19ms，
+开启 1.43ms（旧采样器），故事板本身约增加 0.24ms 帧时间。
+
+尝试过但**回退**：把 `TamakiStoryboardSampler.draw_layer` 的逐 sprite
+`set_transform + texture_rect` 改成连续同贴图合并的 `canvas_item_add_triangle_array`
+（72 个 batch 替代约 1018 条命令，截图仅 3 个像素差 1/255）。实测反而从 p50 1.43ms 退化到
+1.97–2.03ms：Godot 的 `CommandRect` 已经按同贴图做实例批处理，draw call 数都是 79，
+而每帧构造/拷贝 72 组 Packed 数组和 polygon 命令更贵。不要重复这条路线；要再降故事板成本
+只能减少每帧求值/提交或走更低层的自建渲染通道。
+
+注意：`thread_model=2` 在 Godot 4.7 仍是 experimental（启动会打印警告）；关闭 / 回退只需
+删掉 `project.godot` 的 `driver/threads/thread_model=2`。
