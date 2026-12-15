@@ -68,7 +68,6 @@ const QUALITY_OPTIONS := [
 const HUD_OPTIONS := [
 	{"key": "hud_scale", "label": "HUD 缩放", "choices": [["80%", 120], ["100%", 121], ["120%", 122]]},
 	{"key": "hud_combo_mode", "label": "连击", "choices": [["屏幕中心", 123], ["右侧", 124], ["关", 125]]},
-	{"key": "hud_progress_style", "label": "进度仪表", "choices": [["环外弧", 126], ["关", 127]]},
 	{"key": "hud_judge_position", "label": "判定字位置", "choices": [["跟音符", 128], ["环内", 129], ["环外", 130], ["屏幕中心", 146], ["关", 147]]},
 	{"key": "hud_judge_filter", "label": "判定字显示", "choices": [["全部", 210], ["CRITICAL 以下", 215], ["PERFECT 以下", 211], ["GREAT 以下", 212], ["GOOD 以下", 213], ["仅 MISS", 214]]},
 	{"key": "hud_opacity", "label": "HUD 透明度", "choices": [["100%", 133], ["85%", 134], ["70%", 135]]},
@@ -1389,8 +1388,6 @@ func _hud_index(key: String) -> int:
 			return [80, 100, 120].find(_app.hud_scale)
 		"hud_combo_mode":
 			return ["center", "corner", "off"].find(_app.hud_combo_mode)
-		"hud_progress_style":
-			return ["ring", "off"].find(_app.hud_progress_style)
 		"hud_judge_position":
 			return ["note", "ring_in", "ring_out", "center", "off"].find(_app.hud_judge_position)
 		"hud_judge_filter":
@@ -1418,8 +1415,6 @@ func _set_hud_index(key: String, index: int) -> void:
 			_app.hud_scale = [80, 100, 120][clampi(index, 0, 2)]
 		"hud_combo_mode":
 			_app.hud_combo_mode = ["center", "corner", "off"][clampi(index, 0, 2)]
-		"hud_progress_style":
-			_app.hud_progress_style = ["ring", "off"][clampi(index, 0, 1)]
 		"hud_judge_position":
 			_app.hud_judge_position = ["note", "ring_in", "ring_out", "center", "off"][clampi(index, 0, 4)]
 		"hud_judge_filter":

@@ -88,7 +88,6 @@ var hud_scale: int = 100
 ## center / corner / off
 var hud_combo_mode: String = "center"
 ## ring / off
-var hud_progress_style: String = "ring"
 ## note / ring_in / ring_out / center / off
 var hud_judge_position: String = "ring_out"
 ## 判定字档位筛选：all / below_critical / below_perfect / below_great / below_good / miss_only
@@ -756,8 +755,6 @@ func _load_settings() -> void:
 			hud_scale = hud_scale if hud_scale in [80, 100, 120] else 100
 			var combo_mode := String(data.get("hud_combo_mode", hud_combo_mode))
 			hud_combo_mode = combo_mode if combo_mode in ["center", "corner", "off"] else "center"
-			var progress_style := String(data.get("hud_progress_style", hud_progress_style))
-			hud_progress_style = progress_style if progress_style in ["ring", "off"] else "ring"
 			var judge_pos := String(data.get("hud_judge_position", hud_judge_position))
 			hud_judge_position = judge_pos if judge_pos in ["note", "ring_in", "ring_out", "center", "off"] else "ring_out"
 			var judge_filter := String(data.get("hud_judge_filter", hud_judge_filter))
@@ -841,7 +838,6 @@ func hud_options() -> Dictionary:
 	return {
 		"scale": hud_scale,
 		"combo_mode": hud_combo_mode,
-		"progress_style": hud_progress_style,
 		"judge_position": hud_judge_position,
 		"judge_filter": hud_judge_filter,
 		"opacity": hud_opacity,
@@ -1148,7 +1144,7 @@ func queue_save_settings() -> void:
 
 func save_settings() -> void:
 	var data := {"settings_version": 1, "path_wait_indicator": path_wait_indicator, "note_skin": note_skin, "show_perfect_fx": show_perfect_fx, "show_timing_detail": show_timing_detail, "show_track_particles": show_track_particles, "mute_hit_sfx": mute_hit_sfx, "hit_sfx_custom_head": hit_sfx_custom_head, "path_sfx_custom": path_sfx_custom, "ffmpeg": ffmpeg_path, "frame_cap": frame_cap, "video_encoder": video_encoder, "audio_buffer_ms": audio_buffer_ms, "audio_device": audio_device, "audio_backend": audio_backend, "playtest_offset_ms": playtest_offset_ms, "audio_latency_ms": audio_latency_ms, "music_volume": music_volume, "sfx_volume": sfx_volume, "audio_duck": audio_duck, "dynamic_offset": dynamic_offset, "reduce_motion": reduce_motion, "playtest_auto": playtest_auto, "playtest_mirror": playtest_mirror, "playback_scroll": playback_scroll, "background_brightness": background_brightness, "mouse_tilt": mouse_tilt, "startup_tabs": startup_tabs, "osu_favorites": osu_favorites, "last_bias_ms": last_bias_ms, "cursor_scale": cursor_scale, "flow_scale": flow_scale, "aa_2d_level": aa_2d_level, "msaa_3d_level": msaa_3d_level, "ring_pad_rect": ring_pad_rect, "angle_divisions": angle_divisions, "note_detail_fine": note_detail_fine, "note_glow": note_glow, "track_glow": track_glow, "path_style": path_style, "bpm_lock_ms": bpm_lock_ms, "cursor_trail": cursor_trail, "fx_budget": fx_budget, "ring_3d_scale": ring_3d_scale, "bar_lines": bar_lines, "quality_preset": quality_preset, "auto_quality_preset": auto_quality_preset, "auto_quality_measured": auto_quality_measured, "renderer_mode": renderer_mode,
-		"hud_scale": hud_scale, "hud_combo_mode": hud_combo_mode, "hud_progress_style": hud_progress_style,
+		"hud_scale": hud_scale, "hud_combo_mode": hud_combo_mode,
 		"hud_judge_position": hud_judge_position, "hud_judge_filter": hud_judge_filter, "hud_opacity": hud_opacity,
 		"hud_show_title": hud_show_title, "hud_show_difficulty": hud_show_difficulty,
 		"hud_show_percent": hud_show_percent, "hud_show_time": hud_show_time,

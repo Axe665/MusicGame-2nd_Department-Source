@@ -175,7 +175,7 @@ var hud_tiers: Dictionary = {}
 var hud_title: String = ""
 var hud_difficulty: String = ""
 var hud_auto: bool = false
-## HUD 选项（来自 App.hud_options()）：缩放 / 连击位置 / 进度仪表 / 判定字位置 / 档位计数 / 透明度 / 左上内容。
+## HUD 选项（来自 App.hud_options()）：缩放 / 连击位置 / 判定字位置 / 档位计数 / 透明度 / 左上内容。
 var hud_options: Dictionary = {}
 var hud_ms: float = 0.0
 var hud_total_ms: float = 0.0
@@ -9486,7 +9486,7 @@ func _hud_small(s: float) -> int:
 
 ## 环量表：底轨 + 8px 进度带 + 亮点；准度 2px 在外侧。
 func _draw_ring_gauge(target: Control, progress: float, accuracy: float, s: float, op: float) -> void:
-	if _max_design_radius <= 0.0 or String(hud_options.get("progress_style", "ring")) != "ring":
+	if _max_design_radius <= 0.0:
 		return
 	# 进度带 + 准度弧 + 头部圆点：四条 AA 弧和两个圆合成一次提交
 	# （每条 AA 折线在引擎里是 3 个 draw，原来这一层光这里就 14 个）。
