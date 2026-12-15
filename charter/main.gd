@@ -2946,13 +2946,23 @@ func _on_storyboard_edited() -> void:
 	_preview._storyboard = board
 	_preview._storyboard_chart = _app.chart
 	_preview._storyboard_dir = dir
+	_preview._storyboard_replaces_background = board.replaces_background(
+		String(_app.chart.metadata.get("background", "")))
 	_preview._sb_waiting_dir = ""
+	_preview._sb_wide_detected = Preview3D._detect_wide(board)
 	_preview._sb_paths.clear()
 	_preview._sb_all_textures_cached = false
 	_preview._sb_priority_ms = INF
 	_preview._sb_sample_ms = -1.0e9
 	_preview._sb_queued_ms = -1.0e9
 	_preview._sb_render_items = []
+	_preview._sb_layer_items.clear()
+	_preview._sb_native_draw = false
+	_preview._sb_layer_indices.clear()
+	_preview._storyboard.warm_native()
+	_preview._build_storyboard_native_draw()
+	_preview._refresh_background_layering()
+	_preview.refresh_storyboard_layers()
 
 
 func _on_storyboard_saved(path: String) -> void:
