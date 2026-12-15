@@ -2957,6 +2957,7 @@ func _on_storyboard_edited() -> void:
 	_preview._sb_queued_ms = -1.0e9
 	_preview._sb_render_items = []
 	_preview._sb_layer_items.clear()
+	_preview._sb_additive_layer_items.clear()
 	_preview._sb_native_draw = false
 	_preview._sb_layer_indices.clear()
 	_preview._storyboard.warm_native()

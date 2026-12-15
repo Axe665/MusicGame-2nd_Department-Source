@@ -30,7 +30,7 @@ const PerfChart = preload("res://tests/perf_chart.gd")
 const STORYBOARD_FIXTURE := "res://tests/fixtures/storyboard"
 
 
-## 在 _draw 里把 3 个 storyboard 图层各画一遍并计时（draw_* 只能在 _draw 内调）。
+## 在 _draw 里把 5 个 storyboard 图层各画一遍并计时（draw_* 只能在 _draw 内调）。
 class StoryboardProbe:
 	extends Control
 	var preview: Preview3D
@@ -40,8 +40,10 @@ class StoryboardProbe:
 	func _draw() -> void:
 		var started := Time.get_ticks_usec()
 		preview.draw_storyboard_background(self)
+		preview.draw_storyboard_additive_background(self)
 		preview.draw_storyboard_front(self)
 		preview.draw_storyboard_overlay(self)
+		preview.draw_storyboard_additive_front(self)
 		total_us += Time.get_ticks_usec() - started
 		draws += 1
 

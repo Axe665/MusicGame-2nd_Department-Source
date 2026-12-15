@@ -264,9 +264,9 @@ func _initialize() -> void:
 		"test_storyboard_editor_copy_flattens_subdirs",
 		"test_storyboard_flip_commands",
 		"test_storyboard_loop_indent_scope",
-		"test_storyboard_scale_vector_multiply",
+		"test_storyboard_scale_vector_overwrite",
 		"test_storyboard_zero_and_nonzero_flags",
-		"test_storyboard_alpha_modulo",
+		"test_storyboard_alpha_clamp",
 		"test_storyboard_move_axis_timeline",
 		"test_storyboard_variables_and_inline_sections",
 		"test_storyboard_trigger_scope",
@@ -277,7 +277,7 @@ func _initialize() -> void:
 		"test_storyboard_canvas_uv_run",
 		"test_storyboard_editor_duplicate_blocks",
 		"test_storyboard_editor_shift_loop_raw",
-		"test_storyboard_osz_merge_and_frames",
+		"test_storyboard_osz_prefers_osb_and_frames",
 		"test_storyboard_overlay_hierarchy",
 		"test_replay_normalized_coords",
 		"test_video_export_frame_total",
@@ -6452,23 +6452,36 @@ Sprite,Background,Centre,"a.png",200,200
 Sprite,Background,Centre,"a.png",300,300
  F,0,0,1000,,0
  F,0,600,1000,,1
+Sprite,Background,Centre,"b.png",400,400
+ P,0,0,1000,A
+ F,0,0,1000,,1
 """)
 	board.build_index()
 	ok(board.has_native_draw(), "native storyboard draw is available")
 	var image := Image.create(2, 2, false, Image.FORMAT_RGBA8)
 	image.fill(Color.WHITE)
 	var texture := ImageTexture.create_from_image(image)
-	var textures: Array = [texture]
-	var sizes := PackedVector2Array([Vector2(2, 2)])
-	var boost := PackedFloat64Array([1.0])
+	var textures: Array = [texture, texture]
+	var sizes := PackedVector2Array([Vector2(2, 2), Vector2(2, 2)])
+	var boost := PackedFloat64Array([1.0, 1.0])
 	ok(board.set_textures(textures, sizes, boost, 1), "textures are uploaded once")
 	var control := Control.new()
 	root.add_child(control)
-	var indices := PackedInt32Array([0, 1, 2])
-	var expected := board.sample_flat(500.0, false).count
-	var drawn := board.draw_layers(control.get_canvas_item(), indices, 500.0, 1.0,
-		Vector2.ZERO, Vector2(640, 480))
-	eq(drawn, expected, "native draw submits every visible sprite in file order")
+	var indices := PackedInt32Array([0, 1, 2, 3])
+	var states := board.sample_flat(500.0, false).states
+	var expected_normal := 0
+	var expected_additive := 0
+	for state: Storyboard.State in states:
+		if state.additive:
+			expected_additive += 1
+		else:
+			expected_normal += 1
+	var drawn := board.draw_layer(control.get_canvas_item(), indices, 500.0, 1.0,
+		Vector2.ZERO, false, Vector2(640, 480))
+	eq(drawn, expected_normal, "native normal layer submits visible normal sprites")
+	var additive := board.draw_layer(control.get_canvas_item(), indices, 500.0, 1.0,
+		Vector2.ZERO, true, Vector2(640, 480))
+	eq(additive, expected_additive, "native additive layer submits only additive sprites")
 	control.queue_free()
 	return true
 
@@ -6938,6 +6951,7 @@ func test_background_brightness_applies() -> bool:
 ## 编辑器保存前会把素材拍平复制到编辑目录；素材放在 sb/ 子目录时也要收进来。
 
 ## P,H / P,V 翻转命令（对照 lazer AdjustOrigin）：翻转 / V 负分量共同决定锚点换边。
+## P,H / P,V 翻转命令：只镜像缩放，不交换锚点（与旧版可见行为一致）。
 func test_storyboard_flip_commands() -> bool:
 	var text := "[Events]\nSprite,Foreground,Centre,\"a.png\",320,240\n P,0,0,1000,H\n P,0,2000,3000,V\n F,0,0,4000,,1\n"
 	var board := Storyboard.parse(text, "t.osb")
@@ -6946,29 +6960,27 @@ func test_storyboard_flip_commands() -> bool:
 	eq((sprite.timeline.get("flip_v", []) as Array).size(), 1, "flip_v is parsed")
 	var state := Storyboard.object_state(sprite, 500.0, 1.0)
 	ok((state["scale"] as Vector2).x < 0.0, "flip_h negates the drawn x scale")
-	ok(bool(state["anchor_h"]), "flip_h swaps the horizontal anchor side")
+	eq(bool(state["anchor_h"]), false, "flip_h does not swap the horizontal anchor")
 	eq(bool(state["anchor_v"]), false, "flip_h leaves the vertical anchor alone")
 	state = Storyboard.object_state(sprite, 1500.0, 1.0)
 	ok((state["scale"] as Vector2).x > 0.0, "nonzero flip_h reverts after its end [start,end)")
-	eq(bool(state["anchor_h"]), false, "anchor reverts with flip_h")
 	state = Storyboard.object_state(sprite, 2500.0, 1.0)
 	ok((state["scale"] as Vector2).y < 0.0, "flip_v negates the drawn y scale")
-	ok(bool(state["anchor_v"]), "flip_v swaps the vertical anchor side")
+	eq(bool(state["anchor_v"]), false, "flip_v does not swap the vertical anchor")
 	state = Storyboard.object_state(sprite, 3000.0, 1.0)
 	ok((state["scale"] as Vector2).y > 0.0, "flip_v ends at [start,end) exclusive")
-	# 锚点换边后屏幕矩形保持不变（TopLeft -> TopRight）。
-	var anchor := Preview3D._storyboard_anchor(0, Vector2(100, 60), true, false)
-	ok(anchor.distance_to(Vector2(100, 0)) < 0.001, "horizontal anchor adjust mirrors the anchor side")
-	# flip XOR negative V scale：两者同时为真时双重镜像抵消。
+	# 翻转与负 V 缩放只叠加符号，不移动锚点。
 	var xor_text := "[Events]\nSprite,Foreground,Centre,\"b.png\",320,240\n V,0,0,, -2,1\n P,0,0,500,H\n F,0,0,1000,,1\n"
 	var xor_board := Storyboard.parse(xor_text, "t.osb")
 	var xor_sprite := xor_board.sprites[0] as Storyboard.Sprite
 	state = Storyboard.object_state(xor_sprite, 250.0, 1.0)
 	ok((state["scale"] as Vector2).x > 0.0, "flip on negative vector scale cancels out")
-	ok(not bool(state["anchor_h"]), "negative vector scale + flip keeps the anchor side")
+	eq(bool(state["anchor_h"]), false, "flip keeps the old anchor side")
 	state = Storyboard.object_state(xor_sprite, 750.0, 1.0)
 	ok((state["scale"] as Vector2).x < 0.0, "negative vector scale mirrors without flip")
-	ok(bool(state["anchor_h"]), "negative vector scale swaps the anchor side")
+	eq(bool(state["anchor_h"]), false, "negative vector scale does not swap the anchor")
+	var anchor := Preview3D._storyboard_anchor(0, Vector2(100, 60))
+	ok(anchor.distance_to(Vector2.ZERO) < 0.001, "flip does not adjust the origin")
 	var out := board.to_osb_text()
 	ok(out.contains("P,0,0,1000,H"), "flip_h writes back as P,H")
 	ok(out.contains("P,0,2000,3000,V"), "flip_v writes back as P,V")
@@ -14588,7 +14600,8 @@ func test_legacy_project_conversion_validation() -> bool:
 
 
 ## S 与 V 相乘，不是互相覆盖（M 也已并入 X/Y 时间线）。
-func test_storyboard_scale_vector_multiply() -> bool:
+## V 会覆盖 S 的两轴缩放（旧版行为）；没有 V 时 S 仍然生效。
+func test_storyboard_scale_vector_overwrite() -> bool:
 	var text := """[Events]
 Sprite,Foreground,Centre,"a.png",320,240
  S,0,0,1000,2,4
@@ -14598,15 +14611,18 @@ Sprite,Foreground,Centre,"a.png",320,240
 	var board := Storyboard.parse(text, "t.osb")
 	var sprite := board.sprites[0] as Storyboard.Sprite
 	var early := Storyboard.object_state(sprite, 0.0, 1.0)
-	ok((early["scale"] as Vector2).distance_to(Vector2(4, 6)) < 0.001,
-		"S and V multiply at their start values")
+	ok((early["scale"] as Vector2).distance_to(Vector2(2, 3)) < 0.001,
+		"V overwrites S at its start value")
 	var mid := Storyboard.object_state(sprite, 500.0, 1.0)
-	var expected := Vector2(3.0, 3.0) * Vector2(3.0, 4.0)
-	ok((mid["scale"] as Vector2).distance_to(expected) < 0.001,
-		"S and V multiply while interpolating")
+	ok((mid["scale"] as Vector2).distance_to(Vector2(3, 4)) < 0.001,
+		"V overwrites S while interpolating")
+	var s_only := Storyboard.parse("[Events]\nSprite,Foreground,Centre,\"b.png\",320,240\n S,0,0,1000,1,3\n F,0,0,1000,,1\n", "t.osb")
+	var scale := (Storyboard.object_state(s_only.sprites[0] as Storyboard.Sprite, 500.0, 1.0)["scale"] as Vector2)
+	ok(scale.distance_to(Vector2(2, 2)) < 0.001, "S still applies when no V is present")
 	return true
 
 
+## 零时长 P 命令整段生命周期生效；有时长的是 [start,end) 并在结束后恢复。
 ## 零时长 P 命令整段生命周期生效；有时长的是 [start,end) 并在结束后恢复。
 func test_storyboard_zero_and_nonzero_flags() -> bool:
 	var text := """[Events]
@@ -14625,11 +14641,11 @@ Sprite,Overlay,Centre,"b.png",320,240
 		"zero-duration P,A applies before its start for the whole lifetime")
 	eq(bool(Storyboard.object_state(permanent, 2500.0, 1.0)["additive"]), true,
 		"zero-duration P,A stays after its start")
-	eq(bool(Storyboard.object_state(permanent, 1000.0, 1.0)["anchor_h"]), true,
+	ok((Storyboard.object_state(permanent, 1000.0, 1.0)["scale"] as Vector2).x < 0.0,
 		"nonzero P,H is active at start")
-	eq(bool(Storyboard.object_state(permanent, 1500.0, 1.0)["anchor_h"]), true,
+	ok((Storyboard.object_state(permanent, 1500.0, 1.0)["scale"] as Vector2).x < 0.0,
 		"nonzero P,H is active inside [start,end)")
-	eq(bool(Storyboard.object_state(permanent, 2000.0, 1.0)["anchor_h"]), false,
+	ok((Storyboard.object_state(permanent, 2000.0, 1.0)["scale"] as Vector2).x > 0.0,
 		"nonzero P,H reverts at end")
 	var timed := board.sprites[1] as Storyboard.Sprite
 	eq(bool(Storyboard.object_state(timed, 999.0, 1.0)["additive"]), false,
@@ -14640,15 +14656,16 @@ Sprite,Overlay,Centre,"b.png",320,240
 		"nonzero P,A is on just before end")
 	eq(bool(Storyboard.object_state(timed, 2000.0, 1.0)["additive"]), false,
 		"nonzero P,A reverts to normal blending at end")
-	eq(bool(Storyboard.object_state(timed, 0.0, 1.0)["anchor_v"]), true,
+	ok((Storyboard.object_state(timed, 0.0, 1.0)["scale"] as Vector2).y < 0.0,
 		"zero-duration P,V applies for the whole lifetime")
-	eq(bool(Storyboard.object_state(timed, 2999.0, 1.0)["anchor_v"]), true,
+	ok((Storyboard.object_state(timed, 2999.0, 1.0)["scale"] as Vector2).y < 0.0,
 		"zero-duration P,V stays active after its timestamp")
 	return true
 
 
 ## Alpha > 1 时 lazer 会 %= 1；2.0 变成 0（不可见）。
-func test_storyboard_alpha_modulo() -> bool:
+## Alpha > 1 钳到 1（旧版行为），不会变成不可见。
+func test_storyboard_alpha_clamp() -> bool:
 	var text := """[Events]
 Sprite,Background,Centre,"a.png",320,240
  F,0,0,1000,2,2
@@ -14656,12 +14673,12 @@ Sprite,Background,Centre,"b.png",320,240
  F,0,0,1000,1.5,1.5
 """
 	var board := Storyboard.parse(text, "t.osb")
-	eq(board.sample(500.0).size(), 1, "alpha 2.0 becomes 0 and is culled")
 	var items := board.sample(500.0)
-	if items.size() == 1:
-		near(float(items[0]["alpha"]), 0.5, 0.001, "alpha 1.5 becomes 0.5")
+	eq(items.size(), 2, "alpha > 1 clamps to 1 and both sprites stay visible")
+	for item in items:
+		near(float(item["alpha"]), 1.0, 0.001, "alpha > 1 clamps to 1")
 	var state := Storyboard.object_state(board.sprites[0] as Storyboard.Sprite, 500.0, 2.0)
-	near(float(state["alpha"]), 0.0, 0.001, "object_state normalizes alpha > 1")
+	near(float(state["alpha"]), 1.0, 0.001, "object_state clamps alpha > 1")
 	return true
 
 
@@ -14791,6 +14808,7 @@ func test_storyboard_no_segment_cap() -> bool:
 
 
 ## 动画帧路径、帧计时基于最早 transform 时间、旧格式延迟修正与素材引用。
+## 动画帧路径、帧计时基于最早 transform 时间、旧格式延迟修正、素材引用与缺帧回退。
 func test_storyboard_animation_frames() -> bool:
 	eq(Storyboard.frame_path("sb/anim.png", 2), "sb/anim2.png",
 		"animation frame path inserts the frame number before the extension")
@@ -14814,9 +14832,31 @@ Animation,Foreground,Centre,"once.png",10,10,3,100,1
 	var paths := board.texture_paths()
 	ok(paths.has("sb/anim0.png") and paths.has("sb/anim2.png") and paths.has("once2.png"),
 		"texture paths include every animation frame")
+	ok(paths.has("sb/anim.png"), "base image keeps a texture slot for missing-frame fallback")
 	ok(board.referenced_files.has("sb/anim0.png") and board.referenced_files.has("once2.png"),
 		"referenced_files includes animation frames for import")
+	ok(board.referenced_files.has("sb/anim.png"), "base image is referenced as fallback")
 	eq(anim.texture_slots.size(), 3, "each animation frame gets a texture slot")
+	ok(anim.base_texture_index >= 0, "animation records a base-image fallback slot")
+	# 缺帧时回退到基础图，帧文件存在时使用帧图。
+	var dir := "user://sb_anim_fallback_test"
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir))
+	var base_file := FileAccess.open(dir + "/anim.png", FileAccess.WRITE)
+	base_file.store_string("x")
+	base_file.close()
+	Preview3D.clear_asset_path_cache()
+	eq(Preview3D.storyboard_frame_asset_path(dir, "anim.png", true, 0), dir + "/anim.png",
+		"missing animation frame falls back to the base image")
+	var frame_file := FileAccess.open(dir + "/anim1.png", FileAccess.WRITE)
+	frame_file.store_string("x")
+	frame_file.close()
+	Preview3D.clear_asset_path_cache()
+	eq(Preview3D.storyboard_frame_asset_path(dir, "anim.png", true, 1), dir + "/anim1.png",
+		"existing animation frame is loaded from its frame path")
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(dir + "/anim1.png"))
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(dir + "/anim.png"))
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(dir))
+	Preview3D.clear_asset_path_cache()
 	# 格式 v5 的动画帧延时修正。
 	var legacy := Storyboard.parse("osu file format v5\n[Events]\nAnimation,Foreground,Centre,\"a.png\",0,0,2,100,0\n", "old.osu", 5)
 	var legacy_anim := legacy.sprites[0] as Storyboard.Sprite
@@ -14826,15 +14866,19 @@ Animation,Foreground,Centre,"once.png",10,10,3,100,1
 
 
 ## 颜色辅助：不再把白点变黑、不再把加色压到 0.35；加色用负 alpha 标记。
+## 颜色辅助：恢复旧版 2x2 近白小图染黑与加色 0.35 压暗。
 func test_storyboard_colour_and_blend_helpers() -> bool:
-	var white := Preview3D.storyboard_item_colour(Color.WHITE, 1.0, true,
+	var px := Preview3D.storyboard_item_colour(Color.WHITE, 1.0, true,
 		Vector2(2, 2), Vector2(2000, 2000), Vector2(640, 480))
-	ok(white.r > 0.99 and white.g > 0.99 and white.b > 0.99, "near-white small sprite stays white")
-	near(white.a, 1.0, 0.001, "additive keeps full alpha (no 0.35 dimming)")
-	var additive := Preview3D.storyboard_draw_colour(white, true)
-	near(additive.a, -1.0, 0.001, "additive is encoded as negative alpha for the premultiplied shader")
-	var normal := Preview3D.storyboard_draw_colour(white, false)
-	near(normal.a, 1.0, 0.001, "normal sprite keeps positive alpha")
+	ok(px.r < 0.01 and px.g < 0.01 and px.b < 0.01, "near-white small sprite scaled large is blackened")
+	near(px.a, 0.35, 0.001, "additive alpha is dimmed to 35%")
+	var normal := Preview3D.storyboard_item_colour(Color.WHITE, 1.0, false,
+		Vector2(100, 100), Vector2(100, 100), Vector2(640, 480))
+	ok(normal.r > 0.99 and normal.g > 0.99 and normal.b > 0.99, "large white sprite stays white")
+	near(normal.a, 1.0, 0.001, "normal sprite keeps full alpha")
+	var additive := Preview3D.storyboard_item_colour(Color(0.5, 0.5, 0.5, 1), 1.0, true,
+		Vector2(100, 100), Vector2(100, 100), Vector2(640, 480))
+	near(additive.a, 0.35, 0.001, "additive alpha multiplier is applied to colours too")
 	return true
 
 
@@ -14927,7 +14971,8 @@ Sprite,Foreground,TopLeft,"a.png",0,0
 
 
 ## .osz 里 .osu 内联事件与共享 .osb 合并；动画帧素材也会复制。
-func test_storyboard_osz_merge_and_frames() -> bool:
+## .osz 里存在 .osb 时只用 .osb（不再合并内联 [Events]）；动画帧素材仍会复制。
+func test_storyboard_osz_prefers_osb_and_frames() -> bool:
 	var path := "user://osz_story_merge.osz"
 	var packer := ZIPPacker.new()
 	if packer.open(path) != OK:
@@ -14975,7 +15020,7 @@ Animation,Foreground,Centre,"anim.png",10,10,2,100,1
 		packer.close_file()
 	packer.close()
 	var imported := OsuIO.import_osz(path, 0)
-	ok(not imported.is_empty(), "merged storyboard osz imports")
+	ok(not imported.is_empty(), "storyboard osz imports")
 	if imported.is_empty():
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
 		return false
@@ -14983,13 +15028,16 @@ Animation,Foreground,Centre,"anim.png",10,10,2,100,1
 	var sb_dir := String(chart.metadata.get("storyboard", ""))
 	ok(not sb_dir.is_empty(), "storyboard dir recorded")
 	var board := Storyboard.load_file(sb_dir.path_join("storyboard.osb"))
-	ok(board != null, "saved merged storyboard loads")
+	ok(board != null, "saved storyboard loads")
 	if board != null:
-		eq(board.sprites.size(), 3, "inline and shared storyboard sprites both survive")
-		var inline_sprite := board.sprites[0] as Storyboard.Sprite
-		ok((board.sprites[1] as Storyboard.Sprite).path == "shared.png",
-			"primary .osu inline events come before shared .osb")
-		ok(inline_sprite.pos.x == 123.0, "variables in inline storyboard resolve")
+		eq(board.sprites.size(), 2, "only the shared .osb storyboard is used when present")
+		eq((board.sprites[0] as Storyboard.Sprite).path, "shared.png", "shared .osb sprite is kept")
+		ok((board.sprites[1] as Storyboard.Sprite).animation, "shared .osb animation is kept")
+		var has_inline := false
+		for sprite in board.sprites:
+			if (sprite as Storyboard.Sprite).path == "inline.png":
+				has_inline = true
+		ok(not has_inline, "inline [Events] is ignored when a .osb exists")
 	ok(FileAccess.file_exists(sb_dir.path_join("anim0.png"))
 		and FileAccess.file_exists(sb_dir.path_join("anim1.png")),
 		"animation frame files are copied during import")
@@ -15001,24 +15049,30 @@ Animation,Foreground,Centre,"anim.png",10,10,2,100,1
 
 
 ## Overlay 节点必须挂在 _overlay 里 HUD 之前（高于 playfield、低于 HUD）。
+## 整张故事板（含 Overlay 与加色层）都垫在 3D 判定环/2D 判定层/音符下面（旧版行为）。
 func test_storyboard_overlay_hierarchy() -> bool:
 	var preview := Preview3D.new()
 	preview._build_layers()
+	var viewport_index: int = preview._viewport_container.get_index()
+	var clips := [
+		preview._storyboard_bg_clip,
+		preview._storyboard_add_bg_clip,
+		preview._storyboard_fg_clip,
+		preview._storyboard_top_clip,
+		preview._storyboard_add_fg_clip,
+	]
+	for clip in clips:
+		ok(clip != null, "storyboard clip exists")
+		if clip != null:
+			ok((clip as Control).get_parent() == preview, "storyboard clip stays under the preview root")
+			ok((clip as Control).get_index() < viewport_index,
+				"storyboard clip draws below the 3D playfield and notes")
 	var top: Control = preview._storyboard_top_clip
-	ok(top != null, "overlay storyboard clip exists")
-	if top != null:
-		ok(top.get_parent() == preview._overlay, "overlay storyboard is inside the playfield overlay tree")
-		var hud: Control = preview._layer_nodes.get("hud_live")
-		if hud != null and top.get_parent() != null:
-			ok(top.get_index() < hud.get_index(), "storyboard overlay draws below HUD")
-		var fx: Control = preview._layer_nodes.get("fx")
-		if fx != null:
-			ok(top.get_index() < fx.get_index(),
-				"judgement labels and hit fx draw above the storyboard overlay")
-	var bg: Control = preview._storyboard_bg_clip
-	if bg != null:
-		ok(bg.get_parent() == preview, "background storyboard stays below the playfield")
-		ok(bg.get_index() < preview._viewport_container.get_index(),
-			"background storyboard is below the 3D playfield")
+	if top != null and preview._overlay != null:
+		var inside_overlay := false
+		for child in preview._overlay.get_children():
+			if child == top:
+				inside_overlay = true
+		ok(not inside_overlay, "storyboard overlay is not above the 2D playfield overlay")
 	preview.queue_free()
 	return true

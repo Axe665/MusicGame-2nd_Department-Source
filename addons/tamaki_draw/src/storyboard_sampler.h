@@ -48,6 +48,7 @@ private:
 		Vector2 base;
 		int origin = 0;
 		int texture_index = -1;
+		int base_texture_index = -1;
 		bool has_commands = false;
 		bool has_alpha = false;
 		double start_time = 0.0;
@@ -120,9 +121,7 @@ public:
 			const PackedVector2Array &p_uv_pos = PackedVector2Array(),
 			const PackedVector2Array &p_uv_size = PackedVector2Array());
 	// 直接向 CanvasItem 提交一层故事板：C++ 里完成求值、剔除、变换和贴图。
-	// 顶点颜色 alpha 为负表示 P,A 加色，配合预乘混合着色器保持同层文件顺序。
-	int draw_layers(const RID &p_canvas, const PackedInt32Array &p_indices, double p_ms,
-			real_t p_field_scale, Vector2 p_field_offset, Vector2 p_view_size);
+	// additive_only=true 只画 P,A 加色层（旧版普通层/加色层分开绘制）。
 	int draw_layer(const RID &p_canvas, const PackedInt32Array &p_indices, double p_ms,
 			real_t p_field_scale, Vector2 p_field_offset, bool p_additive_only,
 			Vector2 p_view_size);
