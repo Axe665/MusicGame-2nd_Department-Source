@@ -232,6 +232,8 @@ var storyboard_fit := false
 ## storyboard 采样按 30Hz 走（60fps 下每帧重算 700+ 对象太贵），中间帧复用同一份结果。
 ## 故事板每帧都重采样，间隔跟「画质 → 帧率上限」：60/120 跟满，144/240/vsync/不限封顶 120。
 var _sb_sample_interval := 1000.0 / 60.0
+var _refresh_hz := 0.0
+var _refresh_hz_ms := -1
 ## 0 = 跟随帧率上限；视频导出设成导出 fps，保证每一帧都重采样。
 var storyboard_sample_hz := 0
 var _sb_sample_ms := -1.0e9
@@ -1338,7 +1340,8 @@ func _process(_delta: float) -> void:
 		_video_load_failed = false
 		_last_fit_key = ""
 		_last_mesh_key = ""
-	_update_mouse_tilt(_delta)
+	var local_mouse := auto_cursor if auto_cursor.is_finite() else get_local_mouse_position()
+	_update_mouse_tilt(_delta, local_mouse)
 	_update_hud_bake()
 	var track_lights_live := false
 	for i in range(_track_press_flashes.size() - 1, -1, -1):
@@ -1435,7 +1438,7 @@ func _process(_delta: float) -> void:
 	else:
 		_glow_material.albedo_color = Color(0.37, 0.92, 0.86, glow_alpha)
 	if playtest_mode:
-		mouse_screen = auto_cursor if auto_cursor.is_finite() else get_local_mouse_position()
+		mouse_screen = local_mouse
 		mouse_inside = true
 		var perf_now := Time.get_ticks_usec()
 		if _perf_since_usec == 0:
@@ -1480,7 +1483,9 @@ func _process(_delta: float) -> void:
 		# HUD 跟场景同帧重画，但只有显示值真的变了才重画：数值在变化的当帧就刷新，
 		# 静止帧不再白算两条弧和文字。连击走单独的 combo 层，仍然同帧。
 		# 试玩还会在写完 HUD 值之后自己调一次（判定发生在 _process 之后，只靠这里会晚一帧）。
-		invalidate_hud_if_changed(chart, t)
+		if not playtest_mode:
+			# 试玩由 Playtest._update_hud_state 在判定更新后统一刷新，避免同帧算两次键。
+			invalidate_hud_if_changed(chart, t)
 		_perf_frames += 1
 		if chart != null:
 			var bars_t := Time.get_ticks_usec()
@@ -1525,18 +1530,34 @@ func _pair_at(chart: Chart, beat: float) -> Dictionary:
 	return _pair_cache
 
 
+var _mesh_key_chart: Chart = null
+var _mesh_key_beat := NAN
+var _mesh_key_version := -1
+var _mesh_key_shape := ""
+var _mesh_key_value := ""
+
+
 func _mesh_key(chart: Chart, beat: float) -> String:
 	# 关键帧模型：缓存键取“当前在哪两个形状之间 + 插值进度”。
 	# 少了 p，形变期间键值不变，环网格就永远停在基础形状上。
 	# ring_version 跟着形状顶点/镜头编辑走，拖边界时 Path 投影也要重算。
+	# 每帧有 3-4 处查同一个键，缓存住避免重复拼字符串。
+	if chart == _mesh_key_chart and beat == _mesh_key_beat and chart.ring_version == _mesh_key_version 			and chart.default_shape_id == _mesh_key_shape:
+		return _mesh_key_value
 	var pair := _pair_at(chart, beat)
 	if pair.is_empty():
-		return "%d:base:%s" % [chart.ring_version, chart.default_shape_id]
-	var from_shape: BoundaryShape = pair.get("from")
-	var to_shape: BoundaryShape = pair.get("to")
-	var from_id := from_shape.id if from_shape != null else "?"
-	var to_id := to_shape.id if to_shape != null else "?"
-	return "%d:%s>%s:%.4f" % [chart.ring_version, from_id, to_id, float(pair.get("p", 0.0))]
+		_mesh_key_value = "%d:base:%s" % [chart.ring_version, chart.default_shape_id]
+	else:
+		var from_shape: BoundaryShape = pair.get("from")
+		var to_shape: BoundaryShape = pair.get("to")
+		var from_id := from_shape.id if from_shape != null else "?"
+		var to_id := to_shape.id if to_shape != null else "?"
+		_mesh_key_value = "%d:%s>%s:%.4f" % [chart.ring_version, from_id, to_id, float(pair.get("p", 0.0))]
+	_mesh_key_chart = chart
+	_mesh_key_beat = beat
+	_mesh_key_version = chart.ring_version
+	_mesh_key_shape = chart.default_shape_id
+	return _mesh_key_value
 
 
 func _update_3d_mode(animate: bool, changed: bool) -> void:
@@ -1558,11 +1579,10 @@ func clear_mouse_tilt() -> void:
 	_tilt_target = Vector2.ZERO
 
 
-func _update_mouse_tilt(delta: float) -> void:
+func _update_mouse_tilt(delta: float, local: Vector2) -> void:
 	var amount := 7.0 if playtest_mode else MOUSE_TILT_DEGREES
 	# 导出回放时没有真实鼠标：用注入的回放光标，否则会跟着窗口鼠标乱抖。
 	var from_auto := auto_cursor.is_finite()
-	var local := auto_cursor if from_auto else get_local_mouse_position()
 	var bounds := size
 	if from_auto and auto_cursor_bounds.x > 1.0 and auto_cursor_bounds.y > 1.0:
 		bounds = auto_cursor_bounds
@@ -3168,7 +3188,8 @@ func _ensure_avg_radius(chart: Chart, beat: float) -> float:
 	# 相机还没进场景（测试/重建途中）时 project_u 会报错，先保留上次的值。
 	if _camera != null and not _camera.is_inside_tree():
 		return _avg_radius_cache
-	var average_key := "%s|%s|%.0f|%.0f|%d|%d" % [_mesh_key(chart, beat), _last_view_key,
+	var mesh_key := _mesh_key(chart, beat)
+	var average_key := "%s|%s|%.0f|%.0f|%d|%d" % [mesh_key, _last_view_key,
 		size.x, size.y, chart.note_version, chart.ring_version]
 	if average_key != _avg_radius_key:
 		_avg_radius_key = average_key
@@ -4540,8 +4561,13 @@ func _storyboard_sample_interval() -> float:
 	var cap := int(Engine.max_fps)
 	if cap <= 0:
 		# 不限帧/垂直同步：跟显示器刷新率走，别让故事板比音符慢半拍。
-		var hz := DisplayServer.screen_get_refresh_rate()
-		cap = int(roundf(hz)) if hz >= 30.0 else 120
+		# 每帧查刷新率在 X11 上要一次往返（实测 >0.1ms/帧），缓存 2 秒足够。
+		var now := Time.get_ticks_msec()
+		if _refresh_hz_ms < 0 or now - _refresh_hz_ms >= 2000:
+			_refresh_hz_ms = now
+			var hz := DisplayServer.screen_get_refresh_rate()
+			_refresh_hz = hz if hz >= 30.0 else 120.0
+		cap = int(roundf(_refresh_hz))
 	cap = clampi(cap, 30, 240)
 	return 1000.0 / float(cap)
 
