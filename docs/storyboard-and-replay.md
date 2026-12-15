@@ -23,7 +23,7 @@
 
 ### 绘制
 
-- **图层顺序**：Video / Background / Fail / Pass / Foreground 画在 3D 判定环和音符的**下面**；**Overlay 画在判定环/音符之上、HUD 之下**（对齐 lazer）。ReDIVE 这类带上下遮幅的故事板不会把环切掉，Overlay 也不会盖住判定字和光标。
+- **图层顺序**：Video / Background / Fail / Pass / Foreground 画在 3D 判定环和音符的**下面**；**Overlay 画在判定环/音符之上、命中特效/判定字和 HUD 之下**（对齐 lazer；判定字永远压过 Overlay）。ReDIVE 这类带上下遮幅的故事板不会把环切掉，Overlay 也不会盖住判定字和光标。
 - **Fail / Pass**：没有血量系统，按“始终通过”处理：**Pass 层显示，Fail 层隐藏**（试玩和编辑器画布一致）。
 - **同层混合顺序**：同一图层里的普通与 `P,A` 加色 sprite 始终按文件顺序绘制，不再拆成普通层 + 加色层重排。渲染节点用预乘混合着色器，顶点颜色 alpha 的正负区分普通 / 加色。
 - **加色混合**：`P,A` 是真正的加法混合，不再统一压到 35% alpha；不再把 2×2 近白小图当遮幅染黑。

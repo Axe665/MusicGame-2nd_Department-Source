@@ -1366,6 +1366,14 @@ func test_judge_label_geometry() -> bool:
 	var fallback := Preview3D.judge_label_anchor(center, center, 100.0, 20.0, true)
 	near(fallback.x, 800.0, 0.5, "center fallback keeps x")
 	near(fallback.y, 330.0, 0.5, "center fallback uses ring radius and points up")
+	# 环内/外按真实判定环半径，不按音符落点半径（Path 内圈也不会留在环内）。
+	var inner_note := Preview3D.judge_label_anchor(Vector2(1000, 450), center, 450.0, 30.0, true, 0.0, 450.0)
+	near(inner_note.x, 1280.0, 0.5, "ring-out uses the real ring radius even for an inner note")
+	var outer_note := Preview3D.judge_label_anchor(Vector2(1300, 450), center, 450.0, 30.0, false, 0.0, 450.0)
+	near(outer_note.x, 1220.0, 0.5, "ring-in uses the real ring radius even outside it")
+	var centered := Preview3D.center_judge_label_pos(Vector2(1600, 900), 120.0, 26, 12, true)
+	near(centered.x, 740.0, 0.001, "center mode centers the main label on screen x")
+	near(centered.y, 456.0, 0.001, "center mode centers the main+detail block on screen y")
 	near(Preview3D.label_origin(Vector2(10.0, 40.0), 12.0).y, 28.0, 0.001,
 		"judge text subtracts the line ascent to match draw_string baseline")
 	return true
@@ -10203,6 +10211,9 @@ func test_hit_pop_shapes() -> bool:
 		eq(pop["center"], band[band.size() / 2], "the pop center sits on the arc-band midpoint")
 	ok(Preview3D.band_pop_center(PackedVector2Array([Vector2(0, 0), Vector2(10, 2), Vector2(20, 0)])) == Vector2(10, 2),
 		"the pop center picks the middle sample, not the chord average")
+	var odd_center := Preview3D.band_pop_center(PackedVector2Array([
+		Vector2(0, 0), Vector2(10, 0), Vector2(20, 0), Vector2(30, 0)]))
+	near(odd_center.x, 15.0, 0.001, "odd sample counts interpolate to the true arc midpoint")
 	center_view.queue_free()
 	return true
 
@@ -15000,6 +15011,10 @@ func test_storyboard_overlay_hierarchy() -> bool:
 		var hud: Control = preview._layer_nodes.get("hud_live")
 		if hud != null and top.get_parent() != null:
 			ok(top.get_index() < hud.get_index(), "storyboard overlay draws below HUD")
+		var fx: Control = preview._layer_nodes.get("fx")
+		if fx != null:
+			ok(top.get_index() < fx.get_index(),
+				"judgement labels and hit fx draw above the storyboard overlay")
 	var bg: Control = preview._storyboard_bg_clip
 	if bg != null:
 		ok(bg.get_parent() == preview, "background storyboard stays below the playfield")

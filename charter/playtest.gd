@@ -2827,7 +2827,9 @@ func _judge_all(ms: float, beat: float) -> void:
 			# 带轨迹 Path 的头判已经进过分母，这里补 MISS 不能再加一次。
 			var head_counted: bool = note.type == "path" and note.show_trail \
 				and bool(note_state.get("head_judged", false))
-			_settle(note, "MISS", INF, 1, "", -1.0, true, 0.0, true, "MISS", not head_counted)
+			# 头判已经记过分母和结算条时，catch-up 只补尾 MISS 权重，不再记第二条。
+			_settle(note, "MISS", INF, 1, "", -1.0, true, 0.0, true, "MISS",
+				not head_counted, not head_counted)
 			if i == _judge_from:
 				_judge_from += 1
 			continue
@@ -2886,7 +2888,8 @@ func _judge_seek(note: Note, ms: float, beat: float) -> void:
 		if narrow:
 			_preview.add_track_hit(note.angle, color, note.seek_width())
 		_pulse_at(note.angle if narrow else 0.0, beat, color, tier,
-			note.seek_width() if narrow else 360.0, "seek", _timing_detail(error, tier), hit_point)
+			note.seek_width() if narrow else 360.0, "seek", _timing_detail(error, tier), hit_point,
+			{"follow": "angle", "u": note.angle / 360.0} if narrow else {"follow": "center"})
 		_play_hit("bell", randf_range(0.98, 1.02))
 		_add_log("Seek #%d %s" % [note.id, tier])
 		return
@@ -2895,7 +2898,8 @@ func _judge_seek(note: Note, ms: float, beat: float) -> void:
 		_settle(note, "MISS", INF)
 		var miss_point: Vector2 = _preview.seek_screen(note, beat) if narrow else _preview.project_design(Vector2.ZERO)
 		_pulse_at(note.angle if narrow else 0.0, beat, UITheme.RED, "MISS",
-			note.seek_width() if narrow else 360.0, "seek", "", miss_point)
+			note.seek_width() if narrow else 360.0, "seek", "", miss_point,
+			{"follow": "angle", "u": note.angle / 360.0} if narrow else {"follow": "center"})
 		_add_log("MISS Seek #%d @ %.0fms" % [note.id, target])
 		# 这颗已经结束：窗口内的滚轮格不能再留给下一颗（蹭键的另一条路径）。
 		# 但最后 120ms 里可能是下一颗的起手格，留着。
@@ -3042,8 +3046,10 @@ func _judge_tap_path(note: Note, ms: float, beat: float) -> void:
 		state["tail_judged"] = true
 		state["head_hit"] = false
 		_settle(note, "MISS", INF)
+		var miss_head: Vector2 = _preview.note_head_screen(note, beat)
 		_pulse_at(note.path_head_angle(), beat, UITheme.RED, "MISS", note.arc_width(),
-			"tap", "", Vector2.INF, {}, Preview3D.PATH_BURST_SEC)
+			"path", "", miss_head, {"follow": "path", "local": note.path_local_at(0.0)},
+			Preview3D.PATH_BURST_SEC)
 		_add_log("PATH #%d HEAD MISS (tap-like)" % note.id)
 		_preview.set_path_head_state(note.id, false, beat)
 		return
@@ -3132,7 +3138,8 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 				_settle(note, "MISS", INF, 1, "", -1.0, false,
 					0.5 * _tier_weight("MISS"), true, "MISS", true)
 				_pulse_at(note.path_head_angle(), beat, UITheme.RED, "MISS", note.arc_width(),
-					"tap", "", Vector2.INF, {}, Preview3D.PATH_BURST_SEC)
+					"path", "", head_point, {"follow": "path", "local": note.path_local_at(0.0)},
+					Preview3D.PATH_BURST_SEC)
 				_add_log("PATH #%d HEAD MISS" % note.id)
 				_preview.set_path_head_state(note.id, false, beat)
 				state["head_judged"] = true
@@ -3188,8 +3195,10 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 			"LOST": _path_lost += 1
 		_add_log("PATH #%d %s" % [note.id, status])
 		var status_color := UITheme.MINT if status == "FULL" else (UITheme.AMBER if status == "FRAY" else UITheme.RED)
+		var tail_point_now: Vector2 = _preview.path_point(note, note.duration(), beat)
 		_pulse_at(note.tail_angle, beat, status_color, status, note.tail_width, "path",
-			"", Vector2.INF, {}, Preview3D.PATH_BURST_SEC)
+			"", tail_point_now, {"follow": "path", "local": note.path_tail_local()},
+			Preview3D.PATH_BURST_SEC)
 		state["done"] = true
 	# The guide ball follows music time; confirmed input alone erases arrows.
 	# 判定组只决定是否有效；画面上按连续投影 + 100ms 缓动推进。
@@ -3475,7 +3484,8 @@ func _judge_bell(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 			state["armed"] = true
 			var lock: Dictionary = _preview.bell_screen(note, beat)
 			if not lock.is_empty():
-				_preview.add_hit_pulse(lock["center"], UITheme.KEY_YELLOW, "", "lock")
+				_preview.add_hit_pulse(lock["center"], note.resolved_color(chart, UITheme.KEY_YELLOW),
+					"", "lock", "", {"follow": "bell", "id": note.id})
 	# 金键只判“到线时是否在场”：锁上就 PERFECT，不再按最近接触时刻分档。
 	if bool(state.get("armed", false)) and ms < target:
 		return
@@ -3489,7 +3499,8 @@ func _judge_bell(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 		var bell: Dictionary = _preview.bell_screen(note, beat)
 		if not bell.is_empty():
 			var bell_color: Color = note.resolved_color(chart, UITheme.KEY_YELLOW)
-			_preview.add_hit_pulse(bell["center"], bell_color, tier, "bell")
+			_preview.add_hit_pulse(bell["center"], bell_color, tier, "bell", "",
+				{"follow": "bell", "id": note.id})
 		# 结算发生在判定线上，声音天然和音乐对齐。
 		_play_hit("bell", randf_range(0.99, 1.01))
 		_add_log("BELL #%d %s" % [note.id, tier])
@@ -3499,7 +3510,8 @@ func _judge_bell(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 		_settle(note, "MISS", INF)
 		var missed: Dictionary = _preview.bell_screen(note, beat)
 		if not missed.is_empty():
-			_pulse_at(note.angle, beat, UITheme.RED, "MISS", note.bell_width(), "tap", "", missed["center"])
+			_pulse_at(note.angle, beat, UITheme.RED, "MISS", note.bell_width(), "tap", "",
+				missed["center"], {"follow": "bell", "id": note.id})
 		_add_log("MISS Bell #%d @%.0fms" % [note.id, target])
 
 
@@ -3689,9 +3701,13 @@ func _pulse_at(angle_degrees: float, beat: float, color: Color, label: String, _
 	if _preview == null:
 		return
 	var p := screen_point
-	if not (p.is_finite() and p.x < 1.0e9):
+	var has_screen := p.is_finite() and p.x < 1.0e9
+	if not has_screen:
 		p = _preview.project_u(fposmod(angle_degrees, 360.0) / 360.0, beat)
 	if p.is_finite() and p.x < 1.0e9:
+		# 没显式给 follow 时，判定字/爆点跟随当前环倾斜与形变。
+		if follow.is_empty() and not has_screen:
+			follow = {"follow": "angle", "u": fposmod(angle_degrees, 360.0) / 360.0}
 		var show_label := Preview3D.judge_label_visible(label,
 			String(_preview.hud_options.get("judge_filter", "all")))
 		# 「命中特效 = 关」而且这颗不进判定字时不必塞脉冲：免得把 20 条预算吃满。

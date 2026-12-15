@@ -1182,7 +1182,8 @@ func _build_layers() -> void:
 	_storyboard_top_clip.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_storyboard_top_clip.clip_contents = true
 	_overlay.add_child(_storyboard_top_clip)
-	_overlay.move_child(_storyboard_top_clip, (_layer_nodes["hud_live"] as Control).get_index())
+	# Overlay 在音符/判定环之上，但在命中特效/判定字（fx）之下：故事板不能盖住判定字。
+	_overlay.move_child(_storyboard_top_clip, (_layer_nodes["fx"] as Control).get_index())
 	_storyboard_top = _make_storyboard_draw(_storyboard_top_clip, "StoryboardOverlay",
 		"storyboard_overlay", storyboard_blend_material())
 
@@ -8169,10 +8170,14 @@ func add_hit_pulse(point: Vector2, color: Color, label: String = "HIT", kind: St
 	if not _valid_point(point):
 		return
 	# 同一位置连续判定时把文字错开，避免完全叠在一起。
+	# 被判定字过滤隐藏的旧脉冲不占位，否则可见字会被不可见字推歪。
 	var stack := 0
+	var judge_filter := String(hud_options.get("judge_filter", "all"))
 	if kind != "lock" and not label.is_empty():
 		for other in _pulses:
 			if not is_hit_fx_pulse(other):
+				continue
+			if not judge_label_visible(String(other.get("label", "")), judge_filter):
 				continue
 			if (other["pos"] as Vector2).distance_to(point) < 56.0:
 				stack += 1
@@ -8184,9 +8189,17 @@ func add_hit_pulse(point: Vector2, color: Color, label: String = "HIT", kind: St
 		"scale": tier_fx_scale(label),
 		"label_y": float(stack % 3) * 22.0,
 	})
-	# 特效预算：密集段最多同时保留 20 个脉冲，超出丢最旧的。
+	# 特效预算：密集段最多同时保留 20 个脉冲。锁定环没有判定字，
+	# 先丢它，别让 Bell 连打把还没显示完的判定字挤掉。
 	while _pulses.size() > 20:
-		_pulses.pop_front()
+		var evict := -1
+		for i in _pulses.size():
+			if String((_pulses[i] as Dictionary).get("kind", "")) == "lock":
+				evict = i
+				break
+		if evict < 0:
+			evict = 0
+		_pulses.remove_at(evict)
 	if _overlay != null:
 		_redraw_all()
 
@@ -8220,9 +8233,34 @@ static func tier_fx_scale(label: String) -> float:
 	return 1.0
 
 
-## 弧带放大中心取环上的弧中点，不能取所有采样点的均值（那是弦中点，落在环内）。
+## 弧带放大中心取环上的弧长中点，不能取所有采样点的均值（那是弦中点，落在环内）。
+## 采样数为奇数时 points[size/2] 会偏半格，这里按折线长度插值到真正的中点。
 static func band_pop_center(points: PackedVector2Array) -> Vector2:
-	return points[points.size() / 2]
+	var count := points.size()
+	if count == 0:
+		return Vector2.ZERO
+	if count == 1:
+		return points[0]
+	var total := 0.0
+	for i in count - 1:
+		var a := points[i]
+		var b := points[i + 1]
+		if a.is_finite() and b.is_finite():
+			total += a.distance_to(b)
+	if total <= 0.000001:
+		return points[count / 2]
+	var half := total * 0.5
+	var walked := 0.0
+	for i in count - 1:
+		var a := points[i]
+		var b := points[i + 1]
+		if not (a.is_finite() and b.is_finite()):
+			continue
+		var span := a.distance_to(b)
+		if walked + span >= half:
+			return a.lerp(b, (half - walked) / maxf(span, 0.000001))
+		walked += span
+	return points[count - 1]
 
 
 ## 判定字调用方传的是 draw_string 的基线位置，TextLine.draw 收的是行顶。
@@ -8652,35 +8690,55 @@ static func judge_label_visible(label: String, filter: String) -> bool:
 		_: return true
 
 
-## 只有 Path 头需要跟环形变；其它命中特效保持命中瞬间的屏幕位置。
+## 判定字/命中特效跟随当前环倾斜、形变和投影；没有 follow 的旧脉冲仍用命中瞬间的位置。
 func _follow_point(entry: Dictionary, beat: float) -> Vector2:
 	var follow: Variant = entry.get("follow", {})
-	if follow is Dictionary and String((follow as Dictionary).get("follow", "")) == "path":
+	if follow is Dictionary:
+		var data := follow as Dictionary
 		var chart := get_chart()
-		if chart != null:
-			return _path_local_screen(chart, (follow as Dictionary).get("local", Vector2.INF), beat)
+		match String(data.get("follow", "")):
+			"path":
+				if chart != null:
+					return _path_local_screen(chart, data.get("local", Vector2.INF), beat)
+			"angle":
+				if chart != null:
+					return project_u(fposmod(float(data.get("u", 0.0)), 1.0), beat)
+			"bell":
+				if chart != null:
+					var bell_note: Note = chart.notes_by_id().get(int(data.get("id", -1)))
+					if bell_note != null:
+						var screen := bell_screen(bell_note, beat)
+						if not screen.is_empty():
+							return screen["center"]
+			"note":
+				if chart != null:
+					var note: Note = chart.notes_by_id().get(int(data.get("id", -1)))
+					if note != null:
+						return note_head_screen(note, beat)
+			"center":
+				var center := project_design(Vector2.ZERO)
+				if _valid_point(center):
+					return center
 	var fallback: Vector2 = entry.get("pos", entry.get("point", Vector2.INF))
 	return fallback
 
 
 func _draw_pulses(canvas: Control) -> void:
-	# 判定字位置（试玩可切）：跟音符 / 屏幕中心 / 关。
+	# 判定字位置（试玩可切）：跟音符 / 环内 / 环外 / 屏幕中心 / 关。
 	var judge_mode := "note"
 	var judge_filter := "all"
-	var judge_anchor := Vector2.ZERO
 	var center_label_index := -1
 	if playtest_mode:
 		judge_mode = String(hud_options.get("judge_position", "ring_out"))
 		judge_filter = String(hud_options.get("judge_filter", "all"))
 		if judge_mode == "center":
-			judge_anchor = _screen_affine()[0] + Vector2(0, -90.0 * clampf(size.y / 900.0, 0.8, 1.8))
 			# 居中固定位只画最新一条判定，否则 0.42s 内的脉冲会叠成一团。
 			for i in range(_pulses.size() - 1, -1, -1):
 				if judge_label_visible(String(_pulses[i].get("label", "")), judge_filter):
 					center_label_index = i
 					break
 	# 脉冲多时只给最新的 6 个画完整特效，其余降级成一个细环。
-	# 画质项「精简」把爆点缩小，「关」只留判定字（星头不受影响）。
+	# 判定字永远单独绘制，不跟特效预算一起消失。
 	var hit_fx_total := 0
 	for other in _pulses:
 		if is_hit_fx_pulse(other):
@@ -8708,25 +8766,25 @@ func _draw_pulses(canvas: Control) -> void:
 		if (fx_budget != "off" or own_fx) and not perfect_burst:
 			if not own_fx and crowded and remaining_hit_fx >= 6:
 				canvas.draw_arc(point, 16.0 + age * 30.0, 0.0, TAU, 16, Color(color.r, color.g, color.b, 0.5 * alpha), 2.0, false)
-				continue
-			var fx_scale := float(pulse.get("scale", 1.0))
-			if not own_fx and fx_budget == "light":
-				fx_scale *= 0.72
-			var scaled := absf(fx_scale - 1.0) > 0.001
-			if scaled:
-				canvas.draw_set_transform(point, 0.0, Vector2(fx_scale, fx_scale))
-			var fx_point := Vector2.ZERO if scaled else point
-			if kind == "path":
-				_draw_fx_path_head(canvas, fx_point, point, fx_scale, color, age)
-			elif kind == "lock":
-				_draw_fx_lock(canvas, fx_point, point, fx_scale, age)
-			elif label == "MISS":
-				_draw_fx_miss(canvas, fx_point, color, age)
 			else:
-				_draw_fx_burst(canvas, fx_point, point, fx_scale, color, age, fx_rank(label),
-					float(pulse.get("fx_sec", FX_BURST_SEC)))
-			if scaled:
-				canvas.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+				var fx_scale := float(pulse.get("scale", 1.0))
+				if not own_fx and fx_budget == "light":
+					fx_scale *= 0.72
+				var scaled := absf(fx_scale - 1.0) > 0.001
+				if scaled:
+					canvas.draw_set_transform(point, 0.0, Vector2(fx_scale, fx_scale))
+				var fx_point := Vector2.ZERO if scaled else point
+				if kind == "path":
+					_draw_fx_path_head(canvas, fx_point, point, fx_scale, color, age)
+				elif kind == "lock":
+					_draw_fx_lock(canvas, fx_point, point, fx_scale, age, color)
+				elif label == "MISS":
+					_draw_fx_miss(canvas, fx_point, color, age)
+				else:
+					_draw_fx_burst(canvas, fx_point, point, fx_scale, color, age, fx_rank(label),
+						float(pulse.get("fx_sec", FX_BURST_SEC)))
+				if scaled:
+					canvas.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 		if not judge_label_visible(label, judge_filter):
 			continue
 		# 试玩 HUD 也直接显示 FAST / LATE：Estella / WACCA 都是即时反馈，不用等暂停页。
@@ -8743,21 +8801,21 @@ func _draw_pulses(canvas: Control) -> void:
 		var detail_size := int(round(12.0 * clampf(canvas.size.y / 900.0, 0.8, 1.8))) if playtest_mode else 12
 		var outline_size := 6
 		if kind == "path":
-			# 星星判定字只改字号和位置，淡出跟其它判定字一样。
+			# Path 保留专用字号；落点规则和 Tap/Hold/Bell/Anchor 完全一致。
 			font_size = _path_label_font_size()
-			detail_size = 14
 			outline_size = maxi(4, int(font_size * 0.24))
-			if judge_mode == "note":
-				pos = _path_label_point(point, canvas.size, label, detail, font_size, detail_size)
-				pos.y += label_y
+		var main_width := UITheme.bold_font().get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
 		if judge_mode == "ring_in" or judge_mode == "ring_out":
-			# 所有音符类型统一贴判定环：内侧/外侧由同一个偏移和缩放决定。
-			pos = _ring_judge_label_point(point, canvas.size, label, detail, font_size, detail_size, judge_mode == "ring_out", label_y)
+			# 所有音符类型统一贴真实判定环：按当前环半径、不按音符落点半径。
+			var ring_radius := _ring_radius_toward(point, beat_now)
+			pos = _ring_judge_label_point(point, canvas.size, label, detail, font_size, detail_size,
+				judge_mode == "ring_out", label_y, ring_radius)
 		elif judge_mode == "center":
 			if index != center_label_index:
 				continue
-			pos = judge_anchor + Vector2(0, -age * 30.0)
-			pos.x -= UITheme.bold_font().get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x * 0.5
+			# 真正的屏幕中心：固定，不随 age 上飘；detail 也居中。
+			pos = center_judge_label_pos(canvas.size, main_width, font_size, detail_size,
+				not detail.is_empty())
 		elif judge_mode == "off":
 			continue
 		_draw_cached_line(canvas, "j:%s|%d|%d" % [label, font_size, outline_size], label,
@@ -8765,9 +8823,11 @@ func _draw_pulses(canvas: Control) -> void:
 			outline_size, Color(0, 0, 0, outline_alpha))
 		# FAST / LATE 提示：判定反馈不清时，把偏差方向直接写在判定字下面。
 		if not detail.is_empty():
-			# 详情行用正文字体；FAST / LATE 都是 ASCII，不会触发中文回退查找。
+			var detail_width := UITheme.FONT_REGULAR.get_string_size(detail, HORIZONTAL_ALIGNMENT_LEFT, -1, detail_size).x
+			# 两行共用一条中线；center 模式自然就是屏幕中心。
+			var detail_pos := pos + Vector2((main_width - detail_width) * 0.5, detail_size + 2)
 			_draw_cached_line(canvas, "d:%s|%d" % [detail, detail_size], detail,
-				UITheme.FONT_REGULAR, detail_size, pos + Vector2(0, detail_size + 2),
+				UITheme.FONT_REGULAR, detail_size, detail_pos,
 				Color(1, 1, 1, detail_alpha))
 
 
@@ -8808,14 +8868,22 @@ func _path_label_point(point: Vector2, bounds: Vector2, label: String, detail: S
 	return path_label_pos(point, center, bounds, block, float(font_size) * 0.82)
 
 
-## 环内/环外判定字：以音符落点为方向，贴判定环内侧或外侧。
+## 屏幕中心模式的基线位置：主字块整体居中，detail 在下面继续居中。
+static func center_judge_label_pos(bounds: Vector2, main_width: float, font_size: int,
+		detail_size: int, has_detail: bool) -> Vector2:
+	var block_h := float(font_size) + (float(detail_size) + 2.0 if has_detail else 0.0)
+	var top := bounds.y * 0.5 - block_h * 0.5
+	return Vector2(bounds.x * 0.5 - main_width * 0.5, top + float(font_size))
+
+
+## 环内/环外判定字：方向取音符落点，半径始终贴当前真实判定环。
 ## 偏移随字号和环半径缩放；同角度的多条判定沿半径方向错开。
-func _ring_judge_label_point(point: Vector2, bounds: Vector2, label: String, detail: String, font_size: int, detail_size: int, outward: bool, stack: float) -> Vector2:
+func _ring_judge_label_point(point: Vector2, bounds: Vector2, label: String, detail: String, font_size: int, detail_size: int, outward: bool, stack: float, ring_radius: float = -1.0) -> Vector2:
 	var center := project_design(Vector2.ZERO)
 	if not _valid_point(center):
 		center = bounds * 0.5
 	var offset := clampf(maxf(float(font_size) * 1.2, _avg_radius_cache * 0.08), 26.0, 90.0)
-	var anchor := judge_label_anchor(point, center, _avg_radius_cache, offset, outward, stack)
+	var anchor := judge_label_anchor(point, center, _avg_radius_cache, offset, outward, stack, ring_radius)
 	var width := UITheme.bold_font().get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
 	if not detail.is_empty():
 		width = maxf(width, UITheme.FONT_REGULAR.get_string_size(detail, HORIZONTAL_ALIGNMENT_LEFT, -1, detail_size).x)
@@ -8827,8 +8895,24 @@ func _ring_judge_label_point(point: Vector2, bounds: Vector2, label: String, det
 	return pos
 
 
-## 判定字锚点：方向取音符落点，半径取落点到环心；落点在圆心时退回环半径。
-static func judge_label_anchor(point: Vector2, center: Vector2, fallback_radius: float, offset: float, outward: bool, stack: float = 0.0) -> Vector2:
+## 当前拍、当前方向上判定环的真实屏幕半径；环形变/倾斜时跟着变。
+func _ring_radius_toward(point: Vector2, beat: float) -> float:
+	var center := project_design(Vector2.ZERO)
+	if not _valid_point(center):
+		return _avg_radius_cache
+	var dir := point - center
+	if dir.length() < 4.0:
+		return _avg_radius_cache
+	var u := fposmod(atan2(dir.y, dir.x) / TAU, 1.0)
+	var ring := project_u(u, beat)
+	if not _valid_point(ring):
+		return _avg_radius_cache
+	return maxf(1.0, ring.distance_to(center))
+
+
+## 判定字锚点：方向取音符落点；传了 ring_radius 就贴真实判定环，
+## 没传（测试/旧调用）仍按落点到环心的距离并至少 0.55R。
+static func judge_label_anchor(point: Vector2, center: Vector2, fallback_radius: float, offset: float, outward: bool, stack: float = 0.0, ring_radius: float = -1.0) -> Vector2:
 	var dir := point - center
 	var dist := dir.length()
 	if dist < 4.0:
@@ -8836,7 +8920,7 @@ static func judge_label_anchor(point: Vector2, center: Vector2, fallback_radius:
 		dist = maxf(1.0, fallback_radius)
 	else:
 		dir /= dist
-	var radius := maxf(dist, maxf(1.0, fallback_radius) * 0.55)
+	var radius := ring_radius if ring_radius > 0.0 else maxf(dist, maxf(1.0, fallback_radius) * 0.55)
 	var signed := (offset + stack) if outward else -(offset + stack)
 	return center + dir * (radius + signed)
 
@@ -8894,12 +8978,13 @@ func _draw_fx_path_head(canvas: Control, point: Vector2, center: Vector2, scale:
 	canvas.draw_circle(point, 7.0 * fade, Color(1, 1, 1, 0.95 * fade))
 
 
-func _draw_fx_lock(canvas: Control, point: Vector2, center: Vector2, scale: float, age: float) -> void:
-	# 在场锁定：一圈快速收束的金环，不写判定字；告诉玩家“已经算上了”。
+func _draw_fx_lock(canvas: Control, point: Vector2, center: Vector2, scale: float, age: float,
+		color: Color = UITheme.KEY_YELLOW) -> void:
+	# 在场锁定：一圈快速收束的环，不写判定字；告诉玩家“已经算上了”。
 	var t := clampf(age / 0.18, 0.0, 1.0)
 	var fade := 1.0 - t
 	canvas.draw_arc(point, lerpf(30.0, 12.0, t), 0.0, TAU, 32,
-		Color(UITheme.KEY_YELLOW.r, UITheme.KEY_YELLOW.g, UITheme.KEY_YELLOW.b, 0.9 * fade), 2.0 + 2.0 * fade, false)
+		Color(color.r, color.g, color.b, 0.9 * fade), 2.0 + 2.0 * fade, false)
 	_queue_fx_dot(canvas, point, 3.0 * fade, center, scale, Color(1, 1, 1, 0.85 * fade))
 
 
