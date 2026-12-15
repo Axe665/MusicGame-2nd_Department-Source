@@ -14,6 +14,7 @@ const PROJECT_FILE := "set.json"
 const PROJECT_AUDIO_DIR := "audio"
 const PROJECT_COVER_DIR := "cover"
 const PROJECT_VIDEO_DIR := "video"
+const PROJECT_STORYBOARD_DIR := "storyboard"
 
 static var last_error: String = ""
 
@@ -115,6 +116,7 @@ static func chart_to_dict(chart: Chart) -> Dictionary:
 	for note in chart.notes:
 		if note.lock:
 			note_flags[str(note.id)] = {"lock": true}
+	# audio_source 只读兼容：写 general.audio 时优先使用它，但不原样写回 metadata。
 	var meta := {}
 	for key in ["title", "artist", "creator", "version", "tags", "license", "background", "storyboard"]:
 		meta[key] = String(chart.metadata.get(key, ""))
@@ -203,6 +205,7 @@ static func chart_to_dict(chart: Chart) -> Dictionary:
 			"flow_down": bool(chart.editor.get("flow_down", true)),
 			"beat_subdivisions": clampi(int(chart.editor.get("beat_subdivisions", 4)), 1, TimingMap.MAX_BEAT_SUBDIVISIONS),
 			"rail_snap": bool(chart.editor.get("rail_snap", true)),
+			"audio_length_ms": snappedf(chart.audio_length_ms(), 0.001),
 		},
 	}
 	# 只有真的用了拍号关键帧才写这个键：老谱存盘结果保持逐字节不变。
@@ -371,13 +374,13 @@ static func _note_code(note: Note, by_id: Dictionary) -> String:
 		return note.to_code()
 	var chain: Array[Note] = []
 	var cursor: Note = note
-	var guard := 0
-	while cursor != null and guard < 64:
+	var seen := {}
+	while cursor != null and not seen.has(cursor.id):
+		seen[cursor.id] = true
 		chain.append(cursor)
 		if cursor.path_next_id < 0 or not by_id.has(cursor.path_next_id):
 			break
 		cursor = by_id[cursor.path_next_id]
-		guard += 1
 	var segments: Array[String] = []
 	for i in chain.size():
 		var part := chain[i]
@@ -416,11 +419,11 @@ static func chart_from_dict(data: Dictionary, state = null) -> Chart:
 	_set_error(state, "")
 	_set_progress(state, 0, 0)
 	if String(data.get("format", FORMAT)) != FORMAT:
-		last_error = "不是 Tamaki₃ 谱面文件"
+		_set_error(state, "不是 Tamaki₃ 谱面文件")
 		return null
 	var file_version := int(data.get("version", 1))
 	if file_version > VERSION:
-		last_error = "谱面版本过新（v%d），请升级制谱器" % file_version
+		_set_error(state, "谱面版本过新（v%d），请升级制谱器" % file_version)
 		return null
 	var chart := Chart.new()
 	chart.format_version = file_version
@@ -745,7 +748,8 @@ static func save_chart(chart: Chart, path: String) -> Error:
 ## Legacy single-file chart, kept for compatibility with the old .json form.
 static func save_chart_file(chart: Chart, path: String) -> Error:
 	last_error = ""
-	chart.reassign_note_ids()
+	if not chart.has_unique_note_ids():
+		chart.reassign_note_ids()
 	var dir := path.get_base_dir()
 	if not dir.is_empty():
 		DirAccess.make_dir_recursive_absolute(dir)
@@ -938,13 +942,16 @@ static func _resolve_project_assets(chart: Chart, dir: String) -> void:
 	var background := String(chart.metadata.get("background", ""))
 	if not background.is_empty():
 		chart.metadata["background"] = _resolve_project_path(dir, background)
+	var storyboard := String(chart.metadata.get("storyboard", ""))
+	if not storyboard.is_empty():
+		chart.metadata["storyboard"] = _resolve_project_path(dir, storyboard)
 
 
 static func _resolve_project_path(dir: String, value: String) -> String:
 	if value.is_empty() or value.begins_with("res://") or value.begins_with("user://") or value.is_absolute_path():
 		return value
 	var candidate := dir.path_join(value)
-	return candidate if FileAccess.file_exists(candidate) else value
+	return candidate if FileAccess.file_exists(candidate) or DirAccess.dir_exists_absolute(candidate) else value
 
 
 ## 旧 .tmc / main.json 工程：写成 set.json 工程，读回验证后再删旧文件。
@@ -970,7 +977,7 @@ static func _convert_legacy_project(dir: String, legacy: Dictionary) -> Dictiona
 	return check
 
 
-## 转换校验只比难度数和音符数：完整字段由 set.json 自身保证。
+## 转换校验比较整份内容（只忽略素材路径的绝对/相对差异），避免丢事件/形状/故事板后删旧文件。
 static func _same_project_content(before: Array, after: Array) -> bool:
 	if before.size() != after.size():
 		return false
@@ -979,9 +986,20 @@ static func _same_project_content(before: Array, after: Array) -> bool:
 		var right: Chart = (after[i] as Dictionary).get("chart", null)
 		if left == null or right == null:
 			return false
-		if left.notes.size() != right.notes.size():
+		if _project_content_signature(left) != _project_content_signature(right):
 			return false
 	return true
+
+
+static func _project_content_signature(chart: Chart) -> String:
+	var data := chart_to_dict(chart)
+	var general: Dictionary = data.get("general", {})
+	general.erase("audio")
+	general.erase("video")
+	var metadata: Dictionary = data.get("metadata", {})
+	metadata.erase("background")
+	metadata["storyboard"] = not String(metadata.get("storyboard", "")).is_empty()
+	return JSON.stringify(data)
 
 
 ## 只删旧工程自己的文件；chart.json 属于三文件文件夹，保留。
@@ -1183,7 +1201,8 @@ static func save_project(entries: Array, path: String, title: String = "", sourc
 		var chart: Chart = entry.get("chart", null)
 		if chart == null:
 			continue
-		chart.reassign_note_ids()
+		if not chart.has_unique_note_ids():
+			chart.reassign_note_ids()
 		var data := chart_to_dict(chart)
 		_write_project_assets(chart, data, dir, used)
 		rows.append({
@@ -1225,6 +1244,9 @@ static func _write_project_assets(chart: Chart, data: Dictionary, dir: String, u
 	if not audio_rel.is_empty():
 		general["audio"] = audio_rel
 		chart.audio_path = dir.path_join(audio_rel)
+	if not audio_rel.is_empty():
+		# 工程里已经复制了音频副本，不再让旧的外部 audio_source 覆盖它。
+		chart.metadata["audio_source"] = ""
 	var metadata: Dictionary = data.get("metadata", {})
 	var cover_rel := _project_asset(String(metadata.get("background", "")), dir, PROJECT_COVER_DIR, used)
 	if not cover_rel.is_empty():
@@ -1234,8 +1256,51 @@ static func _write_project_assets(chart: Chart, data: Dictionary, dir: String, u
 	if not video_rel.is_empty():
 		general["video"] = video_rel
 		chart.video_path = dir.path_join(video_rel)
+	var storyboard_rel := _project_storyboard(String(metadata.get("storyboard", "")), dir, used)
+	if not storyboard_rel.is_empty():
+		metadata["storyboard"] = storyboard_rel
+		chart.metadata["storyboard"] = dir.path_join(storyboard_rel)
 	data["general"] = general
 	data["metadata"] = metadata
+
+
+## 故事板是一整个目录（storyboard.osb + 贴图）：复制进工程并换相对路径。
+static func _project_storyboard(source: String, dir: String, used: Dictionary) -> String:
+	if source.is_empty() or not DirAccess.dir_exists_absolute(source):
+		return ""
+	var source_abs := ProjectSettings.globalize_path(source).simplify_path()
+	var dir_abs := ProjectSettings.globalize_path(dir).simplify_path()
+	if source_abs.begins_with(dir_abs + "/"):
+		return source_abs.substr(dir_abs.length() + 1)
+	for key in used.keys():
+		if String(key).begins_with(PROJECT_STORYBOARD_DIR + "/") and String(used[key]) == source_abs:
+			return String(key)
+	var base := source.get_file()
+	if base.is_empty():
+		base = PROJECT_STORYBOARD_DIR
+	var rel := PROJECT_STORYBOARD_DIR.path_join(base)
+	var index := 2
+	while used.has(rel):
+		rel = PROJECT_STORYBOARD_DIR.path_join("%02d_%s" % [index, base])
+		index += 1
+	if not _copy_tree(source, dir.path_join(rel)):
+		return ""
+	used[rel] = source_abs
+	return rel
+
+
+static func _copy_tree(source: String, target: String) -> bool:
+	if ProjectSettings.globalize_path(source).simplify_path() == ProjectSettings.globalize_path(target).simplify_path():
+		return true
+	DirAccess.make_dir_recursive_absolute(target)
+	var ok := true
+	for file_name in DirAccess.get_files_at(source):
+		if not _copy_file(source.path_join(String(file_name)), target.path_join(String(file_name))):
+			ok = false
+	for sub_name in DirAccess.get_directories_at(source):
+		if not _copy_tree(source.path_join(String(sub_name)), target.path_join(String(sub_name))):
+			ok = false
+	return ok
 
 
 ## 同一个素材只复制一次；不同素材重名时加序号。

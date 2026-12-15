@@ -703,12 +703,10 @@ func _test_bell_judgement() -> void:
 	chart.notes.clear()
 	var band := Note.new("bell", 2.0, 90.0, 45.0)
 	band.id = 1
-	band.center_u = 0.25
 	band.bell_radius = 1.0
 	band.radius = 50.0
 	var dot := Note.new("bell", 4.0, 0.0, 45.0)
 	dot.id = 2
-	dot.center_u = 0.0
 	dot.bell_radius = 0.0
 	dot.radius = 50.0
 	chart.notes = [band, dot]
@@ -814,13 +812,11 @@ func _test_bell_chain() -> void:
 	for i in 4:
 		var bell := Note.new("bell", 0.125 * float(i), angles[i], 30.0)
 		bell.id = i + 1
-		bell.center_u = angles[i] / 360.0
 		bell.bell_radius = 1.0
 		chart.notes.append(bell)
 		bells.append(bell)
 	var far := Note.new("bell", 1.25, 0.0, 30.0)
 	far.id = 5
-	far.center_u = 0.0
 	far.bell_radius = 1.0
 	chart.notes.append(far)
 	var run := Playtest.new()

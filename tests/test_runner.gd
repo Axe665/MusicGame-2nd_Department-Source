@@ -441,6 +441,14 @@ func _initialize() -> void:
 		"test_audio_engine_defaults",
 		"test_editor_audio_clock",
 		"test_bell_center_merges",
+		"test_bell_angle_single_truth",
+		"test_undo_restore_save_sync",
+		"test_difficulty_edits_mark_dirty",
+		"test_storyboard_project_copy",
+		"test_long_path_chain_round_trip",
+		"test_save_preserves_note_ids",
+		"test_audio_length_snapshot",
+		"test_legacy_project_conversion_validation",
 		"test_cursor_trail_is_time_based",
 		"test_dropped_file_kinds",
 		"test_replay_gcpf_container",
@@ -1646,7 +1654,7 @@ func test_note_type_conversion() -> bool:
 	eq(Note.convert_type(note, "bell"), true, "Path 可批量改成 Bell")
 	near(note.end_beat, 4.0, 0.0001, "Bell 结束拍归到开始拍")
 	near(note.width, Note.BELL_MAX_WIDTH, 0.0001, "Bell 弧宽收敛到金键范围")
-	near(note.center_u, 30.0 / 360.0, 0.0001, "Bell 圆心角跟随原角度")
+	near(note.angle, 30.0, 0.0001, "Bell 角度跟随原角度")
 	near(note.radius, 26.0, 0.0001, "Bell 使用默认半径")
 	near(note.bell_radius, 1.0, 0.0001, "Bell 落在判定环上")
 	eq(Note.convert_type(note, "seek"), true, "Bell 可批量改成 Seek")
@@ -1706,7 +1714,7 @@ func test_note_type_conversion() -> bool:
 			"bell":
 				near(converted.end_beat, 8.0, 0.0001, "批量改 Bell 结束拍归到开始拍")
 				near(converted.width, Note.BELL_MAX_WIDTH, 0.0001, "批量改 Bell 收敛弧宽")
-				near(converted.center_u, 45.0 / 360.0, 0.0001, "批量改 Bell 跟随角度")
+				near(converted.angle, 45.0, 0.0001, "批量改 Bell 跟随角度")
 			"seek":
 				near(converted.end_beat, 8.0, 0.0001, "批量改 Seek 结束拍归到开始拍")
 				eq(converted.seek_orien, 0, "批量改 Seek 方向默认朝外")
@@ -5104,7 +5112,30 @@ func test_full_chart_round_trip() -> bool:
 	near(reloaded.timing.points[1].bpm, 180.0, 0.001, "BPM 点")
 	eq(reloaded.editor.get("beat_subdivisions", 0), 8, "小节线等分写入 editor")
 	eq(reloaded.editor.get("rail_snap", true), false, "轨道吸附写入 editor")
+	near(float(reloaded.editor.get("audio_length_ms", 0.0)), 4321.5, 0.001, "音频长度写入 editor")
 	eq(reloaded.metadata.get("storyboard", ""), "sb/storyboard.osb", "故事板路径")
+	var chain_parts := 0
+	var chain_last: Note = null
+	for note in reloaded.notes:
+		if note.type == "path" and note.path_part >= 0 and note.path_part <= 69 and note.beat >= 10.0 and note.beat < 30.0:
+			chain_parts += 1
+			if note.path_part == 69:
+				chain_last = note
+	eq(chain_parts, 70, "70 段 Path 链完整保留")
+	if chain_last != null:
+		eq(chain_last.lock, true, "Path 链末段锁定保留")
+		near(chain_last.path_speed, 1.4, 0.001, "Path 链末段速度保留")
+	else:
+		ok(false, "重开后找不到第 70 段 Path")
+	var fallback_bell: Note = null
+	for note in reloaded.notes:
+		if note.type == "bell":
+			fallback_bell = note
+			break
+	if fallback_bell != null:
+		near(fallback_bell.angle, 123.5, 0.001, "Bell 角度非默认值往返保留")
+	else:
+		ok(false, "重开后找不到 Bell")
 	eq(reloaded.palette.size(), 1, "配色组")
 	# 多段 Path 的第二段：id 必须原样还原，旁挂属性才不会丢
 	var child: Note = null
@@ -5134,15 +5165,27 @@ func test_full_chart_round_trip() -> bool:
 		near(path_root.wait_beat, 0.5, 0.001, "Path 等待拍数")
 	else:
 		ok(false, "重开后找不到 Path 根段")
-	# 再走一遍 App 的真实保存/打开入口（含校验拦截、难度套组分支、notice 信号）
+	# 再走一遍 App 的真实保存/打开入口（含校验拦截、难度套组分支、故事板工程复制、notice 信号）
 	var app: App = load("res://charter/app.gd").new()
 	app.chart = _make_full_chart()
 	var temp_dir := "user://roundtrip_app"
 	_remove_test_tree(ProjectSettings.globalize_path(temp_dir))
+	var sb_src := "user://roundtrip_app_sb_source"
+	_remove_test_tree(ProjectSettings.globalize_path(sb_src))
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(sb_src))
+	var sb_file := FileAccess.open(sb_src.path_join("storyboard.osb"), FileAccess.WRITE)
+	sb_file.store_string("[Events]\nSprite,Background,Centre,\"a.png\",320,240\n")
+	sb_file.close()
+	sb_file = FileAccess.open(sb_src.path_join("a.png"), FileAccess.WRITE)
+	sb_file.store_buffer(PackedByteArray([1, 2, 3]))
+	sb_file.close()
+	app.chart.metadata["storyboard"] = sb_src
 	app.chart_path = temp_dir
 	ok(app.save_chart(), "App.save_chart() 不被校验拦截")
 	ok(app.load_chart(temp_dir), "App.load_chart() 能打开刚存的工程")
 	if app.chart != null:
+		var saved_sb := String(app.chart.metadata.get("storyboard", ""))
+		ok(FileAccess.file_exists(saved_sb.path_join("storyboard.osb")), "故事板复制进工程目录")
 		var expected: Dictionary = JSON.parse_string(before)
 		var actual := ChartIO.chart_to_dict(app.chart)
 		eq(JSON.stringify(actual.get("notes")), JSON.stringify(expected.get("notes")), "App 保存后音符一致")
@@ -5157,7 +5200,18 @@ func test_full_chart_round_trip() -> bool:
 				near(float(actual_rows[i].get("beat", 0.0)), float(expected_rows[i].get("beat", 0.0)), 0.001, "App 保存后 BPM 拍点一致")
 		eq(JSON.stringify(actual.get("shapes")), JSON.stringify(expected.get("shapes")), "App 保存后形状一致")
 	_remove_test_tree(ProjectSettings.globalize_path(temp_dir))
+	_remove_test_tree(ProjectSettings.globalize_path(sb_src))
 	app.free()
+	# 旧谱事件迁移：整环事件转成形状关键帧，局部 u 事件继续拒绝。
+	var legacy := ChartIO.chart_from_dict({
+		"format": ChartIO.FORMAT, "version": 1,
+		"timing": {"points": [{"beat": 0.0, "bpm": 120.0, "beats_per_bar": 4}]},
+		"shapes": [{"id": "S0", "closed": true, "segments": []}],
+		"events": [{"id": "E0", "start_beat": 4.0, "end_beat": 8.0, "target_u0": 0.0, "target_u1": 1.0,
+			"from_shape": "S0", "to_shape": "S0", "easing": "linear", "end_behavior": "hold"}],
+	})
+	ok(legacy != null and legacy.shape_keys.size() == 2 and legacy.events.is_empty(),
+		"legacy full-ring events migrate to shape keys")
 	return true
 
 
@@ -5307,15 +5361,29 @@ func _make_full_chart() -> Chart:
 	var pair := chart.make_anchor_pair(5.0, 45.0)
 	for item in pair:
 		chart.notes.append(item)
-	var bell := Note.new("bell", 6.0, 120.0, 24.0)
+	var bell := Note.new("bell", 6.0, 123.5, 24.0)
 	bell.id = chart.next_note_id()
-	bell.center_u = 120.0 / 360.0
 	bell.radius = 40.0
 	chart.notes.append(bell)
+	# 70 段 Path 链：不能在第 64 段被截断，末段的旁挂属性也要保留。
+	var chain_ids: Array[int] = []
+	for i in 70:
+		chain_ids.append(chart.next_note_id())
+	var chain_segments: Array[String] = []
+	for i in 70:
+		chain_segments.append("(part%d,%.3f,%.3f,%.3f,0.000,0.720,0.000,0.000,%d)" % [
+			i, 10.0 + float(i) * 0.25, 0.0, 10.0 + float(i) * 0.25 + 0.25, chain_ids[i]])
+	var chain_parts := Note.path_parts_from_code("[%d]path{%s}" % [chain_ids[0], ";".join(chain_segments)])
+	for chain_note in chain_parts:
+		chart.notes.append(chain_note)
+	var chain_last_fixture: Note = chain_parts[chain_parts.size() - 1]
+	chain_last_fixture.lock = true
+	chain_last_fixture.path_speed = 1.4
 	chart.palette.append({"name": "夜间", "tap": "#ff00aa", "hold": "#f0c36a", "path": "#8cbfff"})
 	chart.editor = {
 		"snap": 8, "zoom": 1.4, "waveform": false, "hud": false,
 		"flow_down": false, "beat_subdivisions": 8, "rail_snap": false,
+		"audio_length_ms": 4321.5,
 	}
 	return chart
 
@@ -8508,6 +8576,14 @@ func test_async_open_error_reports() -> bool:
 	ok(task.error.contains("难度"), "失败原因回到主线程：%s" % task.error)
 	ok(task.chart == null, "失败没有谱面")
 
+	var bad_format := root.path_join("bad_format.json")
+	file = FileAccess.open(bad_format, FileAccess.WRITE)
+	file.store_string('{"format":"not-tamaki"}')
+	file.close()
+	task.begin(bad_format)
+	eq(_wait_async_load(task, 5000), 2, "错误格式谱面后台解析失败")
+	ok(task.error.contains("Tamaki"), "后台解析把格式错误带回主线程：%s" % task.error)
+
 	var pack_path := root.path_join("broken.lbp")
 	file = FileAccess.open(pack_path, FileAccess.WRITE)
 	file.store_buffer(PackedByteArray([0x50, 0x4B]))
@@ -8849,10 +8925,9 @@ func test_note_mirror() -> bool:
 	var wrap := Note.new("tap", 2.0, 270.0, 60.0)
 	wrap.mirror_u()
 	near(wrap.angle, 90.0, 0.001, "mirror wraps past 360")
-	var bell := Note.new("bell", 4.0, 0.0, 0.0)
-	bell.center_u = 0.25
+	var bell := Note.new("bell", 4.0, 90.0, 0.0)
 	bell.mirror_u()
-	near(bell.center_u, 0.75, 0.001, "mirror bell center_u")
+	near(bell.angle, 270.0, 0.001, "mirror bell angle")
 	var path := Note.new("path", 1.0, 30.0, 60.0)
 	path.tail_angle = 60.0
 	path.trace_pts = [{"x": 0.2, "y": 0.3, "db": 0.0}, {"x": 0.8, "y": 0.6, "db": 1.0}]
@@ -8958,7 +9033,6 @@ func test_chart_mirror() -> bool:
 	path.trace_pts = [{"x": 0.5, "y": 0.25, "db": 0.0}, {"x": -0.5, "y": -0.25, "db": 4.0}]
 	path.visual_pts = [{"db": 1.0, "da": 30.0}]
 	var bell := Note.new("bell", 3.0, 225.0, 26.0)
-	bell.center_u = 0.75
 	var region := Region.new(1, 0.0, 2.0)
 	region.angle = 30.0
 	region.width = 40.0
@@ -8973,7 +9047,7 @@ func test_chart_mirror() -> bool:
 	near(float(lr.notes[1].trace_pts[0]["y"]), 0.25, 0.001, "left-right mirror keeps trace y")
 	near(float(lr.notes[1].visual_pts[0]["da"]), -30.0, 0.001, "left-right mirror flips visual angle")
 	near(lr.notes[1].path_axis, -0.5, 0.001, "left-right mirror flips path axis")
-	near(lr.notes[2].center_u, 0.25, 0.001, "left-right mirror flips bell center_u")
+	near(lr.notes[2].angle, 315.0, 0.001, "left-right mirror flips bell angle")
 	near(lr.regions[0].angle, 150.0, 0.001, "left-right mirror flips limit angle")
 	near(lr.regions[0].width, 40.0, 0.001, "mirror keeps limit width")
 	var rot := chart.mirrored_copy("rot180")
@@ -9815,7 +9889,6 @@ func test_bell_path_clearance() -> bool:
 	path.tail_width = 52.0
 	path.trace_pts = _straight_trace(0.0, 90.0, 2.0, 9)
 	var bell := Note.new("bell", 3.0, 0.0, 0.0)
-	bell.center_u = 0.0
 	chart.notes = [path, bell]
 	var counts := {"tap": 0, "hold": 0, "path": 1, "bell": 1, "dropped": 0}
 	var stats := ConvertOptimizer.optimize_maimai(chart, counts)
@@ -10023,15 +10096,13 @@ func test_bell_snap_to_press_notes() -> bool:
 	chart.timing.points = [TimingPoint.new(0.0, 200.0, 4)]
 	var tap := Note.new("tap", 0.0, 0.0, 62.0)
 	var near_bell := Note.new("bell", 0.25, 180.0, 45.0)
-	near_bell.center_u = 0.5
 	near_bell.bell_radius = 1.0
 	var far_bell := Note.new("bell", 4.0, 180.0, 45.0)
-	far_bell.center_u = 0.5
 	far_bell.bell_radius = 1.0
 	chart.notes = [tap, near_bell, far_bell]
 	ConvertOptimizer.optimize_maimai(chart, {"tap": 1, "hold": 0, "path": 0, "bell": 2, "dropped": 0})
-	near(near_bell.center_u, 0.0, 0.01, "a bell within 100ms snaps onto the tap angle")
-	near(far_bell.center_u, 0.5, 0.01, "a far bell keeps its own angle")
+	near(near_bell.angle, 0.0, 0.01, "a bell within 100ms snaps onto the tap angle")
+	near(far_bell.angle, 180.0, 0.01, "a far bell keeps its own angle")
 	return true
 
 
@@ -10049,7 +10120,6 @@ func test_hit_pop_shapes() -> bool:
 	var hold := Note.new("hold", 2.0, 0.0, 60.0)
 	hold.end_beat = 6.0
 	var bell := Note.new("bell", 2.0, 180.0, Note.BELL_MAX_WIDTH)
-	bell.center_u = 0.5
 	bell.bell_radius = 1.0
 	var anchor := Note.new("anchor", 2.0, 300.0, 30.0)
 	chart.notes = [tap, hold, bell, anchor]
@@ -11242,7 +11312,13 @@ func test_import_window_set() -> bool:
 	eq(app.difficulties.size(), before_add + 1, "group grows by one")
 	eq(app.difficulty_names()[added], "我的难度", "new difficulty keeps its name")
 	ok(app.chart != null and app.chart.notes.size() > 0, "new difficulty starts as a copy of the chart")
-	ok(not app.save_set_file(), "an imported .set.json needs save-as before writing a project")
+	ok(app.save_set_file(), "import staged set saves in place")
+	ok(not app.dirty, "staged save clears dirty")
+	(app.difficulties[0]["chart"] as Chart).metadata["tags"] = "staged-edit"
+	ok(app.save_set_file(), "import staged set saves media edits")
+	var staged_loaded := ChartIO.load_set(app.set_path)
+	eq(String((staged_loaded.get("entries", [])[0]["chart"] as Chart).metadata.get("tags", "")), "staged-edit",
+		"staged save persists edits for the import window")
 	var out_dir := "user://test_set_out"
 	var written: int = app.save_all_difficulties(out_dir)
 	eq(written, 1, "the whole group is written as one project")
@@ -11553,7 +11629,7 @@ func test_bell_center_merges() -> bool:
 	chart.notes = [lead, center, tail]
 	chart.merge_center_bells()
 	eq(center.bell_radius, 1.0, "legacy center bells merge into the outer ring")
-	eq(center.center_u, 0.25, "a legacy center bell inherits the previous note angle")
+	eq(center.angle, 90.0, "a legacy center bell inherits the previous note angle")
 	# 前面没有音符时继承后一个。
 	var only := Chart.new()
 	var first := Note.new("bell", 1.0, 0.0, 45.0)
@@ -11563,7 +11639,7 @@ func test_bell_center_merges() -> bool:
 	later.id = 5
 	only.notes = [first, later]
 	only.merge_center_bells()
-	eq(first.center_u, 0.75, "a leading center bell inherits the next note angle")
+	eq(first.angle, 270.0, "a leading center bell inherits the next note angle")
 	var flat := Note.new("bell", 2.0, 0.0, 0.0)
 	eq(flat.width, Note.BELL_MAX_WIDTH, "a bell without an arc width gets the standard 30 degree width")
 	eq(center.width, Note.BELL_MAX_WIDTH, "a legacy 45-degree bell clamps to the new standard")
@@ -14081,4 +14157,378 @@ Animation,Foreground,Centre,"anim.png",10,10,4,120,1
 	eq(anim.frames, 4, "animation frames")
 	ok(absf(anim.frame_delay - 120.0) < 0.001, "frame delay")
 	eq(anim.loop_type, 1, "loop once")
+	return true
+## Bell 角度是唯一真源：只存 center_u 的旧文件会换算，编辑/校验/镜像/旋转都按 angle。
+func test_bell_angle_single_truth() -> bool:
+	var legacy := Note.from_dict({"type": "bell", "beat": 1.0, "width": 30.0, "id": 1, "center_u": 0.25})
+	near(legacy.angle, 90.0, 0.001, "legacy center_u converts to angle")
+	var data := legacy.to_dict()
+	ok(data.has("angle"), "bell dict writes angle")
+	ok(not data.has("center_u"), "bell dict no longer writes center_u")
+	eq(Note.from_dict(data).angle, 90.0, "bell dict roundtrip keeps angle")
+	eq(Note.from_code(legacy.to_code()).angle, 90.0, "bell code roundtrip keeps angle")
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	var bell := Note.new("bell", 2.0, 30.0, 30.0)
+	bell.id = 1
+	chart.notes = [bell]
+	eq(Validator.errors(Validator.validate(chart, false)).size(), 0, "valid bell angle passes validation")
+	bell.angle = 400.0
+	ok(not Validator.errors(Validator.validate(chart, false)).is_empty(), "out-of-range bell angle is rejected")
+	bell.angle = 30.0
+	bell.mirror_lr()
+	near(bell.angle, 150.0, 0.001, "mirror_lr updates bell angle once")
+	bell.rotate_u(90.0)
+	near(bell.angle, 240.0, 0.001, "rotate_u updates bell angle once")
+	bell.mirror_u()
+	near(bell.angle, 60.0, 0.001, "mirror_u updates bell angle once")
+	# 检查器“中心 u”编辑走 angle：改值会标脏、快照/存取都保留。
+	var app: App = load("res://charter/app.gd").new()
+	app.chart = chart
+	app.selected_notes.assign([bell.id])
+	var inspector := Inspector.new()
+	inspector._app = app
+	inspector._build_tabs()
+	inspector._build_note_page_for(inspector._pages["音符"], bell)
+	inspector._active_note = bell
+	var spin: SpinBox = inspector._note_widgets["bell_u"]
+	near(spin.value, 60.0 / 360.0, 0.001, "bell center u shows angle/360")
+	spin.set_value_no_signal(0.5)
+	spin.value_changed.emit(0.5)
+	near(bell.angle, 180.0, 0.001, "bell center u spin edits angle")
+	ok(app.dirty, "editing bell angle dirties the chart")
+	var temp_dir := "user://bell_angle_save"
+	_remove_test_tree(ProjectSettings.globalize_path(temp_dir))
+	app.chart_path = temp_dir
+	ok(app.save_chart(), "chart with bell angle saves")
+	ok(app.load_chart(temp_dir), "chart with bell angle reloads")
+	var loaded_bell: Note = null
+	if app.chart != null:
+		for note in app.chart.notes:
+			if note.type == "bell":
+				loaded_bell = note
+				break
+	ok(loaded_bell != null, "reloaded chart has the bell")
+	if loaded_bell != null:
+		near(loaded_bell.angle, 180.0, 0.001, "edited bell angle survives save/load")
+	inspector.free()
+	_remove_test_tree(ProjectSettings.globalize_path(temp_dir))
+	app.free()
+	return true
+
+
+## 撤销后新编辑：难度组与标签里的 Chart 引用同步，保存写回新内容而不是撤销前旧谱。
+func test_undo_restore_save_sync() -> bool:
+	var app: App = load("res://charter/app.gd").new()
+	var first := Chart.new()
+	first.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	var note := Note.new("tap", 1.0, 0.0, 60.0)
+	note.id = 0
+	first.notes = [note]
+	var second := Chart.new()
+	second.timing.points = [TimingPoint.new(0.0, 140.0, 4)]
+	var note2 := Note.new("tap", 2.0, 45.0, 60.0)
+	note2.id = 0
+	second.notes = [note2]
+	app.difficulties = [
+		{"name": "D1", "stars": -1.0, "chart": first},
+		{"name": "D2", "stars": -1.0, "chart": second},
+	]
+	app.switch_difficulty(0)
+	app.ensure_tab()
+	app.begin_edit()
+	app.chart.notes[0].beat = 3.0
+	app.finish_edit()
+	app.undo_chart()
+	eq(app.chart.notes[0].beat, 1.0, "undo restores the original chart content")
+	ok(app.difficulties[0]["chart"] == app.chart, "undo updates the active difficulty entry")
+	ok(app.tabs[0].chart == app.chart, "undo updates the active tab reference")
+	app.begin_edit()
+	app.chart.notes[0].angle = 90.0
+	app.finish_edit()
+	var temp_dir := "user://undo_restore_save"
+	_remove_test_tree(ProjectSettings.globalize_path(temp_dir))
+	app.chart_path = temp_dir
+	ok(app.save_chart(), "save after undo + new edit succeeds")
+	var loaded := ChartIO.load_project(temp_dir)
+	ok(bool(loaded.get("ok", false)), "saved project reloads")
+	if bool(loaded.get("ok", false)):
+		var saved_first: Chart = loaded["entries"][0]["chart"]
+		near(saved_first.notes[0].angle, 90.0, 0.001, "new edit after undo is saved")
+		near(saved_first.notes[0].beat, 1.0, 0.001, "undone edit stays gone after save")
+	ok(app.switch_difficulty(1), "switching difficulty still works after restore")
+	near(app.chart.notes[0].beat, 2.0, 0.001, "other difficulty keeps its own chart")
+	_remove_test_tree(ProjectSettings.globalize_path(temp_dir))
+	app.free()
+	# 单谱文件：撤销 / 重做后保存也指向当前 Chart。
+	var single_app: App = load("res://charter/app.gd").new()
+	var single_chart := Chart.new()
+	single_chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	var single_note := Note.new("tap", 1.0, 0.0, 60.0)
+	single_note.id = 0
+	single_chart.notes = [single_note]
+	single_app.chart = single_chart
+	single_app.begin_edit()
+	single_chart.notes[0].beat = 4.0
+	single_app.finish_edit()
+	single_app.undo_chart()
+	near(single_app.chart.notes[0].beat, 1.0, 0.001, "single chart undo works")
+	single_app.redo_chart()
+	near(single_app.chart.notes[0].beat, 4.0, 0.001, "single chart redo works")
+	var single_dir := "user://undo_redo_single"
+	_remove_test_tree(ProjectSettings.globalize_path(single_dir))
+	single_app.chart_path = single_dir
+	ok(single_app.save_chart(), "single chart saves after redo")
+	var single_loaded := ChartIO.load_project(single_dir)
+	ok(bool(single_loaded.get("ok", false)), "single chart save reloads")
+	if bool(single_loaded.get("ok", false)):
+		near((single_loaded["entries"][0]["chart"] as Chart).notes[0].beat, 4.0, 0.001,
+			"redo edit is saved for single-chart document")
+	_remove_test_tree(ProjectSettings.globalize_path(single_dir))
+	single_app.free()
+	return true
+
+
+## 难度结构编辑标脏，切难度不把已有脏标记清掉。
+func test_difficulty_edits_mark_dirty() -> bool:
+	var app: App = load("res://charter/app.gd").new()
+	app.set_chart(DemoChart.make_demo(), "", false)
+	ok(not app.dirty, "fresh chart starts clean")
+	eq(app.add_difficulty_copy("A"), 1, "append difficulty")
+	ok(app.dirty, "append difficulty marks dirty")
+	app.dirty = false
+	ok(app.rename_difficulty(1, "B"), "rename difficulty")
+	ok(app.dirty, "rename difficulty marks dirty")
+	app.dirty = false
+	ok(app.set_difficulty_stars(1, 9.5), "set difficulty stars")
+	ok(app.dirty, "set difficulty stars marks dirty")
+	app.dirty = false
+	ok(app.move_difficulty(1, -1), "move difficulty")
+	ok(app.dirty, "move difficulty marks dirty")
+	app.dirty = false
+	ok(app.switch_difficulty(0), "switch difficulty")
+	ok(not app.dirty, "switching a clean document stays clean")
+	app.dirty = true
+	ok(app.switch_difficulty(1), "switch difficulty with dirty document")
+	ok(app.dirty, "switching difficulty keeps dirty flag")
+	app.dirty = false
+	ok(app.remove_difficulty(1), "remove difficulty")
+	ok(app.dirty, "remove difficulty marks dirty")
+	app.free()
+	return true
+
+
+## 故事板目录随工程复制，set.json 里存相对路径，读回解析到工程内。
+func test_storyboard_project_copy() -> bool:
+	var root := "user://storyboard_project_test"
+	_remove_test_tree(ProjectSettings.globalize_path(root))
+	var src := root.path_join("src_sb")
+	var project := root.path_join("proj")
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(src.path_join("sub")))
+	var text := "[Events]\nSprite,Background,Centre,\"a.png\",320,240\n F,0,0,1000,,1\n"
+	var file := FileAccess.open(src.path_join("storyboard.osb"), FileAccess.WRITE)
+	file.store_string(text)
+	file.close()
+	file = FileAccess.open(src.path_join("a.png"), FileAccess.WRITE)
+	file.store_buffer(PackedByteArray([1, 2, 3]))
+	file.close()
+	file = FileAccess.open(src.path_join("sub").path_join("nested.png"), FileAccess.WRITE)
+	file.store_buffer(PackedByteArray([4, 5, 6]))
+	file.close()
+	var chart := DemoChart.make_empty({"title": "SB", "bpm": 120.0})
+	chart.metadata["storyboard"] = src
+	var entries: Array = [{"name": "SB", "stars": -1.0, "chart": chart}]
+	eq(ChartIO.save_project(entries, project, "SB"), OK, "project with storyboard saves")
+	var raw := JSON.parse_string(FileAccess.get_file_as_string(project.path_join("set.json"))) as Dictionary
+	var rel := String((raw["difficulties"][0]["chart"]["metadata"] as Dictionary).get("storyboard", ""))
+	ok(rel.begins_with(ChartIO.PROJECT_STORYBOARD_DIR + "/"), "storyboard stored as project relative dir")
+	ok(FileAccess.file_exists(project.path_join(rel).path_join("storyboard.osb")), "storyboard osb copied")
+	ok(FileAccess.file_exists(project.path_join(rel).path_join("sub").path_join("nested.png")), "storyboard subdir copied")
+	var loaded := ChartIO.load_project(project)
+	ok(bool(loaded.get("ok", false)), "project with storyboard loads")
+	if bool(loaded.get("ok", false)):
+		var loaded_chart: Chart = loaded["entries"][0]["chart"]
+		var resolved := String(loaded_chart.metadata.get("storyboard", ""))
+		ok(FileAccess.file_exists(resolved.path_join("storyboard.osb")), "loaded storyboard resolves inside project")
+		ok(resolved.begins_with(project), "loaded storyboard path points at project copy")
+	eq(ChartIO.save_project(entries, project, "SB"), OK, "resaving storyboard project is stable")
+	var raw2 := JSON.parse_string(FileAccess.get_file_as_string(project.path_join("set.json"))) as Dictionary
+	eq(String((raw2["difficulties"][0]["chart"]["metadata"] as Dictionary).get("storyboard", "")), rel,
+		"resaving does not nest the project storyboard copy")
+	_remove_test_tree(ProjectSettings.globalize_path(root))
+	return true
+
+
+## 超过 64 段的 Path 链保存不能被截断，末段旁挂属性要跟着回来。
+func test_long_path_chain_round_trip() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	var segments: Array[String] = []
+	for i in 70:
+		segments.append("(part%d,%.3f,%.3f,%.3f,%.3f,0.720,0.000,0.000,%d)" % [
+			i, float(i) * 0.5, fposmod(float(i) * 7.0, 360.0), float(i) * 0.5 + 0.25,
+			90.0, 100 + i])
+	var code := "[100]path{%s}" % ";".join(segments)
+	var parts := Note.path_parts_from_code(code)
+	eq(parts.size(), 70, "fixture parses 70 path parts")
+	for part in parts:
+		chart.notes.append(part)
+	var last: Note = null
+	for part in chart.notes:
+		if part.path_part == 69:
+			last = part
+			break
+	ok(last != null, "70th path part exists")
+	if last != null:
+		last.lock = true
+		last.path_speed = 1.35
+		last.color = 2
+		eq(chart.path_chain(last).size(), 70, "path_chain keeps all 70 parts")
+	var data := ChartIO.chart_to_dict(chart)
+	eq((data.get("notes", []) as Array).size(), 1, "chain saves as one compact line")
+	var reloaded := ChartIO.from_json(ChartIO.to_json(chart))
+	ok(reloaded != null, "70-part path chart reloads")
+	if reloaded != null:
+		eq(reloaded.notes.size(), 70, "all 70 parts survive roundtrip")
+		var loaded_last: Note = null
+		for part in reloaded.notes:
+			if part.path_part == 69:
+				loaded_last = part
+				break
+		ok(loaded_last != null, "70th part survives roundtrip")
+		if loaded_last != null:
+			eq(loaded_last.lock, true, "70th part lock survives")
+			near(loaded_last.path_speed, 1.35, 0.001, "70th part speed survives")
+			eq(loaded_last.color, 2, "70th part color survives")
+		eq(reloaded.path_chain(reloaded.notes[69]).size(), 70, "reloaded chain still has 70 parts")
+	return true
+
+
+## 保存不重排已唯一的音符 id，选中与回放哈希保持不变。
+func test_save_preserves_note_ids() -> bool:
+	var app: App = load("res://charter/app.gd").new()
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	var late := Note.new("tap", 2.0, 0.0, 60.0)
+	late.id = 10
+	late.local_id = 10
+	var early := Note.new("tap", 1.0, 0.0, 60.0)
+	early.id = 3
+	early.local_id = 3
+	chart.notes = [late, early]
+	app.difficulties = [{"name": "D", "stars": -1.0, "chart": chart}]
+	app.difficulty_index = 0
+	app.chart = chart
+	app.selected_notes.assign([10])
+	var hash_before := Replay.hash_chart(chart)
+	var temp_dir := "user://save_ids_project"
+	_remove_test_tree(ProjectSettings.globalize_path(temp_dir))
+	app.chart_path = temp_dir
+	ok(app.save_chart(), "project with custom ids saves")
+	eq(late.id, 10, "late note keeps its id after save")
+	eq(early.id, 3, "early note keeps its id after save")
+	eq(app.selected_notes, [10], "selection stays valid after save")
+	eq(Replay.hash_chart(chart), hash_before, "replay hash unchanged after project save")
+	var legacy_path := temp_dir.path_join("legacy.json")
+	eq(ChartIO.save_chart_file(chart, legacy_path), OK, "single-file save succeeds")
+	eq(late.id, 10, "single-file save also preserves ids")
+	eq(Replay.hash_chart(chart), hash_before, "single-file save preserves replay hash")
+	_remove_test_tree(ProjectSettings.globalize_path(temp_dir))
+	app.free()
+	return true
+
+
+## editor.audio_length_ms 进快照，撤销不会把它清成 0。
+func test_audio_length_snapshot() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	var note := Note.new("tap", 1.0, 0.0, 60.0)
+	note.id = 0
+	chart.notes = [note]
+	chart.editor["audio_length_ms"] = 98765.0
+	var round := ChartIO.chart_from_dict(ChartIO.chart_to_dict(chart))
+	near(round.audio_length_ms(), 98765.0, 0.001, "audio_length_ms survives dict roundtrip")
+	var app: App = load("res://charter/app.gd").new()
+	app.chart = chart
+	app.begin_edit()
+	chart.notes[0].beat = 2.0
+	app.finish_edit()
+	app.undo_chart()
+	near(app.chart.audio_length_ms(), 98765.0, 0.001, "undo preserves audio_length_ms")
+	app.free()
+	var import_autosave := "user://autosave_import.json"
+	var file := FileAccess.open(import_autosave, FileAccess.WRITE)
+	file.store_string(ChartIO.to_json(chart))
+	file.close()
+	var child_app: App = load("res://charter/app.gd").new()
+	child_app.child_window = true
+	ok(child_app.load_autosave(), "child window restores autosave_import.json")
+	if child_app.chart != null:
+		near(child_app.chart.audio_length_ms(), 98765.0, 0.001, "child autosave restore keeps editor fields")
+	else:
+		ok(false, "child autosave restore produces a chart")
+	child_app.free()
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(import_autosave))
+	return true
+
+
+## 旧工程转换校验比较完整内容（忽略素材路径差异），丢失事件/形状/故事板时拒绝删旧文件。
+func test_legacy_project_conversion_validation() -> bool:
+	var base := Chart.new()
+	base.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	var note := Note.new("tap", 1.0, 0.0, 60.0)
+	note.id = 0
+	base.notes = [note]
+	base.shape_keys = [{"beat": 0.0, "shape_id": "S0", "easing": "linear", "id": 1}]
+	base.metadata["storyboard"] = "/tmp/sb"
+	var other := ChartIO.chart_from_dict(ChartIO.chart_to_dict(base))
+	ok(ChartIO._same_project_content([{"chart": base}], [{"chart": other}]), "identical content passes")
+	var lost_keys := ChartIO.chart_from_dict(ChartIO.chart_to_dict(base))
+	lost_keys.shape_keys.clear()
+	ok(not ChartIO._same_project_content([{"chart": base}], [{"chart": lost_keys}]), "lost shape keys fail verification")
+	var lost_storyboard := ChartIO.chart_from_dict(ChartIO.chart_to_dict(base))
+	lost_storyboard.metadata["storyboard"] = ""
+	ok(not ChartIO._same_project_content([{"chart": base}], [{"chart": lost_storyboard}]), "lost storyboard fails verification")
+	var events_base := Chart.new()
+	events_base.shape_keys.clear()
+	events_base.events.append(BoundaryEvent.new("E1", 1.0, 2.0))
+	var events_lost := Chart.new()
+	events_lost.shape_keys.clear()
+	ok(not ChartIO._same_project_content([{"chart": events_base}], [{"chart": events_lost}]), "lost events fail verification")
+
+	# 真实旧工程（main.json/shaped.json/color.json/chart0.json）转换仍成功并保留音符。
+	var dir := "user://legacy_project_convert"
+	_remove_test_tree(ProjectSettings.globalize_path(dir))
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir))
+	var file := FileAccess.open(dir.path_join("music.wav"), FileAccess.WRITE)
+	file.store_buffer(PackedByteArray([0, 1, 2, 3]))
+	file.close()
+	file = FileAccess.open(dir.path_join("cover.png"), FileAccess.WRITE)
+	file.store_buffer(PackedByteArray([7, 8, 9]))
+	file.close()
+	file = FileAccess.open(dir.path_join("main.json"), FileAccess.WRITE)
+	file.store_string(JSON.stringify({
+		"format": "tamaki3-project", "version": 1, "title": "Legacy", "music": "music.wav",
+		"jacket": "cover.png", "bpm": 120.0, "beats_per_bar": 4, "difficulty_list": ["Easy"],
+		"difficulty_stars": [3.0], "groups": [], "view": {"editor": {"snap": 4}},
+	}))
+	file.close()
+	file = FileAccess.open(dir.path_join("shaped.json"), FileAccess.WRITE)
+	file.store_string('{"shapes": ""}')
+	file.close()
+	file = FileAccess.open(dir.path_join("color.json"), FileAccess.WRITE)
+	file.store_string('{"palette": [], "notes": []}')
+	file.close()
+	file = FileAccess.open(dir.path_join("chart0.json"), FileAccess.WRITE)
+	file.store_string(JSON.stringify({"difficulty": "Easy", "notes": ["[0]tap(1.0,0.0)"]}))
+	file.close()
+	var converted := ChartIO.load_project(dir)
+	ok(bool(converted.get("ok", false)), "legacy project converts to project folder")
+	if bool(converted.get("ok", false)):
+		var saved_chart: Chart = converted["entries"][0]["chart"]
+		eq(saved_chart.notes.size(), 1, "legacy project note survives conversion")
+		near(saved_chart.notes[0].beat, 1.0, 0.001, "legacy project note beat survives conversion")
+		ok(FileAccess.file_exists(dir.path_join("set.json")), "converted project writes set.json")
+		ok(not FileAccess.file_exists(dir.path_join("main.json")), "old project files removed after verified conversion")
+	_remove_test_tree(ProjectSettings.globalize_path(dir))
 	return true

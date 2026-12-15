@@ -609,9 +609,7 @@ func _build_note_page_for(page: VBoxContainer, note: Note) -> void:
 		var target := fposmod(value, 360.0)
 		var delta := JudgeMath.angle_delta(n.angle, target)
 		n.angle = target
-		if n.type == "bell":
-			n.center_u = fposmod(n.angle / 360.0, 1.0)
-		elif n.type == "path":
+		if n.type == "path":
 			if not n.path_custom_shape:
 				n.generate_path_shape()
 			_sync_path_chain(n)
@@ -664,9 +662,9 @@ func _build_note_page_for(page: VBoxContainer, note: Note) -> void:
 	])
 
 	var bell := _note_group(page, "bell", "金键 Bell")
-	var bu := _spin(bell, "中心 u", note.center_u, 0.0, 0.9999, 0.001, func(value: float) -> void:
+	var bu := _spin(bell, "中心 u", fposmod(note.angle, 360.0) / 360.0, 0.0, 0.9999, 0.001, func(value: float) -> void:
 		if _active_note != null:
-			_active_note.center_u = value
+			_active_note.angle = fposmod(value * 360.0, 360.0)
 	)
 	_note_widgets["bell_u"] = bu
 	var bw := _spin(bell, "弧宽 °", note.bell_width(), Note.BELL_MIN_WIDTH, Note.BELL_MAX_WIDTH, 1.0, func(value: float) -> void:
@@ -1210,7 +1208,7 @@ func _refresh_note_page() -> void:
 	_note_widgets["mod_bounce_dir"].get_parent().visible = note.bounce > 0.0001
 	_note_widgets["seek_w"].value = note.seek_width()
 	_note_widgets["seek_a"].value = fposmod(note.angle, 360.0)
-	_note_widgets["bell_u"].value = note.center_u
+	_note_widgets["bell_u"].value = fposmod(note.angle, 360.0) / 360.0
 	_note_widgets["bell_w"].value = note.bell_width()
 	_note_widgets["bell_preview"].set_arc_width(note.bell_width())
 	_note_widgets["bell_r"].value = note.radius

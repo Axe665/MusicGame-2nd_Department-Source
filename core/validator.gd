@@ -193,14 +193,14 @@ static func _check_notes(chart: Chart, issues: Array[Dictionary]) -> void:
 			"bell":
 				if note.radius <= 0.0:
 					_add(issues, "error", "Bell %d 的半径必须为正" % note.id, "note:%d" % note.id)
-				if note.center_u < 0.0 or note.center_u >= 1.0:
-					_add(issues, "error", "Bell %d 的中心 u 越界" % note.id, "note:%d" % note.id)
+				if note.angle < 0.0 or note.angle >= 360.0:
+					_add(issues, "error", "Bell %d 的角度越界" % note.id, "note:%d" % note.id)
 			"anchor":
 				# 双押配置：单颗 Anchor 不再成立，必须同拍反向成对。
 				if _anchor_partner(chart, note) == null:
 					_add(issues, "error", "Anchor %d 必须与同拍反向的另一颗配对" % note.id, "note:%d" % note.id)
 		if (note.space != "plane" or note.type == "path") and default_shape != null:
-			var u := note.center_u if note.type == "bell" else fposmod(note.angle, 360.0) / 360.0
+			var u := fposmod(note.angle, 360.0) / 360.0
 			if not gap_by_u.has(u):
 				gap_by_u[u] = bool(default_shape.point_at(u).get("gap", false))
 			if bool(gap_by_u[u]):

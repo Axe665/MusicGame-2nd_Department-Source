@@ -8,6 +8,7 @@
 - `audio/`：每个难度用到的音频副本（不同难度可以用不同音频，例如原曲和 Nightcore 版）。
 - `cover/`：曲绘。
 - `video/`：视频（可选）。
+- `storyboard/`：故事板目录（`storyboard.osb` 和贴图，可选）；`metadata.storyboard` 在工程里保存为相对路径。
 
 整个文件夹拷走就能用，`set.json` 里的素材路径都是相对的。
 
@@ -104,7 +105,7 @@ shape{[id,closed,segments{...}];...}
 
 - 工程主文件 `set.json` 采用原子写入，保留 `.bak.1` 到 `.bak.5` 五份备份。
 - 每 60 秒或每 20 条命令自动保存一次，写到 `user://autosave.json`，需要时手动恢复。
-- 转谱子窗口的自动保存写到 `user://autosave_import.json`，见 [导入与导出](import-export.md#转谱流程)。
+- 转谱子窗口的自动保存写到 `user://autosave_import.json`，在对应窗口用「恢复自动保存」读回，见 [导入与导出](import-export.md#转谱流程)。
 
 ## 用户数据目录
 

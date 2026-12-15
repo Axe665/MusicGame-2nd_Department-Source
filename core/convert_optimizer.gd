@@ -128,7 +128,7 @@ static func _priority(note: Note) -> int:
 
 static func _note_point(note: Note) -> Vector2:
 	if note.type == "bell":
-		return _unit(note.center_u * 360.0) * clampf(note.bell_radius, 0.0, 1.0)
+		return _unit(note.angle) * clampf(note.bell_radius, 0.0, 1.0)
 	if note.type == "path" and not note.trace_pts.is_empty():
 		return Vector2(float(note.trace_pts[0].get("x", 0.0)), float(note.trace_pts[0].get("y", 0.0)))
 	return _unit(note.angle)
@@ -506,10 +506,9 @@ static func _snap_bells_to_press_notes(chart: Chart, stats: Dictionary) -> void:
 		if best == null:
 			continue
 		var target := fposmod(best.angle, 360.0)
-		if absf(JudgeMath.angle_delta(bell.center_u * 360.0, target)) <= 0.5:
+		if absf(JudgeMath.angle_delta(bell.angle, target)) <= 0.5:
 			continue
-		bell.center_u = fposmod(target / 360.0, 1.0)
-		bell.angle = target
+		bell.angle = fposmod(target, 360.0)
 		stats["bells_moved"] = int(stats["bells_moved"]) + 1
 
 
@@ -575,7 +574,6 @@ static func _sweep_runs_to_bells(chart: Chart, stats: Dictionary) -> void:
 			for note in run:
 				note.type = "bell"
 				note.bell_radius = 1.0
-				note.center_u = fposmod(note.angle, 360.0) / 360.0
 				note.width = clampf(note.width, Note.BELL_MIN_WIDTH, Note.BELL_MAX_WIDTH)
 			stats["swept"] = int(stats["swept"]) + run.size()
 			i = j
@@ -589,9 +587,6 @@ static func _beat_key(chart: Chart, beat: float) -> int:
 
 ## 把音符整体旋转 delta；星星连轨迹一起转。
 static func _rotate_note(note: Note, delta: float) -> void:
-	if note.type == "bell":
-		note.center_u = fposmod(note.center_u + delta / 360.0, 1.0)
-		return
 	note.angle = fposmod(note.angle + delta, 360.0)
 	if note.type == "path":
 		note.tail_angle = fposmod(note.tail_angle + delta, 360.0)

@@ -46,7 +46,7 @@ godot --headless --path . res://tests/replay_integration.tscn      # 回放集�
 
 **音符**
 
-- 音符镜像：+180° 角度回绕、Bell 的 `center_u`、Path 头尾、平面坐标和视觉偏移
+- 音符镜像：±角度回绕、Bell 的角度、Path 头尾、平面坐标和视觉偏移
 - 长度体系：普通 Tap / Hold 头 = 0.5 l，大小 Tap 的 0–1.5 l 范围和两位小数吸附，环心 1/6 l，Path 不受影响，JSON 只给大小 Tap 写 `sized` / `size`
 - 音符修饰：`hs` / `sv` / `head_speed` / `spawn` / `bounce` 的夹取与往返，弹跳公式两端归位，A–E 触摸区到 33 路传感器的映射和镜像互换，旧谱面缺省字段
 - 演出指令：32 条目录（判定线 1、文本 2、滤镜 29），默认参数与夹取，三段包络和 `KALEIDOSCOPE` 的有界开关语义，近义指令折叠（雪花噪点、碎裂 → 故障；高斯模糊、拖影 → 径向模糊），同名指令取最强，JSON 往返与未知指令丢弃

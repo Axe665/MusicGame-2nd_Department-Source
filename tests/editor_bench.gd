@@ -134,7 +134,6 @@ func _make_chart(count: int, segments: int) -> Chart:
 				{"x": cos(deg_to_rad(angle + 90.0)), "y": sin(deg_to_rad(angle + 90.0)), "db": 2.0},
 			]
 		elif type == "bell":
-			note.center_u = angle / 360.0
 			note.radius = 40.0
 		chart.notes.append(note)
 	return chart

@@ -3,7 +3,6 @@ extends Control
 const TOOL_ORDER := [
 	["select", "选择 V"],
 	["boundary", "边界 B"],
-	["event", "事件 E"],
 ]
 
 const AsyncChartLoad = preload("res://core/async_chart_load.gd")
@@ -2224,7 +2223,12 @@ func _set_tool(tool: String) -> void:
 	_app.set_tool(tool)
 	_sync_tools()
 	if tool == "boundary":
-		_show_toast("边界模式：在预览中拖动控制点；双击分段拆分。", "info")
+		if _app != null and _app.preview_collapsed:
+			_set_preview_collapsed(false, false)
+		if _preview != null:
+			_preview.grab_focus()
+			_preview.queue_redraw()
+		_show_toast("边界模式：在预览中拖动控制点；双击分段拆分；完整动画按 K 打开环编辑。", "info")
 	elif tool == "seek":
 		_show_toast("Seek：在画布点选时间放置，再用 W/S 选择朝里/朝外。", "info")
 	elif tool == "limit":
@@ -2730,7 +2734,6 @@ func _jump_to_validation_target(target_override: String = "") -> void:
 		var event_id := target.substr(6)
 		for event in _app.chart.events:
 			if event.id == event_id:
-				_app.select_event(event.id)
 				_app.seek(event.start_beat)
 				return
 	elif target.begins_with("region:"):
@@ -3610,9 +3613,11 @@ func _on_menu(id: int) -> void:
 func _save() -> void:
 	if _app == null or _app.chart == null:
 		return
-	# 旧格式（单 .json / .set.json / 谱面包）先另存为工程文件夹。
+	# 旧格式（单 .json / 用户 .set.json / 谱面包）先另存为工程文件夹；转谱临时套组原位更新。
 	var target: String = _app.chart_path if not _app.chart_path.is_empty() else _app.set_path
-	if target.is_empty() or not ChartIO.is_project_path(target):
+	var staged_import: bool = target.to_lower().ends_with(".set.json") and target.begins_with("user://sets/") \
+		and not ChartIO.is_project_path(target)
+	if target.is_empty() or (not ChartIO.is_project_path(target) and not staged_import):
 		_ensure_save_dialog().popup_centered_ratio(0.75)
 		return
 	_app.save_chart()
@@ -4918,9 +4923,6 @@ func _input(event: InputEvent) -> void:
 				accept_event()
 			KEY_B:
 				_set_tool("boundary")
-				accept_event()
-			KEY_E:
-				_set_tool("event")
 				accept_event()
 			KEY_C:
 				if event.ctrl_pressed:

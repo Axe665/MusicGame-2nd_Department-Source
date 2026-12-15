@@ -461,7 +461,6 @@ class NoteStaticState:
 	var snap_size_ratio: float = 1.0
 	var snap_sized: bool = false
 	var snap_angle: float = 0.0
-	var snap_center_u: float = 0.0
 	var snap_color: int = 0
 	var snap_custom: bool = false
 	var snap_custom_color: Color = Color.WHITE
@@ -2653,9 +2652,7 @@ func _update_note_angle_drag(screen: Vector2) -> void:
 			_drag_group[i].angle = fposmod(_drag_group_starts[i] + delta, 360.0)
 	else:
 		_drag_note.angle = angle
-		if _drag_note.type == "bell":
-			_drag_note.center_u = angle / 360.0
-		elif _drag_note.type == "path":
+		if _drag_note.type == "path":
 			_drag_note.tail_angle = fposmod(_drag_note_tail + JudgeMath.angle_delta(_drag_note_angle, angle), 360.0)
 	_app.touch_chart()
 	queue_redraw()
@@ -2925,7 +2922,6 @@ func _create_note(type: String) -> void:
 				]
 			"bell":
 				note.width = Note.BELL_MAX_WIDTH
-				note.center_u = cursor_u
 				note.radius = 26.0
 		added = [note]
 	_app.begin_edit()
@@ -2998,7 +2994,7 @@ func _pick_note(screen: Vector2) -> int:
 					best_distance = tail.distance_to(screen)
 					best = note.id
 			_:
-				var u := note.center_u if note.type == "bell" else fposmod(note.angle, 360.0) / 360.0
+				var u := fposmod(note.angle, 360.0) / 360.0
 				var target := _flying_position(chart, u * 360.0, note.beat, t, pre, note.group_id)
 				var boundary := project_u(u, t)
 				var distance := minf(target.distance_to(screen), boundary.distance_to(screen))
@@ -7339,7 +7335,7 @@ func _draw_notes_native(canvas: DrawSink, chart: Chart, t: float,
 			continue
 		var alpha := chart.group_alpha(note.group_id) / 255.0
 		var st: NoteStaticState = _note_static(chart, note)
-		var halo := _bell_ring_point(chart, note.center_u * 360.0, t,
+		var halo := _bell_ring_point(chart, note.angle, t,
 			_note_visual_radius_state(note, st, current_ms))
 		if halo.is_finite():
 			var tint: Color = st.tint
@@ -9950,12 +9946,12 @@ func _draw_bell(canvas: DrawSink, chart: Chart, note: Note, t: float) -> void:
 	var q := _note_visual_radius(note, t)
 	var alpha := chart.group_alpha(note.group_id) / 255.0
 	var tint: Color = note.resolved_color(chart, UITheme.KEY_YELLOW)
-	var center := _draw_length_band(canvas, chart, note.center_u * 360.0, note.bell_width(), q, t, tint, alpha)
+	var center := _draw_length_band(canvas, chart, note.angle, note.bell_width(), q, t, tint, alpha)
 	if _valid_point(center):
 		_draw_anchor_diamond(canvas, center, 9.0 * _note_scale(), tint, alpha)
 	# 扫键串的铃判定放宽到 75px，就把这个范围画出来：看到多大 = 能打多大。
 	if bool(path_judgement_states.get(note.id, {}).get("sweep_chain", false)):
-		var halo := _bell_ring_point(chart, note.center_u * 360.0, t, q)
+		var halo := _bell_ring_point(chart, note.angle, t, q)
 		if halo.is_finite():
 			canvas.draw_arc(halo, BELL_CHAIN_TOLERANCE * _note_scale(), 0.0, TAU, 64,
 				Color(tint.r, tint.g, tint.b, 0.2 * alpha), 1.6, true)
@@ -9989,7 +9985,7 @@ func bell_band_points(note: Note, beat: float, radius_scale: float = 1.0,
 	var steps := clampi(int(width / 4.0), 10, 96)
 	var radius := clampf(radius_scale, 0.0, 1.0)
 	for i in steps + 1:
-		var angle := note.center_u * 360.0 - width * 0.5 + width * float(i) / float(steps)
+		var angle := note.angle - width * 0.5 + width * float(i) / float(steps)
 		var data := _boundary_point(chart, fposmod(angle, 360.0) / 360.0, beat)
 		if bool(data.get("gap", false)):
 			if with_gaps and points.size() > 0 and points[-1].is_finite():
@@ -10458,7 +10454,6 @@ func _note_static(chart: Chart, note: Note) -> NoteStaticState:
 	state.snap_size_ratio = note.size_ratio
 	state.snap_sized = note.sized
 	state.snap_angle = note.angle
-	state.snap_center_u = note.center_u
 	state.snap_color = note.color
 	state.snap_custom = note.has_custom_color
 	state.snap_custom_color = note.custom_color
@@ -10487,7 +10482,7 @@ func _note_static(chart: Chart, note: Note) -> NoteStaticState:
 			state.tint = note.resolved_color(chart, UITheme.VIOLET)
 		"bell":
 			state.kind = 2
-			state.angle = note.center_u * 360.0
+			state.angle = note.angle
 			state.width = note.bell_width()
 			state.tint = note.resolved_color(chart, UITheme.KEY_YELLOW)
 		"hold":
@@ -10529,7 +10524,7 @@ func _note_progress(chart: Chart, note: Note, t: float) -> float:
 			or state.snap_group != note.group_id or state.snap_type != note.type \
 			or state.snap_hs != note.hs or state.snap_width != note.width \
 			or state.snap_size_ratio != note.size_ratio or state.snap_sized != note.sized \
-			or state.snap_angle != note.angle or state.snap_center_u != note.center_u \
+			or state.snap_angle != note.angle \
 			or state.snap_color != note.color or state.snap_custom != note.has_custom_color \
 			or state.snap_custom_color != note.custom_color:
 		_note_static_cache.erase(note)

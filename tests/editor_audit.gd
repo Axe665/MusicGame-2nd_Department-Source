@@ -50,7 +50,7 @@ func _make_note(chart: Chart, type: String, beat: float) -> Note:
 			{"x": 0.0, "y": 0.8, "db": 2.0},
 		]
 	if type == "bell":
-		note.center_u = 0.25
+		note.angle = 90.0
 		note.radius = 40.0
 	chart.notes.append(note)
 	return note
@@ -71,7 +71,7 @@ func _audit_notes() -> void:
 	_check("Tap 保留可变宽度", _find(chart, "tap").width == 60.0, "width=%.0f" % _find(chart, "tap").width)
 	_check("Hold 头部+持续", _find(chart, "hold").duration() > 0.0)
 	_check("Path 头尾+平面点", _find(chart, "path").trace_pts.size() >= 2 and _find(chart, "path").duration() > 0.0)
-	_check("Bell 圆心+半径", _find(chart, "bell").radius > 0.0 and _find(chart, "bell").center_u >= 0.0)
+	_check("Bell 圆心+半径", _find(chart, "bell").radius > 0.0 and _find(chart, "bell").angle >= 0.0)
 	_check("Anchor 配对字段", _find(chart, "anchor").pair_id == "" and _find(chart, "anchor").anchor_pair == -1)
 
 
@@ -283,7 +283,7 @@ func _audit_source() -> void:
 	var inspector_text := FileAccess.get_file_as_string("res://charter/inspector.gd")
 	var workspace_text := FileAccess.get_file_as_string("res://charter/ring_workspace.gd")
 	_check("工具 1–7", main_text.contains("KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7"))
-	_check("边界 B/事件 E", main_text.contains("KEY_B") and main_text.contains("KEY_E"))
+	_check("边界 B", main_text.contains("KEY_B"))
 	_check("HUD H", main_text.contains("KEY_H"))
 	_check("F5 试玩", main_text.contains("KEY_F5"))
 	_check("波形/时间轴", canvas_text.contains("_draw_waveform") and canvas_text.contains("_draw_notes"))
