@@ -976,22 +976,16 @@ static func _extract_assets(zip: ZIPReader, files: PackedStringArray, chart: Cha
 				chart.video_path = target
 				report.append("视频：%s（直接解码）" % target)
 			break
-	# ── storyboard：内联 [Events]（primary）和共享 .osb 都要解析并合并 ──
+	# ── storyboard：包里有 .osb 就只用它，否则用 .osu 内联 [Events] ──
 	var sb_text := ""
 	var sb_name := ""
-	var osb_text := ""
 	for name in files:
 		if name.get_extension().to_lower() == "osb":
 			sb_name = name
-			osb_text = zip.read_file(name).get_string_from_utf8()
+			sb_text = zip.read_file(name).get_string_from_utf8()
 			break
-	var inline_text := _inline_storyboard(text)
-	if not inline_text.is_empty() and not osb_text.is_empty():
-		sb_text = inline_text + "\n" + osb_text
-	elif not inline_text.is_empty():
-		sb_text = inline_text
-	else:
-		sb_text = osb_text
+	if sb_text.is_empty():
+		sb_text = _inline_storyboard(text)
 	var sb_dir := target_dir + "/sb"
 	if sb_name.is_empty():
 		# 内联 [Events] 可能每个难度都不一样：单独放，免得共用目录里互相覆盖。

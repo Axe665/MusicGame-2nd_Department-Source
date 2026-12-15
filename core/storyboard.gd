@@ -111,8 +111,9 @@ class Sprite:
 	var last_alpha := 1.0
 	## 最早的命令开始时间（lazer EarliestTransformTime）：动画帧计时用这个而不是 StartTime。
 	var earliest_transform_ms := 0.0
-	## 贴图槽（每帧一个；非动画只有一个）。
+	## 贴图槽（每帧一个；非动画只有一个）与兜底基础图槽。
 	var texture_slots := PackedInt32Array()
+	var base_texture_index := -1
 	## 零时长的 P,A / P,H / P,V 对整个生命周期永久生效。
 	var _perm_additive := false
 	var _perm_flip_h := false
@@ -510,18 +511,18 @@ class Sprite:
 			pos.y = Storyboard.sample_float_command(command, ms, pos.y)
 		elif _has_y:
 			pos.y = sample_float_id(Y, ms, pos.y)
-		var uniform := 1.0
+		var scale := Vector2.ONE
 		command = _ones[SCALE]
 		if command != null:
-			uniform = Storyboard.sample_float_command(command, ms, 1.0)
+			var uniform := Storyboard.sample_float_command(command, ms, 1.0)
+			scale = Vector2(uniform, uniform)
 		elif _has_scale:
-			uniform = sample_float_id(SCALE, ms, 1.0)
-		var vector := Vector2.ONE
+			scale = Vector2.ONE * sample_float_id(SCALE, ms, 1.0)
 		command = _ones[VECTOR]
 		if command != null:
-			vector = Storyboard.sample_vec2_command(command, ms, Vector2.ONE)
+			scale = Storyboard.sample_vec2_command(command, ms, scale)
 		elif _has_vector:
-			vector = sample_vec2_id(VECTOR, ms, Vector2.ONE)
+			scale = sample_vec2_id(VECTOR, ms, scale)
 		var rotation := 0.0
 		command = _ones[ROTATION]
 		if command != null:
@@ -552,7 +553,6 @@ class Sprite:
 			flip_v = Storyboard.flag_command_active(command, ms, _perm_flip_v)
 		elif _has_flip_v:
 			flip_v = sample_flag_id(FLIP_V, ms)
-		var scale := Vector2(uniform, uniform) * vector
 		if flip_h:
 			scale.x = -scale.x
 		if flip_v:
@@ -572,8 +572,8 @@ class Sprite:
 		target.colour = colour
 		target.additive = additive
 		target.frame = index
-		target.anchor_h = flip_h != (vector.x < 0.0)
-		target.anchor_v = flip_v != (vector.y < 0.0)
+		target.anchor_h = false
+		target.anchor_v = false
 
 	func _copy_meta(target: State) -> void:
 		target.path = path
@@ -885,6 +885,17 @@ func _ensure_texture_index() -> void:
 				_texture_paths.append(ref)
 			slots.append(slot)
 		sprite.texture_slots = slots
+		if sprite.animation:
+			# 动画帧文件缺失时回退到基础图，所以基础图也要占一个贴图槽。
+			var base_ref := sprite.path
+			var base_slot := int(seen.get(base_ref, -1))
+			if base_slot < 0:
+				base_slot = _texture_paths.size()
+				seen[base_ref] = base_slot
+				_texture_paths.append(base_ref)
+			sprite.base_texture_index = base_slot
+		else:
+			sprite.base_texture_index = slots[0] if not slots.is_empty() else -1
 		_texture_index[i] = slots[0] if not slots.is_empty() else -1
 
 
@@ -898,7 +909,7 @@ func texture_paths() -> PackedStringArray:
 func has_native_draw() -> bool:
 	if not _ensure_sampler():
 		return false
-	return _sampler.has_method("draw_layers")
+	return _sampler.has_method("draw_layer")
 
 
 ## 贴图只在缓存代次变化时交给原生层一次；之后 draw_layer 不再逐 sprite 查 Resource。
@@ -911,14 +922,15 @@ func set_textures(textures: Array, sizes: PackedVector2Array, boost: PackedFloat
 	return true
 
 
-## 原生层按文件顺序画一层：普通与 P,A 加色混在同一顺序里，顶点颜色携带混合标记。
+## 原生层直接画一层（普通层或加色层，保持旧版分层顺序）。
 ## 成功返回绘制数量，失败返回 -1（调用方走 GDScript 回退）。
-func draw_layers(canvas_rid: RID, indices: PackedInt32Array, ms: float,
-		field_scale: float, field_offset: Vector2, view_size: Vector2) -> int:
+func draw_layer(canvas_rid: RID, indices: PackedInt32Array, ms: float,
+		field_scale: float, field_offset: Vector2, additive_only: bool,
+		view_size: Vector2) -> int:
 	if not has_native_draw():
 		return -1
-	return int(_sampler.call("draw_layers", canvas_rid, indices, ms, field_scale, field_offset,
-		view_size))
+	return int(_sampler.call("draw_layer", canvas_rid, indices, ms, field_scale, field_offset,
+		additive_only, view_size))
 
 
 ## 换谱/准备阶段预热原生求值器：大谱面 setup 要几十毫秒，别留到第一帧游玩。
@@ -1075,6 +1087,7 @@ static func parse(text: String, source_name_in: String = "", format_version_in: 
 				current.loop_type = int(_float_at(parts, 8, 0.0))
 				current.order = sb.sprites.size()
 				sb.sprites.append(current)
+				sb._note_reference(current.path)
 				for frame in current.frames:
 					sb._note_reference(frame_path(current.path, frame))
 			elif type == "0" and parts.size() > 4:
@@ -1134,9 +1147,7 @@ static func _has_zero_duration(list: Array) -> bool:
 
 
 static func normalize_alpha(value: float) -> float:
-	if value > 1.0:
-		return fmod(value, 1.0)
-	return value
+	return clampf(value, 0.0, 1.0)
 
 
 static func flag_command_active(command: Command, ms: float, permanent: bool) -> bool:
@@ -1642,18 +1653,17 @@ static func object_state(sprite: Sprite, ms: float, alpha: float) -> Dictionary:
 		pos.y = sample_float_command(one, ms, pos.y)
 	elif sprite._has_y:
 		pos.y = sprite.sample_float("y", ms, pos.y)
-	var uniform := 1.0
+	var scale := Vector2.ONE
 	one = sprite._single.get("scale", null)
 	if one != null:
-		uniform = sample_float_command(one, ms, 1.0)
+		scale = Vector2.ONE * sample_float_command(one, ms, 1.0)
 	elif sprite._has_scale:
-		uniform = sprite.sample_float("scale", ms, 1.0)
-	var vector := Vector2.ONE
+		scale = Vector2.ONE * sprite.sample_float("scale", ms, 1.0)
 	one = sprite._single.get("vector", null)
 	if one != null:
-		vector = sample_vec2_command(one, ms, Vector2.ONE)
+		scale = sample_vec2_command(one, ms, scale)
 	elif sprite._has_vector:
-		vector = sprite.sample_vec2("vector", ms, Vector2.ONE)
+		scale = sprite.sample_vec2("vector", ms, scale)
 	var rotation := 0.0
 	one = sprite._single.get("rotation", null)
 	if one != null:
@@ -1684,7 +1694,6 @@ static func object_state(sprite: Sprite, ms: float, alpha: float) -> Dictionary:
 		flip_v = flag_command_active(one, ms, sprite._perm_flip_v)
 	elif sprite._has_flip_v:
 		flip_v = sprite.sample_flag("flip_v", ms)
-	var scale := Vector2(uniform, uniform) * vector
 	if flip_h:
 		scale.x = -scale.x
 	if flip_v:
@@ -1708,7 +1717,7 @@ static func object_state(sprite: Sprite, ms: float, alpha: float) -> Dictionary:
 		"colour": colour,
 		"additive": additive,
 		"frame": frame,
-		"anchor_h": flip_h != (vector.x < 0.0),
-		"anchor_v": flip_v != (vector.y < 0.0),
+		"anchor_h": false,
+		"anchor_v": false,
 		"animation": sprite.animation,
 	}
