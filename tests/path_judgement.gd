@@ -360,6 +360,7 @@ func _reset(run: Playtest, chart: Chart) -> void:
 	run.set_process(false)
 	run._preview.mouse_tilt = false
 	run._preview.prepare_playtest_frame(2.0, 0.0)
+	run._judged_total = run._ordered_notes.size()
 	for state in run._states.values():
 		state["head_judged"] = true
 		state["head_hit"] = true
@@ -449,6 +450,7 @@ func _test_playtest() -> void:
 
 	# 头漏掉不结束整颗：身体还能从起点继续，尾判照样能 FULL（半份按完成率折算）。
 	_reset(run, chart)
+	run._judged_total = 0
 	run._states[1]["head_judged"] = false
 	run._states[1]["head_hit"] = false
 	head = run._preview.path_point(note, 0.0, 2.0)
@@ -557,13 +559,14 @@ func _test_playtest() -> void:
 	if app != null:
 		app.playtest_offset_ms = 0.0
 	_reset(run, short_chart)
+	run._judged_total = 0
 	run._states[1]["head_judged"] = false
 	run._states[1]["head_hit"] = false
 	var off_center_head := run._preview.path_point(short_note, short_note.duration() * 0.12, short_note.beat)
 	run._key_presses.append(Playtest.auto_press_payload(1000.0, off_center_head, short_note.angle, KEY_A))
 	_at(run, 1000.0, off_center_head)
 	check(bool(run._states[1]["head_hit"]), "head accepts its normal hit-area tolerance")
-	check(run._judged_total == 0, "the Path head adds no note count")
+	check(run._judged_total == 1, "the Path head enters the note count immediately")
 	check(run._accuracy_sum > 0.0, "the Path head adds its half accuracy weight")
 	check(run._preview.path_cuts.is_empty(), "hitting the head does not erase the trail")
 	tracker = run._states[1]["path_tracker"]

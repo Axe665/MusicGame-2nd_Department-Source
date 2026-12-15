@@ -8157,15 +8157,24 @@ func request_playhead_redraw() -> void:
 	_force_3d_frame = true
 
 
+## 功能性锁定环没有判定字，不算命中特效，也不参与判定字错位。
+static func is_hit_fx_pulse(pulse: Dictionary) -> bool:
+	return String(pulse.get("kind", "tap")) != "lock" \
+		and not String(pulse.get("label", "")).is_empty()
+
+
 func add_hit_pulse(point: Vector2, color: Color, label: String = "HIT", kind: String = "tap",
 		detail: String = "", follow: Dictionary = {}, fx_sec: float = FX_BURST_SEC) -> void:
 	if not _valid_point(point):
 		return
 	# 同一位置连续判定时把文字错开，避免完全叠在一起。
 	var stack := 0
-	for other in _pulses:
-		if (other["pos"] as Vector2).distance_to(point) < 56.0:
-			stack += 1
+	if kind != "lock" and not label.is_empty():
+		for other in _pulses:
+			if not is_hit_fx_pulse(other):
+				continue
+			if (other["pos"] as Vector2).distance_to(point) < 56.0:
+				stack += 1
 	_pulses.append({
 		"pos": point, "age": 0.0, "color": color, "label": label, "kind": kind,
 		"detail": detail,
@@ -8208,6 +8217,16 @@ static func tier_fx_scale(label: String) -> float:
 		"GOOD": return 0.82
 		"BAD": return 0.68
 	return 1.0
+
+
+## 弧带放大中心取环上的弧中点，不能取所有采样点的均值（那是弦中点，落在环内）。
+static func band_pop_center(points: PackedVector2Array) -> Vector2:
+	return points[points.size() / 2]
+
+
+## 判定字调用方传的是 draw_string 的基线位置，TextLine.draw 收的是行顶。
+static func label_origin(pos: Vector2, ascent: float) -> Vector2:
+	return pos - Vector2(0.0, ascent)
 
 
 ## 命中后留在原地的音符本体：整体放大并淡出（osu!std 击打光）。
@@ -8254,10 +8273,7 @@ func add_note_pop(kind: String, note: Note, beat: float) -> void:
 				color = UITheme.PINK
 		if points.size() < 2:
 			return
-		var center := Vector2.ZERO
-		for p in points:
-			center += p
-		center /= float(points.size())
+		var center := band_pop_center(points)
 		var skin := _skin()
 		pop["points"] = points
 		pop["center"] = center
@@ -8664,10 +8680,18 @@ func _draw_pulses(canvas: Control) -> void:
 					break
 	# 脉冲多时只给最新的 6 个画完整特效，其余降级成一个细环。
 	# 画质项「精简」把爆点缩小，「关」只留判定字（星头不受影响）。
-	var crowded := fx_budget != "full" or _pulses.size() > 6
+	var hit_fx_total := 0
+	for other in _pulses:
+		if is_hit_fx_pulse(other):
+			hit_fx_total += 1
+	var crowded := fx_budget != "full" or hit_fx_total > 6
+	var remaining_hit_fx := hit_fx_total
 	var beat_now := get_time_beat()
 	for index in _pulses.size():
 		var pulse: Dictionary = _pulses[index]
+		var hit_fx := is_hit_fx_pulse(pulse)
+		if hit_fx:
+			remaining_hit_fx -= 1
 		var age := float(pulse.get("age", 0.0))
 		var alpha := clampf(1.0 - age / 0.42, 0.0, 1.0)
 		var point := _follow_point(pulse, beat_now)
@@ -8681,7 +8705,7 @@ func _draw_pulses(canvas: Control) -> void:
 		# 「PERFECT 特效」关掉时，PERFECT 命中只留判定字。
 		var perfect_burst := label in ["CRITICAL", "PERFECT", "FULL"] and not show_perfect_fx and not own_fx
 		if (fx_budget != "off" or own_fx) and not perfect_burst:
-			if not own_fx and crowded and index < _pulses.size() - 6:
+			if not own_fx and crowded and remaining_hit_fx >= 6:
 				canvas.draw_arc(point, 16.0 + age * 30.0, 0.0, TAU, 16, Color(color.r, color.g, color.b, 0.5 * alpha), 2.0, false)
 				continue
 			var fx_scale := float(pulse.get("scale", 1.0))
@@ -8753,14 +8777,17 @@ var _judge_text: Dictionary = {}
 func _draw_cached_line(canvas: Control, key: String, text: String, font: Font, font_size: int,
 		pos: Vector2, color: Color, outline_size: int = 0,
 		outline_color: Color = Color.TRANSPARENT) -> void:
-	var line: TextLine = _judge_text.get(key)
-	if line == null:
-		line = TextLine.new()
+	var entry: Array = _judge_text.get(key, [])
+	if entry.is_empty():
+		var line := TextLine.new()
 		line.add_string(text, font, font_size)
-		_judge_text[key] = line
+		entry = [line, line.get_line_ascent()]
+		_judge_text[key] = entry
+	var line: TextLine = entry[0]
+	var origin := label_origin(pos, float(entry[1]))
 	if outline_size > 0:
-		line.draw_outline(canvas.get_canvas_item(), pos, outline_size, outline_color)
-	line.draw(canvas.get_canvas_item(), pos, color)
+		line.draw_outline(canvas.get_canvas_item(), origin, outline_size, outline_color)
+	line.draw(canvas.get_canvas_item(), origin, color)
 
 
 ## 星星判定字字号：约环半径 6.5%，随 HUD 缩放，小预览自动缩、大屏封顶。

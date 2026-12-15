@@ -2824,7 +2824,10 @@ func _judge_all(ms: float, beat: float) -> void:
 		if live_end_ms < ms - JUDGE_LOOKBEHIND_MS:
 			# 主线程停顿/时钟跳变会把整段音符甩到身后。这里绝不能静默跳过，
 			# 否则玩家看到的就是“这段 Tap 完全没反应”。
-			_settle(note, "MISS", INF)
+			# 带轨迹 Path 的头判已经进过分母，这里补 MISS 不能再加一次。
+			var head_counted: bool = note.type == "path" and note.show_trail \
+				and bool(note_state.get("head_judged", false))
+			_settle(note, "MISS", INF, 1, "", -1.0, true, 0.0, true, "MISS", not head_counted)
 			if i == _judge_from:
 				_judge_from += 1
 			continue
@@ -3106,10 +3109,10 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 				tracker.confirm_head(press.get("mouse", mouse) as Vector2)
 				_write_path_input_log({"kind": "head", "note": note.id, "time_ms": ms,
 					"error_ms": head_error, "mouse": _path_log_point(press.get("mouse", Vector2.INF))})
-				# 星头先落半份准确率（不加音符分母），结算条记头判档；正主是同尾的另半份。
+				# 星头落半份准确率并立即计入音符分母，结算条记头判档；尾只补另半份。
 				_settle(note, tier, head_error, 1,
 					"PATH #%d HEAD %s" % [note.id, tier], float(press["time"]), false,
-					0.5 * _tier_weight(tier), true, tier, false)
+					0.5 * _tier_weight(tier), true, tier, true)
 				_play_hit("don", randf_range(0.98, 1.02))
 				# 星头用实际的星头屏幕位置，平面星星（V / 折线）也能炸在正确的位置。
 				_pulse_at(note.path_head_angle(), beat, _tier_color(tier), tier, note.arc_width(),
@@ -3124,10 +3127,10 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 			elif ms > head_ms + HIT_WINDOW_MS:
 				state["head_hit"] = false
 				state["head_tier"] = "MISS"
-				# 头漏不结束整颗：头半份记 0（结算条补 MISS），身体继续从起点走。
+				# 头漏不结束整颗：头半份记 0（结算条补 MISS）并计入分母，身体继续从起点走。
 				tracker.confirm_head(mouse)
 				_settle(note, "MISS", INF, 1, "", -1.0, false,
-					0.5 * _tier_weight("MISS"), true, "MISS", false)
+					0.5 * _tier_weight("MISS"), true, "MISS", true)
 				_pulse_at(note.path_head_angle(), beat, UITheme.RED, "MISS", note.arc_width(),
 					"tap", "", Vector2.INF, {}, Preview3D.PATH_BURST_SEC)
 				_add_log("PATH #%d HEAD MISS" % note.id)
@@ -3154,9 +3157,10 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 			state["path_tail_state"] = "FULL"
 			state["path_tail_tier"] = tail_tier
 			# 尾半份 = 0.5 × 尾档 × 中段完成率；头 CRITICAL + 尾 CRITICAL 才到 1.02。
+			# 分母已经由头判记过，尾只补权重，不再加音符数。
 			_settle(note, "PERFECT", INF, 1, "", -1.0, false,
 				path_tail_half("FULL", tail_tier, tracker.completion_ratio()),
-				true, "", true, false)
+				true, "", false, false)
 			_preview.add_track_hit(note.tail_angle, UITheme.MINT, 0.0, Preview3D.PATH_TRACK_SEC)
 			_preview.add_note_pop("path_tail", note, beat)
 			_play_hit("tail", randf_range(0.98, 1.02))
@@ -3170,7 +3174,7 @@ func _judge_path(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 			state["tail_hit"] = false
 			state["path_tail_state"] = tail_state
 			_settle(note, "MISS", INF, 1, "", -1.0, false,
-				0.5 * path_tail_weight(tail_state), true, "", true, false)
+				0.5 * path_tail_weight(tail_state), true, "", false, false)
 			_add_log("PATH #%d TAIL %s (checkpoints %d/%d)" % [
 				note.id, tail_state, tracker.checkpoint_hits(), tracker.checkpoint_count()])
 			state["tail_judged"] = true
@@ -3484,7 +3488,8 @@ func _judge_bell(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 		_settle(note, tier, INF, 1, "", -1.0, true, CRITICAL_WEIGHT)
 		var bell: Dictionary = _preview.bell_screen(note, beat)
 		if not bell.is_empty():
-			_preview.add_hit_pulse(bell["center"], _tier_color(tier), tier, "bell")
+			var bell_color: Color = note.resolved_color(chart, UITheme.KEY_YELLOW)
+			_preview.add_hit_pulse(bell["center"], bell_color, tier, "bell")
 		# 结算发生在判定线上，声音天然和音乐对齐。
 		_play_hit("bell", randf_range(0.99, 1.01))
 		_add_log("BELL #%d %s" % [note.id, tier])
@@ -3560,8 +3565,15 @@ func _judge_anchor_pairs(ms: float, beat: float) -> void:
 			_settle(owner_note, tier, worse, 2,
 				"ANCHOR PAIR #%d/#%d %s" % [owner_id, partner_id, tier], float(picked["time"]),
 				true, _average_weight(tier_a, tier_b), true, worse_tier(tier_a, tier_b))
-			# 只给主音符一个爆点，副音符只放大。
-			_pulse_at(owner_note.angle, beat, _tier_color(tier), tier, owner_note.anchor_width(),
+			# 只给一颗爆点，副音符只放大；判定字放在玩家实际靠近的那颗锚点上。
+			var aim_angle := owner_note.angle
+			var aim_mouse: Variant = (picked["a"] as Dictionary).get("mouse", null)
+			if aim_mouse is Vector2 and (aim_mouse as Vector2).is_finite():
+				var pa := _preview.note_head_screen(owner_note, beat)
+				var pb := _preview.note_head_screen(partner_note, beat)
+				if aim_mouse.distance_to(pb) < aim_mouse.distance_to(pa):
+					aim_angle = partner_note.angle
+			_pulse_at(aim_angle, beat, _tier_color(tier), tier, owner_note.anchor_width(),
 				"tap", _timing_detail(worse, tier))
 			_play_hit("anchor")
 			continue
@@ -4032,7 +4044,7 @@ func _update_hud_state() -> void:
 func _accuracy() -> float:
 	if _judged_total <= 0:
 		return -1.0
-	return maxf(0.0, 100.0 * _accuracy_sum / float(_judged_total) - _limit_penalty())
+	return clampf(100.0 * _accuracy_sum / float(_judged_total) - _limit_penalty(), 0.0, 102.0)
 
 
 ## 真正漏掉的音符数（一颗只算一次），和断连次数分开显示。
@@ -4065,7 +4077,7 @@ static func display_accuracy(mode: String, weight_sum: float, judged_total: int,
 		return clampf(base - penalty, 0.0, 102.0)
 	if judged_total <= 0:
 		return -1.0
-	return maxf(0.0, 100.0 * weight_sum / float(judged_total) - penalty)
+	return clampf(100.0 * weight_sum / float(judged_total) - penalty, 0.0, 102.0)
 
 
 ## 基准模式：给每颗接近判定时间的 Tap 塞一个“完美”按键，制造真实特效负载。
@@ -4265,7 +4277,7 @@ func _timing_detail(error_ms: float, tier: String) -> String:
 ## `combo_samples` 按部件记连击（Anchor 对、Path 头尾 = 2）；准确率由 `accuracy_share`
 ## 决定是否给这一颗音符记一份，`weight_override` < 0 用档位默认权重，`bar_tier` 决定
 ## 结算条目落在哪一档。`count_note` / `count_entry` 分别控制是否加音符分母和结算条
-## （Path 头只加半份权重，尾加另半份但不再加结算条）。`error` 传 INF 表示这次不喂
+## （Path 头加半份权重并计入分母，尾只加另半份权重、不再加分母/结算条）。`error` 传 INF 表示这次不喂
 ## timing 样本；`finished=false` 给 Path 头/尾这种分段落账用（音符要到状态块才真正结束）。
 func _settle(note: Note, tier: String, error: float, combo_samples: int = 1,
 		label: String = "", time_ms: float = -1.0, finished: bool = true,
@@ -4318,7 +4330,7 @@ static func _average_weight(a: String, b: String) -> float:
 
 
 ## `accuracy_share=false` 只落结算条（Limit 断连），不进准确率分母。
-## `count_note=false` 加权重但不加音符分母（Path 头只占半份）；`count_entry=false`
+## `count_note=false` 加权重但不加音符分母（Path 尾只占半份）；`count_entry=false`
 ## 不往结算条再记一档（Path 尾沿用头的那一条）。
 func _add_judgement(tier: String, weight_override: float = -1.0, accuracy_share: bool = true,
 		bar_tier: String = "", count_note: bool = true, count_entry: bool = true) -> void:
@@ -4610,8 +4622,8 @@ func _input(event: InputEvent) -> void:
 			get_viewport().set_input_as_handled()
 
 
-## 结算前把还没落账的音符补上。Path 头的半份先进了 Σ、分母要等尾判才 +1，
-## 所以尾没结算时准度会虚高（BPM ≥ 375 时尾判截止晚于结算，或对局提前结束）。
+## 结算前把还没落账的音符补上：Path 头没判时先按 MISS 计入分母，尾只补权重、
+## 不再加音符数（BPM ≥ 375 时尾判截止晚于结算，或对局提前结束）。
 ## 不播特效/音效，只落判定。
 func _settle_pending_notes() -> void:
 	var mouse: Vector2 = _preview.mouse_screen if _preview != null else Vector2.ZERO
@@ -4626,7 +4638,7 @@ func _settle_pending_notes() -> void:
 				state["head_tier"] = "MISS"
 				state["head_judged"] = true
 				tracker.confirm_head(mouse)
-				_settle(note, "MISS", INF, 1, "", -1.0, false, 0.0, true, "MISS", false)
+				_settle(note, "MISS", INF, 1, "", -1.0, false, 0.0, true, "MISS", true)
 			if not bool(state.get("tail_judged", false)):
 				var tail_state := _path_tail_state(state)
 				state["path_tail_state"] = tail_state
@@ -4640,7 +4652,7 @@ func _settle_pending_notes() -> void:
 						- float(state.get("path_tail_ref_ms", state.get("end_ms", 0.0))))
 				_settle(note, "PERFECT" if tail_state == "FULL" else "MISS", INF, 1, "", -1.0,
 					false, path_tail_half(tail_state, tail_tier, tracker.completion_ratio()),
-					true, "", true, false)
+					true, "", false, false)
 				state["tail_judged"] = true
 			state["done"] = true
 			continue
