@@ -655,6 +655,7 @@ var _force_3d_frame: bool = false
 var _playhead_redraw_pending: bool = false
 var _boundary_frame_cache: BoundaryFrame = null
 var _boundary_frame_beat := NAN
+var _boundary_frame_ring_version := -1
 ## 特效采样表缓存：BoundaryFrame 每帧一个新对象，用对象身份判断这张表还能不能复用。
 var _fx_table_frame: BoundaryFrame = null
 var _fx_table_points := PackedVector2Array()
@@ -1419,8 +1420,9 @@ func _process(_delta: float) -> void:
 	_apply_jline(jline)
 	var mesh_key := _mesh_key(chart, t)
 	var view_changed := _update_transform(t)
+	var mesh_changed := _mesh_dirty or mesh_key != _last_mesh_key
 	var flat_dirty := _mesh_dirty and not use_3d_ring
-	if use_3d_ring and (_mesh_dirty or mesh_key != _last_mesh_key):
+	if use_3d_ring and mesh_changed:
 		# 形变时每帧重建：30Hz 的几何更新会让环比音符慢半拍，看起来就是卡顿。
 		var mesh_start := Time.get_ticks_usec()
 		_update_ring_mesh(chart, t)
@@ -1430,6 +1432,7 @@ func _process(_delta: float) -> void:
 		view_changed = true
 	if not use_3d_ring and _mesh_dirty:
 		_mesh_dirty = false
+	_ensure_avg_radius(chart, t)
 	_update_background(chart)
 	_update_video(chart, t)
 	_update_storyboard_textures(chart, t)
@@ -1513,7 +1516,7 @@ func _process(_delta: float) -> void:
 		# 显隐切换/画质改动由 _force_3d_frame 补一帧。
 		# 形变时每帧都要重画：UPDATE_ONCE 渲染完会被引擎改回 DISABLED，
 		# 而缓存的 _render_mode 还停在 ONCE，后面的帧就再也不更新（正是卡顿/不动的来源）。
-		_update_3d_mode(view_changed, _mesh_dirty or mesh_key != _last_mesh_key)
+		_update_3d_mode(view_changed, mesh_changed)
 	elif _subviewport != null and _render_mode != SubViewport.UPDATE_DISABLED:
 		freeze_ring_3d(true)
 	_last_process_time = t
@@ -1533,14 +1536,15 @@ func _pair_at(chart: Chart, beat: float) -> Dictionary:
 func _mesh_key(chart: Chart, beat: float) -> String:
 	# 关键帧模型：缓存键取“当前在哪两个形状之间 + 插值进度”。
 	# 少了 p，形变期间键值不变，环网格就永远停在基础形状上。
+	# ring_version 跟着形状顶点/镜头编辑走，拖边界时 Path 投影也要重算。
 	var pair := _pair_at(chart, beat)
 	if pair.is_empty():
-		return "base:" + chart.default_shape_id
+		return "%d:base:%s" % [chart.ring_version, chart.default_shape_id]
 	var from_shape: BoundaryShape = pair.get("from")
 	var to_shape: BoundaryShape = pair.get("to")
 	var from_id := from_shape.id if from_shape != null else "?"
 	var to_id := to_shape.id if to_shape != null else "?"
-	return "%s>%s:%.4f" % [from_id, to_id, float(pair.get("p", 0.0))]
+	return "%d:%s>%s:%.4f" % [chart.ring_version, from_id, to_id, float(pair.get("p", 0.0))]
 
 
 func _update_3d_mode(animate: bool, changed: bool) -> void:
@@ -2211,8 +2215,10 @@ func _on_chart_changed() -> void:
 	path_cut_versions.clear()
 	_invalidate_path_index()
 	_boundary_frame_cache = null
+	_boundary_frame_ring_version = -1
 	_path_local_cache.clear()
 	_max_design_radius = -1.0
+	_avg_radius_key = ""
 	_mesh_dirty = true
 	_last_video_path = ""
 	_video_job_token += 1
@@ -2265,20 +2271,11 @@ func _on_chart_live_changed() -> void:
 ## 只动形状/镜头：音符缓存（排序、Path 切割）全部保留，只更新环几何。
 func _on_ring_live_changed() -> void:
 	_boundary_frame_cache = null
-	if _mesh_dirty:
-		_max_design_radius = -1.0
-		_last_fit_key = ""
-		_avg_radius_key = ""
-		_force_3d_frame = true
-	if _overlay != null:
-		_redraw_all()
-	# Note/region drags only change the overlay. Boundary dragging marks the
-	# mesh dirty in _update_drag(), where the actual geometry is edited.
-	if _mesh_dirty:
-		_max_design_radius = -1.0
-		_last_fit_key = ""
-		_avg_radius_key = ""
-		_force_3d_frame = true
+	_boundary_frame_ring_version = -1
+	_max_design_radius = -1.0
+	_last_fit_key = ""
+	_avg_radius_key = ""
+	_force_3d_frame = true
 	if _overlay != null:
 		_redraw_all()
 
@@ -2292,7 +2289,7 @@ func _on_ring_changed() -> void:
 
 
 func _on_selection_changed() -> void:
-	queue_redraw()
+	_redraw_all()
 
 
 func _on_playhead_changed(_beat: float) -> void:
@@ -2300,11 +2297,12 @@ func _on_playhead_changed(_beat: float) -> void:
 
 
 func _on_tool_changed(_tool: String) -> void:
-	queue_redraw()
+	_redraw_all()
 
 
 func _on_resized() -> void:
 	_last_fit_key = ""
+	_avg_radius_key = ""
 	_render_mode = -1
 	_force_3d_frame = true
 	if _subviewport != null:
@@ -3171,29 +3169,39 @@ func _update_cursor_trail(delta: float) -> bool:
 	return true
 
 
+## 平均环屏幕半径只跟环几何/镜头/尺寸走；不依赖鼠标是否在预览里，
+## 编辑器暂停或预览未悬停时 Path 缩放也不会停在启动默认值。
+func _ensure_avg_radius(chart: Chart, beat: float) -> float:
+	# 相机还没进场景（测试/重建途中）时 project_u 会报错，先保留上次的值。
+	if _camera != null and not _camera.is_inside_tree():
+		return _avg_radius_cache
+	var average_key := "%s|%s|%.0f|%.0f|%d|%d" % [_mesh_key(chart, beat), _last_view_key,
+		size.x, size.y, chart.note_version, chart.ring_version]
+	if average_key != _avg_radius_key:
+		_avg_radius_key = average_key
+		var center_pt := project_design(Vector2.ZERO)
+		var total := 0.0
+		var counted := 0
+		var samples := 12
+		for i in samples:
+			var sample_point := project_u(float(i) / float(samples), beat)
+			if _valid_point(sample_point):
+				total += sample_point.distance_to(center_pt)
+				counted += 1
+		_avg_radius_cache = total / float(maxi(1, counted)) if counted > 0 else 100.0
+	return _avg_radius_cache
+
+
 func _update_cursor() -> void:
 	var chart := get_chart()
 	if chart == null:
 		return
+	var t := get_time_beat()
+	_ensure_avg_radius(chart, t)
 	if playtest_mode:
 		# 试玩完全按鼠标屏幕位置判定（osu 式自由移动），不再反解环上角度。
-		# 仍要刷新平均半径缓存：音符缩放和光标尺寸都靠它。
-		var center_pt := project_design(Vector2.ZERO)
-		var average_key := "%s|%s|%.0f|%.0f" % [_mesh_key(chart, get_time_beat()), _last_view_key, size.x, size.y]
-		if average_key != _avg_radius_key:
-			_avg_radius_key = average_key
-			var total := 0.0
-			var counted := 0
-			var samples := 12
-			for i in samples:
-				var sample_point := project_u(float(i) / float(samples), get_time_beat())
-				if _valid_point(sample_point):
-					total += sample_point.distance_to(center_pt)
-					counted += 1
-			_avg_radius_cache = total / float(maxi(1, counted)) if counted > 0 else 100.0
 		cursor_valid = true
 		return
-	var t := get_time_beat()
 	# 鼠标和边界几何都没变时，直接复用上一帧的 u，避免每帧 96 次反解。
 	var cache_key := "%s|%.1f|%.1f|%s" % [_mesh_key(chart, t), mouse_screen.x, mouse_screen.y, _last_view_key]
 	if cache_key == _cursor_cache_key:
@@ -3203,18 +3211,6 @@ func _update_cursor() -> void:
 	var u := float(result["u"])
 	var distance := float(result["distance"])
 	var center := project_design(Vector2.ZERO)
-	var average_key := "%s|%s|%.0f|%.0f" % [_mesh_key(chart, t), _last_view_key, size.x, size.y]
-	if average_key != _avg_radius_key:
-		_avg_radius_key = average_key
-		var total := 0.0
-		var counted := 0
-		var samples := 12
-		for i in samples:
-			var sample_point := project_u(float(i) / float(samples), t)
-			if _valid_point(sample_point):
-				total += sample_point.distance_to(center)
-				counted += 1
-		_avg_radius_cache = total / float(maxi(1, counted)) if counted > 0 else 100.0
 	var average := _avg_radius_cache
 	# 判定环吸附范围：环内整片 + 环外再留一大段缓冲，边缘稍偏也不会失效。
 	var threshold := maxf(64.0, average * 0.75)
@@ -3256,16 +3252,19 @@ func project_design(point: Vector2) -> Vector2:
 func _frame_for(chart: Chart, beat: float) -> BoundaryFrame:
 	# 同一帧里会查几千次边界（每颗音符/光带/火花各采样十几次）。
 	# _mesh_key 每次都要拼字符串，命中缓存也要付这笔钱；先按 chart+beat 直接返回。
-	if _boundary_frame_cache != null and _boundary_frame_cache.chart == chart and _boundary_frame_beat == beat:
+	if _boundary_frame_cache != null and _boundary_frame_cache.chart == chart and _boundary_frame_beat == beat \
+			and _boundary_frame_ring_version == chart.ring_version:
 		return _boundary_frame_cache
 	var key := _mesh_key(chart, beat)
-	if _boundary_frame_cache == null or _boundary_frame_cache.chart != chart or _boundary_frame_key != key:
+	if _boundary_frame_cache == null or _boundary_frame_cache.chart != chart \
+			or _boundary_frame_key != key or _boundary_frame_ring_version != chart.ring_version:
 		if _boundary_frame_cache != null and _boundary_frame_cache.chart != chart:
 			_max_design_radius = -1.0
 			_last_fit_key = ""
 			_path_local_cache.clear()
 		_boundary_frame_cache = BoundaryFrame.new(chart, beat, _boundary_frame_cache)
 		_boundary_frame_key = key
+		_boundary_frame_ring_version = chart.ring_version
 	# 即使形状键没变也要记下这次的拍号：别的调用者用另一拍查过一次后，
 	# 这拍的后续几千次查询才不会再走 _mesh_key。
 	_boundary_frame_beat = beat
@@ -3473,7 +3472,7 @@ func _draw_atlas() -> Dictionary:
 	var skin := _skin()
 	var ns := _note_scale()
 	var note_w := 18.0 * ns * float(skin["scale"]) * float(skin["band"])
-	var path_w := 5.0 * PATH_SIZE_SCALE * ns * float(skin["band"]) * 1.7 + 4.0
+	var path_w := 5.0 * PATH_SIZE_SCALE * path_head_scale() * float(skin["band"]) * 1.7 + 4.0
 	var hold_w := 16.0 * ns
 	# Anchor 用 maxf(1.0, ns) 的半径（编辑器缩到很小时不再变小），Bell 用真实缩放。
 	var anchor_r := 9.0 * maxf(1.0, ns)
@@ -3595,7 +3594,7 @@ func _prewarm_skins(chart: Chart) -> void:
 	_draw_atlas()
 	var hold_w := 16.0 * ns
 	NoteSkin.hold_cap_edge(hold_w, 6.0 * ns * 0.5)
-	var path_band := 5.0 * PATH_SIZE_SCALE * ns * band
+	var path_band := 5.0 * PATH_SIZE_SCALE * path_head_scale() * band
 	NoteSkin.path_edge(path_band * 1.7 + 4.0)
 	# Anchor / Bell 的菱形中心：真正的 _bake 大图，提前烘掉。
 	NoteSkin.diamond_fill(9.0 * ns * 0.40)
@@ -5545,7 +5544,7 @@ func _draw_path_trail(canvas: DrawSink, chart: Chart, note: Note, t: float, proj
 	var runs: Array[PackedVector2Array] = _path_stroke_runs(chart, note, t, projection_key, count)
 	var run_offsets := stroke.run_offsets
 	var stroke_total := stroke.run_total
-	var ns := _note_scale()
+	var ns := path_head_scale()
 	var band_width := 5.0 * PATH_SIZE_SCALE * ns * float(_skin()["band"])
 	var dense_paths := visible_count > 24
 	var chevron_size := 12.0 * ns * PATH_SIZE_SCALE
@@ -5672,15 +5671,20 @@ func _draw_path_trail(canvas: DrawSink, chart: Chart, note: Note, t: float, proj
 		if chevron_quads.is_empty():
 			chevron_quads = _chevron_quad_points(chevron_list, chevron_size)
 			stroke.chevrons[i]["quads"] = chevron_quads
+		var quad_count := chevron_quads.size() / 4
+		if quad_count <= 0:
+			continue
 		var groups: Array = []
 		var tints := PackedColorArray()
 		if playtest_mode:
 			# 试玩里所有箭头同色，整段就是一个颜色组，不再逐只比较。
-			groups.append(Vector2i(0, chevron_list.size()))
+			groups.append(Vector2i(0, quad_count))
 			tints.append(future)
 		else:
 			var quad_at := 0
 			for sample in chevron_list:
+				if sample.direction.normalized().length_squared() < 0.1:
+					continue
 				var color := passed if sample.fraction < progress else future
 				if groups.is_empty() or tints[tints.size() - 1] != color:
 					groups.append(Vector2i(quad_at, quad_at + 1))
@@ -5706,9 +5710,8 @@ func _draw_paths(canvas: DrawSink, chart: Chart, t: float, _pre: float) -> void:
 	if visible != _overlap_paths:
 		_overlap_paths = visible.duplicate()
 		_overlap_any = _has_path_overlap(visible)
-		if not _overlap_any:
-			for stroke: PathStroke in _path_strokes.values():
-				stroke.overlap_shade = -1.0
+		for stroke: PathStroke in _path_strokes.values():
+			stroke.overlap_shade = -1.0
 		for note: Note in _path_strokes.keys():
 			if not visible.has(note):
 				_path_strokes.erase(note)
@@ -5722,8 +5725,10 @@ func _draw_paths(canvas: DrawSink, chart: Chart, t: float, _pre: float) -> void:
 	var selected_note: Note = null
 	if _app != null and not _app.selected_notes.is_empty():
 		selected_note = _app.get_selected_note()
-	var projection_key: String = "%s|%s|%s" % [_mesh_key(chart, t), _last_view_key, size]
-	_path_setup_stamp = "%d|%.4f|%.4f" % [chart.version, flow_scale, chart.note_fall_ms()]
+	var projection_key: String = "%s|%s|%s|%d|%d" % [_mesh_key(chart, t), _last_view_key, size,
+		chart.note_version, chart.ring_version]
+	_path_setup_stamp = "%d|%d|%d|%.4f|%.4f" % [chart.version, chart.note_version,
+		chart.ring_version, flow_scale, chart.note_fall_ms()]
 	_path_now_ms = _chart_ms_at(chart, t)
 	# 环心一帧只投一次；以前每条 Path 在自己的分支里各算一遍。
 	var screen_center := project_design(Vector2.ZERO)
@@ -6142,13 +6147,14 @@ static func _path_chevron_samples(stroke: PathStroke, run: int, piece: PackedVec
 	while stroke.chevrons.size() <= run:
 		stroke.chevrons.append({})
 	var entry: Dictionary = stroke.chevrons[run]
+	var same_size: bool = quad_size < 0.0 or (entry.has("quads") and float(entry.get("size", -1.0)) == quad_size)
 	if not entry.is_empty() and float(entry["spacing"]) == spacing and float(entry["gap"]) == min_gap \
-			and float(entry["offset"]) == offset and float(entry["total"]) == total \
-			and (quad_size < 0.0 or entry.has("quads")):
+			and float(entry["offset"]) == offset and float(entry["total"]) == total and same_size:
 		return entry["samples"]
 	var samples := _chevron_samples(piece, spacing, min_gap, offset, total)
 	entry = {"spacing": spacing, "gap": min_gap, "offset": offset, "total": total, "samples": samples}
 	if quad_size > 0.0:
+		entry["size"] = quad_size
 		entry["quads"] = _chevron_quad_points(samples, quad_size)
 	stroke.chevrons[run] = entry
 	return samples
@@ -6239,7 +6245,6 @@ func _draw_one_path(canvas: DrawSink, chart: Chart, note: Note, t: float, projec
 	var trail_fade := smoothstep(0.0, 1.0, clampf((_path_now_ms - stroke.setup_spawn_ms) / maxf(0.001, stroke.setup_fall_ms - stroke.setup_spawn_ms), 0.0, 1.0)) * group_mul
 	if not trail_on:
 		trail_fade = 0.0
-	var ns := _note_scale()
 	var hs := path_head_scale()
 	var wait := stroke.setup_wait
 	var q := clampf((t - note.beat - wait) / maxf(0.001, total - wait), 0.0, 1.0)
@@ -6260,8 +6265,8 @@ func _draw_one_path(canvas: DrawSink, chart: Chart, note: Note, t: float, projec
 				continue
 			var p := _path_screen_point(chart, note, rel, t, true, 1.0)
 			if _valid_point(p):
-				canvas.draw_circle(p, 2.6 * ns, Color(0, 0, 0, 0.5))
-				canvas.draw_circle(p, 1.8 * ns, Color(accent.r, accent.g, accent.b, 0.85))
+				canvas.draw_circle(p, 2.6 * hs, Color(0, 0, 0, 0.5))
+				canvas.draw_circle(p, 1.8 * hs, Color(accent.r, accent.g, accent.b, 0.85))
 		# 手动放置的中间设计点。
 		for point in note.visual_pts:
 			var rel := clampf(float(point.get("db", 0.0)), 0.0, total)
@@ -6296,29 +6301,29 @@ func _draw_one_path(canvas: DrawSink, chart: Chart, note: Note, t: float, projec
 		if dir.length_squared() < 0.1:
 			dir = Vector2.UP
 		var normal := Vector2(-dir.y, dir.x)
-		var half := 7.0 * ns * PATH_SIZE_SCALE
+		var half := 7.0 * hs * PATH_SIZE_SCALE
 		var cap_a := tail + normal * half
 		var cap_b := tail - normal * half
-		canvas.draw_line(cap_a, cap_b, Color(0, 0, 0, 0.55 * trail_dim), 7.0 * ns)
-		canvas.draw_line(cap_a, cap_b, Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim), 4.0 * ns)
-		canvas.draw_circle(cap_a, 2.4 * ns, Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim))
-		canvas.draw_circle(cap_b, 2.4 * ns, Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim))
+		canvas.draw_line(cap_a, cap_b, Color(0, 0, 0, 0.55 * trail_dim), 7.0 * hs)
+		canvas.draw_line(cap_a, cap_b, Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim), 4.0 * hs)
+		canvas.draw_circle(cap_a, 2.4 * hs, Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim))
+		canvas.draw_circle(cap_b, 2.4 * hs, Color(trail_accent.r, trail_accent.g, trail_accent.b, 0.95 * trail_dim))
 		# 多颗星同时在场时，终点再补 3 个反向箭头：一眼看出这条往哪儿结束。
 		if visible_count > 1:
 			for k in 3:
-				var at := tail - dir * float(k + 1) * 11.0 * ns
-				_queue_chevron(at, -dir, Color(1, 1, 1, 0.75 * trail_dim), 9.0 * ns)
+				var at := tail - dir * float(k + 1) * 11.0 * hs
+				_queue_chevron(at, -dir, Color(1, 1, 1, 0.75 * trail_dim), 9.0 * hs)
 			_flush_chevrons(canvas)
 	if _valid_point(ring_head) and t >= spawn_beat and fall_progress < 1.0:
 		# 发车环：星头落到环上之前，一圈由大到小收进来。
-		var landing_radius: float = 13.0 * ns
-		var head_ring: float = lerpf(landing_radius + 33.0 * ns, landing_radius, fall_progress)
+		var landing_radius: float = 13.0 * hs
+		var head_ring: float = lerpf(landing_radius + 33.0 * hs, landing_radius, fall_progress)
 		canvas.draw_arc(ring_head, head_ring, 0.0, TAU, 32, Color(1, 1, 1, 0.55 * trail_fade * end_fade), 2.2, false)
 	if trail_on and _valid_point(tail) and t >= note.beat - 0.15:
 		var remain := note.end_beat - t
 		if remain <= 2.0 and remain > -end_span:
 			var k := clampf(1.0 - remain / 2.0, 0.0, 1.0)
-			var ring_radius := lerpf(52.0, 14.0, k) * ns
+			var ring_radius := lerpf(52.0, 14.0, k) * hs
 			var ring_alpha := lerpf(0.10, 0.95, k * k) * maxf(dim, 0.75) * end_fade * group_mul
 			canvas.draw_arc(tail, ring_radius, 0.0, TAU, 40, Color(trail_accent.r, trail_accent.g, trail_accent.b, ring_alpha), 2.6, false)
 			if active:
@@ -6376,7 +6381,7 @@ func _draw_one_path(canvas: DrawSink, chart: Chart, note: Note, t: float, projec
 		var tap_fade: float = head_alpha * dim * group_mul * end_fade
 		if tap_fade > 0.01 and _valid_point(ring_head):
 			_draw_path_head_ball(canvas, ring_head, Vector2.ZERO, ball_width, accent, tap_fade)
-	_draw_path_tail(canvas, tail, true, ns * PATH_SIZE_SCALE, trail_accent, dim * trail_fade * end_fade)
+	_draw_path_tail(canvas, tail, true, hs * PATH_SIZE_SCALE, trail_accent, dim * trail_fade * end_fade)
 	# 轨迹球：到判定拍后沿轨迹前进；装饰星同样照走，只是不判定。
 	if trail_on and t >= note.beat and t <= note.end_beat + end_span:
 		var ball_dim := dim * end_fade * group_mul
@@ -8248,7 +8253,7 @@ func add_note_pop(kind: String, note: Note, beat: float) -> void:
 		pop["sec"] = NOTE_POP_SEC
 		if tail:
 			pop["color"] = note.resolved_trail_color(chart, Note.DEFAULT_PATH_COLOR)
-			pop["scale"] = ns * PATH_SIZE_SCALE
+			pop["scale"] = path_head_scale() * PATH_SIZE_SCALE
 		else:
 			pop["color"] = note.resolved_color(chart, Note.DEFAULT_PATH_COLOR)
 			pop["width"] = path_head_ball_width()
@@ -9827,12 +9832,13 @@ func _draw_tread_marks(stroke: PathStroke, run: int, piece: PackedVector2Array, 
 	var entry: Dictionary = stroke.treads[run]
 	var samples: Array[PathChevron]
 	if not entry.is_empty() and float(entry["spacing"]) == spacing and float(entry["offset"]) == offset \
-			and float(entry["total"]) == full_total:
+			and float(entry["total"]) == full_total and float(entry.get("size", -1.0)) == size:
 		samples = entry["samples"]
 	else:
 		samples = _chevron_samples(piece, spacing, spacing * 0.8, offset, full_total)
-		stroke.treads[run] = {"spacing": spacing, "offset": offset, "total": full_total, "samples": samples,
-			"quads": _chevron_quad_points(samples, size)}
+		entry = {"spacing": spacing, "offset": offset, "total": full_total, "size": size,
+			"samples": samples, "quads": _chevron_quad_points(samples, size)}
+		stroke.treads[run] = entry
 	var quads: PackedVector2Array = entry.get("quads", PackedVector2Array())
 	if quads.is_empty() and not samples.is_empty():
 		quads = _chevron_quad_points(samples, size)

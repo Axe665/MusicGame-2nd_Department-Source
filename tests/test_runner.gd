@@ -405,6 +405,11 @@ func _initialize() -> void:
 		"test_track_pulse_envelope",
 		"test_track_hit_pulse_width",
 		"test_path_head_ball_scale",
+		"test_path_visual_scale_unclamped",
+		"test_path_projection_tracks_ring_geometry",
+		"test_path_chevron_and_tread_cache_size",
+		"test_preview_avg_radius_without_mouse",
+		"test_preview_selection_repaints_layers",
 		"test_path_head_pop_uses_ball",
 		"test_path_chevron_batch",
 		"test_hit_fx_tiers",
@@ -1823,6 +1828,15 @@ class PathStrokeProbe:
 			projections += 1
 			out.append(Vector2(rel, 0.0))
 		return out
+
+
+class SelectionRepaintProbe:
+	extends Preview3D
+
+	var redraws: int = 0
+
+	func _redraw_all() -> void:
+		redraws += 1
 
 
 ## 环带网格：数组几何与逐顶点 ImmediateMesh 时代一致；原地刷新必须和重建逐字节相同。
@@ -12748,6 +12762,119 @@ func test_path_head_ball_scale() -> bool:
 	near(preview.path_head_ball_width(), 36.0162, 0.001, "the 16:9 reference keeps the 16% path head width")
 	preview._avg_radius_cache = 495.0
 	near(preview.path_head_ball_width(), 54.0243, 0.001, "a larger ring grows the path head width with it")
+	preview.free()
+	return true
+
+
+## Path 全部视觉（轨迹/星头/端点/选中点/爆点）共用环半径比例，不套音符的 0.55–1.7 夹取。
+func test_path_visual_scale_unclamped() -> bool:
+	var preview := Preview3D.new()
+	preview._avg_radius_cache = 100.0
+	near(preview.path_head_scale(), 100.0 / 330.0, 0.0001, "path scale follows the ring radius below the note floor")
+	near(preview._note_scale(), 0.55, 0.0001, "non-path note scale still clamps at the bottom")
+	preview._avg_radius_cache = 660.0
+	near(preview.path_head_scale(), 2.0, 0.0001, "path scale stays unclamped above the note ceiling")
+	near(preview._note_scale(), 1.7, 0.0001, "non-path note scale still clamps at the top")
+	preview.free()
+	return true
+
+
+## 拖边界顶点会 bump ring_version；Path 投影缓存键必须跟着变并重新投影。
+func test_path_projection_tracks_ring_geometry() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	chart.shapes["S0"] = BoundaryShape.circle("S0", 300.0, 48)
+	chart.default_shape_id = "S0"
+	var note := Note.new("path", 0.0, 90.0, 60.0)
+	note.id = 7
+	note.end_beat = 2.0
+	var preview := PathStrokeProbe.new()
+	var key_before := "%s|%s|%s|%d|%d" % [preview._mesh_key(chart, 0.0),
+		preview._last_view_key, preview.size, chart.note_version, chart.ring_version]
+	preview._path_stroke_runs(chart, note, 0.0, key_before, 8)
+	eq(preview.projections, 9, "a fresh path stroke projects all samples")
+	chart.mark_ring_dirty()
+	var key_after := "%s|%s|%s|%d|%d" % [preview._mesh_key(chart, 0.0),
+		preview._last_view_key, preview.size, chart.note_version, chart.ring_version]
+	ok(key_after != key_before, "editing ring geometry changes the path projection key")
+	preview._path_stroke_runs(chart, note, 0.0, key_after, 8)
+	eq(preview.projections, 18, "a ring geometry change reprojects the cached path stroke")
+	preview.free()
+	return true
+
+
+## 箭头/履带纹缓存要跟着四边形尺寸失效，且履带纹不能把重建前的旧 entry 画出来。
+func test_path_chevron_and_tread_cache_size() -> bool:
+	var preview := PathStrokeProbe.new()
+	var stroke := Preview3D.PathStroke.new()
+	var piece := PackedVector2Array([Vector2(0, 0), Vector2(300, 0)])
+	var marks := Preview3D._path_chevron_samples(stroke, 0, piece, 40.0, 20.0, 0.0, 8.0, 4.0)
+	var quads_small: PackedVector2Array = stroke.chevrons[0]["quads"]
+	Preview3D._path_chevron_samples(stroke, 0, piece, 40.0, 20.0, 0.0, 8.0, 8.0)
+	var quads_large: PackedVector2Array = stroke.chevrons[0]["quads"]
+	ok(not marks.is_empty(), "chevrons are sampled")
+	if not marks.is_empty():
+		ok(quads_large[0].distance_to(marks[0].point) > quads_small[0].distance_to(marks[0].point),
+			"changing chevron size rebuilds the cached quads")
+	preview._chevron_points.clear()
+	preview._chevron_groups.clear()
+	preview._chevron_tints.clear()
+	preview._draw_tread_marks(stroke, 0, piece, 20.0, Color.WHITE)
+	var first_samples: Array = stroke.treads[0]["samples"]
+	preview._chevron_points.clear()
+	preview._chevron_groups.clear()
+	preview._chevron_tints.clear()
+	preview._draw_tread_marks(stroke, 0, piece, 40.0, Color.WHITE)
+	var rebuilt_samples: Array = stroke.treads[0]["samples"]
+	ok(rebuilt_samples.size() < first_samples.size(), "wider tread spacing reduces the sample count")
+	eq(preview._chevron_points.size() / 4, rebuilt_samples.size(),
+		"treads draw the quads from the rebuilt cache entry")
+	preview._chevron_points.clear()
+	preview._chevron_groups.clear()
+	preview._chevron_tints.clear()
+	preview._draw_tread_marks(stroke, 0, piece, 8.0, Color.WHITE)
+	var small_quads: PackedVector2Array = stroke.treads[0]["quads"]
+	preview._chevron_points.clear()
+	preview._chevron_groups.clear()
+	preview._chevron_tints.clear()
+	preview._draw_tread_marks(stroke, 0, piece, 12.0, Color.WHITE)
+	var large_quads: PackedVector2Array = stroke.treads[0]["quads"]
+	var sample: Preview3D.PathChevron = stroke.treads[0]["samples"][0]
+	ok(small_quads[0].distance_to(sample.point) < large_quads[0].distance_to(sample.point),
+		"tread quad size follows the band width even when spacing is clamped")
+	preview.free()
+	return true
+
+
+## 平均环半径不依赖鼠标悬停；环编辑/窗口缩放都会让它失效并重算。
+func test_preview_avg_radius_without_mouse() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	chart.shapes["S0"] = BoundaryShape.circle("S0", 300.0, 48)
+	chart.default_shape_id = "S0"
+	var preview := FlatPreview.new()
+	preview.chart_override = chart
+	preview.follow_app = false
+	preview.size = Vector2(900, 900)
+	var average := preview._ensure_avg_radius(chart, 0.0)
+	near(average, 330.0, 0.5, "average ring radius is computed without hovering")
+	near(preview._avg_radius_cache, 330.0, 0.5, "the cache is updated for drawing")
+	var old_key := preview._avg_radius_key
+	chart.mark_ring_dirty()
+	preview._ensure_avg_radius(chart, 0.0)
+	ok(preview._avg_radius_key != old_key, "ring edits invalidate the average radius cache")
+	preview._on_resized()
+	eq(preview._avg_radius_key, "", "resizing invalidates the average radius cache")
+	preview.free()
+	return true
+
+
+## 选择/工具变化必须重画分层覆盖层，不能只对本身不绘制的 Preview3D queue_redraw。
+func test_preview_selection_repaints_layers() -> bool:
+	var preview := SelectionRepaintProbe.new()
+	preview._on_selection_changed()
+	preview._on_tool_changed("path")
+	eq(preview.redraws, 2, "selection and tool changes repaint the layered preview")
 	preview.free()
 	return true
 

@@ -325,6 +325,7 @@ func _ready() -> void:
 		_app.chart_changed.emit()
 	_sync_from_app()
 	if _app != null:
+		_apply_visual_options()
 		_app.ensure_tab()
 		_refresh_tabs()
 	for intro_control in [_canvas, _inspector, _palette, _preview]:
