@@ -147,6 +147,7 @@ bool TamakiStoryboardSampler::setup(const Array &p_sprites,
 				commands.push_back(std::move(command));
 			}
 		}
+		sprite.can_be_additive = sprite.count[ADDITIVE] > 0;
 		sprites.push_back(std::move(sprite));
 	}
 
@@ -455,6 +456,11 @@ int TamakiStoryboardSampler::draw_layer(const RID &p_canvas, const PackedInt32Ar
 			continue;
 		}
 		Sprite &sprite = sprites[index];
+		// 加色 pass 只扫带 additive 命令的对象：普通 sprite 的 additive 恒为 false，
+		// 不必为它们逐帧求值一遍完整状态。
+		if (p_additive_only && !sprite.can_be_additive) {
+			continue;
+		}
 		bool visible = false;
 		const State state = sample_state(sprite, p_ms, visible);
 		if (!visible || state.additive != p_additive_only) {

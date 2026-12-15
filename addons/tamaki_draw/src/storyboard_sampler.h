@@ -57,6 +57,7 @@ private:
 		int frames = 0;
 		double frame_delay = 0.0;
 		int loop_type = 0;
+		bool can_be_additive = false;
 		int offset[11] = { 0 };
 		int count[11] = { 0 };
 		int cursor[11] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };

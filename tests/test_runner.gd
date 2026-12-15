@@ -92,6 +92,7 @@ func _initialize() -> void:
 		"test_native_arc_runs_layer",
 		"test_native_note_hold_fx_layers",
 		"test_native_rects",
+		"test_native_bar_instances",
 		"test_audio_duck_sources",
 		"test_prewarm_visuals",
 		"test_hitch_snapshot",
@@ -2888,6 +2889,29 @@ func test_native_rects() -> bool:
 	ok(indices[0] == 0 and indices[1] == 1 and indices[2] == 2
 		and indices[3] == 0 and indices[4] == 2 and indices[5] == 3,
 		"rects: two triangles with the top-left/bottom-right diagonal")
+	return true
+
+
+func test_native_bar_instances() -> bool:
+	ok(NativeDraw.available(), "native draw extension is loaded for bar instances")
+	var boundary := PackedVector2Array([Vector2(0, 0), Vector2(10, 0), Vector2(20, 0)])
+	var gaps := PackedByteArray([0, 0, 0])
+	var progresses := PackedFloat64Array([1.0])
+	var colors := PackedColorArray([Color(0.82, 0.85, 0.89, 0.5)])
+	var identity := Transform3D.IDENTITY
+	var projection := Projection(Vector4(1, 0, 0, 0), Vector4(0, 1, 0, 0),
+		Vector4(0, 0, 1, 0), Vector4(0, 0, 0, 1))
+	var result := NativeDraw.bar_instances(boundary, gaps, progresses, colors, 4,
+		identity, identity, projection, Vector2(200, 100))
+	var buffer: PackedFloat32Array = result.get("buffer", PackedFloat32Array())
+	eq(int(result.get("count", -1)), 2, "bar_instances: two segments from three projected points")
+	eq(buffer.size(), 48, "bar_instances: capacity * 12 floats")
+	near(buffer[0], 1001.0, 0.001, "bar_instances: first segment x scale includes +1px overlap")
+	near(buffer[3], 600.0, 0.001, "bar_instances: first segment origin x")
+	near(buffer[7], 50.0, 0.001, "bar_instances: first segment origin y")
+	near(buffer[8], 0.82, 0.001, "bar_instances: color r")
+	near(buffer[11], 0.5, 0.001, "bar_instances: color a")
+	near(buffer[12 * 1 + 3], 1600.0, 0.001, "bar_instances: second segment origin x")
 	return true
 
 

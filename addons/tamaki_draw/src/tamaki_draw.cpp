@@ -695,6 +695,94 @@ PackedVector2Array TamakiDraw::project_points(const PackedVector2Array &p_points
 	return out;
 }
 
+Dictionary TamakiDraw::bar_instances(const PackedVector2Array &p_boundary,
+		const PackedByteArray &p_gaps, const PackedFloat64Array &p_progresses,
+		const PackedColorArray &p_colors, int p_capacity,
+		const Transform3D &p_ring_transform, const Transform3D &p_camera_transform,
+		const Projection &p_projection, const Vector2 &p_viewport_size) const {
+	Dictionary out;
+	out["count"] = 0;
+	PackedFloat32Array buffer;
+	const int stride = 12;
+	if (p_capacity <= 0 || p_boundary.is_empty()) {
+		out["buffer"] = buffer;
+		return out;
+	}
+	const int point_count = p_boundary.size();
+	const int gap_count = p_gaps.size();
+	const int bars = MIN(p_progresses.size(), p_colors.size());
+	const Transform3D camera_inv = p_camera_transform.affine_inverse();
+	buffer.resize(p_capacity * stride);
+	float *dst = buffer.ptrw();
+	for (int i = 0; i < p_capacity * stride; ++i) {
+		dst[i] = 0.0f;
+	}
+	int count = 0;
+	PackedVector2Array scaled;
+	scaled.resize(point_count);
+	for (int b = 0; b < bars && count < p_capacity; ++b) {
+		const double progress = p_progresses[b];
+		const Color color = p_colors[b];
+		const real_t progress_f = (real_t)progress;
+		for (int i = 0; i < point_count; ++i) {
+			scaled[i] = p_boundary[i] * progress_f;
+		}
+		bool previous_valid = false;
+		Vector2 previous;
+		for (int i = 0; i < point_count && count < p_capacity; ++i) {
+			if (i < gap_count && p_gaps[i] != 0) {
+				previous_valid = false;
+				continue;
+			}
+			const Vector2 design = scaled[i];
+			Vector2 point;
+			if (!Math::is_finite(design.x) || !Math::is_finite(design.y)) {
+				point = Vector2(INFINITY, INFINITY);
+			} else {
+				const Vector3 world = p_ring_transform.xform(Vector3(design.x, design.y, 0.0));
+				point = project_world(world, camera_inv, p_projection, p_viewport_size);
+			}
+			const bool valid = Math::is_finite(point.x) && Math::is_finite(point.y)
+					&& point.x < 1.0e9f && point.y < 1.0e9f;
+			if (!valid) {
+				previous_valid = false;
+				continue;
+			}
+			if (previous_valid) {
+				const Vector2 delta = point - previous;
+				const real_t length = delta.length();
+				if (length >= 0.01f) {
+					const Transform2D xf(delta.angle(), Vector2(length + 1.0f, 3.0f), 0.0f,
+							(previous + point) * 0.5f);
+					const Vector2 c0 = xf.columns[0];
+					const Vector2 c1 = xf.columns[1];
+					const Vector2 origin = xf.columns[2];
+					const int base = count * stride;
+					dst[base + 0] = c0.x;
+					dst[base + 1] = c1.x;
+					dst[base + 2] = 0.0f;
+					dst[base + 3] = origin.x;
+					dst[base + 4] = c0.y;
+					dst[base + 5] = c1.y;
+					dst[base + 6] = 0.0f;
+					dst[base + 7] = origin.y;
+					dst[base + 8] = color.r;
+					dst[base + 9] = color.g;
+					dst[base + 10] = color.b;
+					dst[base + 11] = color.a;
+					count++;
+				}
+			}
+			previous = point;
+			previous_valid = true;
+		}
+	}
+	out["count"] = count;
+	out["buffer"] = buffer;
+	return out;
+}
+
+
 PackedVector2Array TamakiDraw::local_points(const PackedVector2Array &p_ring, const PackedByteArray &p_gaps,
 		const PackedVector2Array &p_locals, const Transform3D &p_ring_transform,
 		const Transform3D &p_camera_transform, const Projection &p_projection,
@@ -2573,6 +2661,9 @@ void TamakiDraw::_bind_methods() {
 			"camera_transform", "projection", "viewport_size"), &TamakiDraw::project_ring);
 	ClassDB::bind_method(D_METHOD("project_points", "points", "ring_transform",
 			"camera_transform", "projection", "viewport_size"), &TamakiDraw::project_points);
+	ClassDB::bind_method(D_METHOD("bar_instances", "boundary", "gaps", "progresses", "colors",
+			"capacity", "ring_transform", "camera_transform", "projection", "viewport_size"),
+			&TamakiDraw::bar_instances);
 	ClassDB::bind_method(D_METHOD("local_points", "ring", "gaps", "locals", "ring_transform",
 			"camera_transform", "projection", "viewport_size"), &TamakiDraw::local_points);
 	ClassDB::bind_method(D_METHOD("arc_runs", "ring", "gaps", "start_deg", "span_deg", "steps",

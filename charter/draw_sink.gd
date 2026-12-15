@@ -83,6 +83,30 @@ static func create(canvas: CanvasItem, draw_atlas: Dictionary) -> DrawSink:
 	return sink
 
 
+## 复用同一个 sink（按层池化）：清掉上一帧的命令并恢复到 create() 的初始状态。
+func reuse(canvas: CanvasItem, draw_atlas: Dictionary) -> void:
+	target = canvas
+	_tex = null
+	_xform = Transform2D.IDENTITY
+	_moved = false
+	if draw_atlas.is_empty():
+		_batch = null
+		atlas = {}
+		_white_uv = Vector2(0.5, 0.0)
+		return
+	if _batch == null:
+		_batch = NativeDraw.new_batch()
+		if _batch == null:
+			atlas = {}
+			_white_uv = Vector2(0.5, 0.0)
+			return
+	else:
+		_batch.clear()
+	atlas = draw_atlas
+	_white_uv = (draw_atlas["tile"]["white"] as Rect2).get_center()
+	_restore_white_uv()
+
+
 ## 批次里还有没有图元（调试/测试用）。
 func pending() -> int:
 	return 0 if _batch == null else int(_batch.size())

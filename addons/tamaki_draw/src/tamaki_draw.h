@@ -47,6 +47,11 @@ public:
 			const Transform3D &p_ring_transform, const Transform3D &p_camera_transform,
 			const Projection &p_projection, const Vector2 &p_viewport_size) const;
 
+	Dictionary bar_instances(const PackedVector2Array &p_boundary, const PackedByteArray &p_gaps,
+			const PackedFloat64Array &p_progresses, const PackedColorArray &p_colors,
+			int p_capacity, const Transform3D &p_ring_transform, const Transform3D &p_camera_transform,
+			const Projection &p_projection, const Vector2 &p_viewport_size) const;
+
 	PackedVector2Array local_points(const PackedVector2Array &p_ring, const PackedByteArray &p_gaps,
 			const PackedVector2Array &p_locals, const Transform3D &p_ring_transform,
 			const Transform3D &p_camera_transform, const Projection &p_projection,

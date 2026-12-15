@@ -47,6 +47,15 @@ const PATH_CURVE_GAIN := 5.0
 const PATH_STYLES: Array[String] = ["tread", "ribbon"]
 const CURSOR_MAIN_RADIUS := 14.0
 const CURSOR_MAIN_STROKE := 2.6
+## 光标弧参数：半径、起始角是否叠加 spin、起始角基准、结束角是否叠加 spin、
+## 结束角基准、段数、宽度、颜色（0 强调色 / 1 黑 / 2 白）、透明度。
+const CURSOR_ARC_SPECS: Array = [
+	[19.5, true, 0.0, true, PI * 0.85, 22, 1.7, 0, 0.72],
+	[19.5, true, PI, true, PI * 1.75, 22, 1.2, 0, 0.34],
+	[CURSOR_MAIN_RADIUS, false, 0.0, false, TAU, 48, 5.4, 1, 0.62],
+	[CURSOR_MAIN_RADIUS, false, 0.0, false, TAU, 48, CURSOR_MAIN_STROKE, 2, 0.96],
+	[9.2, false, 0.0, false, TAU, 36, 2.0, 0, 0.95],
+]
 ## 星头球半径 = 光标主环直径 × 这个比例。原来 1.15 太小，按用户要求放大 1.5×。
 const PATH_HEAD_BALL_RATIO := 1.725
 ## 整颗星头相对旧版的放大倍数：球、球内星星/箭头、落点引导环、等待环一起放大。
@@ -136,8 +145,16 @@ var ring_drag_low_detail: bool = false
 ## 仅轨迹导出时关掉：不显示 3D 判定环。
 var show_playfield: bool = true
 var show_debug: bool = false
+var _has_sweep_chain := false
 ## Live playtest Path state, keyed by note id (geometry/progress read by playtest).
-var path_judgement_states: Dictionary = {}
+var path_judgement_states: Dictionary = {}:
+	set(value):
+		path_judgement_states = value
+		_has_sweep_chain = false
+		for state in value.values():
+			if state is Dictionary and bool(state.get("sweep_chain", false)):
+				_has_sweep_chain = true
+				break
 var flow_scale: float = 1.0
 ## Trace 门框的主色（默认银白）。
 var custom_cursor_visible: bool = true
@@ -727,6 +744,8 @@ var _drawing_path: bool = false
 var _path_points: Array[Vector2] = []
 ## 每帧复用的可见音符缓冲，避免 _draw_notes 每次都新建数组。
 var _visible_notes_buf: Array[Note] = []
+## 扫键串里要补画判定圈的铃（_draw_notes_native 收集，原生层之后画）。
+var _sweep_bells_buf: Array[Note] = []
 ## 可见 Path 缓冲：_visible_paths 每次清空重填，_draw_paths 用完即弃。
 var _visible_paths_buf: Array[Note] = []
 ## Seek 层的三个取音符缓冲：_draw_seeks → _seek_warnings → _seek_previews 是顺序调用，
@@ -3406,18 +3425,18 @@ func draw_layer(layer: String, canvas: Control) -> void:
 			if draw_note_layers:
 				# 爆点先画：星头/尾环本体随后压在上面，不会出现第二颗不透明的头。
 				# 整层攒成一份几何，最后一次提交（顺序就是这个顺序）。
-				var sink := DrawSink.create(canvas, _draw_atlas())
+				var sink := _draw_sink("path", canvas)
 				_draw_path_head_pops(sink)
 				_draw_paths(sink, chart, t, pre)
 				sink.flush()
 		"hold":
 			if draw_note_layers:
-				var sink := DrawSink.create(canvas, _draw_atlas())
+				var sink := _draw_sink("hold", canvas)
 				_draw_holds(sink, chart, t, pre)
 				sink.flush()
 		"notes":
 			if draw_note_layers:
-				var sink := DrawSink.create(canvas, _draw_atlas())
+				var sink := _draw_sink("notes", canvas)
 				_draw_notes(sink, chart, t, pre)
 				sink.flush()
 			# 端点/中心点的实例缓冲在这里一次性提交，子节点随后绘制。
@@ -3472,7 +3491,26 @@ func draw_layer(layer: String, canvas: Control) -> void:
 
 
 var _atlases := {}
-var _atlas_key := ""
+var _atlas_ready := false
+var _atlas_native := -1
+var _atlas_skin_id := ""
+var _atlas_note_key := 0
+var _atlas_path_key := 0
+var _atlas_hold_key := 0
+var _atlas_anchor_key := 0
+var _atlas_bell_key := 0
+## 每层复用一个 DrawSink：flush 后原生 batch 的 vector 容量保留，不再每帧重建。
+var _draw_sinks: Dictionary = {}
+
+
+func _draw_sink(key: String, canvas: CanvasItem) -> DrawSink:
+	var sink: DrawSink = _draw_sinks.get(key)
+	if sink == null:
+		sink = DrawSink.create(canvas, _draw_atlas())
+		_draw_sinks[key] = sink
+	else:
+		sink.reuse(canvas, _draw_atlas())
+	return sink
 
 
 ## 一层合批用的图集：横截面按当前缩放烘成固定列，字形是 64×64 图块。
@@ -3481,7 +3519,9 @@ func _draw_atlas() -> Dictionary:
 	# 原生批次不可用时不要建图集：图集会把横截面/字形的贴图缓存提前烘出来，
 	# 换掉 NoteSkin 的缓存历史（path_edge 这类按宽度烘的贴图会差半个纹素），
 	# 纯 GDScript 回退就再也对不上基线了。
-	if not NativeDraw.draw_batch_available():
+	if _atlas_native < 0:
+		_atlas_native = 1 if NativeDraw.draw_batch_available() else 0
+	if _atlas_native == 0:
 		return {}
 	var skin := _skin()
 	var ns := _note_scale()
@@ -3491,12 +3531,25 @@ func _draw_atlas() -> Dictionary:
 	# Anchor 用 maxf(1.0, ns) 的半径（编辑器缩到很小时不再变小），Bell 用真实缩放。
 	var anchor_r := 9.0 * maxf(1.0, ns)
 	var bell_r := 9.0 * ns
-	var key := "%s|%d|%d|%d|%d|%d" % [String(skin.get("id", "")), roundi(note_w * 2.0),
-		roundi(path_w * 2.0), roundi(hold_w * 2.0), roundi(anchor_r * 2.0), roundi(bell_r * 2.0)]
-	if key != _atlas_key:
-		_atlas_key = key
-		_atlases = NoteSkin.draw_atlas(skin, {"note": note_w, "path": path_w, "hold": hold_w,
-			"anchor": anchor_r, "bell": bell_r})
+	var skin_id := String(skin.get("id", ""))
+	var note_key := roundi(note_w * 2.0)
+	var path_key := roundi(path_w * 2.0)
+	var hold_key := roundi(hold_w * 2.0)
+	var anchor_key := roundi(anchor_r * 2.0)
+	var bell_key := roundi(bell_r * 2.0)
+	if _atlas_ready and skin_id == _atlas_skin_id and note_key == _atlas_note_key \
+			and path_key == _atlas_path_key and hold_key == _atlas_hold_key \
+			and anchor_key == _atlas_anchor_key and bell_key == _atlas_bell_key:
+		return _atlases
+	_atlas_ready = true
+	_atlas_skin_id = skin_id
+	_atlas_note_key = note_key
+	_atlas_path_key = path_key
+	_atlas_hold_key = hold_key
+	_atlas_anchor_key = anchor_key
+	_atlas_bell_key = bell_key
+	_atlases = NoteSkin.draw_atlas(skin, {"note": note_w, "path": path_w, "hold": hold_w,
+		"anchor": anchor_r, "bell": bell_r})
 	return _atlases
 
 
@@ -3941,6 +3994,25 @@ func _update_bar_multimesh(chart: Chart, beat: float, shape_key: String) -> void
 	if _bars_capacity < need:
 		_bars_capacity = maxi(need, maxi(256, _bars_capacity * 2))
 		_bars_multi.instance_count = _bars_capacity
+	# 原生一次算完 145 点缩放/投影/Transform2D 并直接写 MultiMesh 缓冲，GDScript 只按拍算 alpha。
+	if NativeDraw.available() and _camera != null and _ring_root != null and _camera.is_inside_tree():
+		var progresses := PackedFloat64Array()
+		var colors := PackedColorArray()
+		for target in bars:
+			var progress := chart.timing.approach(target, beat, pre_ms)
+			var alpha := 0.92 * smoothstep(0.0, 0.15, progress)
+			if alpha <= 0.001:
+				continue
+			progresses.append(progress)
+			colors.append(Color(0.82, 0.85, 0.89, alpha))
+		var native := NativeDraw.bar_instances(boundary, gaps, progresses, colors,
+			_bars_capacity, _ring_root.transform, _camera.get_camera_transform(),
+			_camera.get_camera_projection(), _camera.get_viewport().get_visible_rect().size)
+		var buffer: PackedFloat32Array = native.get("buffer", PackedFloat32Array())
+		if not buffer.is_empty():
+			_bars_multi.buffer = buffer
+			_bars_multi.visible_instance_count = int(native.get("count", 0))
+			return
 	var count := 0
 	for target in bars:
 		var progress := chart.timing.approach(target, beat, pre_ms)
@@ -5202,7 +5274,7 @@ func _draw_red_regions(target: Control, chart: Chart, t: float) -> void:
 	# 否则每帧要为谱里全部 350 个区域各算一次 approach（实测 0.95ms）。
 	var travel_ms: float = _pre_read_ms(chart)
 	var horizon_ms: float = now_ms + travel_ms
-	var canvas := DrawSink.create(target, _draw_atlas())
+	var canvas := _draw_sink("limit", target)
 	for region in chart.regions:
 		if t >= region.end_beat:
 			continue
@@ -7198,7 +7270,12 @@ func _draw_notes_native(canvas: DrawSink, chart: Chart, t: float,
 	var link_b := PackedVector2Array()
 	var partner_alphas := PackedFloat64Array()
 	var current_ms := _chart_ms_at(chart, t)
+	var sweep_bells: Array[Note] = _sweep_bells_buf
+	sweep_bells.clear()
 	for note in visible:
+		if _has_sweep_chain and note.type == "bell" \
+				and bool(path_judgement_states.get(note.id, {}).get("sweep_chain", false)):
+			sweep_bells.append(note)
 		if note_is_retired(note_state(note.id)):
 			continue
 		var st: NoteStaticState = _note_static(chart, note)
@@ -7255,9 +7332,7 @@ func _draw_notes_native(canvas: DrawSink, chart: Chart, t: float,
 	for i in cap_pos.size():
 		_queue_cap(cap_pos[i], cap_rad[i], cap_col[i], cap_alpha[i])
 	# 扫键串的铃判定圈仍在这里补画（原生层没有判定状态）。
-	for note in visible:
-		if note.type != "bell" 				or not bool(path_judgement_states.get(note.id, {}).get("sweep_chain", false)):
-			continue
+	for note in sweep_bells:
 		var alpha := chart.group_alpha(note.group_id) / 255.0
 		var st: NoteStaticState = _note_static(chart, note)
 		var halo := _bell_ring_point(chart, note.angle, t,
@@ -7293,12 +7368,16 @@ func _collect_draw_notes(chart: Chart, t: float, tail_beats: float, out: Array[N
 			continue
 		var rank := _note_layer_rank(note.type)
 		var at := out.size()
-		while at > 0:
-			var prev: Note = out[at - 1]
-			if not is_equal_approx(prev.beat, note.beat) or _note_layer_rank(prev.type) <= rank:
-				break
-			at -= 1
-		out.insert(at, note)
+		if at > 0 and is_equal_approx(out[at - 1].beat, note.beat):
+			while at > 0:
+				var prev: Note = out[at - 1]
+				if not is_equal_approx(prev.beat, note.beat) or _note_layer_rank(prev.type) <= rank:
+					break
+				at -= 1
+		if at == out.size():
+			out.append(note)
+		else:
+			out.insert(at, note)
 
 
 ## 同拍叠放次序（数字小的先画，在下层）：Anchor 宝石最大压底，Tap 次之，Bell 的金键最上。
@@ -7949,7 +8028,7 @@ func _draw_segment_highlight(canvas: Control, segment: BoundarySegment, _index: 
 func _draw_cursor(canvas: Control, chart: Chart, t: float) -> void:
 	if not custom_cursor_visible or (not mouse_inside and not playtest_mode):
 		return
-	var sink := DrawSink.create(canvas, _draw_atlas())
+	var sink := _draw_sink("cursor", canvas)
 	_draw_player_cursor(sink)
 	if not playtest_mode:
 		var p := project_u(cursor_u, t)
@@ -7966,41 +8045,42 @@ func _draw_player_cursor(canvas: DrawSink) -> void:
 	var accent := UITheme.CYAN if cursor_valid or playtest_mode else UITheme.MUTED
 	var cs := clampf(cursor_scale, 0.5, 2.0)
 	var trail_life := maxf(0.001, _trail_life)
-	# osu 风格拖尾：连续线段填补采样空隙，越靠近光标越大、越亮，停手后自然消失。
-	var line_points := PackedVector2Array()
-	var line_widths := PackedFloat64Array()
-	var line_colors := PackedColorArray()
-	for i in range(1, _cursor_trail.size()):
-		var previous: Dictionary = _cursor_trail[i - 1]
-		var current: Dictionary = _cursor_trail[i]
-		var life := clampf(1.0 - float(current.get("age", 0.0)) / trail_life, 0.0, 1.0)
-		if life <= 0.01:
-			continue
-		var ratio := float(i) / float(maxi(1, _cursor_trail.size() - 1))
-		line_points.append(previous["pos"])
-		line_points.append(current["pos"])
-		line_widths.append(lerpf(2.5, 9.0, ratio) * cs)
-		line_colors.append(Color(accent.r, accent.g, accent.b, 0.10 * life))
-	if not line_points.is_empty():
-		canvas.lines(line_points, line_widths, line_colors)
 	var centers := PackedVector2Array()
 	var radii := PackedFloat64Array()
 	var colors := PackedColorArray()
-	for i in _cursor_trail.size():
-		var item: Dictionary = _cursor_trail[i]
-		var age := float(item.get("age", 0.0))
-		var life := clampf(1.0 - age / trail_life, 0.0, 1.0)
-		if life <= 0.01:
-			continue
-		var ratio := float(i + 1) / float(maxi(1, _cursor_trail.size()))
-		var point: Vector2 = item["pos"]
-		var radius := lerpf(3.0, 10.5, ratio) * cs
-		centers.append(point)
-		radii.append(radius)
-		colors.append(Color(accent.r, accent.g, accent.b, 0.26 * life))
-		centers.append(point)
-		radii.append(radius * 0.45)
-		colors.append(Color(1, 1, 1, 0.16 * life))
+	if not _cursor_trail.is_empty():
+		# osu 风格拖尾：连续线段填补采样空隙，越靠近光标越大、越亮，停手后自然消失。
+		var line_points := PackedVector2Array()
+		var line_widths := PackedFloat64Array()
+		var line_colors := PackedColorArray()
+		for i in range(1, _cursor_trail.size()):
+			var previous: Dictionary = _cursor_trail[i - 1]
+			var current: Dictionary = _cursor_trail[i]
+			var life := clampf(1.0 - float(current.get("age", 0.0)) / trail_life, 0.0, 1.0)
+			if life <= 0.01:
+				continue
+			var ratio := float(i) / float(maxi(1, _cursor_trail.size() - 1))
+			line_points.append(previous["pos"])
+			line_points.append(current["pos"])
+			line_widths.append(lerpf(2.5, 9.0, ratio) * cs)
+			line_colors.append(Color(accent.r, accent.g, accent.b, 0.10 * life))
+		if not line_points.is_empty():
+			canvas.lines(line_points, line_widths, line_colors)
+		for i in _cursor_trail.size():
+			var item: Dictionary = _cursor_trail[i]
+			var age := float(item.get("age", 0.0))
+			var life := clampf(1.0 - age / trail_life, 0.0, 1.0)
+			if life <= 0.01:
+				continue
+			var ratio := float(i + 1) / float(maxi(1, _cursor_trail.size()))
+			var point: Vector2 = item["pos"]
+			var radius := lerpf(3.0, 10.5, ratio) * cs
+			centers.append(point)
+			radii.append(radius)
+			colors.append(Color(accent.r, accent.g, accent.b, 0.26 * life))
+			centers.append(point)
+			radii.append(radius * 0.45)
+			colors.append(Color(1, 1, 1, 0.16 * life))
 	var m := mouse_screen
 	var spin := _anim_ms() / 1000.0 * 2.2
 	# 圆点/弧/刻度各一次提交（同层同图集），不再逐个 draw_circle/draw_arc。
@@ -8024,24 +8104,21 @@ func _draw_player_cursor(canvas: DrawSink) -> void:
 	var arc_counts := PackedInt32Array()
 	var arc_widths := PackedFloat64Array()
 	var arc_colors := PackedColorArray()
-	for spec in [
-		[19.5 * cs, spin, spin + PI * 0.85, 22, 1.7 * cs,
-			Color(accent.r, accent.g, accent.b, 0.72)],
-		[19.5 * cs, spin + PI, spin + PI * 1.75, 22, 1.2 * cs,
-			Color(accent.r, accent.g, accent.b, 0.34)],
-		[CURSOR_MAIN_RADIUS * cs, 0.0, TAU, 48, 5.4 * cs, Color(0, 0, 0, 0.62)],
-		[CURSOR_MAIN_RADIUS * cs, 0.0, TAU, 48, CURSOR_MAIN_STROKE * cs,
-			Color(1, 1, 1, 0.96)],
-		[9.2 * cs, 0.0, TAU, 36, 2.0 * cs,
-			Color(accent.r, accent.g, accent.b, 0.95)],
-	]:
+	for spec in CURSOR_ARC_SPECS:
 		arc_centers.append(m)
-		arc_radii.append(spec[0])
-		arc_starts.append(spec[1])
-		arc_ends.append(spec[2])
-		arc_counts.append(spec[3])
-		arc_widths.append(spec[4])
-		arc_colors.append(spec[5])
+		arc_radii.append(float(spec[0]) * cs)
+		arc_starts.append(float(spec[2]) + (spin if bool(spec[1]) else 0.0))
+		arc_ends.append(float(spec[4]) + (spin if bool(spec[3]) else 0.0))
+		arc_counts.append(int(spec[5]))
+		arc_widths.append(float(spec[6]) * cs)
+		var alpha := float(spec[8])
+		match int(spec[7]):
+			1:
+				arc_colors.append(Color(0, 0, 0, alpha))
+			2:
+				arc_colors.append(Color(1, 1, 1, alpha))
+			_:
+				arc_colors.append(Color(accent.r, accent.g, accent.b, alpha))
 	canvas.arcs(arc_centers, arc_radii, arc_starts, arc_ends, arc_counts, arc_widths,
 		arc_colors, false)
 	var tick_points := PackedVector2Array()
@@ -8282,7 +8359,7 @@ func _draw_glow_bands(target: Control, beat: float, lights: Array, sec: float, s
 	if lights.is_empty():
 		return
 	# 光带整批：所有灯 × 所有带按原顺序攒成一份几何，一次提交。
-	var canvas := DrawSink.create(target, _draw_atlas())
+	var canvas := _draw_sink("glow_bands", target)
 	var size: float = _note_scale()
 	var bands: Array = bands_full if fx_budget == "full" else bands_compact
 	var active: Array = []
@@ -8422,7 +8499,7 @@ func _path_pops_alive() -> bool:
 func _draw_note_pops(target: Control) -> void:
 	# 所有爆点攒成一份几何，一次 triangle_array 提交（顺序就是原来的叠放顺序）。
 	# 原生路径整层一次 pops_layer；Anchor/Bell 的菱形贴图仍走旧路径（纹理按半径烘）。
-	var canvas := DrawSink.create(target, _draw_atlas())
+	var canvas := _draw_sink("note_pops", target)
 	if canvas.atlas.is_empty():
 		for pop in _note_pops:
 			if String(pop.get("kind", "")) in ["path", "path_tail"]:
@@ -8730,12 +8807,20 @@ func _draw_pulses(canvas: Control) -> void:
 			# Path 保留专用字号；落点规则和 Tap/Hold/Bell/Anchor 完全一致。
 			font_size = _path_label_font_size()
 			outline_size = maxi(4, int(font_size * 0.24))
-		var main_width := UITheme.bold_font().get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
+		var main_key := "j:%s|%d|%d" % [label, font_size, outline_size]
+		var main_width := float(_judge_text_entry(main_key, label, UITheme.bold_font(),
+			font_size)[2])
+		var detail_key := ""
+		var detail_width := 0.0
+		if not detail.is_empty():
+			detail_key = "d:%s|%d" % [detail, detail_size]
+			detail_width = float(_judge_text_entry(detail_key, detail, UITheme.FONT_REGULAR,
+				detail_size)[2])
 		if judge_mode == "ring_in" or judge_mode == "ring_out":
 			# 所有音符类型统一贴真实判定环：按当前环半径、不按音符落点半径。
 			var ring_radius := _ring_radius_toward(point, beat_now)
 			pos = _ring_judge_label_point(point, canvas.size, label, detail, font_size, detail_size,
-				judge_mode == "ring_out", label_y, ring_radius)
+				judge_mode == "ring_out", label_y, ring_radius, main_width, detail_width)
 		elif judge_mode == "center":
 			if index != center_label_index:
 				continue
@@ -8744,15 +8829,14 @@ func _draw_pulses(canvas: Control) -> void:
 				not detail.is_empty())
 		elif judge_mode == "off":
 			continue
-		_draw_cached_line(canvas, "j:%s|%d|%d" % [label, font_size, outline_size], label,
+		_draw_cached_line(canvas, main_key, label,
 			UITheme.bold_font(), font_size, pos, Color(color.r, color.g, color.b, label_alpha),
 			outline_size, Color(0, 0, 0, outline_alpha))
 		# FAST / LATE 提示：判定反馈不清时，把偏差方向直接写在判定字下面。
 		if not detail.is_empty():
-			var detail_width := UITheme.FONT_REGULAR.get_string_size(detail, HORIZONTAL_ALIGNMENT_LEFT, -1, detail_size).x
 			# 两行共用一条中线；center 模式自然就是屏幕中心。
 			var detail_pos := pos + Vector2((main_width - detail_width) * 0.5, detail_size + 2)
-			_draw_cached_line(canvas, "d:%s|%d" % [detail, detail_size], detail,
+			_draw_cached_line(canvas, detail_key, detail,
 				UITheme.FONT_REGULAR, detail_size, detail_pos,
 				Color(1, 1, 1, detail_alpha))
 
@@ -8761,15 +8845,22 @@ func _draw_pulses(canvas: Control) -> void:
 var _judge_text: Dictionary = {}
 
 
-func _draw_cached_line(canvas: Control, key: String, text: String, font: Font, font_size: int,
-		pos: Vector2, color: Color, outline_size: int = 0,
-		outline_color: Color = Color.TRANSPARENT) -> void:
+## 缓存项：[TextLine, ascent, width]，width 与 font.get_string_size() 逐位一致。
+func _judge_text_entry(key: String, text: String, font: Font, font_size: int) -> Array:
 	var entry: Array = _judge_text.get(key, [])
 	if entry.is_empty():
 		var line := TextLine.new()
 		line.add_string(text, font, font_size)
-		entry = [line, line.get_line_ascent()]
+		entry = [line, line.get_line_ascent(),
+			font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x]
 		_judge_text[key] = entry
+	return entry
+
+
+func _draw_cached_line(canvas: Control, key: String, text: String, font: Font, font_size: int,
+		pos: Vector2, color: Color, outline_size: int = 0,
+		outline_color: Color = Color.TRANSPARENT) -> void:
+	var entry := _judge_text_entry(key, text, font, font_size)
 	var line: TextLine = entry[0]
 	var origin := label_origin(pos, float(entry[1]))
 	if outline_size > 0:
@@ -8804,13 +8895,19 @@ static func center_judge_label_pos(bounds: Vector2, main_width: float, font_size
 
 ## 环内/环外判定字：方向取音符落点，半径始终贴当前真实判定环。
 ## 偏移随字号和环半径缩放；同角度的多条判定沿半径方向错开。
-func _ring_judge_label_point(point: Vector2, bounds: Vector2, label: String, detail: String, font_size: int, detail_size: int, outward: bool, stack: float, ring_radius: float = -1.0) -> Vector2:
+func _ring_judge_label_point(point: Vector2, bounds: Vector2, label: String, detail: String, font_size: int, detail_size: int, outward: bool, stack: float, ring_radius: float = -1.0, main_width: float = -1.0, detail_width: float = -1.0) -> Vector2:
 	var center := project_design(Vector2.ZERO)
 	if not _valid_point(center):
 		center = bounds * 0.5
-	var width := UITheme.bold_font().get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
+	var width := main_width
+	if width < 0.0:
+		width = UITheme.bold_font().get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
 	if not detail.is_empty():
-		width = maxf(width, UITheme.FONT_REGULAR.get_string_size(detail, HORIZONTAL_ALIGNMENT_LEFT, -1, detail_size).x)
+		var width_detail := detail_width
+		if width_detail < 0.0:
+			width_detail = UITheme.FONT_REGULAR.get_string_size(detail,
+				HORIZONTAL_ALIGNMENT_LEFT, -1, detail_size).x
+		width = maxf(width, width_detail)
 	var block_h := float(font_size) + (float(detail_size) + 2.0 if not detail.is_empty() else 0.0)
 	var dir := (point - center).normalized() if point.distance_to(center) > 4.0 else Vector2.UP
 	var offset := ring_label_offset(_avg_radius_cache, font_size, width, block_h, dir)
@@ -9543,7 +9640,7 @@ func _draw_ring_gauge(target: Control, progress: float, accuracy: float, s: floa
 		return
 	# 进度带 + 准度弧 + 头部圆点：四条 AA 弧和两个圆合成一次提交
 	# （每条 AA 折线在引擎里是 3 个 draw，原来这一层光这里就 14 个）。
-	var canvas := DrawSink.create(target, _draw_atlas())
+	var canvas := _draw_sink("ring_gauge", target)
 	var affine := _screen_affine()
 	var band_r := _max_design_radius / PLAY_RING_SCALE * 1.012
 	_hud_arc(canvas, affine, 0.0, 360.0, band_r, _hud_tint(Color(1, 1, 1, 0.10), op), 8.0 * s)

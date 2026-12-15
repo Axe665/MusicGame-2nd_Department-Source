@@ -780,3 +780,26 @@ CI 的 `native-windows` job 只用 mingw 编 release 并上传 artifact，不启
 
 注意：`thread_model=2` 在 Godot 4.7 仍是 experimental（启动会打印警告）；关闭 / 回退只需
 删掉 `project.godot` 的 `driver/threads/thread_model=2`。
+
+### 2026-12-16 第二轮：Estella REA 复核 + 绘制层原生下沉
+
+对 Steam 库 `Estella Demo/data_ESTELLA_windows_x86_64/ESTELLA.dll`
+（sha256 `ffc1c909…`，.NET 8，ILSpy 反编译 679 个 .cs）做 REA 复核：Estella 的游戏逻辑、
+场景处理、`RenderingServer`/`MultiMeshSetBuffer` 命令录制**全部在主线程**，`Task.Run`/
+专用线程只服务音频、文件解析、资源预热、缓存编码等非逐帧工作；它快在预建的
+MultiMesh 持久数组、着色器/场景预热、按值签名跳过重绘和关闭空闲节点，而不是多核渲染。
+可借鉴的是“持久缓冲 + 减少每帧提交/求值”；不能借鉴的是它在 `Task.Run` 里实例化场景/上传贴图
+及整容量无脏区上传。
+
+据此落地：
+- `_draw_atlas()` 不再每次拼字符串键；按层池化 `DrawSink`/原生 batch，保留 vector 容量
+- `bar_instances`：小节线 145 点缩放/投影/Transform2D/颜色打包一次进 MultiMesh 缓冲
+- 故事板加色 pass 在原生层跳过没有 additive 命令的 sprite（test.tmc 约 3936 个）
+- 光标弧参数常量化、空拖尾短路、判定字宽度随 TextLine 一起缓存、扫键铃不再二次全扫
+
+同机同谱（2560×1440、不限帧、`--bench --bench-unlimited --hitch-log`）：
+p50 **1.19–1.30 → 0.91–1.06ms（约 940–1100fps）**，p95 **1.8–1.9 → 1.39–1.60ms**，
+p99 1.8–2.0ms，GPU busy **79–81%**，主线程 91–93%，渲染线程 24–30%。
+冻结帧对照（固定时间、隐藏随系统鼠标位置变化的光标）改前改后 0 像素差；
+原生小节线缓冲与 GDScript 回退逐元素一致（`test_native_bar_instances`）。
+Linux/Windows debug+release 四份库已按新源码重编。

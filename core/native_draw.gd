@@ -64,6 +64,17 @@ static func project_points(points: PackedVector2Array, ring_transform: Transform
 	return _backend.project_points(points, ring_transform, camera_transform, projection, viewport_size)
 
 
+## 小节线 MultiMesh 顶点缓冲：返回 {buffer, count}（2D Transform2D + Color，12 float/实例）。
+static func bar_instances(boundary: PackedVector2Array, gaps: PackedByteArray,
+		progresses: PackedFloat64Array, colors: PackedColorArray, capacity: int,
+		ring_transform: Transform3D, camera_transform: Transform3D,
+		projection: Projection, viewport_size: Vector2) -> Dictionary:
+	if not available() or not _backend.has_method("bar_instances"):
+		return {}
+	return _backend.bar_instances(boundary, gaps, progresses, colors, capacity,
+		ring_transform, camera_transform, projection, viewport_size)
+
+
 ## Path 本地极坐标（半径 + 角度）整批查环表并投影；缺口返回 INF。
 static func local_points(ring: PackedVector2Array, gaps: PackedByteArray,
 		locals: PackedVector2Array, ring_transform: Transform3D, camera_transform: Transform3D,
