@@ -1338,6 +1338,8 @@ func test_judge_label_geometry() -> bool:
 	var fallback := Preview3D.judge_label_anchor(center, center, 100.0, 20.0, true)
 	near(fallback.x, 800.0, 0.5, "center fallback keeps x")
 	near(fallback.y, 330.0, 0.5, "center fallback uses ring radius and points up")
+	near(Preview3D.label_origin(Vector2(10.0, 40.0), 12.0).y, 28.0, 0.001,
+		"judge text subtracts the line ascent to match draw_string baseline")
 	return true
 
 
@@ -3730,6 +3732,9 @@ func test_accuracy_weights_and_limit_penalty() -> bool:
 	near(crit._accuracy(), 102.0, 0.001, "all CRITICAL is 102%")
 	crit._add_judgement("PERFECT")
 	near(crit._accuracy(), 100.0 * 11.2 / 11.0, 0.001, "mixed critical/perfect keeps the 102% weight")
+	crit._accuracy_sum = 20.0
+	crit._judged_total = 10
+	near(crit._accuracy(), 102.0, 0.001, "live static accuracy clamps at 102%")
 	crit.free()
 	var run := Playtest.new()
 	run._accuracy_sum = 4.0
@@ -3807,20 +3812,21 @@ func test_per_note_accuracy_shares() -> bool:
 	near(Playtest._average_weight("CRITICAL", "GOOD"), 0.81, 0.001,
 		"an anchor pair averages its two press weights")
 	# 带轨迹 Path：准确率是头尾各 50% 的份额。
-	# 头 CRITICAL 加 0.51（不加分母），尾 FULL 加 0.5 并记 1 颗 → 101%。
+	# 头 CRITICAL 加 0.51 并立即记 1 颗，尾 FULL 再加 0.51 但不重复记分母 → 102%。
 	var run := Playtest.new()
 	var note := Note.new("path", 1.0, 0.0, 60.0)
 	note.id = 1
 	run._states[1] = {"done": false}
 	run._settle(note, "CRITICAL", 0.0, 1, "", -1.0, false,
-		0.5 * Playtest._tier_weight("CRITICAL"), true, "CRITICAL", false)
-	eq(run._judged_total, 0, "the Path head adds weight but no note count")
+		0.5 * Playtest._tier_weight("CRITICAL"), true, "CRITICAL", true)
+	eq(run._judged_total, 1, "the Path head enters the note count immediately")
 	near(run._accuracy_sum, 0.51, 0.001, "the Path head contributes half the CRITICAL weight")
+	near(run._accuracy(), 51.0, 0.001, "mid-Path static accuracy is just the head half")
 	eq(run._combo, 1, "the Path head still adds combo")
 	eq(int(run._tier_counts["CRITICAL"]), 1, "the results bar counts the head tier once")
 	run._settle(note, "PERFECT", INF, 1, "", -1.0, false,
-		Playtest.path_tail_half("FULL", "CRITICAL", 1.0), true, "", true, false)
-	eq(run._judged_total, 1, "the Path tail adds the note's single count")
+		Playtest.path_tail_half("FULL", "CRITICAL", 1.0), true, "", false, false)
+	eq(run._judged_total, 1, "the Path tail never adds a second note count")
 	near(run._accuracy(), 102.0, 0.001, "head CRITICAL + tail CRITICAL + all checkpoints = 1.02")
 	eq(int(run._tier_counts["CRITICAL"]), 1, "the tail adds no second bar entry")
 	eq(int(run._tier_counts.get("PERFECT", 0)), 0, "the tail adds no timing tier to the bar")
@@ -3830,17 +3836,17 @@ func test_per_note_accuracy_shares() -> bool:
 	var miss_run := Playtest.new()
 	miss_run._states[1] = {"done": false}
 	miss_run._settle(note, "MISS", INF, 1, "", -1.0, false,
-		0.5 * Playtest._tier_weight("MISS"), true, "MISS", false)
+		0.5 * Playtest._tier_weight("MISS"), true, "MISS", true)
 	miss_run._settle(note, "PERFECT", INF, 1, "", -1.0, false,
-		Playtest.path_tail_half("FULL", "CRITICAL", 1.0), true, "", true, false)
+		Playtest.path_tail_half("FULL", "CRITICAL", 1.0), true, "", false, false)
 	near(miss_run._accuracy(), 51.0, 0.001, "head MISS + tail CRITICAL = 0.51")
 	miss_run.free()
 	var fray_run := Playtest.new()
 	fray_run._states[1] = {"done": false}
 	fray_run._settle(note, "CRITICAL", 0.0, 1, "", -1.0, false,
-		0.5 * Playtest._tier_weight("CRITICAL"), true, "CRITICAL", false)
+		0.5 * Playtest._tier_weight("CRITICAL"), true, "CRITICAL", true)
 	fray_run._settle(note, "MISS", INF, 1, "", -1.0, false,
-		Playtest.path_tail_half("FRAY", "MISS", 1.0), true, "", true, false)
+		Playtest.path_tail_half("FRAY", "MISS", 1.0), true, "", false, false)
 	near(fray_run._accuracy(), 81.0, 0.001, "head CRITICAL + tail FRAY = 0.81 (tail half 0.3)")
 	near(Playtest.path_tail_half("FULL", "CRITICAL", 1.0), 0.51, 0.0001,
 		"a CRITICAL tail contributes 0.51 so the whole Path reaches 1.02")
@@ -3896,9 +3902,10 @@ func test_accuracy_closes_on_finish() -> bool:
 	run._states[1] = {"done": false, "head_judged": true, "head_tier": "CRITICAL",
 		"tail_judged": false, "path_tracker": PathProgress.new()}
 	run._accuracy_sum = 0.51
+	run._judged_total = 1
 	run._settle_pending_notes()
-	eq(run._judged_total, 1, "the pending tail closes the denominator")
-	near(run._accuracy(), 51.0, 0.001, "head half plus a LOST tail is 0.51, never 105%")
+	eq(run._judged_total, 1, "the pending tail never adds a second note count")
+	near(run._accuracy(), 51.0, 0.001, "head half plus a LOST tail is 0.51")
 	eq(int(run._tier_counts["MISS"]), 0, "the forced tail adds no second bar entry")
 	eq(run._path_lost, 1, "the forced tail lands in the Path counters")
 	eq(bool(run._states[1]["done"]), true, "the note is closed")
@@ -3911,7 +3918,9 @@ func test_accuracy_closes_on_finish() -> bool:
 		"head_tier": "CRITICAL", "tail_judged": false, "path_finish_ms": 1000.0,
 		"path_tail_ref_ms": 1000.0, "path_tracker": PathProgress.new()}
 	full_run._accuracy_sum = 0.51
+	full_run._judged_total = 1
 	full_run._settle_pending_notes()
+	eq(full_run._judged_total, 1, "a pending FULL tail keeps the single note count")
 	near(full_run._accuracy(), 102.0, 0.001,
 		"a completed tail closes as FULL with the CRITICAL tail half")
 	full_run.free()
@@ -3924,10 +3933,21 @@ func test_accuracy_closes_on_finish() -> bool:
 		"head_tier": "CRITICAL", "tail_judged": false, "path_finish_ms": 1000.0,
 		"path_tail_ref_ms": 1000.0, "path_tracker": low_tracker}
 	low_run._accuracy_sum = 0.51
+	low_run._judged_total = 1
 	low_run._settle_pending_notes()
+	eq(low_run._judged_total, 1, "a pending scaled tail keeps the single note count")
 	near(low_run._accuracy(), 76.5, 0.001,
 		"half the checkpoints scales the CRITICAL tail half to 0.255")
 	low_run.free()
+	# 头还没落账就结算：补账只把这一颗计入一次分母，尾不再加第二次。
+	var pending_run := Playtest.new()
+	pending_run._ordered_notes.append(path)
+	pending_run._states[1] = {"done": false, "head_judged": false, "head_hit": false,
+		"tail_judged": false, "path_tracker": PathProgress.new()}
+	pending_run._settle_pending_notes()
+	eq(pending_run._judged_total, 1, "an unjudged Path settles into the denominator once")
+	near(pending_run._accuracy(), 0.0, 0.001, "a wholly missed Path is 0%, never negative")
+	pending_run.free()
 	return true
 
 
@@ -4005,7 +4025,47 @@ func test_accuracy_display_modes() -> bool:
 		"down ends at the penalised final")
 	near(Playtest.display_accuracy("static", 10.0, 10, 10, 2.0), 98.0, 0.001,
 		"static ignores the expected total")
+	near(Playtest.display_accuracy("static", 20.0, 10, 10, 0.0), 102.0, 0.001,
+		"static also clamps above 102%")
 	eq(Playtest.display_accuracy("static", 0.0, 0, 10, 0.0), -1.0, "static with no data stays empty")
+	# 2 CRITICAL + 在途 Path 头：头立刻进分母，live static 是 85% 而不是虚高的 127.5%。
+	var live := Playtest.new()
+	var live_path := Note.new("path", 1.0, 0.0, 60.0)
+	live_path.id = 9
+	live._states[9] = {"done": false}
+	live._add_judgement("CRITICAL")
+	live._add_judgement("CRITICAL")
+	live._settle(live_path, "CRITICAL", 0.0, 1, "", -1.0, false,
+		0.5 * Playtest._tier_weight("CRITICAL"), true, "CRITICAL", true)
+	eq(live._judged_total, 3, "an in-flight Path head already sits in the denominator")
+	near(live._accuracy(), 85.0, 0.001, "two CRITICAL plus a Path head is 85%")
+	ok(live._accuracy() <= 102.0, "live static accuracy stays at or below 102%")
+	live.free()
+	# 单条 Path 中途：static/add/down 都显示头半份，尾判后回到最终 102%。
+	var mid := Playtest.new()
+	var mid_app := AccuracyModeFakeApp.new()
+	mid._app = mid_app
+	mid._running = true
+	mid._base_expected = 1
+	var mid_path := Note.new("path", 1.0, 0.0, 60.0)
+	mid_path.id = 1
+	mid._states[1] = {"done": false}
+	mid._settle(mid_path, "CRITICAL", 0.0, 1, "", -1.0, false,
+		0.5 * Playtest._tier_weight("CRITICAL"), true, "CRITICAL", true)
+	eq(mid._judged_total, 1, "the Path head counts its note once")
+	near(mid._accuracy(), 51.0, 0.001, "mid-Path static shows the head half")
+	mid_app.accuracy_mode = "add"
+	near(mid._hud_accuracy_display(), 51.0, 0.001, "mid-Path add projection shows the head half")
+	mid_app.accuracy_mode = "down"
+	near(mid._hud_accuracy_display(), 51.0, 0.001,
+		"mid-Path down projection gives no double 1.02 credit")
+	mid._settle(mid_path, "PERFECT", INF, 1, "", -1.0, false,
+		Playtest.path_tail_half("FULL", "CRITICAL", 1.0), true, "", false, false)
+	eq(mid._judged_total, 1, "the Path tail does not count the note twice")
+	mid._running = false
+	near(mid._hud_accuracy_display(), 102.0, 0.001, "the completed Path still ends at 102%")
+	mid.free()
+	mid_app.free()
 	var run := Playtest.new()
 	var app := AccuracyModeFakeApp.new()
 	run._app = app
@@ -4061,7 +4121,23 @@ func test_bell_samples() -> bool:
 		bell_run._judged_total, "a Bell hit stays AP-clean")
 	near(bell_run._accuracy(), 102.0, 0.001, "a Bell hit uses the CRITICAL accuracy weight")
 	eq(bell_run._errors.size(), 0, "a Bell hit feeds no timing sample")
+	var bell_hit_pulse: Dictionary = preview._pulses[-1]
+	eq(String(bell_hit_pulse["label"]), "PERFECT", "the Bell hit label stays PERFECT")
+	eq(bell_hit_pulse["color"], UITheme.KEY_YELLOW, "the Bell hit pulse uses the bell gold")
 	bell_run.free()
+	# 自定义颜色的 Bell：命中爆点和判定字跟金键本体颜色走，不退回 GOLD。
+	bell.has_custom_color = true
+	bell.custom_color = Color("#00ff88")
+	var custom_run := Playtest.new()
+	custom_run._preview = preview
+	custom_run.chart = bell_chart
+	custom_run._init_states()
+	custom_run._states[1]["armed"] = true
+	preview._pulses.clear()
+	custom_run._judge_bell(bell, float(custom_run._states[1]["target_ms"]), 2.0, Vector2.ZERO)
+	eq(preview._pulses[-1]["color"], Color("#00ff88"), "a custom bell color tints its hit pulse")
+	custom_run.free()
+	bell.has_custom_color = false
 	var missed_run := Playtest.new()
 	missed_run._preview = preview
 	missed_run.chart = bell_chart
@@ -4543,6 +4619,22 @@ func test_press_assignment() -> bool:
 	eq(pair_run._judged_total, 1, "an anchor pair is one note share")
 	near(pair_run._accuracy(), 102.0, 0.001, "two CRITICAL presses average to 1.02")
 	pair_run.free()
+	# 判定字只有一份，放在玩家鼠标实际靠近的那颗锚点一侧。
+	var aim_run := Playtest.new()
+	aim_run._preview = preview
+	aim_run.chart = anchor_chart
+	aim_run._init_states()
+	preview._pulses.clear()
+	aim_run._key_presses = [
+		{"time": pair_ms, "lo": pair_ms, "hi": pair_ms, "mouse": point_b, "key": 65},
+		{"time": pair_ms, "lo": pair_ms, "hi": pair_ms, "mouse": point_a, "key": 66},
+	]
+	aim_run._judge_anchor_pairs(pair_ms, 4.0)
+	eq(preview._pulses.size(), 1, "the anchor pair emits one hit pulse")
+	var aim_pos: Vector2 = preview._pulses[0]["pos"]
+	ok(aim_pos.distance_to(point_b) < 1.0,
+		"the anchor pop sits on the partner side the player actually hit")
+	aim_run.free()
 	# 一按 CRITICAL、一按 GREAT：准确率取平均，结算条取较差档。
 	var avg_run := Playtest.new()
 	avg_run._preview = preview
@@ -8649,6 +8741,18 @@ func test_playtest_feedback() -> bool:
 	preview.add_hit_pulse(Vector2(10, 10), Color.WHITE, "PERFECT", "tap", "")
 	eq(preview._pulses.size(), 1, "a perfect pulse is queued for its label")
 	ok(not preview._pulses[0].has("sparks"), "pulses no longer carry their own shards")
+	# 锁定环不参与判定字错位，也不算命中特效拥挤。
+	preview.add_hit_pulse(Vector2(10, 10), UITheme.KEY_YELLOW, "", "lock")
+	preview.add_hit_pulse(Vector2(10, 10), Color.WHITE, "PERFECT", "tap", "")
+	eq(float(preview._pulses[2]["label_y"]), 22.0,
+		"only the earlier hit pulse offsets a stacked label, not the lock pulse")
+	eq(Preview3D.is_hit_fx_pulse(preview._pulses[0]), true, "hit labels count as hit fx")
+	eq(Preview3D.is_hit_fx_pulse(preview._pulses[1]), false, "lock pulses do not count as hit fx")
+	var lock_preview := Preview3D.new()
+	lock_preview.add_hit_pulse(Vector2(10, 10), UITheme.KEY_YELLOW, "", "lock")
+	lock_preview.add_hit_pulse(Vector2(10, 10), Color.WHITE, "PERFECT", "tap", "")
+	eq(float(lock_preview._pulses[1]["label_y"]), 0.0, "a lock pulse never offsets a hit label")
+	lock_preview.free()
 	preview.free()
 	# 命中特效关 + 判定字过滤掉 PERFECT 时，不占特效预算。
 	var run := Playtest.new()
@@ -9961,6 +10065,20 @@ func test_hit_pop_shapes() -> bool:
 	eq(anchor_pop["kind"], "anchor", "anchor pop keeps its diamond marker")
 	ok(bell_pop.has("marker") and anchor_pop.has("marker"), "diamond pops carry their marker radius")
 	preview.free()
+	# Bell / Anchor 的放大中心取弧带中点在环上，而不是所有采样点的弦中点。
+	var center_view := Preview3D.new()
+	root.add_child(center_view)
+	center_view.chart_override = chart
+	center_view.size = Vector2(1600, 900)
+	center_view.fx_budget = "full"
+	center_view.add_note_pop("bell", bell, 2.0)
+	center_view.add_note_pop("anchor", anchor, 2.0)
+	for pop in center_view._note_pops:
+		var band: PackedVector2Array = pop["points"]
+		eq(pop["center"], band[band.size() / 2], "the pop center sits on the arc-band midpoint")
+	ok(Preview3D.band_pop_center(PackedVector2Array([Vector2(0, 0), Vector2(10, 2), Vector2(20, 0)])) == Vector2(10, 2),
+		"the pop center picks the middle sample, not the chord average")
+	center_view.queue_free()
 	return true
 
 
