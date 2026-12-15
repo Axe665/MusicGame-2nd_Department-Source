@@ -320,6 +320,8 @@ static func parse_osu(text: String, source_name: String = "") -> Dictionary:
 		"widescreen": String(general.get("WidescreenStoryboard", "0")).strip_edges() == "1",
 	}
 	var chart := DemoChart.make_empty(meta)
+	# make_empty 只拷通用字段；宽屏故事板坐标场标记必须留给预览/编辑器/存盘。
+	chart.metadata["widescreen"] = bool(meta.get("widescreen", false))
 	chart.timing.points.clear()
 	var red_points: Array[Dictionary] = []
 	for entry in timing_raw:
@@ -976,16 +978,22 @@ static func _extract_assets(zip: ZIPReader, files: PackedStringArray, chart: Cha
 				chart.video_path = target
 				report.append("视频：%s（直接解码）" % target)
 			break
-	# ── storyboard：包里有 .osb 就只用它，否则用 .osu 内联 [Events] ──
+	# ── storyboard：内联 [Events]（primary）和共享 .osb 都要解析并合并 ──
 	var sb_text := ""
 	var sb_name := ""
+	var osb_text := ""
 	for name in files:
 		if name.get_extension().to_lower() == "osb":
 			sb_name = name
-			sb_text = zip.read_file(name).get_string_from_utf8()
+			osb_text = zip.read_file(name).get_string_from_utf8()
 			break
-	if sb_text.is_empty():
-		sb_text = _inline_storyboard(text)
+	var inline_text := _inline_storyboard(text)
+	if not inline_text.is_empty() and not osb_text.is_empty():
+		sb_text = inline_text + "\n" + osb_text
+	elif not inline_text.is_empty():
+		sb_text = inline_text
+	else:
+		sb_text = osb_text
 	var sb_dir := target_dir + "/sb"
 	if sb_name.is_empty():
 		# 内联 [Events] 可能每个难度都不一样：单独放，免得共用目录里互相覆盖。

@@ -61,7 +61,7 @@ double offset_in_out() {
 }
 
 double normalize_alpha(double p_alpha) {
-	return CLAMP(p_alpha, 0.0, 1.0);
+	return p_alpha > 1.0 ? std::fmod(p_alpha, 1.0) : p_alpha;
 }
 
 double progress_of(const TamakiStoryboardSampler::Command &p_command, double p_ms) {
@@ -86,6 +86,9 @@ void TamakiStoryboardSampler::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("sample", "ms"), &TamakiStoryboardSampler::sample);
 	ClassDB::bind_method(D_METHOD("set_textures", "textures", "sizes", "boost", "version",
 			"uv_pos", "uv_size"), &TamakiStoryboardSampler::set_textures);
+	ClassDB::bind_method(D_METHOD("draw_layers", "canvas", "indices", "ms", "field_scale",
+			"field_offset", "view_size"),
+			&TamakiStoryboardSampler::draw_layers);
 	ClassDB::bind_method(D_METHOD("draw_layer", "canvas", "indices", "ms", "field_scale",
 			"field_offset", "additive_only", "view_size"),
 			&TamakiStoryboardSampler::draw_layer);
@@ -127,7 +130,6 @@ bool TamakiStoryboardSampler::setup_impl(const Array &p_sprites,
 		sprite.base = obj->get("pos");
 		sprite.origin = obj->get("origin");
 		sprite.texture_index = has_texture_index ? p_texture_index[i] : -1;
-		sprite.base_texture_index = obj->get("base_texture_index");
 		Array command_list = obj->get("commands");
 		sprite.has_commands = !command_list.is_empty();
 		sprite.start_time = obj->get("start_time");
@@ -144,6 +146,7 @@ bool TamakiStoryboardSampler::setup_impl(const Array &p_sprites,
 		for (int f = 0; f < slots.size(); f++) {
 			sprite.texture_slots.push_back(slots[f]);
 		}
+		sprite.base_texture_index = obj->get("base_texture_index");
 
 		Dictionary timeline = obj->get("timeline");
 		sprite.has_alpha = timeline.has("alpha");
@@ -331,15 +334,15 @@ void TamakiStoryboardSampler::fill_state(
 	if (command != nullptr) {
 		pos.y = (real_t)sample_float(*command, p_ms, pos.y);
 	}
-	Vector2 scale((real_t)1, (real_t)1);
+	double uniform = 1.0;
 	command = command_at(p_sprite, SCALE, p_ms);
 	if (command != nullptr) {
-		const real_t uniform = (real_t)sample_float(*command, p_ms, 1.0);
-		scale = Vector2(uniform, uniform);
+		uniform = sample_float(*command, p_ms, 1.0);
 	}
+	Vector2 vector((real_t)1, (real_t)1);
 	command = command_at(p_sprite, VECTOR, p_ms);
 	if (command != nullptr) {
-		scale = sample_vec2(*command, p_ms, scale);
+		vector = sample_vec2(*command, p_ms, Vector2(1, 1));
 	}
 	double rotation = 0.0;
 	command = command_at(p_sprite, ROTATION, p_ms);
@@ -354,6 +357,7 @@ void TamakiStoryboardSampler::fill_state(
 	const bool additive = flag_active(p_sprite, ADDITIVE, p_ms);
 	const bool flip_h = flag_active(p_sprite, FLIP_H, p_ms);
 	const bool flip_v = flag_active(p_sprite, FLIP_V, p_ms);
+	Vector2 scale = Vector2((real_t)uniform, (real_t)uniform) * vector;
 	if (flip_h) {
 		scale.x = -scale.x;
 	}
@@ -377,8 +381,8 @@ void TamakiStoryboardSampler::fill_state(
 	r_out.colour = colour;
 	r_out.additive = additive;
 	r_out.frame = index;
-	r_out.anchor_h = false;
-	r_out.anchor_v = false;
+	r_out.anchor_h = flip_h != (vector.x < 0.0f);
+	r_out.anchor_v = flip_v != (vector.y < 0.0f);
 }
 
 TamakiStoryboardSampler::State TamakiStoryboardSampler::sample_state(
@@ -434,15 +438,14 @@ Vector2 TamakiStoryboardSampler::anchor_for(int p_origin, Vector2 p_size) {
 
 Color TamakiStoryboardSampler::item_colour(const Color &p_base, double p_alpha, bool p_additive,
 		Vector2 p_size, Vector2 p_scale, Vector2 p_canvas) {
+	(void)p_size;
+	(void)p_scale;
+	(void)p_canvas;
 	Color colour = p_base;
-	if (colour.r > 0.94f && colour.g > 0.94f && colour.b > 0.94f) {
-		if (p_size.x * p_size.y <= 16.0f && p_scale.x > p_canvas.x * 0.5f) {
-			colour = Color(0.0f, 0.0f, 0.0f, colour.a);
-		}
-	}
 	colour.a = (float)CLAMP(p_alpha, 0.0, 1.0) * colour.a;
 	if (p_additive) {
-		colour.a *= 0.35f;
+		// 负 alpha 是着色器里的加色标记（预乘混合下 alpha=0 且 rgb 叠加）。
+		colour.a = -colour.a;
 	}
 	return colour;
 }
@@ -478,9 +481,8 @@ bool TamakiStoryboardSampler::set_textures(const Array &p_textures,
 	return true;
 }
 
-int TamakiStoryboardSampler::draw_layer(const RID &p_canvas, const PackedInt32Array &p_indices,
-		double p_ms, real_t p_field_scale, Vector2 p_field_offset, bool p_additive_only,
-		Vector2 p_view_size) {
+int TamakiStoryboardSampler::draw_layers(const RID &p_canvas, const PackedInt32Array &p_indices,
+		double p_ms, real_t p_field_scale, Vector2 p_field_offset, Vector2 p_view_size) {
 	if (!configured || !p_canvas.is_valid()) {
 		return 0;
 	}
@@ -524,7 +526,7 @@ int TamakiStoryboardSampler::draw_layer(const RID &p_canvas, const PackedInt32Ar
 		Sprite &sprite = sprites[index];
 		bool visible = false;
 		const State state = sample_state(sprite, p_ms, visible);
-		if (!visible || state.additive != p_additive_only) {
+		if (!visible) {
 			continue;
 		}
 		int tex_index = sprite.texture_index;
@@ -538,22 +540,32 @@ int TamakiStoryboardSampler::draw_layer(const RID &p_canvas, const PackedInt32Ar
 			}
 			tex_index = sprite.texture_slots[frame];
 		}
-		auto valid_texture = [&](int idx) {
-			return idx >= 0 && idx < (int)texture_rids.size() && texture_rids[idx].is_valid();
-		};
-		if (!valid_texture(tex_index) && sprite.base_texture_index >= 0 &&
-				valid_texture(sprite.base_texture_index)) {
-			tex_index = sprite.base_texture_index;
+		if (tex_index < 0 || tex_index >= (int)texture_rids.size()
+				|| !texture_rids[tex_index].is_valid()) {
+			if (sprite.base_texture_index >= 0
+					&& sprite.base_texture_index < (int)texture_rids.size()
+					&& texture_rids[sprite.base_texture_index].is_valid()) {
+				tex_index = sprite.base_texture_index;
+			}
 		}
-		if (!valid_texture(tex_index)) {
+		if (tex_index < 0 || tex_index >= (int)texture_rids.size()) {
 			continue;
 		}
 		const RID texture_rid = texture_rids[tex_index];
+		if (!texture_rid.is_valid()) {
+			continue;
+		}
 		const Vector2 size = texture_sizes[tex_index];
 		const Vector2 pos = p_field_offset + state.pos * p_field_scale;
 		const Vector2 sprite_scale = state.scale * p_field_scale * texture_boost[tex_index];
 		const double rotation = state.rotation * Math_PI / 180.0;
-		const Vector2 anchor = anchor_for(sprite.origin, size);
+		Vector2 anchor = anchor_for(sprite.origin, size);
+		if (state.anchor_h) {
+			anchor.x = size.x - anchor.x;
+		}
+		if (state.anchor_v) {
+			anchor.y = size.y - anchor.y;
+		}
 		if (!sprite_intersects(p_view_size, pos, size, anchor, sprite_scale, rotation)) {
 			continue;
 		}
@@ -591,6 +603,13 @@ int TamakiStoryboardSampler::draw_layer(const RID &p_canvas, const PackedInt32Ar
 	return drawn;
 }
 
+int TamakiStoryboardSampler::draw_layer(const RID &p_canvas, const PackedInt32Array &p_indices,
+		double p_ms, real_t p_field_scale, Vector2 p_field_offset, bool p_additive_only,
+		Vector2 p_view_size) {
+	(void)p_additive_only;
+	return draw_layers(p_canvas, p_indices, p_ms, p_field_scale, p_field_offset, p_view_size);
+}
+
 Dictionary TamakiStoryboardSampler::sample(double p_ms) {
 	Dictionary out;
 	if (!configured) {
@@ -620,7 +639,7 @@ Dictionary TamakiStoryboardSampler::sample(double p_ms) {
 		out_colours.push_back(state.colour);
 		out_frames.push_back(state.frame);
 		out_additive.push_back(state.additive ? 1 : 0);
-		out_anchors.push_back(0);
+		out_anchors.push_back((state.anchor_h ? 1 : 0) | (state.anchor_v ? 2 : 0));
 	}
 
 	out["count"] = out_indices.size();
@@ -749,7 +768,7 @@ double TamakiStoryboardSampler::apply_easing(int p_id, double p_t) {
 		case 29:
 			return p_t * p_t * ((BACK_CONST + 1.0) * p_t - BACK_CONST);
 		case 30: {
-			const double u = 1.0 - p_t;
+			const double u = p_t - 1.0;
 			return u * u * ((BACK_CONST + 1.0) * u + BACK_CONST) + 1.0;
 		}
 		case 31: {
@@ -798,7 +817,7 @@ double TamakiStoryboardSampler::apply_easing(int p_id, double p_t) {
 			}
 			return apply_easing(33, (p_t - 0.5) * 2.0) * 0.5 + 0.5;
 		case 35: {
-			const double u = 1.0 - p_t;
+			const double u = p_t - 1.0;
 			return u * std::pow(u, 10.0) + 1.0;
 		}
 		default:

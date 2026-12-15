@@ -57,10 +57,8 @@ var _pressed_hit := -1
 var _pressed_additive := false
 ## 静态层：背景 + 网格。只有一个 CanvasItem 能画在所有子节点下面，所以放在最前。
 var _static_layer: Control = null
-## 普通混合的故事板层：随播放头重画，静态层不用陪着重画。
+## 故事板层：随播放头重画，静态层不用陪着重画；普通/加色靠预乘着色器混在同一层。
 var _sprite_layer: Control = null
-## 加色层：同一 CanvasItem 不能混两种混合模式，所以 P,A 单独一个 ADD 子节点。
-var _add_layer: Control = null
 ## 蒙版层：框外压暗；在加色层上面，保证框外的加色元素也一起暗掉。
 var _mask_layer: Control = null
 ## 选择框/框选层：在蒙版上面。
@@ -103,14 +101,9 @@ func _ready() -> void:
 	_sprite_layer = SpriteLayer.new()
 	_sprite_layer.canvas = self
 	_sprite_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_sprite_layer.material = Preview3D.storyboard_blend_material()
 	add_child(_sprite_layer)
 	_sprite_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-
-	var layer := AdditiveLayer.new()
-	layer.canvas = self
-	add_child(layer)
-	layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	_add_layer = layer
 
 	_mask_layer = MaskLayer.new()
 	_mask_layer.canvas = self
@@ -196,10 +189,9 @@ func _compute_content_bounds(field_bounds_in: Rect2, ms: float) -> Rect2:
 	for k in frame.count:
 		var state := frame.states[k] as Storyboard.State
 		var sprite := frame.sprites[k] as Storyboard.Sprite
-		if state.alpha <= 0.004 or sprite == null:
+		if state.alpha <= 0.004 or sprite == null or state.layer == "Fail":
 			continue
-		var full: String = Preview3D.storyboard_frame_asset_path(dir, state.path,
-			state.animation, state.frame)
+		var full: String = _state_asset_path(state)
 		if not _fit_texture_sizes.has(full):
 			if not Preview3D._tex_cache.has(full):
 				Preview3D.request_storyboard_texture(full)
@@ -209,7 +201,7 @@ func _compute_content_bounds(field_bounds_in: Rect2, ms: float) -> Rect2:
 		var size_design: Vector2 = _fit_texture_sizes[full]
 		if size_design == Vector2.ZERO:
 			continue
-		var anchor := Preview3D._storyboard_anchor(state.origin, size_design)
+		var anchor := Preview3D._storyboard_anchor(state.origin, size_design, state.anchor_h, state.anchor_v)
 		var sprite_scale: Vector2 = state.scale
 		var pos: Vector2 = state.pos
 		var corners := [
@@ -293,8 +285,6 @@ func set_playhead(ms: float) -> void:
 	# 静态层/蒙版只跟布局走；播放头移动只重画会动的层。
 	if _sprite_layer != null:
 		_sprite_layer.queue_redraw()
-	if _add_layer != null:
-		_add_layer.queue_redraw()
 	if _ui_layer != null and (not selected_items.is_empty() or _marquee_active):
 		_ui_layer.queue_redraw()
 
@@ -331,6 +321,15 @@ func set_layer_locked(layer: String, locked: bool) -> void:
 	queue_redraw()
 
 
+## 动画帧文件缺失时回退到基础图。
+func _state_asset_path(state: Storyboard.State) -> String:
+	var ref := Storyboard.frame_reference(state.path, state.animation, state.frame)
+	var full: String = Preview3D.storyboard_asset_path(dir, ref)
+	if state.animation and not FileAccess.file_exists(full):
+		full = Preview3D.storyboard_asset_path(dir, state.path)
+	return full
+
+
 func _texture(full: String) -> Texture2D:
 	return Preview3D.storyboard_texture(full)
 
@@ -356,12 +355,10 @@ func _process(_delta: float) -> void:
 		var frame := board.sample_flat(playhead_ms)
 		for k in frame.count:
 			var state := frame.states[k] as Storyboard.State
-			if not hidden_layers.has(state.layer):
-				Preview3D.keep_storyboard_texture(Preview3D.storyboard_frame_asset_path(dir,
-					state.path, state.animation, state.frame), now)
+			if not hidden_layers.has(state.layer) and state.layer != "Fail":
+				Preview3D.keep_storyboard_texture(_state_asset_path(state), now)
 				if state.animation:
-					Preview3D.keep_storyboard_texture(
-						Preview3D.storyboard_asset_path(dir, state.path), now)
+					Preview3D.keep_storyboard_texture(Preview3D.storyboard_asset_path(dir, state.path), now)
 	Preview3D.pump_storyboard_textures()
 	if _texture_generation != Preview3D._tex_generation:
 		_texture_generation = Preview3D._tex_generation
@@ -383,14 +380,8 @@ func _process(_delta: float) -> void:
 
 ## 一个 State 的绘制参数（画、命中、框选共用一套）。
 func _item_geometry(state: Storyboard.State, layout: Dictionary) -> Dictionary:
-	var full: String = Preview3D.storyboard_frame_asset_path(dir, state.path,
-		state.animation, state.frame)
+	var full: String = _state_asset_path(state)
 	var entry := _texture_entry(full)
-	if entry.is_empty() and state.animation:
-		var base_full := Preview3D.storyboard_asset_path(dir, state.path)
-		if base_full != full:
-			full = base_full
-			entry = _texture_entry(full)
 	if entry.is_empty():
 		return {}
 	var texture: Texture2D = entry["tex"]
@@ -400,7 +391,7 @@ func _item_geometry(state: Storyboard.State, layout: Dictionary) -> Dictionary:
 	return {
 		"texture": texture,
 		"size": sprite_size,
-		"anchor": Preview3D._storyboard_anchor(state.origin, sprite_size),
+		"anchor": Preview3D._storyboard_anchor(state.origin, sprite_size, state.anchor_h, state.anchor_v),
 		"pos": offset + state.pos * scale,
 		"scale": state.scale * scale * float(Preview3D._tex_boost.get(full, 1.0)),
 		"rotation": deg_to_rad(state.rotation),
@@ -415,8 +406,6 @@ func _draw() -> void:
 		_static_layer.queue_redraw()
 	if _sprite_layer != null:
 		_sprite_layer.queue_redraw()
-	if _add_layer != null:
-		_add_layer.queue_redraw()
 	if _mask_layer != null:
 		_mask_layer.queue_redraw()
 	if _ui_layer != null:
@@ -451,9 +440,9 @@ func _draw_static(ci: Control) -> void:
 		y += step
 
 
-## 一遍只画一种混合：加色元素交给 ADD 子节点（和 Preview3D 的分层方式一致）。
+## 同一层里普通/加色按文件顺序绘制；着色器按顶点颜色 alpha 正负区分混合。
 ## 同图层里相邻、同贴图的 sprite 合成一次三角形提交；顺序和混合方式不变。
-func _draw_items(ci: Control, additive_only: bool) -> void:
+func _draw_items(ci: Control) -> void:
 	if board == null or dir.is_empty():
 		return
 	var frame := board.sample_flat(playhead_ms)
@@ -464,20 +453,18 @@ func _draw_items(ci: Control, additive_only: bool) -> void:
 	# 原生批次可用时把同贴图的 sprite 攒成一次提交；旧平台（macOS）退回逐张绘制。
 	var sink := DrawSink.create(ci, {"tile": {"white": Rect2(0.0, 0.0, 1.0, 1.0)}})
 	var batched := sink._batch != null
-	# 先画的在下：Video → Background → Fail → Pass → Foreground → Overlay。
+	# 先画的在下：Video → Background → Pass → Foreground → Overlay（Fail 层隐藏）。
 	var buckets := _buckets_for(frame)
 	for layer in Storyboard.LAYERS:
-		if hidden_layers.has(layer):
+		if hidden_layers.has(layer) or layer == "Fail":
 			continue
 		var points := PackedVector2Array()
 		var tints := PackedColorArray()
 		var run := QuadUvRun.new()
 		var run_texture: Texture2D = null
-		var slot := int(LAYER_INDEX.get(layer, 1)) * 2 + (1 if additive_only else 0)
-		for k in (buckets[slot] as Array[int]):
+		for k in (buckets[int(LAYER_INDEX.get(layer, 1))] as Array[int]):
 			var state := frame.states[k] as Storyboard.State
 			var ref := Storyboard.frame_reference(state.path, state.animation, state.frame)
-			# 热路径不建 Dictionary，也不重复拼路径/查贴图：按 path 缓存一次。
 			var cached = _draw_textures.get(ref)
 			var texture: Texture2D
 			var sprite_size: Vector2
@@ -486,15 +473,13 @@ func _draw_items(ci: Control, additive_only: bool) -> void:
 			var region: Rect2i
 
 			if cached == null:
-				var full: String = Preview3D.storyboard_frame_asset_path(dir, state.path,
-					state.animation, state.frame)
+				var full: String = Preview3D.storyboard_asset_path(dir, ref)
 				var entry := _texture_entry(full)
-				if entry.is_empty() and state.animation:
-					var base_full := Preview3D.storyboard_asset_path(dir, state.path)
-					if base_full != full:
-						full = base_full
-						entry = _texture_entry(full)
 				texture = entry.get("tex")
+				if texture == null and state.animation:
+					full = Preview3D.storyboard_asset_path(dir, state.path)
+					entry = _texture_entry(full)
+					texture = entry.get("tex")
 				if texture == null:
 					continue
 				sprite_size = entry.get("size", Vector2(texture.get_width(), texture.get_height()))
@@ -510,7 +495,8 @@ func _draw_items(ci: Control, additive_only: bool) -> void:
 				uv_rect = cached[4]
 			var sprite_scale: Vector2 = state.scale * scale * boost
 			var rot := deg_to_rad(state.rotation)
-			var anchor := Preview3D._storyboard_anchor(state.origin, sprite_size)
+			var anchor := Preview3D._storyboard_anchor(state.origin, sprite_size,
+				state.anchor_h, state.anchor_v)
 			var pos: Vector2 = offset + state.pos * scale
 			if not Preview3D.storyboard_sprite_intersects(view, pos, sprite_size, anchor, sprite_scale, rot):
 				continue
@@ -518,7 +504,8 @@ func _draw_items(ci: Control, additive_only: bool) -> void:
 				state.additive, sprite_size, sprite_scale, view)
 			if not batched:
 				ci.draw_set_transform(pos, rot, sprite_scale)
-				ci.draw_texture_rect_region(texture, Rect2(-anchor, sprite_size), region, tint)
+				ci.draw_texture_rect_region(texture, Rect2(-anchor, sprite_size), region,
+					Preview3D.storyboard_draw_colour(tint, state.additive))
 				continue
 			if texture != run_texture:
 				_flush_sprites(sink, points, tints, run, run_texture)
@@ -543,10 +530,11 @@ func _draw_items(ci: Control, additive_only: bool) -> void:
 				points.append(pos + Vector2(tr.x * c - tr.y * s, tr.x * s + tr.y * c))
 				points.append(pos + Vector2(br.x * c - br.y * s, br.x * s + br.y * c))
 				points.append(pos + Vector2(bl.x * c - bl.y * s, bl.x * s + bl.y * c))
-			tints.append(tint)
-			tints.append(tint)
-			tints.append(tint)
-			tints.append(tint)
+			var draw_tint := Preview3D.storyboard_draw_colour(tint, state.additive)
+			tints.append(draw_tint)
+			tints.append(draw_tint)
+			tints.append(draw_tint)
+			tints.append(draw_tint)
 			run.add(uv_rect)
 		if batched:
 			_flush_sprites(sink, points, tints, run, run_texture)
@@ -588,8 +576,7 @@ class QuadUvRun:
 			Vector2(uv_rect.position.x, uv_end.y)])
 
 
-## (图层, 加色) 索引桶。每次采样只归一次：原来普通/加色两遍、六个图层各扫一遍，
-## 每帧要在 200 个 state 上做 2400 次「是不是这一层」的判断。
+## (图层) 索引桶，保留文件顺序。每次采样只归一次，播放头移动时复用。
 func _buckets_for(frame: Storyboard.Frame) -> Array:
 	if board == _bucket_board and _bucket_generation == board.generation \
 			and _bucket_ms == playhead_ms and _bucket_count == frame.count:
@@ -599,13 +586,13 @@ func _buckets_for(frame: Storyboard.Frame) -> Array:
 	_bucket_ms = playhead_ms
 	_bucket_count = frame.count
 	_buckets = []
-	_buckets.resize(Storyboard.LAYERS.size() * 2)
+	_buckets.resize(Storyboard.LAYERS.size())
 	for i in _buckets.size():
 		var bucket: Array[int] = []
 		_buckets[i] = bucket
 	for k in frame.count:
 		var state := frame.states[k] as Storyboard.State
-		var slot := int(LAYER_INDEX.get(state.layer, 1)) * 2 + (1 if state.additive else 0)
+		var slot := int(LAYER_INDEX.get(state.layer, 1))
 		(_buckets[slot] as Array[int]).append(k)
 	return _buckets
 
@@ -679,7 +666,7 @@ func _hit(point: Vector2) -> int:
 	# 从最上层往下找；同层里 order 最大的压在最上面，先命中它。
 	for layer_index in range(Storyboard.LAYERS.size() - 1, -1, -1):
 		var layer: String = Storyboard.LAYERS[layer_index]
-		if hidden_layers.has(layer) or locked_layers.has(layer):
+		if layer == "Fail" or hidden_layers.has(layer) or locked_layers.has(layer):
 			continue
 		var best := -1
 		var best_order := -1
@@ -737,7 +724,7 @@ func _commit_marquee() -> void:
 	if frame != null:
 		for k in frame.count:
 			var state := frame.states[k] as Storyboard.State
-			if hidden_layers.has(state.layer) or locked_layers.has(state.layer):
+			if state.layer == "Fail" or hidden_layers.has(state.layer) or locked_layers.has(state.layer):
 				continue
 			var sprite := frame.sprites[k] as Storyboard.Sprite
 			if sprite == null:
@@ -901,21 +888,7 @@ class SpriteLayer extends Control:
 
 	func _draw() -> void:
 		if canvas != null:
-			canvas._draw_items(self, false)
-
-
-class AdditiveLayer extends Control:
-	var canvas = null
-
-	func _ready() -> void:
-		mouse_filter = Control.MOUSE_FILTER_IGNORE
-		var mat := CanvasItemMaterial.new()
-		mat.blend_mode = CanvasItemMaterial.BLEND_MODE_ADD
-		material = mat
-
-	func _draw() -> void:
-		if canvas != null:
-			canvas._draw_items(self, true)
+			canvas._draw_items(self)
 
 
 class MaskLayer extends Control:

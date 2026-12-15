@@ -511,18 +511,18 @@ class Sprite:
 			pos.y = Storyboard.sample_float_command(command, ms, pos.y)
 		elif _has_y:
 			pos.y = sample_float_id(Y, ms, pos.y)
-		var scale := Vector2.ONE
+		var uniform := 1.0
 		command = _ones[SCALE]
 		if command != null:
-			var uniform := Storyboard.sample_float_command(command, ms, 1.0)
-			scale = Vector2(uniform, uniform)
+			uniform = Storyboard.sample_float_command(command, ms, 1.0)
 		elif _has_scale:
-			scale = Vector2.ONE * sample_float_id(SCALE, ms, 1.0)
+			uniform = sample_float_id(SCALE, ms, 1.0)
+		var vector := Vector2.ONE
 		command = _ones[VECTOR]
 		if command != null:
-			scale = Storyboard.sample_vec2_command(command, ms, scale)
+			vector = Storyboard.sample_vec2_command(command, ms, Vector2.ONE)
 		elif _has_vector:
-			scale = sample_vec2_id(VECTOR, ms, scale)
+			vector = sample_vec2_id(VECTOR, ms, Vector2.ONE)
 		var rotation := 0.0
 		command = _ones[ROTATION]
 		if command != null:
@@ -553,6 +553,7 @@ class Sprite:
 			flip_v = Storyboard.flag_command_active(command, ms, _perm_flip_v)
 		elif _has_flip_v:
 			flip_v = sample_flag_id(FLIP_V, ms)
+		var scale := Vector2(uniform, uniform) * vector
 		if flip_h:
 			scale.x = -scale.x
 		if flip_v:
@@ -572,8 +573,8 @@ class Sprite:
 		target.colour = colour
 		target.additive = additive
 		target.frame = index
-		target.anchor_h = false
-		target.anchor_v = false
+		target.anchor_h = flip_h != (vector.x < 0.0)
+		target.anchor_v = flip_v != (vector.y < 0.0)
 
 	func _copy_meta(target: State) -> void:
 		target.path = path
@@ -742,7 +743,8 @@ class Easing:
 			29:
 				return t * t * ((BACK_CONST + 1.0) * t - BACK_CONST)
 			30:
-				var u30 := 1.0 - t
+				# OutBack 用 (t - 1)（负值）代入；用 1 - t 会从 5.4 起跳。
+				var u30 := t - 1.0
 				return u30 * u30 * ((BACK_CONST + 1.0) * u30 + BACK_CONST) + 1.0
 			31:
 				var x31 := t * 2.0
@@ -779,7 +781,7 @@ class Easing:
 					return 0.5 - 0.5 * apply(33, 1.0 - t * 2.0)
 				return apply(33, (t - 0.5) * 2.0) * 0.5 + 0.5
 			35:
-				var u35 := 1.0 - t
+				var u35 := t - 1.0
 				return u35 * pow(u35, 10.0) + 1.0
 		return t
 
@@ -909,7 +911,7 @@ func texture_paths() -> PackedStringArray:
 func has_native_draw() -> bool:
 	if not _ensure_sampler():
 		return false
-	return _sampler.has_method("draw_layer")
+	return _sampler.has_method("draw_layers")
 
 
 ## 贴图只在缓存代次变化时交给原生层一次；之后 draw_layer 不再逐 sprite 查 Resource。
@@ -922,15 +924,14 @@ func set_textures(textures: Array, sizes: PackedVector2Array, boost: PackedFloat
 	return true
 
 
-## 原生层直接画一层（普通层或加色层，保持旧版分层顺序）。
+## 原生层按文件顺序画一层：普通与 P,A 加色混在同一顺序里，顶点颜色携带混合标记。
 ## 成功返回绘制数量，失败返回 -1（调用方走 GDScript 回退）。
-func draw_layer(canvas_rid: RID, indices: PackedInt32Array, ms: float,
-		field_scale: float, field_offset: Vector2, additive_only: bool,
-		view_size: Vector2) -> int:
+func draw_layers(canvas_rid: RID, indices: PackedInt32Array, ms: float,
+		field_scale: float, field_offset: Vector2, view_size: Vector2) -> int:
 	if not has_native_draw():
 		return -1
-	return int(_sampler.call("draw_layer", canvas_rid, indices, ms, field_scale, field_offset,
-		additive_only, view_size))
+	return int(_sampler.call("draw_layers", canvas_rid, indices, ms, field_scale, field_offset,
+		view_size))
 
 
 ## 换谱/准备阶段预热原生求值器：大谱面 setup 要几十毫秒，别留到第一帧游玩。
@@ -1087,7 +1088,6 @@ static func parse(text: String, source_name_in: String = "", format_version_in: 
 				current.loop_type = int(_float_at(parts, 8, 0.0))
 				current.order = sb.sprites.size()
 				sb.sprites.append(current)
-				sb._note_reference(current.path)
 				for frame in current.frames:
 					sb._note_reference(frame_path(current.path, frame))
 			elif type == "0" and parts.size() > 4:
@@ -1119,18 +1119,19 @@ static func parse(text: String, source_name_in: String = "", format_version_in: 
 			# 嵌套块：记成原文，不参与渲染。
 			current.blocks.append({"kind": "raw", "text": raw})
 			continue
-		var command := _parse_command(parts)
-		if command == null:
+		var parsed := _parse_commands(parts)
+		if parsed.is_empty():
 			current.blocks.append({"kind": "raw", "text": raw})
 			continue
-		if not trigger.is_empty():
-			# T 块只在 Passing/Failing 演出里生效；编辑器和试玩都不该全程播放。
-			(trigger["commands"] as Array).append(command)
-		elif not loop.is_empty():
-			command.in_block = true
-			(loop["commands"] as Array).append(command)
-		else:
-			current.add(command)
+		for command in parsed:
+			if not trigger.is_empty():
+				# T 块只在 Passing/Failing 演出里生效；编辑器和试玩都不该全程播放。
+				(trigger["commands"] as Array).append(command)
+			elif not loop.is_empty():
+				command.in_block = true
+				(loop["commands"] as Array).append(command)
+			else:
+				current.add(command)
 	for sprite in sb.sprites:
 		_expand_loops(sprite)
 		(sprite as Sprite).build()
@@ -1147,7 +1148,9 @@ static func _has_zero_duration(list: Array) -> bool:
 
 
 static func normalize_alpha(value: float) -> float:
-	return clampf(value, 0.0, 1.0)
+	if value > 1.0:
+		return fmod(value, 1.0)
+	return value
 
 
 static func flag_command_active(command: Command, ms: float, permanent: bool) -> bool:
@@ -1157,8 +1160,10 @@ static func flag_command_active(command: Command, ms: float, permanent: bool) ->
 
 
 static func frame_path(path: String, index: int) -> String:
-	# 对照 lazer `Path.Replace(".", $"{i}.")`。
-	return path.replace(".", "%d." % index)
+	# 只改文件名里的扩展名点，目录名带点（如 sb.v2/anim.png）不被替换。
+	var base := path.get_basename()
+	var ext := path.get_extension()
+	return "%s%d.%s" % [base, index, ext] if not ext.is_empty() else "%s%d" % [base, index]
 
 
 static func frame_reference(base_path: String, animation: bool, frame: int) -> String:
@@ -1207,83 +1212,131 @@ static func rebuild_loop_commands(sprite: Sprite) -> void:
 	_expand_loops(sprite)
 
 
-static func _parse_command(parts: PackedStringArray) -> Command:
+static func _new_command(kind_name: String, easing: int, start: float, end: float,
+		from: Array, to: Array) -> Command:
+	var command := Command.new()
+	command.kind_name = kind_name
+	command.easing = easing
+	command.start = start
+	command.end = end
+	command.from = from
+	command.to = to
+	return command
+
+
+## 解析一行命令；支持 wiki 的多值简写：
+## `_(event),(easing),(starttime),(endtime),(v1),(v2),(v3)...`
+## 每相邻两个值生成一段，时长都等于 endtime - starttime，依次向后排。
+static func _parse_commands(parts: PackedStringArray) -> Array[Command]:
+	var result: Array[Command] = []
 	if parts.size() < 4:
-		return null
-	var kind_text := String(parts[0]).strip_edges()
+		return result
+	var kind := String(parts[0]).strip_edges()
 	var easing := int(_float(parts[1]))
 	var start := _float(parts[2])
 	var end_text := String(parts[3]).strip_edges()
 	var end := _float(end_text) if not end_text.is_empty() else start
 	if end < start:
 		end = start
-	var command := Command.new()
-	command.start = start
-	command.end = end
-	command.easing = easing
-	match kind_text:
-		"F":
-			command.kind_name = "alpha"
-			command.from = [_float_at(parts, 4, 1.0)]
-			command.to = [_float_at(parts, 5, float(command.from[0]))]
-		"S":
-			command.kind_name = "scale"
-			command.from = [_float_at(parts, 4, 1.0)]
-			command.to = [_float_at(parts, 5, float(command.from[0]))]
-		"V":
-			command.kind_name = "vector"
-			var x0 := _float_at(parts, 4, 1.0)
-			var y0 := _float_at(parts, 5, 1.0)
-			command.from = [x0, y0]
-			command.to = [_float_at(parts, 6, x0), _float_at(parts, 7, y0)]
-		"R":
-			command.kind_name = "rotation"
-			var r0 := _float_at(parts, 4, 0.0)
-			command.from = [rad_to_deg(r0)]
-			command.to = [rad_to_deg(_float_at(parts, 5, r0))]
-		"M":
-			command.kind_name = "move"
-			var mx := _float_at(parts, 4, 0.0)
-			var my := _float_at(parts, 5, 0.0)
-			command.from = [mx, my]
-			command.to = [_float_at(parts, 6, mx), _float_at(parts, 7, my)]
-		"MX":
-			command.kind_name = "x"
-			command.from = [_float_at(parts, 4, 0.0)]
-			command.to = [_float_at(parts, 5, float(command.from[0]))]
-		"MY":
-			command.kind_name = "y"
-			command.from = [_float_at(parts, 4, 0.0)]
-			command.to = [_float_at(parts, 5, float(command.from[0]))]
-		"C":
-			command.kind_name = "colour"
-			var r0c := _float_at(parts, 4, 255.0)
-			var g0c := _float_at(parts, 5, 255.0)
-			var b0c := _float_at(parts, 6, 255.0)
-			command.from = [r0c / 255.0, g0c / 255.0, b0c / 255.0]
-			command.to = [_float_at(parts, 7, r0c) / 255.0, _float_at(parts, 8, g0c) / 255.0, _float_at(parts, 9, b0c) / 255.0]
+	var duration := end - start
+	var extra := maxi(0, parts.size() - 4)
+	match kind:
 		"P":
 			var flag := String(parts[4]).strip_edges() if parts.size() > 4 else ""
+			var kind_name := ""
 			match flag:
-				"A":
-					command.kind_name = "additive"
-					# osu 语义：参数出现即在这个区间生效，不是淡出。
-					command.from = [1.0]
-					command.to = [1.0]
-				"H":
-					command.kind_name = "flip_h"
-					command.from = [1.0]
-					command.to = [1.0]
-				"V":
-					command.kind_name = "flip_v"
-					command.from = [1.0]
-					command.to = [1.0]
-				_:
-					return null
-		_:
-			return null
-	return command
-
+				"A": kind_name = "additive"
+				"H": kind_name = "flip_h"
+				"V": kind_name = "flip_v"
+				_: return result
+			result.append(_new_command(kind_name, easing, start, end, [1.0], [1.0]))
+			return result
+		"F", "S", "R", "MX", "MY":
+			var default_v := 1.0 if kind in ["F", "S"] else 0.0
+			var kind_name: String = {"F": "alpha", "S": "scale", "R": "rotation", "MX": "x", "MY": "y"}[kind]
+			var frames: Array = []
+			if extra <= 0:
+				frames.append(default_v)
+			else:
+				for i in extra:
+					var fallback := default_v if i == 0 else float(frames[i - 1])
+					frames.append(_float_at(parts, 4 + i, fallback))
+			if kind == "R":
+				for i in frames.size():
+					frames[i] = rad_to_deg(float(frames[i]))
+			if frames.size() == 1:
+				result.append(_new_command(kind_name, easing, start, end,
+					[float(frames[0])], [float(frames[0])]))
+			else:
+				for i in range(1, frames.size()):
+					var t0 := start + duration * float(i - 1)
+					result.append(_new_command(kind_name, easing, t0, t0 + duration,
+						[float(frames[i - 1])], [float(frames[i])]))
+			return result
+		"M", "V":
+			var default_v := 1.0 if kind == "V" else 0.0
+			var kind_name: String = "vector" if kind == "V" else "move"
+			if extra < 2 or extra % 2 != 0:
+				var sx := _float_at(parts, 4, default_v)
+				var sy := _float_at(parts, 5, default_v)
+				var ex := _float_at(parts, 6, sx)
+				var ey := _float_at(parts, 7, sy)
+				result.append(_new_command(kind_name, easing, start, end, [sx, sy], [ex, ey]))
+				return result
+			var frame_count := extra / 2
+			if frame_count == 1:
+				var x := _float_at(parts, 4, default_v)
+				var y := _float_at(parts, 5, default_v)
+				result.append(_new_command(kind_name, easing, start, end, [x, y], [x, y]))
+				return result
+			var prev_x := _float_at(parts, 4, default_v)
+			var prev_y := _float_at(parts, 5, default_v)
+			for fi in range(1, frame_count):
+				var cx := _float_at(parts, 4 + fi * 2, prev_x)
+				var cy := _float_at(parts, 5 + fi * 2, prev_y)
+				var t0 := start + duration * float(fi - 1)
+				result.append(_new_command(kind_name, easing, t0, t0 + duration,
+					[prev_x, prev_y], [cx, cy]))
+				prev_x = cx
+				prev_y = cy
+			return result
+		"C":
+			if extra <= 0:
+				result.append(_new_command("colour", easing, start, end,
+					[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]))
+				return result
+			if extra >= 3 and extra % 3 == 0:
+				var frame_count := extra / 3
+				if frame_count == 1:
+					var r := _float_at(parts, 4, 255.0) / 255.0
+					var g := _float_at(parts, 5, 255.0) / 255.0
+					var b := _float_at(parts, 6, 255.0) / 255.0
+					result.append(_new_command("colour", easing, start, end, [r, g, b], [r, g, b]))
+					return result
+				var prev: Array = [
+					_float_at(parts, 4, 255.0) / 255.0,
+					_float_at(parts, 5, 255.0) / 255.0,
+					_float_at(parts, 6, 255.0) / 255.0,
+				]
+				for fi in range(1, frame_count):
+					var cur: Array = [
+						_float_at(parts, 4 + fi * 3, float(prev[0]) * 255.0) / 255.0,
+						_float_at(parts, 5 + fi * 3, float(prev[1]) * 255.0) / 255.0,
+						_float_at(parts, 6 + fi * 3, float(prev[2]) * 255.0) / 255.0,
+					]
+					var t0 := start + duration * float(fi - 1)
+					result.append(_new_command("colour", easing, t0, t0 + duration, prev, cur))
+					prev = cur
+				return result
+			var r0 := _float_at(parts, 4, 255.0)
+			var g0 := _float_at(parts, 5, 255.0)
+			var b0 := _float_at(parts, 6, 255.0)
+			result.append(_new_command("colour", easing, start, end,
+				[r0 / 255.0, g0 / 255.0, b0 / 255.0],
+				[_float_at(parts, 7, r0) / 255.0, _float_at(parts, 8, g0) / 255.0,
+					_float_at(parts, 9, b0) / 255.0]))
+			return result
+	return result
 
 static func _float(text: String) -> float:
 	var value := text.strip_edges()
@@ -1653,17 +1706,18 @@ static func object_state(sprite: Sprite, ms: float, alpha: float) -> Dictionary:
 		pos.y = sample_float_command(one, ms, pos.y)
 	elif sprite._has_y:
 		pos.y = sprite.sample_float("y", ms, pos.y)
-	var scale := Vector2.ONE
+	var uniform := 1.0
 	one = sprite._single.get("scale", null)
 	if one != null:
-		scale = Vector2.ONE * sample_float_command(one, ms, 1.0)
+		uniform = sample_float_command(one, ms, 1.0)
 	elif sprite._has_scale:
-		scale = Vector2.ONE * sprite.sample_float("scale", ms, 1.0)
+		uniform = sprite.sample_float("scale", ms, 1.0)
+	var vector := Vector2.ONE
 	one = sprite._single.get("vector", null)
 	if one != null:
-		scale = sample_vec2_command(one, ms, scale)
+		vector = sample_vec2_command(one, ms, Vector2.ONE)
 	elif sprite._has_vector:
-		scale = sprite.sample_vec2("vector", ms, scale)
+		vector = sprite.sample_vec2("vector", ms, Vector2.ONE)
 	var rotation := 0.0
 	one = sprite._single.get("rotation", null)
 	if one != null:
@@ -1694,6 +1748,7 @@ static func object_state(sprite: Sprite, ms: float, alpha: float) -> Dictionary:
 		flip_v = flag_command_active(one, ms, sprite._perm_flip_v)
 	elif sprite._has_flip_v:
 		flip_v = sprite.sample_flag("flip_v", ms)
+	var scale := Vector2(uniform, uniform) * vector
 	if flip_h:
 		scale.x = -scale.x
 	if flip_v:
@@ -1717,7 +1772,7 @@ static func object_state(sprite: Sprite, ms: float, alpha: float) -> Dictionary:
 		"colour": colour,
 		"additive": additive,
 		"frame": frame,
-		"anchor_h": false,
-		"anchor_v": false,
+		"anchor_h": flip_h != (vector.x < 0.0),
+		"anchor_v": flip_v != (vector.y < 0.0),
 		"animation": sprite.animation,
 	}
