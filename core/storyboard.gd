@@ -21,7 +21,6 @@ static func field_rect(wide: bool) -> Rect2:
 	if wide:
 		return Rect2(FIELD_ORIGIN_WIDE, 0.0, FIELD_WIDTH_WIDE, FIELD_HEIGHT)
 	return Rect2(0.0, 0.0, FIELD_WIDTH, FIELD_HEIGHT)
-const MAX_SEGMENTS_PER_KIND := 2048
 ## 热路径的命令种类下标：和 timeline 的字符串键一一对应。
 const MOVE := 0
 const X := 1
@@ -48,6 +47,11 @@ class State:
 	var colour := Color.WHITE
 	var additive := false
 	var frame := 0
+	## Flip 命令与 V 负分量（xor）决定锚点换边（对照 lazer AdjustOrigin）。
+	var anchor_h := false
+	var anchor_v := false
+	## animation 帧路径需要把帧号插进文件名。
+	var animation := false
 
 ## 一帧按绘制顺序排好的可见对象。列表被 sample_flat() 复用，调用方要当场用完。
 class Frame:
@@ -65,6 +69,8 @@ class Command:
 	var to: Array = []
 	## 来自 L/T 块（或由它展开）：编辑器不单独列出，保存时也不重复写。
 	var in_block := false
+	## 稳定排序的最后比较键（文件/添加顺序）。
+	var order := 0
 
 	func progress(ms: float) -> float:
 		var span := end - start
@@ -103,6 +109,14 @@ class Sprite:
 	## 第一个 alpha 命令的起始值 / 最后一个 alpha 命令的终值（窗口外快速剔除用）。
 	var first_alpha := 1.0
 	var last_alpha := 1.0
+	## 最早的命令开始时间（lazer EarliestTransformTime）：动画帧计时用这个而不是 StartTime。
+	var earliest_transform_ms := 0.0
+	## 贴图槽（每帧一个；非动画只有一个）。
+	var texture_slots := PackedInt32Array()
+	## 零时长的 P,A / P,H / P,V 对整个生命周期永久生效。
+	var _perm_additive := false
+	var _perm_flip_h := false
+	var _perm_flip_v := false
 	## 每帧热路径用的预计算：只有一条命令的属性可以完全跳过二分查找。
 	var _single: Dictionary = {}
 	## 同一份数据按整数下标再存一份：热路径不再按字符串查 Dictionary。
@@ -147,15 +161,60 @@ class Sprite:
 			first_ms = minf(first_ms, (command as Command).start)
 			last_ms = maxf(last_ms, (command as Command).end)
 		timeline.clear()
+		var move_commands: Array = []
+		var order_index := 0
 		for command in commands:
-			if not timeline.has(command.kind_name):
-				timeline[command.kind_name] = []
-			(timeline[command.kind_name] as Array).append(command)
+			var c := command as Command
+			c.order = order_index
+			order_index += 1
+			if c.kind_name == "move":
+				move_commands.append(c)
+				continue
+			if not timeline.has(c.kind_name):
+				timeline[c.kind_name] = []
+			(timeline[c.kind_name] as Array).append(c)
+		# M = X + Y，与 MX / MY 共用每条轴的同一条时间线（对照 lazer AddX + AddY）。
+		if not move_commands.is_empty():
+			var axis_x: Array = timeline.get("x", [])
+			var axis_y: Array = timeline.get("y", [])
+			if not timeline.has("x"):
+				timeline["x"] = axis_x
+			if not timeline.has("y"):
+				timeline["y"] = axis_y
+			for raw in move_commands:
+				var m := raw as Command
+				var mx0 := float(m.from[0]) if m.from.size() > 0 else 0.0
+				var my0 := float(m.from[1]) if m.from.size() > 1 else mx0
+				var mx1 := float(m.to[0]) if m.to.size() > 0 else mx0
+				var my1 := float(m.to[1]) if m.to.size() > 1 else my0
+				var cx := Command.new()
+				cx.kind_name = "x"
+				cx.start = m.start
+				cx.end = m.end
+				cx.easing = m.easing
+				cx.order = m.order
+				cx.in_block = m.in_block
+				cx.from = [mx0]
+				cx.to = [mx1]
+				axis_x.append(cx)
+				var cy := Command.new()
+				cy.kind_name = "y"
+				cy.start = m.start
+				cy.end = m.end
+				cy.easing = m.easing
+				cy.order = m.order
+				cy.in_block = m.in_block
+				cy.from = [my0]
+				cy.to = [my1]
+				axis_y.append(cy)
 		for key in timeline.keys():
 			var list: Array = timeline[key]
-			list.sort_custom(func(a: Command, b: Command) -> bool: return a.start < b.start)
-			if list.size() > MAX_SEGMENTS_PER_KIND:
-				list.resize(MAX_SEGMENTS_PER_KIND)
+			list.sort_custom(func(a: Command, b: Command) -> bool:
+				if a.start != b.start:
+					return a.start < b.start
+				if a.end != b.end:
+					return a.end < b.end
+				return a.order < b.order)
 		_single.clear()
 		for key in timeline.keys():
 			var list: Array = timeline[key]
@@ -174,7 +233,8 @@ class Sprite:
 		_state.path = path
 		_state.layer = layer
 		_state.origin = origin
-		_has_move = timeline.has("move")
+		_state.animation = animation
+		_has_move = false
 		_has_x = timeline.has("x")
 		_has_y = timeline.has("y")
 		_has_scale = timeline.has("scale")
@@ -184,18 +244,22 @@ class Sprite:
 		_has_additive = timeline.has("additive")
 		_has_flip_h = timeline.has("flip_h")
 		_has_flip_v = timeline.has("flip_v")
+		_perm_additive = Storyboard._has_zero_duration(timeline.get("additive", []))
+		_perm_flip_h = Storyboard._has_zero_duration(timeline.get("flip_h", []))
+		_perm_flip_v = Storyboard._has_zero_duration(timeline.get("flip_v", []))
 		first_alpha = 1.0
 		last_alpha = 1.0
 		var alpha_list: Array = timeline.get("alpha", [])
 		if not alpha_list.is_empty():
-			first_alpha = float((alpha_list[0] as Command).from[0])
-			last_alpha = float((alpha_list[alpha_list.size() - 1] as Command).to[0])
+			first_alpha = Storyboard.normalize_alpha(float((alpha_list[0] as Command).from[0]))
+			last_alpha = Storyboard.normalize_alpha(float((alpha_list[alpha_list.size() - 1] as Command).to[0]))
 		# StartTime / EndTimeForDisplay
 		var earliest := INF
 		var latest := -INF
 		for command in commands:
 			earliest = minf(earliest, (command as Command).start)
 			latest = maxf(latest, (command as Command).end)
+		earliest_transform_ms = earliest if earliest != INF else 0.0
 		if commands.is_empty():
 			start_time = 0.0
 			end_time = -1.0
@@ -312,21 +376,20 @@ class Sprite:
 			return b
 		return lerpf(a, b, progress if command.easing == 0 else Easing.apply(command.easing, progress))
 
-	## 开关型参数（P,A / P,H / P,V）：只在命令区间内为真，区间外回到 false。
-	## sample_float 会把终值一直带下去，加色/翻转就会变成永久生效。
+	## 开关型参数（P,A / P,H / P,V）：零时长命令整段生命周期生效；
+	## 有时长的区间为 [start,end)，结束后恢复默认（Inherit / 不翻转）。
 	func sample_flag(kind: String, ms: float) -> bool:
 		var list: Array = timeline.get(kind, [])
 		if list.is_empty():
 			return false
-		var active: Command = null
-		for entry in list:
-			if (entry as Command).start <= ms:
-				active = entry
-			else:
-				break
+		if (kind == "additive" and _perm_additive) \
+				or (kind == "flip_h" and _perm_flip_h) \
+				or (kind == "flip_v" and _perm_flip_v):
+			return true
+		var active := command_at(kind, ms)
 		if active == null:
 			return false
-		return ms <= active.end
+		return active.start <= ms and ms < active.end
 
 	## 双分量命令插值（M / V）。
 	func sample_vec2(kind: String, ms: float, fallback: Vector2) -> Vector2:
@@ -424,21 +487,20 @@ class Sprite:
 
 
 	func sample_flag_id(id: int, ms: float) -> bool:
+		if (id == ADDITIVE and _perm_additive) \
+				or (id == FLIP_H and _perm_flip_h) \
+				or (id == FLIP_V and _perm_flip_v):
+			return true
 		var command := command_at_id(id, ms)
 		if command == null:
 			return false
-		return ms >= command.start and ms <= command.end
+		return ms >= command.start and ms < command.end
 
 
 	## 热路径：算出 ms 时刻的状态，原地写进 target。
 	func _fill_state(ms: float, alpha: float, target: State) -> void:
 		var pos := self.pos
-		var command: Command = _ones[MOVE]
-		if command != null:
-			pos = Storyboard.sample_vec2_command(command, ms, pos)
-		elif _has_move:
-			pos = sample_vec2_id(MOVE, ms, pos)
-		command = _ones[X]
+		var command: Command = _ones[X]
 		if command != null:
 			pos.x = Storyboard.sample_float_command(command, ms, pos.x)
 		elif _has_x:
@@ -448,18 +510,18 @@ class Sprite:
 			pos.y = Storyboard.sample_float_command(command, ms, pos.y)
 		elif _has_y:
 			pos.y = sample_float_id(Y, ms, pos.y)
-		var scale := Vector2.ONE
+		var uniform := 1.0
 		command = _ones[SCALE]
 		if command != null:
-			var uniform := Storyboard.sample_float_command(command, ms, 1.0)
-			scale = Vector2(uniform, uniform)
+			uniform = Storyboard.sample_float_command(command, ms, 1.0)
 		elif _has_scale:
-			scale = Vector2.ONE * sample_float_id(SCALE, ms, 1.0)
+			uniform = sample_float_id(SCALE, ms, 1.0)
+		var vector := Vector2.ONE
 		command = _ones[VECTOR]
 		if command != null:
-			scale = Storyboard.sample_vec2_command(command, ms, scale)
+			vector = Storyboard.sample_vec2_command(command, ms, Vector2.ONE)
 		elif _has_vector:
-			scale = sample_vec2_id(VECTOR, ms, scale)
+			vector = sample_vec2_id(VECTOR, ms, Vector2.ONE)
 		var rotation := 0.0
 		command = _ones[ROTATION]
 		if command != null:
@@ -475,24 +537,29 @@ class Sprite:
 		var additive := false
 		command = _ones[ADDITIVE]
 		if command != null:
-			additive = ms >= command.start and ms <= command.end
+			additive = Storyboard.flag_command_active(command, ms, _perm_additive)
 		elif _has_additive:
 			additive = sample_flag_id(ADDITIVE, ms)
+		var flip_h := false
 		command = _ones[FLIP_H]
 		if command != null:
-			if ms >= command.start and ms <= command.end:
-				scale.x = -scale.x
-		elif _has_flip_h and sample_flag_id(FLIP_H, ms):
-			scale.x = -scale.x
+			flip_h = Storyboard.flag_command_active(command, ms, _perm_flip_h)
+		elif _has_flip_h:
+			flip_h = sample_flag_id(FLIP_H, ms)
+		var flip_v := false
 		command = _ones[FLIP_V]
 		if command != null:
-			if ms >= command.start and ms <= command.end:
-				scale.y = -scale.y
-		elif _has_flip_v and sample_flag_id(FLIP_V, ms):
+			flip_v = Storyboard.flag_command_active(command, ms, _perm_flip_v)
+		elif _has_flip_v:
+			flip_v = sample_flag_id(FLIP_V, ms)
+		var scale := Vector2(uniform, uniform) * vector
+		if flip_h:
+			scale.x = -scale.x
+		if flip_v:
 			scale.y = -scale.y
 		var index := 0
 		if frames > 1 and frame_delay > 0.0:
-			var elapsed := maxf(0.0, ms - first_ms)
+			var elapsed := maxf(0.0, ms - earliest_transform_ms)
 			index = int(elapsed / frame_delay)
 			if loop_type == 1:
 				index = mini(index, frames - 1)
@@ -501,16 +568,18 @@ class Sprite:
 		target.pos = pos
 		target.scale = scale
 		target.rotation = rotation
-		target.alpha = alpha
+		target.alpha = Storyboard.normalize_alpha(alpha)
 		target.colour = colour
 		target.additive = additive
 		target.frame = index
-
+		target.anchor_h = flip_h != (vector.x < 0.0)
+		target.anchor_v = flip_v != (vector.y < 0.0)
 
 	func _copy_meta(target: State) -> void:
 		target.path = path
 		target.layer = layer
 		target.origin = origin
+		target.animation = animation
 
 
 	## 热路径入口：不可见/全透明返回 null；首尾常量直接返回缓存对象，不再算。
@@ -529,7 +598,7 @@ class Sprite:
 				_copy_meta(_fast_initial)
 				_fill_state(first_ms, first_alpha, _fast_initial)
 			return _fast_initial if first_alpha > 0.004 else null
-		var alpha := sample_float_id(ALPHA, ms, 1.0)
+		var alpha := Storyboard.normalize_alpha(sample_float_id(ALPHA, ms, 1.0))
 		if alpha <= 0.004:
 			return null
 		_fill_state(ms, alpha, _state)
@@ -790,7 +859,8 @@ func invalidate() -> void:
 	_texture_index = PackedInt32Array()
 
 
-## 同 path 的 sprite 共用一个贴图槽。路径顺序就是返回数组的顺序。
+## 同引用路径的贴图共用一个槽（动画按帧展开成 anim0.png / anim1.png…）。
+## 路径顺序就是返回数组的顺序；每个 sprite 的 texture_slots 记录各帧槽位。
 func _ensure_texture_index() -> void:
 	if _texture_index.size() == sprites.size():
 		return
@@ -799,13 +869,23 @@ func _ensure_texture_index() -> void:
 	_texture_index = PackedInt32Array()
 	_texture_index.resize(sprites.size())
 	for i in sprites.size():
-		var path: String = (sprites[i] as Sprite).path
-		var slot := int(seen.get(path, -1))
-		if slot < 0:
-			slot = _texture_paths.size()
-			seen[path] = slot
-			_texture_paths.append(path)
-		_texture_index[i] = slot
+		var sprite := sprites[i] as Sprite
+		var refs: Array[String] = []
+		if sprite.animation:
+			for frame in maxi(1, sprite.frames):
+				refs.append(frame_path(sprite.path, frame))
+		else:
+			refs.append(sprite.path)
+		var slots := PackedInt32Array()
+		for ref in refs:
+			var slot := int(seen.get(ref, -1))
+			if slot < 0:
+				slot = _texture_paths.size()
+				seen[ref] = slot
+				_texture_paths.append(ref)
+			slots.append(slot)
+		sprite.texture_slots = slots
+		_texture_index[i] = slots[0] if not slots.is_empty() else -1
 
 
 ## 去重后的 storyboard 素材路径；预览按这个顺序解析并传贴图。
@@ -818,7 +898,7 @@ func texture_paths() -> PackedStringArray:
 func has_native_draw() -> bool:
 	if not _ensure_sampler():
 		return false
-	return _sampler.has_method("draw_layer")
+	return _sampler.has_method("draw_layers")
 
 
 ## 贴图只在缓存代次变化时交给原生层一次；之后 draw_layer 不再逐 sprite 查 Resource。
@@ -831,14 +911,14 @@ func set_textures(textures: Array, sizes: PackedVector2Array, boost: PackedFloat
 	return true
 
 
-## 原生层直接画一层；成功返回绘制数量，失败返回 -1（调用方走 GDScript 回退）。
-func draw_layer(canvas_rid: RID, indices: PackedInt32Array, ms: float,
-		field_scale: float, field_offset: Vector2, additive_only: bool,
-		view_size: Vector2) -> int:
+## 原生层按文件顺序画一层：普通与 P,A 加色混在同一顺序里，顶点颜色携带混合标记。
+## 成功返回绘制数量，失败返回 -1（调用方走 GDScript 回退）。
+func draw_layers(canvas_rid: RID, indices: PackedInt32Array, ms: float,
+		field_scale: float, field_offset: Vector2, view_size: Vector2) -> int:
 	if not has_native_draw():
 		return -1
-	return int(_sampler.call("draw_layer", canvas_rid, indices, ms, field_scale, field_offset,
-		additive_only, view_size))
+	return int(_sampler.call("draw_layers", canvas_rid, indices, ms, field_scale, field_offset,
+		view_size))
 
 
 ## 换谱/准备阶段预热原生求值器：大谱面 setup 要几十毫秒，别留到第一帧游玩。
@@ -854,10 +934,10 @@ func _ensure_sampler() -> bool:
 	if not use_native:
 		return false
 	var sampler := NativeDraw.storyboard_sampler()
-	if sampler == null:
+	if sampler == null or not sampler.has_method("setup_frames"):
 		return false
 	_ensure_texture_index()
-	if not bool(sampler.setup(sprites, _texture_index)):
+	if not bool(sampler.setup_frames(sprites, _texture_index)):
 		return false
 	_sampler = sampler
 	return true
@@ -903,36 +983,64 @@ static func load_file(path: String) -> Storyboard:
 	return parse(text, path.get_file()) if not text.is_empty() else null
 
 
-static func parse(text: String, source_name_in: String = "") -> Storyboard:
+static func parse(text: String, source_name_in: String = "", format_version_in: int = 0) -> Storyboard:
 	var sb := Storyboard.new()
 	sb.source_name = source_name_in
 	var clean := text.replace("\r\n", "\n").replace("\r", "\n")
 	var lines := clean.split("\n")
+	var format_version := format_version_in
+	if format_version <= 0:
+		format_version = 14
+		for raw_line in lines:
+			var probe := String(raw_line).strip_edges().to_lower()
+			if probe.begins_with("osu file format v"):
+				format_version = int(probe.substr("osu file format v".length()))
+				break
+	var variables: Dictionary = {}
 	var current: Sprite = null
 	var loop: Dictionary = {}
 	var trigger: Dictionary = {}
-	var in_events := false
+	var in_events := true
+	var in_variables := false
 	var has_sections := false
 	for line in lines:
-		var raw := line.strip_edges()
-		if raw.is_empty() or raw.begins_with("//"):
+		var stripped := String(line).strip_edges()
+		if stripped.is_empty() or stripped.begins_with("//"):
 			continue
-		if raw.begins_with("[") and raw.ends_with("]"):
+		if stripped.to_lower().begins_with("osu file format"):
+			continue
+		if stripped.begins_with("[") and stripped.ends_with("]"):
 			has_sections = true
-			var section := raw.substr(1, raw.length() - 2)
-			in_events = section.to_lower() == "events"
+			var section_raw := stripped.substr(1, stripped.length() - 2)
+			var section := section_raw.to_lower()
+			in_events = section == "events"
+			in_variables = section == "variables"
 			current = null
 			loop = {}
 			trigger = {}
 			if not in_events:
-				sb.extra_sections.append({"name": section, "lines": []})
+				sb.extra_sections.append({"name": section_raw, "lines": []})
 			continue
 		if has_sections and not in_events:
-			if not sb.extra_sections.is_empty():
-				(sb.extra_sections[-1]["lines"] as Array).append(raw)
+			if in_variables:
+				if not sb.extra_sections.is_empty():
+					(sb.extra_sections[-1]["lines"] as Array).append(stripped)
+				var split := stripped.split("=", true, 1)
+				if split.size() >= 2:
+					variables[split[0].strip_edges()] = split[1].strip_edges()
+			elif not sb.extra_sections.is_empty():
+				(sb.extra_sections[-1]["lines"] as Array).append(stripped)
+			continue
+		# [Variables] 替换一次（对照 lazer decodeVariables）：每条定义只替换一遍。
+		var decoded_line := String(line)
+		if not variables.is_empty() and decoded_line.contains("$"):
+			for key in variables:
+				decoded_line = decoded_line.replace(String(key), String(variables[key]))
+		var raw := decoded_line.strip_edges()
+		if raw.is_empty() or raw.begins_with("//"):
 			continue
 		var depth := 0
-		for ch in line:
+		for ch in decoded_line:
 			if ch == " " or ch == "_":
 				depth += 1
 			else:
@@ -961,10 +1069,14 @@ static func parse(text: String, source_name_in: String = "") -> Storyboard:
 				current.pos = Vector2(_float(parts[4]), _float(parts[5]))
 				current.frames = maxi(1, int(_float_at(parts, 6, 1.0)))
 				current.frame_delay = _float_at(parts, 7, 0.0)
+				if format_version < 6:
+					# 旧格式（<6）动画帧延时的历史换算，和 osu-stable / lazer 一致。
+					current.frame_delay = roundf(0.015 * current.frame_delay) * 1.186 * (1000.0 / 60.0)
 				current.loop_type = int(_float_at(parts, 8, 0.0))
 				current.order = sb.sprites.size()
 				sb.sprites.append(current)
-				sb._note_reference(current.path)
+				for frame in current.frames:
+					sb._note_reference(frame_path(current.path, frame))
 			elif type == "0" and parts.size() > 4:
 				sb.background_offset = Vector2(_float(parts[3]), _float(parts[4]))
 				sb.event_lines.append(raw)
@@ -974,12 +1086,13 @@ static func parse(text: String, source_name_in: String = "") -> Storyboard:
 		if current == null:
 			continue
 		# 深度 1 = sprite 级命令；更深 = L/T 块的子命令。
-		# 关键：sprite 级命令必须结束当前 L/T 块，否则同缩进的后续命令会被吞进循环。
+		# sprite 级命令必须结束当前 L/T 块，否则同缩进的后续命令会被吞进块里。
 		if depth <= 1:
 			loop = {}
+			trigger = {}
 		var kind := String(parts[0]).strip_edges()
 		if depth == 1 and kind == "L" and parts.size() >= 3:
-			loop = {"start": _float(parts[1]), "count": maxi(0, int(_float(parts[2]))), "commands": []}
+			loop = {"start": _float(parts[1]), "count": int(_float(parts[2])), "commands": []}
 			current.loops.append(loop)
 			trigger = {}
 			current.blocks.append({"kind": "loop", "loop": loop})
@@ -1012,29 +1125,75 @@ static func parse(text: String, source_name_in: String = "") -> Storyboard:
 
 
 ## 把每个 L 块展开成绝对时间的命令。
+static func _has_zero_duration(list: Array) -> bool:
+	for entry in list:
+		var c := entry as Command
+		if c != null and c.start == c.end:
+			return true
+	return false
+
+
+static func normalize_alpha(value: float) -> float:
+	if value > 1.0:
+		return fmod(value, 1.0)
+	return value
+
+
+static func flag_command_active(command: Command, ms: float, permanent: bool) -> bool:
+	if permanent:
+		return true
+	return command != null and ms >= command.start and ms < command.end
+
+
+static func frame_path(path: String, index: int) -> String:
+	# 对照 lazer `Path.Replace(".", $"{i}.")`。
+	return path.replace(".", "%d." % index)
+
+
+static func frame_reference(base_path: String, animation: bool, frame: int) -> String:
+	return frame_path(base_path, frame) if animation else base_path
+
+
 static func _expand_loops(sprite: Sprite) -> void:
 	for loop in sprite.loops:
 		var commands: Array = (loop as Dictionary)["commands"]
-		if commands.is_empty() or int((loop as Dictionary)["count"]) <= 0:
+		if commands.is_empty():
 			continue
-		var length := 0.0
+		var min_start := INF
+		var max_end := -INF
 		for command in commands:
-			length = maxf(length, (command as Command).end)
-		if length <= 0.0:
-			continue
+			var c := command as Command
+			min_start = minf(min_start, c.start)
+			max_end = maxf(max_end, c.end)
+		var length := maxf(0.0, max_end - min_start)
+		var count := maxi(1, int((loop as Dictionary)["count"]))
+		# 零时长循环仍然生效一次（对照 lazer loopingGroupDuration == 0）。
+		var iterations := 1 if length <= 0.0 else count
 		var start := float((loop as Dictionary)["start"])
-		for iteration in int((loop as Dictionary)["count"]):
+		for iteration in iterations:
 			var offset := start + float(iteration) * length
 			for command in commands:
+				var source := command as Command
 				var copy := Command.new()
-				copy.kind_name = (command as Command).kind_name
-				copy.start = (command as Command).start + offset
-				copy.end = (command as Command).end + offset
-				copy.easing = (command as Command).easing
-				copy.from = (command as Command).from
-				copy.to = (command as Command).to
+				copy.kind_name = source.kind_name
+				copy.start = source.start + offset
+				copy.end = source.end + offset
+				copy.easing = source.easing
+				copy.from = source.from
+				copy.to = source.to
 				copy.in_block = true
 				sprite.add_render_only(copy)
+
+
+## 编辑改完 L 块的原始命令后重建展开副本（保留非块内命令）。
+static func rebuild_loop_commands(sprite: Sprite) -> void:
+	var kept: Array = []
+	for entry in sprite.commands:
+		var c := entry as Command
+		if not c.in_block:
+			kept.append(c)
+	sprite.commands = kept
+	_expand_loops(sprite)
 
 
 static func _parse_command(parts: PackedStringArray) -> Command:
@@ -1345,10 +1504,12 @@ func sample_flat(ms: float, use_sampler: bool = true) -> Frame:
 			var colours: PackedColorArray = native.get("colour", PackedColorArray())
 			var frames: PackedInt32Array = native.get("frame", PackedInt32Array())
 			var additive: PackedByteArray = native.get("additive", PackedByteArray())
+			var anchors: PackedByteArray = native.get("anchor", PackedByteArray())
 			if indices.size() >= count and positions.size() >= count \
 					and scales.size() >= count and rotations.size() >= count \
 					and alphas.size() >= count and colours.size() >= count \
-					and frames.size() >= count and additive.size() >= count:
+					and frames.size() >= count and additive.size() >= count \
+					and anchors.size() >= count:
 				_flat_states.clear()
 				_flat_sprites.clear()
 				for i in count:
@@ -1361,6 +1522,9 @@ func sample_flat(ms: float, use_sampler: bool = true) -> Frame:
 					state.colour = colours[i]
 					state.frame = frames[i]
 					state.additive = additive[i] != 0
+					state.anchor_h = (anchors[i] & 1) != 0
+					state.anchor_v = (anchors[i] & 2) != 0
+					state.animation = sprite.animation
 					_flat_states.append(state)
 					_flat_sprites.append(sprite)
 				_flat_frame.states = _flat_states
@@ -1419,6 +1583,8 @@ func sample(ms: float) -> Array[Dictionary]:
 			"colour": state.colour,
 			"additive": state.additive,
 			"frame": state.frame,
+			"anchor_h": state.anchor_h,
+			"anchor_v": state.anchor_v,
 			"sprite": s,
 		})
 	_cache_result = result
@@ -1466,12 +1632,7 @@ static func sample_colour_command(command: Command, ms: float) -> Color:
 ## 单个对象在 ms 时刻的状态（测试直接用它）。
 static func object_state(sprite: Sprite, ms: float, alpha: float) -> Dictionary:
 	var pos := sprite.pos
-	var one: Command = sprite._single.get("move", null)
-	if one != null:
-		pos = sample_vec2_command(one, ms, pos)
-	elif sprite._has_move:
-		pos = sprite.sample_vec2("move", ms, pos)
-	one = sprite._single.get("x", null)
+	var one: Command = sprite._single.get("x", null)
 	if one != null:
 		pos.x = sample_float_command(one, ms, pos.x)
 	elif sprite._has_x:
@@ -1481,17 +1642,18 @@ static func object_state(sprite: Sprite, ms: float, alpha: float) -> Dictionary:
 		pos.y = sample_float_command(one, ms, pos.y)
 	elif sprite._has_y:
 		pos.y = sprite.sample_float("y", ms, pos.y)
-	var scale := Vector2.ONE
+	var uniform := 1.0
 	one = sprite._single.get("scale", null)
 	if one != null:
-		scale = Vector2.ONE * sample_float_command(one, ms, 1.0)
+		uniform = sample_float_command(one, ms, 1.0)
 	elif sprite._has_scale:
-		scale = Vector2.ONE * sprite.sample_float("scale", ms, 1.0)
+		uniform = sprite.sample_float("scale", ms, 1.0)
+	var vector := Vector2.ONE
 	one = sprite._single.get("vector", null)
 	if one != null:
-		scale = sample_vec2_command(one, ms, scale)
+		vector = sample_vec2_command(one, ms, Vector2.ONE)
 	elif sprite._has_vector:
-		scale = sprite.sample_vec2("vector", ms, scale)
+		vector = sprite.sample_vec2("vector", ms, Vector2.ONE)
 	var rotation := 0.0
 	one = sprite._single.get("rotation", null)
 	if one != null:
@@ -1507,22 +1669,29 @@ static func object_state(sprite: Sprite, ms: float, alpha: float) -> Dictionary:
 	var additive := false
 	one = sprite._single.get("additive", null)
 	if one != null:
-		additive = ms >= one.start and ms <= one.end
+		additive = flag_command_active(one, ms, sprite._perm_additive)
 	elif sprite._has_additive:
 		additive = sprite.sample_flag("additive", ms)
+	var flip_h := false
 	one = sprite._single.get("flip_h", null)
 	if one != null:
-		if ms >= one.start and ms <= one.end: scale.x = -scale.x
-	elif sprite._has_flip_h and sprite.sample_flag("flip_h", ms):
-		scale.x = -scale.x
+		flip_h = flag_command_active(one, ms, sprite._perm_flip_h)
+	elif sprite._has_flip_h:
+		flip_h = sprite.sample_flag("flip_h", ms)
+	var flip_v := false
 	one = sprite._single.get("flip_v", null)
 	if one != null:
-		if ms >= one.start and ms <= one.end: scale.y = -scale.y
-	elif sprite._has_flip_v and sprite.sample_flag("flip_v", ms):
+		flip_v = flag_command_active(one, ms, sprite._perm_flip_v)
+	elif sprite._has_flip_v:
+		flip_v = sprite.sample_flag("flip_v", ms)
+	var scale := Vector2(uniform, uniform) * vector
+	if flip_h:
+		scale.x = -scale.x
+	if flip_v:
 		scale.y = -scale.y
 	var frame := 0
 	if sprite.frames > 1 and sprite.frame_delay > 0.0:
-		var elapsed := maxf(0.0, ms - sprite.first_ms)
+		var elapsed := maxf(0.0, ms - sprite.earliest_transform_ms)
 		frame = int(elapsed / sprite.frame_delay)
 		if sprite.loop_type == 1:
 			frame = mini(frame, sprite.frames - 1)
@@ -1535,8 +1704,11 @@ static func object_state(sprite: Sprite, ms: float, alpha: float) -> Dictionary:
 		"pos": pos,
 		"scale": scale,
 		"rotation": rotation,
-		"alpha": alpha,
+		"alpha": normalize_alpha(alpha),
 		"colour": colour,
 		"additive": additive,
 		"frame": frame,
+		"anchor_h": flip_h != (vector.x < 0.0),
+		"anchor_v": flip_v != (vector.y < 0.0),
+		"animation": sprite.animation,
 	}

@@ -246,7 +246,6 @@ var _sb_wide_detected := false
 var _sb_render_items: Array = []
 ## 采样后按图层分桶：每层只遍历自己的对象，不用 7 个层各扫一遍全部 items。
 var _sb_layer_items: Dictionary = {}
-var _sb_additive_layer_items: Dictionary = {}
 ## 原生直绘：每层只传索引，求值/剔除/变换/贴图都在 C++。测试可关掉走回退。
 var _use_native_storyboard_draw := true
 var _sb_native_draw := false
@@ -275,15 +274,9 @@ var _storyboard_replaces_background := false
 ## 每个故事板绘制层外面套一个裁剪容器：只显示 854×480 / 640×480 安全框，
 ## 超宽背景不再从左右两侧漏出来。绘制节点仍是 _storyboard_bg 等。
 var _storyboard_bg_clip: Control = null
-var _storyboard_add_bg_clip: Control = null
 var _storyboard_fg_clip: Control = null
 var _storyboard_top_clip: Control = null
-var _storyboard_add_fg_clip: Control = null
 var _storyboard_bg: Control = null
-## 加色（P,A）元素单独一层：粒子/光晕走 BLEND_MODE_ADD，叠在普通层上面。
-var _storyboard_add_bg: Control = null
-var _storyboard_add_fg: Control = null
-## Foreground 在判定环之上、音符之下；Overlay 在音符之上（osu 的层序）。
 var _storyboard_fg: Control = null
 var _storyboard_top: Control = null
 ## 背景调暗层：盖住背景和 storyboard，但压在 3D 判定环下面（osu 的 Background dim）。
@@ -957,6 +950,38 @@ func current_view() -> Dictionary:
 	return BoundaryRuntime.eval_view(chart, get_time_beat())
 
 
+## 故事板统一用预乘混合着色器：普通混合和 P,A 加色靠顶点颜色 alpha 正负区分，
+## 这样同一层里的普通/加色 sprite 能保持文件顺序，不再拆成两次绘制。
+static var _storyboard_shader: Shader = null
+
+static func storyboard_blend_material() -> ShaderMaterial:
+	if _storyboard_shader == null:
+		_storyboard_shader = Shader.new()
+		_storyboard_shader.code = """shader_type canvas_item;
+render_mode blend_premul_alpha;
+
+varying vec4 v_tint;
+
+void vertex() {
+	v_tint = COLOR;
+}
+
+void fragment() {
+	vec4 tex = texture(TEXTURE, UV);
+	float alpha = v_tint.a;
+	vec3 rgb = tex.rgb * v_tint.rgb * tex.a;
+	if (alpha < 0.0) {
+		COLOR = vec4(rgb * -alpha, 0.0);
+	} else {
+		COLOR = vec4(rgb * alpha, tex.a * alpha);
+	}
+}
+"""
+	var material := ShaderMaterial.new()
+	material.shader = _storyboard_shader
+	return material
+
+
 ## 建一个故事板绘制节点：外层裁剪容器由调用方建，这里只负责铺满 + 脚本。
 func _make_storyboard_draw(clip: Control, node_name: String, flag: String, material: Material) -> Control:
 	var draw := Control.new()
@@ -983,11 +1008,10 @@ func _storyboard_field_rect() -> Rect2:
 	return Rect2(offset + bounds.position * scale, bounds.size * scale)
 
 
-## 把 5 个裁剪容器摆到安全框上；绘制子节点铺满容器（坐标从安全框左上角算）。
+## 把 3 个裁剪容器摆到安全框上；绘制子节点铺满容器（坐标从安全框左上角算）。
 func _update_storyboard_clip_rects() -> void:
 	var rect := _storyboard_field_rect()
-	for clip in [_storyboard_bg_clip, _storyboard_add_bg_clip, _storyboard_fg_clip,
-			_storyboard_top_clip, _storyboard_add_fg_clip]:
+	for clip in [_storyboard_bg_clip, _storyboard_fg_clip, _storyboard_top_clip]:
 		if clip == null:
 			continue
 		clip.set_anchors_preset(Control.PRESET_TOP_LEFT)
@@ -1133,56 +1157,34 @@ func _build_layers() -> void:
 	add_child(_cursor_layer)
 	_cursor_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_viewport_container.visible = use_3d_ring and show_playfield
-	# 整张故事板都垫在 3D 判定环、音符、HUD 和光标下面；Foreground/Overlay 只影响
-	# 故事板内部的遮挡顺序。故事板统一裁到安全框：裁剪容器 = 安全框，绘制子节点铺满它。
+	# 背景/通过/前景垫在判定环和音符下面；Overlay 插在 2D 判定层之上、HUD 之下，
+	# 和 lazer 的层序一致。每个裁剪容器 = 安全框，绘制子节点铺满它。
 	_storyboard_bg_clip = Control.new()
 	_storyboard_bg_clip.name = "StoryboardBackgroundClip"
 	_storyboard_bg_clip.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_storyboard_bg_clip.clip_contents = true
 	add_child(_storyboard_bg_clip)
 	move_child(_storyboard_bg_clip, _viewport_container.get_index())
-	_storyboard_bg = _make_storyboard_draw(_storyboard_bg_clip, "StoryboardBackground", "storyboard_background", null)
+	_storyboard_bg = _make_storyboard_draw(_storyboard_bg_clip, "StoryboardBackground",
+		"storyboard_background", storyboard_blend_material())
 
-	var add_material := CanvasItemMaterial.new()
-	add_material.blend_mode = CanvasItemMaterial.BLEND_MODE_ADD
-	_storyboard_add_bg_clip = Control.new()
-	_storyboard_add_bg_clip.name = "StoryboardAdditiveClip"
-	_storyboard_add_bg_clip.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_storyboard_add_bg_clip.clip_contents = true
-	add_child(_storyboard_add_bg_clip)
-	move_child(_storyboard_add_bg_clip, _viewport_container.get_index())
-	_storyboard_add_bg = _make_storyboard_draw(_storyboard_add_bg_clip, "StoryboardAdditive", "storyboard_additive", add_material)
-
-	var add_fg_material := CanvasItemMaterial.new()
-	add_fg_material.blend_mode = CanvasItemMaterial.BLEND_MODE_ADD
-	_storyboard_add_fg_clip = Control.new()
-	_storyboard_add_fg_clip.name = "StoryboardAdditiveFrontClip"
-	_storyboard_add_fg_clip.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_storyboard_add_fg_clip.clip_contents = true
-	add_child(_storyboard_add_fg_clip)
-	move_child(_storyboard_add_fg_clip, _viewport_container.get_index())
-	_storyboard_add_fg = _make_storyboard_draw(_storyboard_add_fg_clip, "StoryboardAdditiveFront", "storyboard_additive", add_fg_material)
-	_storyboard_add_fg.set("additive_front", true)
-
-	# Foreground：和 Background 一样在判定环下面，只保证故事板内部顺序。
 	_storyboard_fg_clip = Control.new()
 	_storyboard_fg_clip.name = "StoryboardForegroundClip"
 	_storyboard_fg_clip.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_storyboard_fg_clip.clip_contents = true
 	add_child(_storyboard_fg_clip)
 	move_child(_storyboard_fg_clip, _viewport_container.get_index())
-	_storyboard_fg = _make_storyboard_draw(_storyboard_fg_clip, "StoryboardForeground", "storyboard_front", null)
+	_storyboard_fg = _make_storyboard_draw(_storyboard_fg_clip, "StoryboardForeground",
+		"storyboard_front", storyboard_blend_material())
 
-	# Overlay：故事板内部最上层，但仍低于判定环/音符/HUD。
 	_storyboard_top_clip = Control.new()
 	_storyboard_top_clip.name = "StoryboardOverlayClip"
 	_storyboard_top_clip.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_storyboard_top_clip.clip_contents = true
-	add_child(_storyboard_top_clip)
-	move_child(_storyboard_top_clip, _viewport_container.get_index())
-	_storyboard_top = _make_storyboard_draw(_storyboard_top_clip, "StoryboardOverlay", "storyboard_overlay", null)
-	# 加色前景放在故事板内部最上层，但仍整体低于判定环/音符/HUD。
-	move_child(_storyboard_add_fg_clip, _viewport_container.get_index())
+	_overlay.add_child(_storyboard_top_clip)
+	_overlay.move_child(_storyboard_top_clip, (_layer_nodes["hud_live"] as Control).get_index())
+	_storyboard_top = _make_storyboard_draw(_storyboard_top_clip, "StoryboardOverlay",
+		"storyboard_overlay", storyboard_blend_material())
 
 	_update_storyboard_clip_rects()
 	# 图层是在 _ready 里建的，构造期间可能已经设过明暗，这里补一次。
@@ -2007,7 +2009,7 @@ func set_background_brightness(value: float) -> void:
 	# 所以统一用 self_modulate 乘自身像素，环和 HUD 亮度不变。
 	var keep := background_brightness
 	var tint := Color(keep, keep, keep, 1.0)
-	for layer in [_storyboard_bg, _storyboard_add_bg, _storyboard_fg, _storyboard_top, _storyboard_add_fg]:
+	for layer in [_storyboard_bg, _storyboard_fg, _storyboard_top]:
 		if layer != null:
 			(layer as CanvasItem).self_modulate = tint
 
@@ -4093,10 +4095,10 @@ func _affine_point(point: Vector2, affine: Array) -> Vector2:
 	return center + x_axis * point.x + y_axis * point.y
 
 
-## 统一开关所有故事板图层（画布 + 加色 + 前景 + Overlay）。
+## 统一开关所有故事板图层（背景/通过 + 前景 + Overlay）。
 func set_storyboard_visible(on: bool) -> void:
 	show_storyboard = on
-	for layer in [_storyboard_bg, _storyboard_add_bg, _storyboard_fg, _storyboard_top, _storyboard_add_fg]:
+	for layer in [_storyboard_bg, _storyboard_fg, _storyboard_top]:
 		if layer != null:
 			layer.visible = on
 	refresh_storyboard_layers()
@@ -4116,7 +4118,7 @@ func refresh_storyboard_layers() -> void:
 
 
 func _queue_storyboard_redraw() -> void:
-	for layer in [_storyboard_bg, _storyboard_add_bg, _storyboard_fg, _storyboard_top, _storyboard_add_fg]:
+	for layer in [_storyboard_bg, _storyboard_fg, _storyboard_top]:
 		if layer != null:
 			layer.queue_redraw()
 
@@ -4187,12 +4189,10 @@ func invalidate_storyboard() -> void:
 	_sb_paths.clear()
 	_sb_render_items = []
 	_sb_layer_items.clear()
-	_sb_additive_layer_items.clear()
 	_sb_native_draw = false
 	_sb_layer_indices.clear()
 	_refresh_background_layering()
 	_update_storyboard_clip_rects()
-	# 五个故事板层都要重画：以前漏了 add_fg，切谱后加色元素会留在画面上。
 	_queue_storyboard_redraw()
 	if _overlay != null:
 		_redraw_all()
@@ -4215,7 +4215,6 @@ func _ensure_storyboard(chart: Chart) -> void:
 	_sb_all_textures_cached = false
 	_sb_paths.clear()
 	_sb_layer_items.clear()
-	_sb_additive_layer_items.clear()
 	if chart == null:
 		_refresh_background_layering()
 		_queue_storyboard_redraw()
@@ -4272,7 +4271,8 @@ func _update_storyboard_textures(chart: Chart, beat: float, opening_end_ms: floa
 			live_items = _storyboard.sample_flat(live_ms).states
 		for state: Storyboard.State in live_items:
 			if show_storyboard_background or state.layer not in ["Background", "Video"]:
-				keep_storyboard_texture(_storyboard_asset_path(state.path), now)
+				var ref := Storyboard.frame_reference(state.path, state.animation, state.frame)
+				keep_storyboard_texture(_storyboard_asset_path(ref), now)
 		for full in _sb_priority:
 			keep_storyboard_texture(full, now)
 	pump_storyboard_textures()
@@ -4297,19 +4297,26 @@ func _update_storyboard_textures(chart: Chart, beat: float, opening_end_ms: floa
 		for sprite: Storyboard.Sprite in _storyboard.sprites:
 			if sprite.commands.is_empty():
 				continue
-			var full: String = _storyboard_asset_path(sprite.path)
-			var cached: bool = _tex_cache.has(full)
-			has_missing_texture = has_missing_texture or not cached
-			if not show_storyboard_background and sprite.layer in ["Background", "Video"]:
-				continue
-			if sprite.start_time > end_ms or sprite.end_time < ms:
-				continue
-			if cached:
-				_tex_last_used[full] = now
-				continue
-			if not seen.has(full):
-				seen[full] = true
-				_sb_priority.append(full)
+			var refs: Array[String] = []
+			if sprite.animation:
+				for frame in maxi(1, sprite.frames):
+					refs.append(Storyboard.frame_path(sprite.path, frame))
+			else:
+				refs.append(sprite.path)
+			for ref in refs:
+				var full: String = _storyboard_asset_path(ref)
+				var cached: bool = _tex_cache.has(full)
+				has_missing_texture = has_missing_texture or not cached
+				if not show_storyboard_background and sprite.layer in ["Background", "Video"]:
+					continue
+				if sprite.start_time > end_ms or sprite.end_time < ms:
+					continue
+				if cached:
+					_tex_last_used[full] = now
+					continue
+				if not seen.has(full):
+					seen[full] = true
+					_sb_priority.append(full)
 		_sb_all_textures_cached = not has_missing_texture
 	while _sb_priority_index < _sb_priority.size():
 		var full: String = _sb_priority[_sb_priority_index]
@@ -4692,23 +4699,12 @@ static func _detect_wide(board: Storyboard) -> bool:
 	return false
 
 
-##
-## Background/Fail/Pass 在判定环下面，用一层黑色遮罩；
-## Foreground/Overlay 在判定环上面，加黑色遮罩会把环也一起压掉，
-## 所以这三层改成把自身颜色乘暗（self_modulate），只影响故事板自己的像素。
+## Background/Fail/Pass 在判定环下面（Fail 层按“始终通过”隐藏，Pass 可见）。
 func draw_storyboard_background(canvas: Control) -> void:
 	var chart := get_chart()
 	if chart == null:
 		return
-	_draw_storyboard_layers(canvas, chart, get_time_beat(), ["Video", "Background", "Fail", "Pass"], false)
-
-
-## 背景层的加色元素（粒子 / 光晕）。
-func draw_storyboard_additive_background(canvas: Control) -> void:
-	var chart := get_chart()
-	if chart == null:
-		return
-	_draw_storyboard_layers(canvas, chart, get_time_beat(), ["Video", "Background", "Fail", "Pass"], true)
+	_draw_storyboard_layers(canvas, chart, get_time_beat(), ["Video", "Background", "Pass"])
 
 
 ## Foreground 层：故事板内部顺序在背景之上，仍低于判定环/音符/HUD。
@@ -4716,27 +4712,19 @@ func draw_storyboard_front(canvas: Control) -> void:
 	var chart := get_chart()
 	if chart == null:
 		return
-	_draw_storyboard_layers(canvas, chart, get_time_beat(), ["Foreground"], false)
+	_draw_storyboard_layers(canvas, chart, get_time_beat(), ["Foreground"])
 
 
-## Overlay 层：故事板内部最上层，仍低于判定环/音符/HUD。
+## Overlay 层：高于判定环/音符，低于 HUD（节点挂在 _overlay 的 hud_live 之前）。
 func draw_storyboard_overlay(canvas: Control) -> void:
 	var chart := get_chart()
 	if chart == null:
 		return
-	_draw_storyboard_layers(canvas, chart, get_time_beat(), ["Overlay"], false)
+	_draw_storyboard_layers(canvas, chart, get_time_beat(), ["Overlay"])
 
 
-## 前景的加色元素。
-func draw_storyboard_additive_front(canvas: Control) -> void:
-	var chart := get_chart()
-	if chart == null:
-		return
-	_draw_storyboard_layers(canvas, chart, get_time_beat(), ["Foreground", "Overlay"], true)
-
-
-## osu! storyboard 图层：按图层名过滤后绘制。
-func _draw_storyboard_layers(canvas: Control, chart: Chart, t: float, layers: Array, additive_only: bool = false) -> void:
+## osu! storyboard 图层：按图层名过滤后按文件顺序绘制；同层普通/加色不再拆开。
+func _draw_storyboard_layers(canvas: Control, chart: Chart, t: float, layers: Array) -> void:
 	if not show_storyboard:
 		return
 	_ensure_storyboard(chart)
@@ -4754,11 +4742,13 @@ func _draw_storyboard_layers(canvas: Control, chart: Chart, t: float, layers: Ar
 		for layer_name in layers:
 			if skip_background and (layer_name == "Background" or layer_name == "Video"):
 				continue
+			if layer_name == "Fail":
+				continue
 			var indices: PackedInt32Array = _sb_layer_indices.get(layer_name, PackedInt32Array())
 			if indices.is_empty():
 				continue
-			var drew := _storyboard.draw_layer(canvas.get_canvas_item(), indices, ms,
-				float(native_layout["scale"]), native_layout["offset"], additive_only, view_size)
+			var drew := _storyboard.draw_layers(canvas.get_canvas_item(), indices, ms,
+				float(native_layout["scale"]), native_layout["offset"], view_size)
 			if drew < 0:
 				native_ok = false
 				break
@@ -4769,30 +4759,31 @@ func _draw_storyboard_layers(canvas: Control, chart: Chart, t: float, layers: Ar
 		# 热路径：State 对象原地复用，不再每帧给每个对象建 Dictionary。
 		_sb_render_items = _storyboard.sample_flat(ms).states
 		_sb_layer_items.clear()
-		_sb_additive_layer_items.clear()
 		for state: Storyboard.State in _sb_render_items:
-			var target := _sb_additive_layer_items if state.additive else _sb_layer_items
-			var key: String = state.layer
-			if not target.has(key):
-				target[key] = []
-			(target[key] as Array).append(state)
+			if state.layer == "Fail":
+				continue
+			if not _sb_layer_items.has(state.layer):
+				_sb_layer_items[state.layer] = []
+			(_sb_layer_items[state.layer] as Array).append(state)
 	var layout := _storyboard_layout(view_size)
 	var scale: float = layout["scale"]
 	var offset: Vector2 = layout["offset"]
-	var source: Dictionary = _sb_additive_layer_items if additive_only else _sb_layer_items
 	for layer_name in layers:
-		var group: Array = source.get(layer_name, [])
+		var group: Array = _sb_layer_items.get(layer_name, [])
 		if skip_background and (layer_name == "Background" or layer_name == "Video"):
 			continue
+		if layer_name == "Fail":
+			continue
 		for state: Storyboard.State in group:
-			var full: String = _storyboard_asset_path(state.path)
+			var ref := Storyboard.frame_reference(state.path, state.animation, state.frame)
+			var full: String = _storyboard_asset_path(ref)
 			var entry := storyboard_texture_entry(full, false)
 			var texture: Texture2D = entry.get("tex")
 			if texture == null:
 				continue
 			var sprite_size: Vector2 = entry.get("size", Vector2.ZERO)
 			var region: Rect2i = entry.get("region", Rect2i())
-			var anchor := _storyboard_anchor(state.origin, sprite_size)
+			var anchor := _storyboard_anchor(state.origin, sprite_size, state.anchor_h, state.anchor_v)
 			var pos: Vector2 = offset + state.pos * scale
 			var sprite_scale: Vector2 = state.scale * scale * float(_tex_boost.get(full, 1.0))
 			var rotation := deg_to_rad(state.rotation)
@@ -4800,7 +4791,9 @@ func _draw_storyboard_layers(canvas: Control, chart: Chart, t: float, layers: Ar
 			# 大部分已经被 M 命令挪出画面，不剔除的话每帧白画几百次。
 			if not storyboard_sprite_intersects(view_size, pos, sprite_size, anchor, sprite_scale, rotation):
 				continue
-			var colour := storyboard_item_colour(state.colour, state.alpha, state.additive, sprite_size, sprite_scale, view_size)
+			var tint := storyboard_item_colour(state.colour, state.alpha, state.additive,
+				sprite_size, sprite_scale, view_size)
+			var colour := storyboard_draw_colour(tint, state.additive)
 			canvas.draw_set_transform(pos, rotation, sprite_scale)
 			canvas.draw_texture_rect_region(texture, Rect2(-anchor, sprite_size), region, colour)
 	canvas.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
@@ -4811,43 +4804,48 @@ static func storyboard_sprite_intersects(view: Vector2, pos: Vector2, sprite_siz
 	var radius: float = (sprite_size * scale).length() * 0.5 + 4.0
 	return Rect2(Vector2.ZERO, view).grow(radius).has_point(center)
 
-## 故事板对象的最终颜色（画布和预览必须共用这一份，否则两边观感对不上）。
-## osu 里 P,A 是真正的加色；这里统一压到 35%，否则几百张全屏图叠加会把画面刷白。
-## shortcut: 加色统一 0.35 增益，osu 精确混合后再调；等有人反馈“闪光不够亮”再改。
+## 故事板对象的最终颜色（画布和预览共用；加色不再压 0.35，白点不再变黑）。
 static func storyboard_item_colour(base: Color, alpha: float, additive: bool,
 		sprite_size: Vector2, sprite_scale: Vector2, canvas_size: Vector2) -> Color:
 	var colour := base
-	if colour.r > 0.94 and colour.g > 0.94 and colour.b > 0.94:
-		# 2x2 的白点放大铺满屏幕：原本是纯白遮罩，按纯白画会在转场时刺眼。
-		if sprite_size.x * sprite_size.y <= 16.0 and sprite_scale.x > canvas_size.x * 0.5:
-			colour = Color(0.0, 0.0, 0.0, colour.a)
 	colour.a = clampf(alpha, 0.0, 1.0) * colour.a
-	if additive:
-		colour.a *= 0.35
 	return colour
 
 
-static func _storyboard_anchor(origin: int, sprite_size: Vector2) -> Vector2:
+## 预乘混合着色器用负 alpha 标记 P,A 加色，保持同层文件顺序。
+static func storyboard_draw_colour(tint: Color, additive: bool) -> Color:
+	if additive:
+		return Color(tint.r, tint.g, tint.b, -tint.a)
+	return tint
+
+
+static func _storyboard_anchor(origin: int, sprite_size: Vector2,
+		anchor_h: bool = false, anchor_v: bool = false) -> Vector2:
+	var anchor := Vector2.ZERO
 	match origin:
 		0:
-			return Vector2.ZERO
+			anchor = Vector2.ZERO
 		1:
-			return Vector2(sprite_size.x * 0.5, 0.0)
+			anchor = Vector2(sprite_size.x * 0.5, 0.0)
 		2:
-			return Vector2(sprite_size.x, 0.0)
+			anchor = Vector2(sprite_size.x, 0.0)
 		3:
-			return Vector2(0.0, sprite_size.y * 0.5)
+			anchor = Vector2(0.0, sprite_size.y * 0.5)
 		4:
-			return sprite_size * 0.5
+			anchor = sprite_size * 0.5
 		5:
-			return Vector2(sprite_size.x, sprite_size.y * 0.5)
+			anchor = Vector2(sprite_size.x, sprite_size.y * 0.5)
 		6:
-			return Vector2(0.0, sprite_size.y)
+			anchor = Vector2(0.0, sprite_size.y)
 		7:
-			return Vector2(sprite_size.x * 0.5, sprite_size.y)
+			anchor = Vector2(sprite_size.x * 0.5, sprite_size.y)
 		8:
-			return sprite_size
-	return Vector2.ZERO
+			anchor = sprite_size
+	if anchor_h:
+		anchor.x = sprite_size.x - anchor.x
+	if anchor_v:
+		anchor.y = sprite_size.y - anchor.y
+	return anchor
 
 
 func _draw_flat_stage(canvas: Control, chart: Chart, t: float) -> void:

@@ -12,13 +12,10 @@ var cursor_only: bool = false
 var layer_name: String = ""
 ## true 时只画 storyboard 的背景层（垫在 3D 环下面）。
 var storyboard_background: bool = false
-## true 时画 storyboard 的加色层（前景/背景由 additive_front 决定）。
-var storyboard_additive: bool = false
-## true 时画 storyboard 的 Foreground（在判定环之上、音符之下）。
+## true 时画 storyboard 的 Foreground（在判定环之下）。
 var storyboard_front: bool = false
-## true 时画 storyboard 的 Overlay（在所有音符之上）。
+## true 时画 storyboard 的 Overlay（在判定环/音符之上、HUD 之下）。
 var storyboard_overlay: bool = false
-var additive_front: bool = false
 
 
 func _ready() -> void:
@@ -38,10 +35,6 @@ func _draw() -> void:
 	elif storyboard_overlay:
 		if preview.has_method("draw_storyboard_overlay"):
 			preview.draw_storyboard_overlay(self)
-	elif storyboard_additive:
-		var method := "draw_storyboard_additive_front" if additive_front else "draw_storyboard_additive_background"
-		if preview.has_method(method):
-			preview.call(method, self)
 	elif cursor_only:
 		if preview.has_method("draw_cursor_overlay"):
 			preview.draw_cursor_overlay(self)

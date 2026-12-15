@@ -264,6 +264,21 @@ func _initialize() -> void:
 		"test_storyboard_editor_copy_flattens_subdirs",
 		"test_storyboard_flip_commands",
 		"test_storyboard_loop_indent_scope",
+		"test_storyboard_scale_vector_multiply",
+		"test_storyboard_zero_and_nonzero_flags",
+		"test_storyboard_alpha_modulo",
+		"test_storyboard_move_axis_timeline",
+		"test_storyboard_variables_and_inline_sections",
+		"test_storyboard_trigger_scope",
+		"test_storyboard_loop_semantics",
+		"test_storyboard_no_segment_cap",
+		"test_storyboard_animation_frames",
+		"test_storyboard_colour_and_blend_helpers",
+		"test_storyboard_canvas_uv_run",
+		"test_storyboard_editor_duplicate_blocks",
+		"test_storyboard_editor_shift_loop_raw",
+		"test_storyboard_osz_merge_and_frames",
+		"test_storyboard_overlay_hierarchy",
 		"test_replay_normalized_coords",
 		"test_video_export_frame_total",
 		"test_video_export_frame_cap_restore",
@@ -6159,14 +6174,22 @@ Sprite,Background,Centre,"a.png",320,240
  F,0,0,1000,,1
  F,0,1200,2000,,0
  V,0,800,1200,1,1,2,2
- P,0,600,900
- A,0,700,800
+ P,0,600,900,A
+ P,0,1000,1400,H
+ P,0,0,0,V
+ P,0,800,1100,A
 Sprite,Overlay,TopLeft,"ease.png",0,0
  F,4,0,1000,0,1
 Sprite,Foreground,BottomRight,"pow.png",640,480
  F,35,0,1000,0,1
+ F,0,1100,1600,2,2
 Animation,Foreground,Centre,"anim.png",10,10,4,120,1
+ M,0,0,1000,0,0,100,100
  F,0,500,2500,1,0.2
+Sprite,Background,Centre,"xor.png",0,0
+ V,0,0,1000,-2,1
+ P,0,500,1500,H
+ F,0,0,2000,,1
 """
 	var board := Storyboard.parse(text, "t.osb")
 	var times := [0.0, 1.0, 250.0, 500.0, 750.0, 900.0, 1000.0, 1100.0,
@@ -6261,12 +6284,9 @@ Sprite,Background,Centre,"a.png",300,300
 	root.add_child(control)
 	var indices := PackedInt32Array([0, 1, 2])
 	var expected := board.sample_flat(500.0, false).count
-	var drawn := board.draw_layer(control.get_canvas_item(), indices, 500.0, 1.0,
-		Vector2.ZERO, false, Vector2(640, 480))
-	eq(drawn, expected, "native draw submits every visible sprite")
-	var additive := board.draw_layer(control.get_canvas_item(), indices, 500.0, 1.0,
-		Vector2.ZERO, true, Vector2(640, 480))
-	eq(additive, 0, "an additive layer skips non-additive sprites")
+	var drawn := board.draw_layers(control.get_canvas_item(), indices, 500.0, 1.0,
+		Vector2.ZERO, Vector2(640, 480))
+	eq(drawn, expected, "native draw submits every visible sprite in file order")
 	control.queue_free()
 	return true
 
@@ -6735,7 +6755,7 @@ func test_background_brightness_applies() -> bool:
 
 ## 编辑器保存前会把素材拍平复制到编辑目录；素材放在 sb/ 子目录时也要收进来。
 
-## P,H / P,V 翻转命令：解析、绘制状态、写回、编辑器新增命令都要通。
+## P,H / P,V 翻转命令（对照 lazer AdjustOrigin）：翻转 / V 负分量共同决定锚点换边。
 func test_storyboard_flip_commands() -> bool:
 	var text := "[Events]\nSprite,Foreground,Centre,\"a.png\",320,240\n P,0,0,1000,H\n P,0,2000,3000,V\n F,0,0,4000,,1\n"
 	var board := Storyboard.parse(text, "t.osb")
@@ -6744,8 +6764,29 @@ func test_storyboard_flip_commands() -> bool:
 	eq((sprite.timeline.get("flip_v", []) as Array).size(), 1, "flip_v is parsed")
 	var state := Storyboard.object_state(sprite, 500.0, 1.0)
 	ok((state["scale"] as Vector2).x < 0.0, "flip_h negates the drawn x scale")
+	ok(bool(state["anchor_h"]), "flip_h swaps the horizontal anchor side")
+	eq(bool(state["anchor_v"]), false, "flip_h leaves the vertical anchor alone")
+	state = Storyboard.object_state(sprite, 1500.0, 1.0)
+	ok((state["scale"] as Vector2).x > 0.0, "nonzero flip_h reverts after its end [start,end)")
+	eq(bool(state["anchor_h"]), false, "anchor reverts with flip_h")
 	state = Storyboard.object_state(sprite, 2500.0, 1.0)
 	ok((state["scale"] as Vector2).y < 0.0, "flip_v negates the drawn y scale")
+	ok(bool(state["anchor_v"]), "flip_v swaps the vertical anchor side")
+	state = Storyboard.object_state(sprite, 3000.0, 1.0)
+	ok((state["scale"] as Vector2).y > 0.0, "flip_v ends at [start,end) exclusive")
+	# 锚点换边后屏幕矩形保持不变（TopLeft -> TopRight）。
+	var anchor := Preview3D._storyboard_anchor(0, Vector2(100, 60), true, false)
+	ok(anchor.distance_to(Vector2(100, 0)) < 0.001, "horizontal anchor adjust mirrors the anchor side")
+	# flip XOR negative V scale：两者同时为真时双重镜像抵消。
+	var xor_text := "[Events]\nSprite,Foreground,Centre,\"b.png\",320,240\n V,0,0,, -2,1\n P,0,0,500,H\n F,0,0,1000,,1\n"
+	var xor_board := Storyboard.parse(xor_text, "t.osb")
+	var xor_sprite := xor_board.sprites[0] as Storyboard.Sprite
+	state = Storyboard.object_state(xor_sprite, 250.0, 1.0)
+	ok((state["scale"] as Vector2).x > 0.0, "flip on negative vector scale cancels out")
+	ok(not bool(state["anchor_h"]), "negative vector scale + flip keeps the anchor side")
+	state = Storyboard.object_state(xor_sprite, 750.0, 1.0)
+	ok((state["scale"] as Vector2).x < 0.0, "negative vector scale mirrors without flip")
+	ok(bool(state["anchor_h"]), "negative vector scale swaps the anchor side")
 	var out := board.to_osb_text()
 	ok(out.contains("P,0,0,1000,H"), "flip_h writes back as P,H")
 	ok(out.contains("P,0,2000,3000,V"), "flip_v writes back as P,V")
@@ -13836,4 +13877,437 @@ Animation,Foreground,Centre,"anim.png",10,10,4,120,1
 	eq(anim.frames, 4, "animation frames")
 	ok(absf(anim.frame_delay - 120.0) < 0.001, "frame delay")
 	eq(anim.loop_type, 1, "loop once")
+	return true
+
+
+## S 与 V 相乘，不是互相覆盖（M 也已并入 X/Y 时间线）。
+func test_storyboard_scale_vector_multiply() -> bool:
+	var text := """[Events]
+Sprite,Foreground,Centre,"a.png",320,240
+ S,0,0,1000,2,4
+ V,0,0,1000,2,3,4,5
+ F,0,0,1000,,1
+"""
+	var board := Storyboard.parse(text, "t.osb")
+	var sprite := board.sprites[0] as Storyboard.Sprite
+	var early := Storyboard.object_state(sprite, 0.0, 1.0)
+	ok((early["scale"] as Vector2).distance_to(Vector2(4, 6)) < 0.001,
+		"S and V multiply at their start values")
+	var mid := Storyboard.object_state(sprite, 500.0, 1.0)
+	var expected := Vector2(3.0, 3.0) * Vector2(3.0, 4.0)
+	ok((mid["scale"] as Vector2).distance_to(expected) < 0.001,
+		"S and V multiply while interpolating")
+	return true
+
+
+## 零时长 P 命令整段生命周期生效；有时长的是 [start,end) 并在结束后恢复。
+func test_storyboard_zero_and_nonzero_flags() -> bool:
+	var text := """[Events]
+Sprite,Foreground,Centre,"a.png",320,240
+ P,0,500,500,A
+ P,0,1000,2000,H
+ F,0,0,3000,,1
+Sprite,Overlay,Centre,"b.png",320,240
+ P,0,1000,2000,A
+ P,0,1500,1500,V
+ F,0,0,3000,,1
+"""
+	var board := Storyboard.parse(text, "t.osb")
+	var permanent := board.sprites[0] as Storyboard.Sprite
+	eq(bool(Storyboard.object_state(permanent, 0.0, 1.0)["additive"]), true,
+		"zero-duration P,A applies before its start for the whole lifetime")
+	eq(bool(Storyboard.object_state(permanent, 2500.0, 1.0)["additive"]), true,
+		"zero-duration P,A stays after its start")
+	eq(bool(Storyboard.object_state(permanent, 1000.0, 1.0)["anchor_h"]), true,
+		"nonzero P,H is active at start")
+	eq(bool(Storyboard.object_state(permanent, 1500.0, 1.0)["anchor_h"]), true,
+		"nonzero P,H is active inside [start,end)")
+	eq(bool(Storyboard.object_state(permanent, 2000.0, 1.0)["anchor_h"]), false,
+		"nonzero P,H reverts at end")
+	var timed := board.sprites[1] as Storyboard.Sprite
+	eq(bool(Storyboard.object_state(timed, 999.0, 1.0)["additive"]), false,
+		"nonzero P,A is off before start")
+	eq(bool(Storyboard.object_state(timed, 1000.0, 1.0)["additive"]), true,
+		"nonzero P,A is on at [start,end)")
+	eq(bool(Storyboard.object_state(timed, 1999.0, 1.0)["additive"]), true,
+		"nonzero P,A is on just before end")
+	eq(bool(Storyboard.object_state(timed, 2000.0, 1.0)["additive"]), false,
+		"nonzero P,A reverts to normal blending at end")
+	eq(bool(Storyboard.object_state(timed, 0.0, 1.0)["anchor_v"]), true,
+		"zero-duration P,V applies for the whole lifetime")
+	eq(bool(Storyboard.object_state(timed, 2999.0, 1.0)["anchor_v"]), true,
+		"zero-duration P,V stays active after its timestamp")
+	return true
+
+
+## Alpha > 1 时 lazer 会 %= 1；2.0 变成 0（不可见）。
+func test_storyboard_alpha_modulo() -> bool:
+	var text := """[Events]
+Sprite,Background,Centre,"a.png",320,240
+ F,0,0,1000,2,2
+Sprite,Background,Centre,"b.png",320,240
+ F,0,0,1000,1.5,1.5
+"""
+	var board := Storyboard.parse(text, "t.osb")
+	eq(board.sample(500.0).size(), 1, "alpha 2.0 becomes 0 and is culled")
+	var items := board.sample(500.0)
+	if items.size() == 1:
+		near(float(items[0]["alpha"]), 0.5, 0.001, "alpha 1.5 becomes 0.5")
+	var state := Storyboard.object_state(board.sprites[0] as Storyboard.Sprite, 500.0, 2.0)
+	near(float(state["alpha"]), 0.0, 0.001, "object_state normalizes alpha > 1")
+	return true
+
+
+## M 并入 X/Y 时间线：过期的 MX/MY 不能覆盖后面的 M。
+func test_storyboard_move_axis_timeline() -> bool:
+	var text := """[Events]
+Sprite,Foreground,TopLeft,"a.png",0,0
+ M,0,1000,2000,100,100,200,200
+ MX,0,0,500,0,50
+ MY,0,2500,3000,300,400
+ F,0,0,4000,,1
+"""
+	var board := Storyboard.parse(text, "t.osb")
+	var sprite := board.sprites[0] as Storyboard.Sprite
+	var p := Storyboard.object_state(sprite, 1500.0, 1.0)["pos"] as Vector2
+	ok(p.distance_to(Vector2(150, 150)) < 0.01, "M drives X/Y after an old MX has ended")
+	p = Storyboard.object_state(sprite, 250.0, 1.0)["pos"] as Vector2
+	ok(p.distance_to(Vector2(25, 100)) < 0.01, "MX before M drives X and M clamps Y to its start")
+	p = Storyboard.object_state(sprite, 2750.0, 1.0)["pos"] as Vector2
+	ok(p.distance_to(Vector2(200, 350)) < 0.01, "MY after M shares the Y timeline")
+	p = Storyboard.object_state(sprite, 3500.0, 1.0)["pos"] as Vector2
+	ok(p.distance_to(Vector2(200, 400)) < 0.01, "last Y command holds its end value")
+	return true
+
+
+## [Variables] 每行替换一次；内联故事板保留下 [Variables]。
+func test_storyboard_variables_and_inline_sections() -> bool:
+	var text := """[Variables]
+$x=120
+$y=240
+[Events]
+Sprite,Foreground,Centre,"a.png",$x,$y
+ M,0,0,1000,$x,$y,300,400
+ F,0,0,1000,,1
+"""
+	var board := Storyboard.parse(text, "t.osb")
+	var sprite := board.sprites[0] as Storyboard.Sprite
+	ok(sprite.pos.distance_to(Vector2(120, 240)) < 0.001, "variables substitute in sprite header")
+	var mid := Storyboard.object_state(sprite, 500.0, 1.0)["pos"] as Vector2
+	ok(mid.distance_to(Vector2(210, 320)) < 0.01, "variables substitute in command values")
+	var roundtrip := board.to_osb_text()
+	ok(roundtrip.contains("[Variables]") and roundtrip.contains("$x=120"),
+		"variables section is preserved on save")
+	var inline := "osu file format v14\n[Events]\nSprite,Foreground,Centre,\"a.png\",1,2\n[Variables]\n$x=1\n"
+	var extracted := OsuIO._inline_storyboard(inline)
+	ok(extracted.contains("[Events]") and extracted.contains("[Variables]") and extracted.contains("$x=1"),
+		"inline extraction keeps both Events and Variables sections")
+	var parsed := Storyboard.parse(extracted, "inline")
+	eq(parsed.sprites.size(), 1, "inline storyboard with Variables parses")
+	return true
+
+
+## T 块结束于下一个 depth<=1 行；触发块不执行，但后续命令仍归 sprite。
+func test_storyboard_trigger_scope() -> bool:
+	var text := """[Events]
+Sprite,Foreground,TopLeft,"p.png",0,0
+ T,HitSound,0,1000
+  F,0,0,500,1,0
+ F,0,0,1000,1,0
+"""
+	var board := Storyboard.parse(text, "t.osb")
+	var sprite := board.sprites[0] as Storyboard.Sprite
+	eq(sprite.commands.size(), 1, "command after T block belongs to the sprite timeline")
+	eq((sprite.timeline.get("alpha", []) as Array).size(), 1, "trigger command is not rendered")
+	var items := board.sample(500.0)
+	eq(items.size(), 1, "sprite visible from its own command")
+	if items.size() == 1:
+		near(float(items[0]["alpha"]), 0.5, 0.01, "sprite command after T still animates")
+	var out := board.to_osb_text()
+	ok(out.contains(" T,HitSound,0,1000") and out.contains("  F,0,0,500,1,0"),
+		"trigger block is preserved for round trip")
+	return true
+
+
+## L 循环：count<=0 当一次；零时长也生效一次；长度 = maxEnd - minStart。
+func test_storyboard_loop_semantics() -> bool:
+	var text := """[Events]
+Sprite,Foreground,TopLeft,"a.png",0,0
+ L,1000,0
+  F,0,0,500,1,0
+Sprite,Foreground,TopLeft,"b.png",0,0
+ L,1000,-3
+  F,0,0,500,1,0
+Sprite,Foreground,TopLeft,"c.png",0,0
+ F,0,0,3000,1,1
+ L,1000,3
+  S,0,0,0,2,2
+Sprite,Foreground,TopLeft,"d.png",0,0
+ L,1000,2
+  F,0,100,300,1,0
+"""
+	var board := Storyboard.parse(text, "t.osb")
+	var a := board.sprites[0] as Storyboard.Sprite
+	eq((a.timeline.get("alpha", []) as Array).size(), 1, "loop count 0 plays once")
+	var a_alpha: Array = a.timeline.get("alpha", [])
+	eq(float((a_alpha[0] as Storyboard.Command).start), 1000.0,
+		"single iteration starts at loop start")
+	var b := board.sprites[1] as Storyboard.Sprite
+	eq((b.timeline.get("alpha", []) as Array).size(), 1, "negative loop count plays once")
+	var c := board.sprites[2] as Storyboard.Sprite
+	eq((c.timeline.get("scale", []) as Array).size(), 1, "zero-duration loop still applies once")
+	var c_mid := Storyboard.object_state(c, 1000.0, 1.0)
+	near(float((c_mid["scale"] as Vector2).x), 2.0, 0.001, "zero-duration loop sets its scale at loop start")
+	var d := board.sprites[3] as Storyboard.Sprite
+	var d_alpha: Array = d.timeline.get("alpha", [])
+	eq(d_alpha.size(), 2, "loop expands two iterations")
+	if d_alpha.size() == 2:
+		near(float((d_alpha[0] as Storyboard.Command).start), 1100.0, 0.001,
+			"loop iteration 0 keeps inner start offset")
+		near(float((d_alpha[1] as Storyboard.Command).start), 1300.0, 0.001,
+			"loop offset uses maxEnd - minStart (200ms)")
+		near(float((d_alpha[1] as Storyboard.Command).end), 1500.0, 0.001,
+			"second iteration ends at loopStart + maxEnd + duration")
+	return true
+
+
+## 去掉 2048 条/类截断后长命令列表全部保留。
+func test_storyboard_no_segment_cap() -> bool:
+	var lines: Array[String] = ["[Events]", 'Sprite,Foreground,Centre,"a.png",320,240']
+	for i in 2100:
+		lines.append(" F,0,%d,%d,0,1" % [i * 10, i * 10 + 5])
+	var board := Storyboard.parse("\n".join(lines), "t.osb")
+	var sprite := board.sprites[0] as Storyboard.Sprite
+	eq((sprite.timeline.get("alpha", []) as Array).size(), 2100,
+		"timeline is not silently truncated at 2048 commands")
+	return true
+
+
+## 动画帧路径、帧计时基于最早 transform 时间、旧格式延迟修正与素材引用。
+func test_storyboard_animation_frames() -> bool:
+	eq(Storyboard.frame_path("sb/anim.png", 2), "sb/anim2.png",
+		"animation frame path inserts the frame number before the extension")
+	var text := """[Events]
+Animation,Foreground,Centre,"sb/anim.png",10,10,3,100,0
+ M,0,0,1000,0,0,100,100
+ F,0,500,1000,0,1
+Animation,Foreground,Centre,"once.png",10,10,3,100,1
+ M,0,0,1000,0,0,100,100
+ F,0,500,1000,0,1
+"""
+	var board := Storyboard.parse(text, "t.osb")
+	var anim := board.sprites[0] as Storyboard.Sprite
+	var once := board.sprites[1] as Storyboard.Sprite
+	var early := Storyboard.object_state(anim, 500.0, 1.0)
+	eq(int(early["frame"]), 2, "frame timing starts at earliest transform time, not delayed StartTime")
+	var later := Storyboard.object_state(anim, 600.0, 1.0)
+	eq(int(later["frame"]), 0, "loop forever wraps animation frame index")
+	var held := Storyboard.object_state(once, 500.0, 1.0)
+	eq(int(held["frame"]), 2, "loop once holds the last frame")
+	var paths := board.texture_paths()
+	ok(paths.has("sb/anim0.png") and paths.has("sb/anim2.png") and paths.has("once2.png"),
+		"texture paths include every animation frame")
+	ok(board.referenced_files.has("sb/anim0.png") and board.referenced_files.has("once2.png"),
+		"referenced_files includes animation frames for import")
+	eq(anim.texture_slots.size(), 3, "each animation frame gets a texture slot")
+	# 格式 v5 的动画帧延时修正。
+	var legacy := Storyboard.parse("osu file format v5\n[Events]\nAnimation,Foreground,Centre,\"a.png\",0,0,2,100,0\n", "old.osu", 5)
+	var legacy_anim := legacy.sprites[0] as Storyboard.Sprite
+	near(legacy_anim.frame_delay, roundf(0.015 * 100.0) * 1.186 * (1000.0 / 60.0), 0.01,
+		"legacy format <6 animation frame delay is corrected")
+	return true
+
+
+## 颜色辅助：不再把白点变黑、不再把加色压到 0.35；加色用负 alpha 标记。
+func test_storyboard_colour_and_blend_helpers() -> bool:
+	var white := Preview3D.storyboard_item_colour(Color.WHITE, 1.0, true,
+		Vector2(2, 2), Vector2(2000, 2000), Vector2(640, 480))
+	ok(white.r > 0.99 and white.g > 0.99 and white.b > 0.99, "near-white small sprite stays white")
+	near(white.a, 1.0, 0.001, "additive keeps full alpha (no 0.35 dimming)")
+	var additive := Preview3D.storyboard_draw_colour(white, true)
+	near(additive.a, -1.0, 0.001, "additive is encoded as negative alpha for the premultiplied shader")
+	var normal := Preview3D.storyboard_draw_colour(white, false)
+	near(normal.a, 1.0, 0.001, "normal sprite keeps positive alpha")
+	return true
+
+
+## 编辑器画布图集 UV：连续 sprite 切 UV 时每张都用自己的 UV 矩形。
+func test_storyboard_canvas_uv_run() -> bool:
+	var run := StoryboardCanvas.QuadUvRun.new()
+	var a := Rect2(0.0, 0.0, 0.25, 0.5)
+	var b := Rect2(0.25, 0.0, 0.25, 0.5)
+	run.add(a)
+	run.add(a)
+	eq(run.constant, true, "same UV rect stays in constant fast path")
+	run.add(b)
+	eq(run.constant, false, "a different UV rect materializes per-quad UVs")
+	eq(run.uvs.size(), 12, "two previous quads plus the new quad have UVs")
+	if run.uvs.size() >= 12:
+		near(run.uvs[0].x, a.position.x, 0.0001, "first quad keeps its UV")
+		near(run.uvs[4].x, a.position.x, 0.0001, "second quad keeps its UV")
+		near(run.uvs[8].x, b.position.x, 0.0001, "new quad uses its own UV, not the first quad's")
+	run.add(a)
+	eq(run.uvs.size(), 16, "subsequent quads append their own UVs")
+	if run.uvs.size() >= 16:
+		near(run.uvs[12].x, a.position.x, 0.0001, "third texture switch appends current UV")
+	return true
+
+
+## 编辑器复制：保留 animation/frames/frame_delay/loop_type 与原始 L/T blocks。
+func test_storyboard_editor_duplicate_blocks() -> bool:
+	var text := """[Events]
+Animation,Foreground,Centre,"a.png",10,10,3,120,1
+ L,100,2
+  M,0,0,100,0,0,50,50
+ F,0,0,1000,1,0
+ T,HitSound,0,500
+  S,0,0,100,2,2
+"""
+	var board := Storyboard.parse(text, "t.osb")
+	var editor := _storyboard_editor_for_test()
+	editor._board = board
+	editor._selected = 0
+	editor._on_duplicate_sprite()
+	eq(board.sprites.size(), 2, "duplicate creates a second sprite")
+	var copy := board.sprites[1] as Storyboard.Sprite
+	eq(copy.animation, true, "duplicate keeps Animation flag")
+	eq(copy.frames, 3, "duplicate keeps frame count")
+	near(copy.frame_delay, 120.0, 0.001, "duplicate keeps frame delay")
+	eq(copy.loop_type, 1, "duplicate keeps loop type")
+	eq(copy.blocks.size(), 3, "duplicate keeps loop/cmd/trigger raw blocks")
+	eq(copy.loops.size(), 1, "duplicate keeps loop block")
+	var has_trigger := false
+	for block in copy.blocks:
+		if String((block as Dictionary).get("kind", "")) == "trigger":
+			has_trigger = true
+	ok(has_trigger, "duplicate keeps trigger block")
+	var out: String = board.to_osb_text()
+	ok(out.contains("Animation,Foreground,Centre,\"a.png\",10,10,3,120,1")
+		and out.contains(" L,100,2") and out.contains(" T,HitSound,0,500"),
+		"duplicated animation and raw blocks write back")
+	editor.free()
+	return true
+
+
+## 拖动循环内 sprite：原始 loop block 命令也要平移，重建后仍生效。
+func test_storyboard_editor_shift_loop_raw() -> bool:
+	var text := """[Events]
+Sprite,Foreground,TopLeft,"a.png",0,0
+ L,1000,2
+  M,0,0,500,0,0,100,100
+ F,0,0,2000,1,1
+"""
+	var board := Storyboard.parse(text, "t.osb")
+	var editor := _storyboard_editor_for_test()
+	editor._board = board
+	editor._timeline.set_board(board)
+	editor._timeline.set_playhead(1500.0)
+	editor._selected = 0
+	var sprite := board.sprites[0] as Storyboard.Sprite
+	editor._shift_sprite(sprite, Vector2(10.0, 20.0))
+	var loop_block: Dictionary = sprite.blocks[0]["loop"]
+	var raw_move := (loop_block["commands"] as Array)[0] as Storyboard.Command
+	near(float(raw_move.from[0]), 10.0, 0.001, "loop raw command x shifted")
+	near(float(raw_move.from[1]), 20.0, 0.001, "loop raw command y shifted")
+	near(float(raw_move.to[0]), 110.0, 0.001, "loop raw command end x shifted")
+	var out: String = board.to_osb_text()
+	ok(out.contains(" M,0,0,500,10,20,110,120"), "shifted loop raw command is saved")
+	# 展开副本也同步重建。
+	var pos := Storyboard.object_state(sprite, 1500.0, 1.0)["pos"] as Vector2
+	ok(pos.x > 9.0, "shifted loop affects the rendered state")
+	editor.free()
+	return true
+
+
+## .osz 里 .osu 内联事件与共享 .osb 合并；动画帧素材也会复制。
+func test_storyboard_osz_merge_and_frames() -> bool:
+	var path := "user://osz_story_merge.osz"
+	var packer := ZIPPacker.new()
+	if packer.open(path) != OK:
+		return false
+	var osu := """osu file format v14
+
+[General]
+Mode: 0
+AudioFilename: audio.ogg
+
+[Metadata]
+Title: Merge
+Artist: A
+Creator: C
+Version: M
+
+[Variables]
+$vx=123
+
+[Events]
+0,0,"bg.jpg",0,0
+Sprite,Foreground,Centre,"inline.png",$vx,240
+ F,0,0,1000,,1
+
+[TimingPoints]
+0,500,4,2,0,100,1,0
+
+[HitObjects]
+256,192,0,1,0,0:0:0:0:
+"""
+	packer.start_file("m.osu")
+	packer.write_file(osu.to_utf8_buffer())
+	packer.close_file()
+	packer.start_file("storyboard.osb")
+	packer.write_file("""[Events]
+Sprite,Background,Centre,"shared.png",100,100
+ F,0,0,1000,,1
+Animation,Foreground,Centre,"anim.png",10,10,2,100,1
+ F,0,0,1000,,1
+""".to_utf8_buffer())
+	packer.close_file()
+	for asset in ["audio.ogg", "bg.jpg", "inline.png", "shared.png", "anim0.png", "anim1.png"]:
+		packer.start_file(asset)
+		packer.write_file(PackedByteArray([1, 2, 3]))
+		packer.close_file()
+	packer.close()
+	var imported := OsuIO.import_osz(path, 0)
+	ok(not imported.is_empty(), "merged storyboard osz imports")
+	if imported.is_empty():
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+		return false
+	var chart: Chart = imported["chart"]
+	var sb_dir := String(chart.metadata.get("storyboard", ""))
+	ok(not sb_dir.is_empty(), "storyboard dir recorded")
+	var board := Storyboard.load_file(sb_dir.path_join("storyboard.osb"))
+	ok(board != null, "saved merged storyboard loads")
+	if board != null:
+		eq(board.sprites.size(), 3, "inline and shared storyboard sprites both survive")
+		var inline_sprite := board.sprites[0] as Storyboard.Sprite
+		ok((board.sprites[1] as Storyboard.Sprite).path == "shared.png",
+			"primary .osu inline events come before shared .osb")
+		ok(inline_sprite.pos.x == 123.0, "variables in inline storyboard resolve")
+	ok(FileAccess.file_exists(sb_dir.path_join("anim0.png"))
+		and FileAccess.file_exists(sb_dir.path_join("anim1.png")),
+		"animation frame files are copied during import")
+	var base := chart.audio_path.get_base_dir()
+	_remove_test_tree(ProjectSettings.globalize_path(base))
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(base))
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	return true
+
+
+## Overlay 节点必须挂在 _overlay 里 HUD 之前（高于 playfield、低于 HUD）。
+func test_storyboard_overlay_hierarchy() -> bool:
+	var preview := Preview3D.new()
+	preview._build_layers()
+	var top: Control = preview._storyboard_top_clip
+	ok(top != null, "overlay storyboard clip exists")
+	if top != null:
+		ok(top.get_parent() == preview._overlay, "overlay storyboard is inside the playfield overlay tree")
+		var hud: Control = preview._layer_nodes.get("hud_live")
+		if hud != null and top.get_parent() != null:
+			ok(top.get_index() < hud.get_index(), "storyboard overlay draws below HUD")
+	var bg: Control = preview._storyboard_bg_clip
+	if bg != null:
+		ok(bg.get_parent() == preview, "background storyboard stays below the playfield")
+		ok(bg.get_index() < preview._viewport_container.get_index(),
+			"background storyboard is below the 3D playfield")
+	preview.queue_free()
 	return true
