@@ -1482,11 +1482,11 @@ func _judgement_notes() -> Array[Note]:
 			continue
 		var chain: Array[Note] = [note]
 		var cursor: Note = note
-		var guard := 0
-		while cursor.path_next_id >= 0 and by_id.has(cursor.path_next_id) and guard < 64:
+		var seen := {note.id: true}
+		while cursor.path_next_id >= 0 and by_id.has(cursor.path_next_id) and not seen.has(cursor.path_next_id):
 			cursor = by_id[cursor.path_next_id]
+			seen[cursor.id] = true
 			chain.append(cursor)
-			guard += 1
 		result.append(Preview3D.build_path_chain_note(note, chain) if chain.size() > 1 else note)
 	result.sort_custom(func(a: Note, b: Note) -> bool: return a.beat < b.beat)
 	return result

@@ -5476,7 +5476,9 @@ func _update_path_index(chart: Chart) -> void:
 	for root in roots:
 		var entry := VisiblePath.new()
 		var part: Note = root
-		while part != null and entry.parts.size() < 65:
+		var seen := {}
+		while part != null and not seen.has(part.id):
+			seen[part.id] = true
 			entry.parts.append(part)
 			entry.first_beat = minf(entry.first_beat, part.beat)
 			entry.last_beat = maxf(entry.last_beat,

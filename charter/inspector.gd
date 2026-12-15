@@ -1337,8 +1337,9 @@ func _sync_path_chain(parent: Note) -> void:
 	if _app == null or _app.chart == null or parent == null:
 		return
 	var next_id := parent.path_next_id
-	var guard := 0
-	while next_id >= 0 and guard < 64:
+	var seen := {}
+	while next_id >= 0 and not seen.has(next_id):
+		seen[next_id] = true
 		var child: Note = null
 		for item in _app.chart.notes:
 			if item.id == next_id:
@@ -1354,7 +1355,6 @@ func _sync_path_chain(parent: Note) -> void:
 			child.generate_path_shape()
 		parent = child
 		next_id = child.path_next_id
-		guard += 1
 
 
 func _set_path_tail(note: Note, radius: float, degrees: float) -> void:
