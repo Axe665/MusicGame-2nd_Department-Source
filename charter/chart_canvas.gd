@@ -410,8 +410,6 @@ func cancel_clipboard(show_notice: bool = true) -> void:
 func _note_u(note: Note) -> float:
 	if note == null:
 		return 0.0
-	if note.type == "bell":
-		return fposmod(note.center_u, 1.0)
 	return fposmod(note.angle, 360.0) / 360.0
 
 
@@ -698,7 +696,6 @@ func _draw() -> void:
 	_draw_waveform(plot)
 	_draw_grid(plot)
 	_draw_regions(plot)
-	_draw_events(plot)
 	_draw_notes(plot)
 	_draw_legend(plot)
 
@@ -1059,28 +1056,6 @@ func _draw_regions(plot: Rect2) -> void:
 						var handle := Rect2(Vector2(x - 6.0, y - 6.0), Vector2(12.0, 12.0))
 						draw_rect(handle, UITheme.INK)
 						_draw_rect_outline(handle, UITheme.BG, 1.5)
-
-
-func _draw_events(plot: Rect2) -> void:
-	if _app == null or _app.chart == null:
-		return
-	var chart: Chart = _app.chart if _app != null else null
-	if chart == null:
-		return
-	for event in chart.events:
-		var y0 := _beat_to_y(event.start_beat)
-		var y1 := _beat_to_y(event.end_beat + event.restore_duration)
-		var top := minf(y0, y1)
-		var height := maxf(2.0, absf(y1 - y0))
-		if top + height < plot.position.y or top > plot.end.y:
-			continue
-		var x0 := _u_to_x(event.target_u0)
-		var x1 := _u_to_x(event.target_u1)
-		var rect := Rect2(Vector2(x0, top), Vector2(maxf(2.0, x1 - x0), height))
-		draw_rect(rect, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.07))
-		_draw_rect_outline(rect, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.30), 1.0)
-		if height > 14.0:
-			_str(UITheme.mono_font(), Vector2(x0 + 3, top + 10), "%s → %s" % [event.from_shape, event.to_shape], HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.7))
 
 
 func _draw_notes(plot: Rect2) -> void:
@@ -1615,7 +1590,7 @@ func _draw_anchor(note: Note) -> void:
 
 
 func _draw_bell(note: Note) -> void:
-	var p := Vector2(_u_to_x(note.center_u), _beat_to_y(note.beat))
+	var p := Vector2(_u_to_x(fposmod(note.angle, 360.0) / 360.0), _beat_to_y(note.beat))
 	var selected := _is_note_selected(note.id)
 	# 时间轴里的金键 = 游戏内那段弧带的俯视图：白壳 + 金色核心 + 圆头。
 	var span := _bell_span(note)
@@ -2004,13 +1979,13 @@ func _snap_dragged_notes(bypass: bool) -> void:
 			continue
 		if note.lock:
 			continue
-		var now_u := note.center_u * 360.0 if note.type == "bell" else note.angle
+		var now_u := fposmod(note.angle, 360.0)
 		var moved_beat := absf(note.beat - float(item["beat"])) > 0.000001
 		var moved_angle := absf(now_u - float(item["angle"])) > 0.001
 		# 只是点了一下没拖动：不动它，免得单击选中就把音符吸走。
 		if not moved_beat and not moved_angle:
 			continue
-		var raw_u := note.center_u if note.type == "bell" else fposmod(note.angle, 360.0) / 360.0
+		var raw_u := fposmod(note.angle, 360.0) / 360.0
 		var snapped := _snap_beat_u(note.beat, raw_u, false)
 		# 只回吸真的动过的那个轴：Ctrl 只改时间时别把角度也拽到竖线上。
 		if not moved_beat:
@@ -2024,11 +1999,8 @@ func _snap_dragged_notes(bypass: bool) -> void:
 		note.beat = snapped.x
 		if note.type in ["hold", "path"]:
 			note.end_beat = maxf(note.beat + 0.25, note.end_beat + beat_delta)
-		if note.type == "bell":
+		if note.type != "seek":
 			note.angle = fposmod(snapped.y * 360.0, 360.0)
-			note.center_u = snapped.y
-		elif note.type != "seek":
-			note.angle = fposmod(note.angle + angle_delta, 360.0)
 			if note.type == "path":
 				note.tail_angle = fposmod(note.tail_angle + angle_delta, 360.0)
 		changed = true
@@ -2164,8 +2136,6 @@ func _on_left_press(event: InputEventMouseButton) -> void:
 			_begin_red(beat, u)
 		"boundary":
 			notice.emit("边界形状在左侧预览中拖拽控制点；双击分段可拆分。", "info")
-		"event":
-			_create_event_at(beat, u)
 
 
 func _on_left_release(event: InputEventMouseButton) -> void:
@@ -2246,8 +2216,6 @@ func _select_press(event: InputEventMouseButton) -> void:
 			var region_id := int(hit["id"])
 			_app.select_region(region_id)
 			_begin_region_drag(region_id, String(hit.get("part", "body")), event.position)
-		"event":
-			_app.select_event(String(hit["id"]))
 
 
 func _other_group_note_at(pos: Vector2) -> int:
@@ -2301,14 +2269,6 @@ func _hit_test(pos: Vector2) -> Dictionary:
 					part = "width"
 					break
 		return {"kind": "region", "id": region.id, "part": part}
-	for event in chart.events:
-		var y0 := _beat_to_y(event.start_beat)
-		var y1 := _beat_to_y(event.end_beat)
-		if pos.y < minf(y0, y1) or pos.y > maxf(y0, y1):
-			continue
-		var u := _x_to_u(pos.x)
-		if u >= event.target_u0 and u <= event.target_u1:
-			return {"kind": "event", "id": event.id}
 	return {}
 
 
@@ -2329,7 +2289,7 @@ func _note_hit(note: Note, pos: Vector2) -> Dictionary:
 			var distance := p.distance_to(pos)
 			return {"part": "body", "distance": distance} if distance <= 11.0 else {}
 		"bell":
-			var center := Vector2(_u_to_x(note.center_u), _beat_to_y(note.beat))
+			var center := Vector2(_u_to_x(fposmod(note.angle, 360.0) / 360.0), _beat_to_y(note.beat))
 			var half := _bell_span(note) * 0.5
 			if absf(pos.y - center.y) <= 8.0 and _is_note_selected(note.id):
 				var edge := minf(absf(pos.x - (center.x - half)), absf(pos.x - (center.x + half)))
@@ -2459,7 +2419,7 @@ func _update_hover_cursor() -> void:
 	if _app != null and _drag_mode == "":
 		for note in _app.get_selected_notes():
 			if note.type == "bell":
-				var center := Vector2(_u_to_x(note.center_u), _beat_to_y(note.beat))
+				var center := Vector2(_u_to_x(fposmod(note.angle, 360.0) / 360.0), _beat_to_y(note.beat))
 				var half := _bell_span(note) * 0.5
 				var edge := minf(absf(_mouse_pos.x - (center.x - half)), absf(_mouse_pos.x - (center.x + half)))
 				if absf(_mouse_pos.y - center.y) <= 8.0 and edge <= 8.0:
@@ -2490,7 +2450,7 @@ func _note_positions(note: Note) -> Array[Dictionary]:
 			result.append({"point": _path_screen_point(note, 0.0), "part": "head"})
 			result.append({"point": _path_tail_screen_point(note), "part": "tail"})
 		"bell":
-			result.append({"point": Vector2(_u_to_x(note.center_u), _beat_to_y(note.beat)), "part": "head"})
+			result.append({"point": Vector2(_u_to_x(fposmod(note.angle, 360.0) / 360.0), _beat_to_y(note.beat)), "part": "head"})
 		"tap":
 			result.append({"point": Vector2(_u_to_x(fposmod(note.angle, 360.0) / 360.0), _beat_to_y(note.beat)), "part": "head"})
 		_:
@@ -2511,11 +2471,9 @@ func _begin_note_drag(screen: Vector2) -> void:
 		_drag_notes.append({
 			"note": note,
 			"beat": note.beat,
-			# Bell 的实际位置在 center_u，angle 可能还是旧值。
-			"angle": note.center_u * 360.0 if note.type == "bell" else note.angle,
+			"angle": note.angle,
 			"end": note.end_beat,
 			"tail": note.tail_angle,
-			"center": note.center_u,
 		})
 	_app.begin_edit()
 
@@ -2540,8 +2498,6 @@ func _drag_notes_update(screen: Vector2, event: InputEventMouseMotion) -> void:
 		var beat_delta := new_beat - note.beat
 		note.beat = new_beat
 		note.angle = new_angle
-		if note.type == "bell":
-			note.center_u = new_angle / 360.0
 		if note.type in ["hold", "path"]:
 			note.end_beat = maxf(note.beat + 0.25, float(item["end"]) + beat_delta)
 		if note.type == "path":
@@ -2631,8 +2587,7 @@ func _begin_width_drag(note_id: int, screen: Vector2) -> void:
 		return
 	_drag_mode = "width"
 	_drag_width_note = note
-	# Bell 的位置在 center_u（检查器只改它，angle 可能是旧值），左右手柄要按画出来的中心算。
-	var center_u := note.center_u if note.type == "bell" else fposmod(note.angle, 360.0) / 360.0
+	var center_u := fposmod(note.angle, 360.0) / 360.0
 	var center_x := _u_to_x(center_u)
 	_drag_width_side = -1 if screen.x < center_x else 1
 	_drag_width_origin = _x_to_u(screen.x)
@@ -2677,7 +2632,6 @@ func _create_simple(type: String, beat: float, u: float) -> void:
 		note.id = chart.next_note_id()
 		if type == "bell":
 			note.width = 0.0
-			note.center_u = u
 			note.radius = 26.0
 		added = [note]
 	_app.begin_edit()
@@ -2954,18 +2908,6 @@ func _drag_red_update(screen: Vector2, _event: InputEventMouseMotion) -> void:
 	_app.touch_chart()
 
 
-func _create_event_at(beat: float, u: float) -> void:
-	var chart: Chart = _app.chart
-	if chart == null:
-		return
-	var event := BoundaryEvent.new(chart.next_event_id(), beat, beat + 4.0, u, minf(1.0, u + 0.5), chart.default_shape_id, chart.default_shape_id)
-	_app.begin_edit()
-	chart.events.append(event)
-	_app.finish_edit()
-	_app.select_event(event.id)
-	notice.emit("事件已创建；在事件页选择目标形状与恢复方式。", "info")
-
-
 func _finish_marquee() -> void:
 	if _marquee.size.x < 3.0 and _marquee.size.y < 3.0:
 		_app.clear_selection()
@@ -3022,7 +2964,7 @@ func _note_in_marquee(note: Note) -> bool:
 					return true
 			previous = point
 	if note.type == "bell":
-		var bell_center := Vector2(_u_to_x(note.center_u), _beat_to_y(note.beat))
+		var bell_center := Vector2(_u_to_x(fposmod(note.angle, 360.0) / 360.0), _beat_to_y(note.beat))
 		var bell_half := _bell_span(note) * 0.5
 		if _marquee.intersects(Rect2(bell_center - Vector2(bell_half, 7.0), Vector2(bell_half * 2.0, 14.0))):
 			return true
@@ -3119,11 +3061,6 @@ func _delete_hit(hit: Dictionary) -> void:
 			for region in chart.regions.duplicate():
 				if region.id == region_id:
 					chart.regions.erase(region)
-		"event":
-			var event_id := String(hit.get("id", ""))
-			for event in chart.events.duplicate():
-				if event.id == event_id:
-					chart.events.erase(event)
 	_app.finish_edit()
 	_app.clear_selection()
 	_pending_path = null
@@ -3144,10 +3081,6 @@ func _delete_selection() -> void:
 		for region in chart.regions.duplicate():
 			if region.id == _app.selected_region_id:
 				chart.regions.erase(region)
-	if not _app.selected_event_id.is_empty():
-		for event in chart.events.duplicate():
-			if event.id == _app.selected_event_id:
-				chart.events.erase(event)
 	_app.finish_edit()
 	_app.clear_selection()
 	_pending_path = null

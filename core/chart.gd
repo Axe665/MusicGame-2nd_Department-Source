@@ -332,6 +332,16 @@ func ensure_note_local_ids() -> void:
 	reassign_note_ids()
 
 
+## 保存前检查：id 已唯一就直接保留，避免保存把内存里的选中/回放哈希改掉。
+func has_unique_note_ids() -> bool:
+	var seen := {}
+	for note in notes:
+		if note.id < 0 or seen.has(note.id):
+			return false
+		seen[note.id] = true
+	return true
+
+
 ## 组 0 的 BPM 点就是全谱时间轴（timing）。新增/删除/排序后必须写回 timing，
 ## 否则试玩和存盘还在用旧的速度表（删掉的点会“复活”、改的数值不生效）。
 ## 两边共享同一批 TimingPoint，所以改 bpm 这类数值会自动一起变。
@@ -584,13 +594,10 @@ func merge_center_bells() -> void:
 		var angle := donor[i]
 		if angle >= 0.0:
 			note.angle = fposmod(angle, 360.0)
-			note.center_u = fposmod(note.angle / 360.0, 1.0)
 		note.bell_radius = 1.0
 
 
 static func _position_angle(note: Note) -> float:
-	if note.type == "bell":
-		return fposmod(note.center_u * 360.0, 360.0)
 	return fposmod(note.angle, 360.0)
 
 
@@ -761,19 +768,20 @@ func path_chain(note: Note) -> Array[Note]:
 	for other in notes:
 		by_id[other.id] = other
 	var root := note
-	var guard := 0
-	while root.path_prev_id >= 0 and by_id.has(root.path_prev_id) and guard < 64:
+	var seen := {}
+	while root.path_prev_id >= 0 and by_id.has(root.path_prev_id) and not seen.has(root.path_prev_id):
+		seen[root.path_prev_id] = true
 		root = by_id[root.path_prev_id]
-		guard += 1
 	chain = [root]
 	var current := root
-	guard = 0
-	while current.path_next_id >= 0 and by_id.has(current.path_next_id) and guard < 64:
+	seen.clear()
+	seen[current.id] = true
+	while current.path_next_id >= 0 and by_id.has(current.path_next_id) and not seen.has(current.path_next_id):
 		current = by_id[current.path_next_id]
 		if current.type != "path":
 			break
+		seen[current.id] = true
 		chain.append(current)
-		guard += 1
 	return chain
 func notes_at(beat: float, tolerance: float = 0.001) -> Array[Note]:
 	var result: Array[Note] = []

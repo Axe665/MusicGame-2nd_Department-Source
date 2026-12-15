@@ -160,7 +160,6 @@ var osu_favorites: Array[int] = []
 var selected_notes: Array[int] = []
 var clipboard_notes: Array[Dictionary] = []
 var selected_region_id: int = -1
-var selected_event_id: String = ""
 var selected_shape_id: String = "S0"
 var selected_segment_index: int = -1
 var selected_view_index: int = -1
@@ -423,6 +422,7 @@ func open_import_source(source: String, star_hints: Dictionary = {}) -> bool:
 	# 先把所有转好的谱面落盘成一个难度套组文件，再切第一个进去。
 	set_path = import_set_target(source)
 	ChartIO.save_set(set_path, difficulties, String((difficulties[0].get("chart") as Chart).metadata.get("title", "")), source)
+	dirty = false
 	import_set_changed.emit()
 	return switch_difficulty(0)
 
@@ -459,6 +459,7 @@ func apply_project(path: String, loaded: Dictionary) -> bool:
 	difficulty_index = 0
 	set_path = String(loaded.get("main_path", ChartIO.project_main_path(path)))
 	import_source = String(loaded.get("source", ""))
+	dirty = false
 	import_set_changed.emit()
 	return switch_difficulty(0)
 
@@ -479,6 +480,7 @@ func apply_set_file(path: String, loaded: Dictionary) -> bool:
 	difficulty_index = 0
 	set_path = path
 	import_source = String(loaded.get("source", ""))
+	dirty = false
 	import_set_changed.emit()
 	if not switch_difficulty(0):
 		return false
@@ -529,7 +531,7 @@ func switch_difficulty(index: int) -> bool:
 	var keep_path := set_path if not set_path.is_empty() else chart_path
 	var keep_source := source_path
 	_switching_difficulty = true
-	set_chart(target, keep_path, false)
+	set_chart(target, keep_path, dirty)
 	_switching_difficulty = false
 	# 谱面包没有 chart_path/set_path：切难度时别把来源路径洗掉。
 	source_path = keep_source
@@ -559,6 +561,7 @@ func _append_difficulty(copy: Chart, name: String) -> int:
 	switch_difficulty(difficulty_index)
 	difficulties_changed.emit()
 	import_set_changed.emit()
+	_mark_document_dirty()
 	return difficulty_index
 
 
@@ -603,6 +606,7 @@ func rename_difficulty(index: int, name: String) -> bool:
 		target.metadata["version"] = clean
 	difficulties_changed.emit()
 	import_set_changed.emit()
+	_mark_document_dirty()
 	if index == difficulty_index and target != null:
 		_update_window_title()
 	return true
@@ -614,6 +618,7 @@ func set_difficulty_stars(index: int, stars: float) -> bool:
 	(difficulties[index] as Dictionary)["stars"] = snappedf(stars, 0.01)
 	difficulties_changed.emit()
 	import_set_changed.emit()
+	_mark_document_dirty()
 	return true
 
 
@@ -629,6 +634,7 @@ func move_difficulty(index: int, delta: int) -> bool:
 		difficulty_index = target
 	difficulties_changed.emit()
 	import_set_changed.emit()
+	_mark_document_dirty()
 	return true
 
 
@@ -638,7 +644,18 @@ func remove_difficulty(index: int) -> bool:
 	difficulties.remove_at(index)
 	difficulty_index = clampi(difficulty_index, 0, difficulties.size() - 1)
 	switch_difficulty(difficulty_index)
+	_mark_document_dirty()
 	return true
+
+
+func _mark_document_dirty() -> void:
+	dirty = true
+	_commands_since_autosave += 1
+	save_state_changed.emit()
+	status_changed.emit()
+	tabs_changed.emit()
+	if _commands_since_autosave >= 20:
+		autosave()
 
 
 func clear_difficulties() -> void:
@@ -1248,7 +1265,6 @@ func set_chart(new_chart: Chart, path: String = "", mark_dirty: bool = false) ->
 	_validated_version = -1
 	_validation_result = []
 	selected_region_id = -1
-	selected_event_id = ""
 	selected_shape_id = chart.default_shape_id if chart != null else "S0"
 	selected_segment_index = -1
 	selected_view_index = -1
@@ -1320,7 +1336,23 @@ func restore_snapshot(data: Dictionary) -> void:
 	if restored == null:
 		notice.emit("撤销失败：%s" % ChartIO.last_error, "error")
 		return
+	var previous := chart
+	restored.project_dir = previous.project_dir if previous != null else ""
+	restored.project_main_path = previous.project_main_path if previous != null else ""
 	chart = restored
+	# 难度套组与当前标签都持有旧 Chart 引用：不同步替换的话保存/切难度会写回撤销前的内容。
+	for entry in difficulties:
+		if entry.get("chart") == previous:
+			entry["chart"] = restored
+	if active_tab >= 0 and active_tab < tabs.size():
+		var tab: DocTab = tabs[active_tab]
+		if tab.chart == previous:
+			tab.chart = restored
+		for entry in tab.difficulties:
+			if entry.get("chart") == previous:
+				entry["chart"] = restored
+		tab.undo = undo
+	invalidate_snapshot_cache()
 	_prune_selection()
 	chart_changed.emit()
 	selection_changed.emit()
@@ -1542,7 +1574,7 @@ func _begin_chart_work(validate: bool, save: bool) -> void:
 		return
 	var target: String = ""
 	if saving:
-		target = "user://autosave_import.json" if child_window else "user://autosave.json"
+		target = autosave_path()
 		_autosave_pending = false
 	if validate:
 		_validation_pending = false
@@ -1652,7 +1684,6 @@ func _copy_note_for_worker(source: Note, validation_only: bool = false) -> Note:
 	copy.tolerance = source.tolerance
 	copy.samples_per_beat = source.samples_per_beat
 	copy.radius = source.radius
-	copy.center_u = source.center_u
 	copy.space = source.space
 	if not source.trace_pts.is_empty():
 		copy.trace_pts = source.trace_pts.duplicate(true)
@@ -1753,6 +1784,8 @@ func undo_chart() -> void:
 	var current := snapshot()
 	restore_snapshot(undo.undo(current))
 	dirty = true
+	save_state_changed.emit()
+	status_changed.emit()
 
 
 func redo_chart() -> void:
@@ -1761,6 +1794,8 @@ func redo_chart() -> void:
 	var current := snapshot()
 	restore_snapshot(undo.redo(current))
 	dirty = true
+	save_state_changed.emit()
+	status_changed.emit()
 
 
 func save_chart() -> bool:
@@ -1770,11 +1805,39 @@ func save_chart() -> bool:
 	if target.is_empty():
 		notice.emit("请先另存为（Ctrl+Shift+S）", "warning")
 		return false
-	# 旧的单文件 / .set.json 只读；规范入口是工程文件夹里的 set.json。
+	# 旧的单文件 / 用户 .set.json 只读；转谱阶段生成的 user://sets/*.set.json 要能原位更新。
+	if target.to_lower().ends_with(".set.json") and target.begins_with("user://sets/") \
+			and not ChartIO.is_project_path(target):
+		return _write_staged_import_set(target)
 	if FileAccess.file_exists(target) and not ChartIO.is_project_path(target):
 		notice.emit("这个文件是旧格式，请用「另存为」转成 .tmc 工程文件夹。", "warning")
 		return false
 	return _write_project(ChartIO.project_dir_for(target))
+
+
+## 转谱窗口的临时套组：是导入素材转码/裁剪后要写回的源文件，不复制工程素材。
+func _write_staged_import_set(path: String) -> bool:
+	if chart == null:
+		return false
+	chart.offset_ms = chart.timing.offset_ms
+	var entries: Array = difficulties
+	if entries.is_empty():
+		entries = [{"name": String(chart.metadata.get("version", chart.difficulty)), "stars": -1.0, "chart": chart}]
+	var first: Chart = (entries[0] as Dictionary).get("chart", chart)
+	var title := String(first.metadata.get("title", "")) if first != null else ""
+	var err := ChartIO.save_set(path, entries, title, import_source)
+	if err != OK:
+		notice.emit("保存失败：%s" % ChartIO.last_error, "error")
+		return false
+	set_path = path
+	chart_path = path
+	source_path = path
+	dirty = false
+	_commands_since_autosave = 0
+	save_state_changed.emit()
+	status_changed.emit()
+	notice.emit("已保存 %s" % path.get_file(), "info")
+	return true
 
 
 ## 所有保存都走这里：把当前难度组写进工程文件夹（set.json + audio/ + cover/）。
@@ -1863,6 +1926,7 @@ func apply_package(path: String, pack: Dictionary) -> bool:
 	# 谱面包是只读来源：保存走「另存为」。
 	chart_path = ""
 	set_path = ""
+	dirty = false
 	if not switch_difficulty(int(pack.get("index", 0))):
 		notice.emit("打开失败：谱面包里没有可用难度", "error")
 		return false
@@ -2098,11 +2162,16 @@ func autosave() -> void:
 		_autosave_pending = true
 
 
+func autosave_path() -> String:
+	return "user://autosave_import.json" if child_window else "user://autosave.json"
+
+
 func load_autosave() -> bool:
-	if not FileAccess.file_exists("user://autosave.json"):
+	var path := autosave_path()
+	if not FileAccess.file_exists(path):
 		notice.emit("没有自动保存文件", "warning")
 		return false
-	var loaded := ChartIO.load_chart("user://autosave.json")
+	var loaded := ChartIO.load_chart(path)
 	if loaded == null:
 		notice.emit("自动保存损坏：%s" % ChartIO.last_error, "error")
 		return false
@@ -2240,7 +2309,6 @@ func select_note(note_id: int, additive: bool = false) -> void:
 	if not additive:
 		selected_notes.clear()
 		selected_region_id = -1
-		selected_event_id = ""
 		selected_view_index = -1
 	if note_id >= 0 and not selected_notes.has(note_id):
 		selected_notes.append(note_id)
@@ -2252,7 +2320,6 @@ func toggle_note_selection(note_id: int) -> void:
 	if note_id < 0:
 		return
 	selected_region_id = -1
-	selected_event_id = ""
 	selected_view_index = -1
 	if selected_notes.has(note_id):
 		selected_notes.erase(note_id)
@@ -2284,8 +2351,6 @@ func rotate_selected_notes(degrees: float) -> void:
 		note.tail_angle = fposmod(note.tail_angle + degrees, 360.0)
 		for point in note.visual_pts:
 			point["da"] = float(point.get("da", 0.0)) + degrees
-		if note.type == "bell":
-			note.center_u = fposmod(note.center_u + degrees / 360.0, 1.0)
 		if note.type == "path":
 			var rad := deg_to_rad(degrees)
 			for point in note.trace_pts:
@@ -2334,7 +2399,6 @@ func paste_notes() -> void:
 func select_notes(ids: Array[int]) -> void:
 	selected_notes = ids.duplicate()
 	selected_region_id = -1
-	selected_event_id = ""
 	selected_view_index = -1
 	selection_changed.emit()
 	status_changed.emit()
@@ -2343,16 +2407,6 @@ func select_notes(ids: Array[int]) -> void:
 func select_region(region_id: int) -> void:
 	selected_notes.clear()
 	selected_region_id = region_id
-	selected_event_id = ""
-	selected_view_index = -1
-	selection_changed.emit()
-	status_changed.emit()
-
-
-func select_event(event_id: String) -> void:
-	selected_notes.clear()
-	selected_region_id = -1
-	selected_event_id = event_id
 	selected_view_index = -1
 	selection_changed.emit()
 	status_changed.emit()
@@ -2383,7 +2437,6 @@ func select_view(index: int) -> void:
 func clear_selection() -> void:
 	selected_notes.clear()
 	selected_region_id = -1
-	selected_event_id = ""
 	selected_view_index = -1
 	selected_view_id = 0
 	selection_changed.emit()
@@ -2472,14 +2525,6 @@ func _prune_selection() -> void:
 				break
 		if not found:
 			selected_region_id = -1
-	if not selected_event_id.is_empty():
-		var found := false
-		for event in chart.events:
-			if event.id == selected_event_id:
-				found = true
-				break
-		if not found:
-			selected_event_id = ""
 	if chart.get_shape(selected_shape_id) == null:
 		selected_shape_id = chart.default_shape_id
 	if selected_view_id > 0:

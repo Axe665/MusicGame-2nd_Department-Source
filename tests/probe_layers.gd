@@ -199,7 +199,7 @@ func _measure_case(canvas: TimedCanvas, tag: String, ppb: float, drag: bool) -> 
 		dragged = canvas._app.chart.notes[2010]
 		canvas._drag_notes.append({
 			"note": dragged, "beat": dragged.beat, "angle": dragged.angle,
-			"end": dragged.end_beat, "tail": dragged.tail_angle, "center": dragged.center_u,
+			"end": dragged.end_beat, "tail": dragged.tail_angle,
 		})
 	canvas._sorted_dirty = true
 	await _frames_await(_warmup)
@@ -596,7 +596,7 @@ func _canvas_pixels(viewport: SubViewport) -> void:
 	canvas._drag_mode = "note"
 	canvas._drag_notes = [{
 		"note": dragged, "beat": dragged.beat, "angle": dragged.angle,
-		"end": dragged.end_beat, "tail": dragged.tail_angle, "center": dragged.center_u,
+		"end": dragged.end_beat, "tail": dragged.tail_angle,
 	}]
 	await _snapshot(viewport, "canvas_drag", canvas)
 	canvas.queue_free()

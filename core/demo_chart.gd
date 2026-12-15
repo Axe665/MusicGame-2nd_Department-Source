@@ -94,8 +94,8 @@ static func make_demo() -> Chart:
 	_add_tap(chart, 14.0, 45.0)
 	_add_seek(chart, 14.0, 0)
 	_add_anchor_pair(chart, 16.0, 0.0, "A0")
-	_add_bell(chart, 17.0, 0.25)
-	_add_bell(chart, 17.5, 0.5)
+	_add_bell(chart, 17.0, 90.0)
+	_add_bell(chart, 17.5, 180.0)
 	_add_path(chart, 18.0, 20.0, 180.0, 90.0, 0.0, 90.0)
 	_add_tap(chart, 20.5, 90.0)
 	_add_tap(chart, 21.0, 120.0)
@@ -106,7 +106,7 @@ static func make_demo() -> Chart:
 	_add_tap(chart, 25.0, 90.0)
 	_add_tap(chart, 25.5, 135.0)
 	_add_path(chart, 26.0, 28.0, 0.0, 120.0, 180.0, 120.0)
-	_add_bell(chart, 28.0, 0.75)
+	_add_bell(chart, 28.0, 270.0)
 	_add_tap(chart, 28.5, 270.0)
 	_add_tap(chart, 29.0, 315.0)
 	_add_tap(chart, 29.5, 0.0)
@@ -173,9 +173,8 @@ static func _add_anchor_pair(chart: Chart, beat: float, angle: float, pair_id: S
 	chart.notes.append(b)
 
 
-static func _add_bell(chart: Chart, beat: float, center_u: float) -> void:
-	var note := Note.new("bell", beat, center_u * 360.0, 0.0)
+static func _add_bell(chart: Chart, beat: float, angle: float) -> void:
+	var note := Note.new("bell", beat, angle, 0.0)
 	note.id = chart.next_note_id()
-	note.center_u = center_u
 	note.radius = 26.0
 	chart.notes.append(note)

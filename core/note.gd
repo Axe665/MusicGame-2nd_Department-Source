@@ -44,11 +44,13 @@ var end_beat: float = 0.0
 var wait_beat: float = 0.0
 var tail_angle: float = 0.0
 var tail_width: float = 45.0
+## 旧版 JSON 兼容字段：当前编辑器/紧凑格式不使用，保存时不单独写回。
 var hold: bool = true
 var radius: float = 44.0
 var tolerance: float = 0.24
 var samples_per_beat: float = 4.0
 var path_speed: float = 1.0
+## 旧版 Path 风格占位字段：当前绘制不读取，紧凑格式不保存。
 var path_style: String = "arc"
 var path_gaps: Array[Dictionary] = []
 var visual_pts: Array[Dictionary] = []
@@ -87,7 +89,6 @@ var show_trail: bool = true
 ## 手绘 / 外部导入的轨迹：为 true 时 centrifuge / axis 不覆盖它。
 var path_custom_shape: bool = false
 var lock: bool = false
-var center_u: float = 0.25
 ## Seek: 0 = outward (wheel up), 1 = inward (wheel down).
 var seek_orien: int = 0
 ## Transient editor state: freshly placed Seek waiting for W/S orientation.
@@ -520,7 +521,6 @@ func _short_delta(from_angle: float, to_angle: float) -> float:
 func mirror_lr() -> void:
 	angle = fposmod(180.0 - angle, 360.0)
 	tail_angle = fposmod(180.0 - tail_angle, 360.0)
-	center_u = fposmod(1.0 - center_u, 1.0)
 	path_axis = -path_axis
 	for point in trace_pts:
 		point["x"] = -float(point.get("x", 0.0))
@@ -537,7 +537,6 @@ func mirror_u() -> void:
 	## wrapped back into 0–360. Time, widths and judging radii are unchanged.
 	angle = fposmod(angle + 180.0, 360.0)
 	tail_angle = fposmod(tail_angle + 180.0, 360.0)
-	center_u = fposmod(center_u + 0.5, 1.0)
 	for point in trace_pts:
 		# Plane/trace coordinates are centred on the ring: a 180° rotation
 		# negates both axes.
@@ -554,7 +553,6 @@ func mirror_u() -> void:
 func rotate_u(degrees: float) -> void:
 	angle = fposmod(angle + degrees, 360.0)
 	tail_angle = fposmod(tail_angle + degrees, 360.0)
-	center_u = fposmod(center_u + degrees / 360.0, 1.0)
 	var rad := deg_to_rad(degrees)
 	var c := cos(rad)
 	var s := sin(rad)
@@ -608,7 +606,6 @@ static func convert_type(note: Note, target: String) -> bool:
 				note.generate_path_shape()
 		"bell":
 			note.width = clampf(note.width if note.width > 0.0 else BELL_MAX_WIDTH, BELL_MIN_WIDTH, BELL_MAX_WIDTH)
-			note.center_u = fposmod(note.angle / 360.0, 1.0)
 			note.radius = 26.0
 			note.bell_radius = 1.0
 		"seek":
@@ -722,7 +719,6 @@ func to_dict() -> Dictionary:
 			if not pair_id.is_empty():
 				data["pair_id"] = pair_id
 		"bell":
-			data["center_u"] = snappedf(center_u, 0.0001)
 			data["radius"] = snappedf(radius, 0.001)
 			if absf(bell_radius - 1.0) > 0.0001:
 				data["bell_radius"] = snappedf(bell_radius, 0.001)
@@ -736,12 +732,18 @@ static func from_dict(raw: Dictionary) -> Note:
 	var kind := String(raw.get("type", "tap"))
 	# Anchor 以前没存过宽度：缺字段时按 0（= 默认 30°）读，而不是像 Tap 那样默认 60°。
 	var default_width := 0.0 if kind == "anchor" else 60.0
+	var note_angle := float(raw.get("angle", 0.0))
+	# 旧文件只存了 center_u（0..1）：没有 angle 时换算成角度。
+	if not raw.has("angle") and raw.has("center_u"):
+		note_angle = float(raw.get("center_u", 0.25)) * 360.0
 	var note := Note.new(
 		kind,
 		float(raw.get("beat", 0.0)),
-		float(raw.get("angle", 0.0)),
+		note_angle,
 		float(raw.get("width", default_width))
 	)
+	if note.type == "bell":
+		note.angle = fposmod(note.angle, 360.0)
 	note.id = int(raw.get("id", 1))
 	note.color = int(raw.get("color", 0))
 	note.lock = bool(raw.get("lock", false))
@@ -760,7 +762,6 @@ static func from_dict(raw: Dictionary) -> Note:
 	note.space = "plane" if note.type == "path" else "ring"
 	note.anchor_pair = int(raw.get("pair", -1))
 	note.pair_id = String(raw.get("pair_id", ""))
-	note.center_u = float(raw.get("center_u", 0.25))
 	note.bell_radius = float(raw.get("bell_radius", 1.0))
 	note.sized = bool(raw.get("sized", false)) and note.type == "tap"
 	note.size_ratio = clampf(float(raw.get("size", 1.0)), SIZED_TAP_MIN, SIZED_TAP_MAX)
@@ -968,10 +969,9 @@ static func from_code(code: String) -> Note:
 		"bell":
 			note.beat = float(parts[0]) if parts.size() > 0 else 0.0
 			note.end_beat = note.beat
-			note.angle = float(parts[1]) if parts.size() > 1 else 0.0
+			note.angle = fposmod(float(parts[1]), 360.0) if parts.size() > 1 else 0.0
 			if parts.size() > 2:
 				note.width = float(parts[2])
-			note.center_u = fposmod(note.angle / 360.0, 1.0)
 			note.radius = 26.0
 			if parts.size() > 3:
 				note.radius = float(parts[3])

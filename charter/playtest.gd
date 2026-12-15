@@ -3494,7 +3494,7 @@ func _judge_bell(note: Note, ms: float, beat: float, mouse: Vector2) -> void:
 		_settle(note, "MISS", INF)
 		var missed: Dictionary = _preview.bell_screen(note, beat)
 		if not missed.is_empty():
-			_pulse_at(note.center_u * 360.0, beat, UITheme.RED, "MISS", note.bell_width(), "tap", "", missed["center"])
+			_pulse_at(note.angle, beat, UITheme.RED, "MISS", note.bell_width(), "tap", "", missed["center"])
 		_add_log("MISS Bell #%d @%.0fms" % [note.id, target])
 
 
