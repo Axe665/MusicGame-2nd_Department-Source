@@ -353,7 +353,17 @@ func sync_group_bpm_points(group_id: int, points: Array[TimingPoint]) -> void:
 	timing.sort_points()
 
 
+var _group_bpm_cache: Dictionary = {}
+var _group_bpm_version := -1
+
+
 func group_bpm_points_for(group_id: int) -> Array[TimingPoint]:
+	if _group_bpm_version != version:
+		_group_bpm_cache.clear()
+		_group_bpm_version = version
+	var cached: Variant = _group_bpm_cache.get(group_id)
+	if cached != null:
+		return cached
 	ensure_groups()
 	var raw: Variant = group_bpm_points.get(group_id, [])
 	var result: Array[TimingPoint] = []
@@ -366,6 +376,7 @@ func group_bpm_points_for(group_id: int) -> Array[TimingPoint]:
 	if result.is_empty():
 		result.append(TimingPoint.new(0.0, float(group_data(group_id).get("bpm", timing.bpm_at(0.0))), 4))
 	result.sort_custom(func(a: TimingPoint, b: TimingPoint) -> bool: return a.beat < b.beat)
+	_group_bpm_cache[group_id] = result
 	return result
 
 
