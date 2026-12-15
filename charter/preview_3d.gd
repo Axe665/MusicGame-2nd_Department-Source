@@ -8774,12 +8774,13 @@ func _draw_pulses(canvas: Control) -> void:
 				if scaled:
 					canvas.draw_set_transform(point, 0.0, Vector2(fx_scale, fx_scale))
 				var fx_point := Vector2.ZERO if scaled else point
-				if kind == "path":
+				# MISS 统一走红碎片，即使 Path 头 MISS 也用 Path 字体。
+				if label == "MISS":
+					_draw_fx_miss(canvas, fx_point, color, age)
+				elif kind == "path":
 					_draw_fx_path_head(canvas, fx_point, point, fx_scale, color, age)
 				elif kind == "lock":
 					_draw_fx_lock(canvas, fx_point, point, fx_scale, age, color)
-				elif label == "MISS":
-					_draw_fx_miss(canvas, fx_point, color, age)
 				else:
 					_draw_fx_burst(canvas, fx_point, point, fx_scale, color, age, fx_rank(label),
 						float(pulse.get("fx_sec", FX_BURST_SEC)))
