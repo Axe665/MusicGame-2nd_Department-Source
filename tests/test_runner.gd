@@ -7268,6 +7268,17 @@ func test_storyboard_flip_commands() -> bool:
 	ok(out.contains("P,0,2000,3000,V"), "flip_v writes back as P,V")
 	eq(Storyboard.parse(out).to_osb_text(), out, "flip round trip is idempotent")
 	eq(StoryboardEditor._kind_values(sprite, "flip_h", 500.0), [1.0], "the editor prefills the flip state")
+	# 原谱里 P,0,481,,A 这类省略结束时间：加色从 481ms 起持续生效，不能只在 481ms 生效。
+	var open_text := "[Events]\nSprite,Background,Centre,\"a.png\",320,240\n F,0,0,4000,,1\n P,0,481,,A\n"
+	var open_board := Storyboard.parse(open_text, "t.osb")
+	var open_sprite := open_board.sprites[0] as Storyboard.Sprite
+	ok(not bool(Storyboard.object_state(open_sprite, 100.0, 1.0)["additive"]),
+		"open-ended additive is off before its start")
+	ok(bool(Storyboard.object_state(open_sprite, 1200.0, 1.0)["additive"]),
+		"open-ended additive stays on after its start")
+	var open_out := open_board.to_osb_text()
+	ok(open_out.contains("P,0,481,,A"), "open-ended additive keeps a blank end time")
+	eq(Storyboard.parse(open_out).to_osb_text(), open_out, "open-ended additive round trip is idempotent")
 	return true
 
 
@@ -11898,6 +11909,15 @@ func test_path_zone_granularity() -> bool:
 ## 转谱窗口：一个来源里列出所有难度，能切换，且不碰当前窗口的谱面。
 func test_import_window_set() -> bool:
 	var path := "user://test_import_set.txt"
+	# 测试不能清空真实用户的 user://sets：先快照，收尾只删本次新增的文件/目录。
+	var sets_dir := ProjectSettings.globalize_path("user://sets")
+	var sets_files_before := {}
+	var sets_dirs_before := {}
+	if DirAccess.dir_exists_absolute(sets_dir):
+		for existing in DirAccess.get_files_at(sets_dir):
+			sets_files_before[existing] = true
+		for existing in DirAccess.get_directories_at(sets_dir):
+			sets_dirs_before[existing] = true
 	var text := "&title=Two&wholebpm=120\n&lv_1=3\n&inote_1=(120){4},1,2,3,4,\n&lv_2=9\n&inote_2=(120){4},1,2,3,4,5,6,7,8,\nE\n"
 	var file := FileAccess.open(path, FileAccess.WRITE)
 	if file == null:
@@ -11954,6 +11974,21 @@ func test_import_window_set() -> bool:
 	for cleanup_dir in ["user://sets", out_dir]:
 		var abs_dir := ProjectSettings.globalize_path(cleanup_dir)
 		if not DirAccess.dir_exists_absolute(abs_dir):
+			continue
+		if cleanup_dir == "user://sets":
+			for file_name in DirAccess.get_files_at(abs_dir):
+				if not sets_files_before.has(file_name):
+					DirAccess.remove_absolute(abs_dir.path_join(file_name))
+			for sub_name in DirAccess.get_directories_at(abs_dir):
+				if sets_dirs_before.has(sub_name):
+					continue
+				for file_name in DirAccess.get_files_at(abs_dir.path_join(sub_name)):
+					DirAccess.remove_absolute(abs_dir.path_join(sub_name).path_join(file_name))
+				DirAccess.remove_absolute(abs_dir.path_join(sub_name))
+			if sets_files_before.is_empty() and sets_dirs_before.is_empty() \
+					and DirAccess.get_files_at(abs_dir).is_empty() \
+					and DirAccess.get_directories_at(abs_dir).is_empty():
+				DirAccess.remove_absolute(abs_dir)
 			continue
 		for file_name in DirAccess.get_files_at(abs_dir):
 			DirAccess.remove_absolute(abs_dir.path_join(file_name))

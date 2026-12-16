@@ -60,6 +60,8 @@ class Command:
 	var kind_name := ""
 	var start: float = 0.0
 	var end: float = 0.0
+	## 原文件省略结束时间（如 `P,0,481,,A`）：开关命令持续到 sprite 结束/下一条同类命令。
+	var open_end := false
 	var easing: int = 0
 	var from: Array = []
 	var to: Array = []
@@ -326,7 +328,7 @@ class Sprite:
 				break
 		if active == null:
 			return false
-		return ms <= active.end
+		return active.open_end or ms <= active.end
 
 	## 双分量命令插值（M / V）。
 	func sample_vec2(kind: String, ms: float, fallback: Vector2) -> Vector2:
@@ -427,7 +429,7 @@ class Sprite:
 		var command := command_at_id(id, ms)
 		if command == null:
 			return false
-		return ms >= command.start and ms <= command.end
+		return ms >= command.start and (command.open_end or ms <= command.end)
 
 
 	## 热路径：算出 ms 时刻的状态，原地写进 target。
@@ -475,18 +477,18 @@ class Sprite:
 		var additive := false
 		command = _ones[ADDITIVE]
 		if command != null:
-			additive = ms >= command.start and ms <= command.end
+			additive = ms >= command.start and (command.open_end or ms <= command.end)
 		elif _has_additive:
 			additive = sample_flag_id(ADDITIVE, ms)
 		command = _ones[FLIP_H]
 		if command != null:
-			if ms >= command.start and ms <= command.end:
+			if ms >= command.start and (command.open_end or ms <= command.end):
 				scale.x = -scale.x
 		elif _has_flip_h and sample_flag_id(FLIP_H, ms):
 			scale.x = -scale.x
 		command = _ones[FLIP_V]
 		if command != null:
-			if ms >= command.start and ms <= command.end:
+			if ms >= command.start and (command.open_end or ms <= command.end):
 				scale.y = -scale.y
 		elif _has_flip_v and sample_flag_id(FLIP_V, ms):
 			scale.y = -scale.y
@@ -1245,6 +1247,8 @@ static func _parse_command(parts: PackedStringArray) -> Command:
 	var command := Command.new()
 	command.start = start
 	command.end = end
+	if kind_text == "P" and end_text.is_empty():
+		command.open_end = true
 	command.easing = easing
 	match kind_text:
 		"F":
@@ -1448,7 +1452,8 @@ static func _command_text(command: Command) -> String:
 			flag = "V"
 		_:
 			return ""
-	var head := "%s,%d,%s,%s" % [letter, command.easing, _fmt(command.start), _fmt(command.end)]
+	var end_text := "" if command.open_end else _fmt(command.end)
+	var head := "%s,%d,%s,%s" % [letter, command.easing, _fmt(command.start), end_text]
 	if not flag.is_empty():
 		# osu 的写法是 P,<easing>,<start>,<end>,<A|H|V>；参数在最后一位，
 		# 之前把 A 拼进包头会让重解析读到 parts[4]="1000" 而整条命令消失。
@@ -1708,17 +1713,17 @@ static func object_state(sprite: Sprite, ms: float, alpha: float) -> Dictionary:
 	var additive := false
 	one = sprite._single.get("additive", null)
 	if one != null:
-		additive = ms >= one.start and ms <= one.end
+		additive = ms >= one.start and (one.open_end or ms <= one.end)
 	elif sprite._has_additive:
 		additive = sprite.sample_flag("additive", ms)
 	one = sprite._single.get("flip_h", null)
 	if one != null:
-		if ms >= one.start and ms <= one.end: scale.x = -scale.x
+		if ms >= one.start and (one.open_end or ms <= one.end): scale.x = -scale.x
 	elif sprite._has_flip_h and sprite.sample_flag("flip_h", ms):
 		scale.x = -scale.x
 	one = sprite._single.get("flip_v", null)
 	if one != null:
-		if ms >= one.start and ms <= one.end: scale.y = -scale.y
+		if ms >= one.start and (one.open_end or ms <= one.end): scale.y = -scale.y
 	elif sprite._has_flip_v and sprite.sample_flag("flip_v", ms):
 		scale.y = -scale.y
 	var frame := 0

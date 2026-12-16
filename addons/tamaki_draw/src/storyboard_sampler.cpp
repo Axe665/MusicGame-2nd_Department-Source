@@ -193,6 +193,7 @@ bool TamakiStoryboardSampler::setup(const Array &p_sprites,
 				command.start = cmd->get("start");
 				command.end = cmd->get("end");
 				command.easing = cmd->get("easing");
+				command.open_end = (bool)cmd->get("open_end");
 				Array from = cmd->get("from");
 				Array to = cmd->get("to");
 				command.from_offset = (int)command_values.size();
@@ -538,19 +539,19 @@ void TamakiStoryboardSampler::fill_state(
 	command = (p_sprite.kind_mask & (1u << ADDITIVE)) ? command_at(p_sprite, ADDITIVE, p_ms) : nullptr;
 	if (command != nullptr) {
 		note_command(command, ADDITIVE, true);
-		additive = p_ms >= command->start && p_ms <= command->end;
+		additive = p_ms >= command->start && (command->open_end || p_ms <= command->end);
 	}
 	command = (p_sprite.kind_mask & (1u << FLIP_H)) ? command_at(p_sprite, FLIP_H, p_ms) : nullptr;
 	if (command != nullptr) {
 		note_command(command, FLIP_H, true);
-		if (p_ms >= command->start && p_ms <= command->end) {
+		if (p_ms >= command->start && (command->open_end || p_ms <= command->end)) {
 			scale.x = -scale.x;
 		}
 	}
 	command = (p_sprite.kind_mask & (1u << FLIP_V)) ? command_at(p_sprite, FLIP_V, p_ms) : nullptr;
 	if (command != nullptr) {
 		note_command(command, FLIP_V, true);
-		if (p_ms >= command->start && p_ms <= command->end) {
+		if (p_ms >= command->start && (command->open_end || p_ms <= command->end)) {
 			scale.y = -scale.y;
 		}
 	}
@@ -770,8 +771,9 @@ bool TamakiStoryboardSampler::build_plan(int p_index, double p_ms, double &r_unt
 		if (boolean) {
 			if (p_ms < cmd->start) {
 				boundary = cmd->start;
-			} else if (p_ms <= cmd->end) {
-				boundary = std::nextafter(cmd->end, 1.0e300);
+			} else if (cmd->open_end || p_ms <= cmd->end) {
+				boundary = cmd->open_end ? 1.0e300
+						: std::nextafter(cmd->end, 1.0e300);
 				const double next_start = next_start_of(cmd, kind);
 				if (next_start < boundary) {
 					boundary = next_start;
@@ -885,13 +887,13 @@ bool TamakiStoryboardSampler::build_plan(int p_index, double p_ms, double &r_unt
 				plan.colour_val = sample_colour(*cmd, p_ms);
 				break;
 			case ADDITIVE:
-				plan.additive_val = p_ms >= cmd->start && p_ms <= cmd->end;
+				plan.additive_val = p_ms >= cmd->start && (cmd->open_end || p_ms <= cmd->end);
 				break;
 			case FLIP_H:
-				plan.flip_h_val = p_ms >= cmd->start && p_ms <= cmd->end;
+				plan.flip_h_val = p_ms >= cmd->start && (cmd->open_end || p_ms <= cmd->end);
 				break;
 			case FLIP_V:
-				plan.flip_v_val = p_ms >= cmd->start && p_ms <= cmd->end;
+				plan.flip_v_val = p_ms >= cmd->start && (cmd->open_end || p_ms <= cmd->end);
 				break;
 			default:
 				break;

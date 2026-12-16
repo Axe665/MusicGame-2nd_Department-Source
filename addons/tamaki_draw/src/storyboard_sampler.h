@@ -35,6 +35,8 @@ public:
 		int from_len = 0;
 		int to_offset = 0;
 		int to_len = 0;
+		// P,A/H/V 省略结束时间：从 start 一直生效到 sprite 结束/下一条同类命令。
+		bool open_end = false;
 	};
 
 	struct State {
