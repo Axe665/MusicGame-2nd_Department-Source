@@ -394,6 +394,12 @@ class VisiblePath:
 class PathStroke:
 	var count: int = 0
 	var projection_key: String = ""
+	## 逐帧热路径用的标量投影键：和旧的拼接字符串等价，但不每帧造新 String。
+	var proj_mesh_key: String = ""
+	var proj_view_key: String = ""
+	var proj_size := Vector2.ZERO
+	var proj_note_version: int = -1
+	var proj_ring_version: int = -1
 	var points := PackedVector2Array()
 	var distances := PackedFloat64Array()
 	var cut_version: int = -1
@@ -409,7 +415,11 @@ class PathStroke:
 	var treads: Array = []
 	## 每颗 Path 的静态设置（组透明度、BPM、开始/落下拍…）：只随谱面/流速变，
 	## 不随播放时间变。以前每帧在 _draw_one_path 里重算，1294 音符谱上约 0.06ms。
-	var setup_stamp := ""
+	var setup_stamp_version: int = -1
+	var setup_stamp_note_version: int = -1
+	var setup_stamp_ring_version: int = -1
+	var setup_stamp_flow_scale := -1.0
+	var setup_stamp_fall_ms := -1.0
 	var setup_total := 0.0
 	var setup_group_mul := 1.0
 	var setup_decorative := false
@@ -577,9 +587,27 @@ var _chevron_points := PackedVector2Array()
 var _chevron_tints: PackedColorArray = PackedColorArray()
 var _chevron_groups: Array[Vector2i] = []
 var _path_overlap_samples: Dictionary[Note, PackedVector2Array] = {}
-## 同一帧里 Hold 身体和头尾各算一次扇形；按 note 缓存这一帧的弧点，第二次直接复用。
-var _hold_arc_cache: Dictionary = {}
 ## Hold 整层参数缓冲（身体 / 头尾各一次原生提交）。
+## 本帧可见 Hold 的参数与扇形范围：原地复用，避免每颗 Hold 建 Dictionary。
+var _hold_notes_buf: Array[Note] = []
+var _hold_body_fades := PackedFloat64Array()
+var _hold_cap_fades := PackedFloat64Array()
+var _hold_hide_heads := PackedByteArray()
+var _hold_tints := PackedColorArray()
+var _hold_outer_scales := PackedFloat64Array()
+var _hold_inner_scales := PackedFloat64Array()
+var _hold_geom_outer_from := PackedInt32Array()
+var _hold_geom_inner_from := PackedInt32Array()
+var _hold_geom_len := PackedInt32Array()
+## 整层扇形一次原生采样用的输入缓冲。
+var _hold_arc_starts := PackedFloat64Array()
+var _hold_arc_spans := PackedFloat64Array()
+var _hold_arc_steps := PackedInt32Array()
+var _hold_arc_scales := PackedFloat64Array()
+var _hold_pulls_outer := PackedFloat64Array()
+var _hold_pulls_inner := PackedFloat64Array()
+var _hold_arc_outer_pts := PackedVector2Array()
+var _hold_arc_inner_pts := PackedVector2Array()
 var _hb_inner := PackedVector2Array()
 var _hb_outer := PackedVector2Array()
 var _hb_inner_offsets := PackedInt32Array()
@@ -643,7 +671,16 @@ var _boundary_frame_key := ""
 var _pair_cache_chart: Chart = null
 var _pair_cache_beat := NAN
 var _pair_cache := {}
-var _path_setup_stamp := ""
+var _path_setup_version := -1
+var _path_setup_note_version := -1
+var _path_setup_ring_version := -1
+var _path_setup_flow_scale := NAN
+var _path_setup_fall_ms := NAN
+var _path_proj_mesh_key := ""
+var _path_proj_view_key := ""
+var _path_proj_size := Vector2.ZERO
+var _path_proj_note_version := -1
+var _path_proj_ring_version := -1
 var _path_now_ms := 0.0
 ## 舞萌星星的默认深蓝色，以及重叠时使用的同色系配色。
 const STAR_BLUE := Color(0.22, 0.36, 0.88)
@@ -753,6 +790,9 @@ var _visible_paths_buf: Array[Note] = []
 var _seek_draw_notes: Array[Note] = []
 var _seek_warn_notes: Array[Note] = []
 var _seek_preview_notes: Array[Note] = []
+var _has_seek_chart: Chart = null
+var _has_seek_version: int = -1
+var _has_seek_value: bool = false
 var _path_head_angle: float = 0.0
 
 
@@ -5528,13 +5568,13 @@ func _visible_paths(chart: Chart, beat: float) -> Array[Note]:
 	return visible
 
 
-func _draw_path_trail(canvas: DrawSink, chart: Chart, note: Note, t: float, projection_key: String,
+func _draw_path_trail(canvas: DrawSink, chart: Chart, note: Note, t: float,
 		visible_count: int, trail_accent: Color, count: int, progress: float, trail_dim: float,
 		active: bool) -> void:
 	var stroke: PathStroke = _path_strokes.get(note)
 	if stroke == null:
 		return
-	var runs: Array[PackedVector2Array] = _path_stroke_runs(chart, note, t, projection_key, count)
+	var runs: Array[PackedVector2Array] = _path_stroke_runs_live(chart, note, t, count)
 	var run_offsets := stroke.run_offsets
 	var stroke_total := stroke.run_total
 	var ns := path_head_scale()
@@ -5699,6 +5739,8 @@ func _draw_path_trail(canvas: DrawSink, chart: Chart, note: Note, t: float, proj
 
 func _draw_paths(canvas: DrawSink, chart: Chart, t: float, _pre: float) -> void:
 	var visible: Array[Note] = _visible_paths(chart, t)
+	if visible.is_empty():
+		return
 	# visible 是复用缓冲，比较用的旧集合必须留一份副本，否则永远是同一个数组。
 	if visible != _overlap_paths:
 		_overlap_paths = visible.duplicate()
@@ -5708,8 +5750,6 @@ func _draw_paths(canvas: DrawSink, chart: Chart, t: float, _pre: float) -> void:
 		for note: Note in _path_strokes.keys():
 			if not visible.has(note):
 				_path_strokes.erase(note)
-	if visible.is_empty():
-		return
 	# 接力高亮：还没划完的星里，只有尾判定最早的那条（或几条同时到点）保持全亮。
 	var active_end := INF
 	for note in visible:
@@ -5718,17 +5758,24 @@ func _draw_paths(canvas: DrawSink, chart: Chart, t: float, _pre: float) -> void:
 	var selected_note: Note = null
 	if _app != null and not _app.selected_notes.is_empty():
 		selected_note = _app.get_selected_note()
-	var projection_key: String = "%s|%s|%s|%d|%d" % [_mesh_key(chart, t), _last_view_key, size,
-		chart.note_version, chart.ring_version]
-	_path_setup_stamp = "%d|%d|%d|%.4f|%.4f" % [chart.version, chart.note_version,
-		chart.ring_version, flow_scale, chart.note_fall_ms()]
+	_path_proj_mesh_key = _mesh_key(chart, t)
+	_path_proj_view_key = _last_view_key
+	_path_proj_size = size
+	_path_proj_note_version = chart.note_version
+	_path_proj_ring_version = chart.ring_version
+	_path_setup_version = chart.version
+	_path_setup_note_version = chart.note_version
+	_path_setup_ring_version = chart.ring_version
+	_path_setup_flow_scale = flow_scale
+	_path_setup_fall_ms = chart.note_fall_ms()
 	_path_now_ms = _chart_ms_at(chart, t)
 	# 环心一帧只投一次；以前每条 Path 在自己的分支里各算一遍。
 	var screen_center := project_design(Vector2.ZERO)
 	# 重叠明度档按叠放顺序分配；活跃 Path 永远 0 档（最亮）并最后绘制。
 	var overlap_rank := 0
 	# Draw the active paths last while retaining their relative order and colors.
-	for active_pass: bool in [false, true]:
+	for pass_index in 2:
+		var active_pass := pass_index == 1
 		for i in visible.size():
 			var note: Note = visible[i]
 			var active: bool = t <= note.end_beat and note.end_beat <= active_end + 0.05
@@ -5750,7 +5797,7 @@ func _draw_paths(canvas: DrawSink, chart: Chart, t: float, _pre: float) -> void:
 				# 重叠时非活跃轨迹再压暗一点，活跃那条才不会和等待星糊成一片。
 				dim *= 0.82
 			var selected: bool = selected_note != null and selected_note.id == note.id
-			_draw_one_path(canvas, chart, note, t, projection_key, visible.size(), tint, trail_tint,
+			_draw_one_path(canvas, chart, note, t, visible.size(), tint, trail_tint,
 				dim, active, selected, screen_center)
 
 
@@ -6069,6 +6116,38 @@ func _path_stroke_runs(chart: Chart, note: Note, beat: float, projection_key: St
 		_path_strokes[note] = stroke
 	var count_changed: bool = count != stroke.count
 	var reproject: bool = count_changed or projection_key != stroke.projection_key
+	if reproject:
+		stroke.projection_key = projection_key
+		stroke.endpoints_key = projection_key
+	return _apply_path_stroke(chart, note, beat, count, stroke, count_changed, reproject)
+
+
+func _path_stroke_runs_live(chart: Chart, note: Note, beat: float, count: int) -> Array[PackedVector2Array]:
+	var stroke: PathStroke = _path_strokes.get(note)
+	if stroke == null:
+		stroke = PathStroke.new()
+		_path_strokes[note] = stroke
+	var count_changed: bool = count != stroke.count
+	var reproject: bool = count_changed or not _path_projection_matches(stroke)
+	if reproject:
+		stroke.proj_mesh_key = _path_proj_mesh_key
+		stroke.proj_view_key = _path_proj_view_key
+		stroke.proj_size = _path_proj_size
+		stroke.proj_note_version = _path_proj_note_version
+		stroke.proj_ring_version = _path_proj_ring_version
+	return _apply_path_stroke(chart, note, beat, count, stroke, count_changed, reproject)
+
+
+func _path_projection_matches(stroke: PathStroke) -> bool:
+	return stroke.proj_mesh_key == _path_proj_mesh_key \
+		and stroke.proj_view_key == _path_proj_view_key \
+		and stroke.proj_size == _path_proj_size \
+		and stroke.proj_note_version == _path_proj_note_version \
+		and stroke.proj_ring_version == _path_proj_ring_version
+
+
+func _apply_path_stroke(chart: Chart, note: Note, beat: float, count: int, stroke: PathStroke,
+		count_changed: bool, reproject: bool) -> Array[PackedVector2Array]:
 	var cut_version: int = int(path_cut_versions.get(note.id, 0))
 	var recut: bool = count_changed or cut_version != stroke.cut_version
 	var total: float = note.duration()
@@ -6082,8 +6161,6 @@ func _path_stroke_runs(chart: Chart, note: Note, beat: float, projection_key: St
 		var screen := _path_screen_points(chart, note, rels, beat)
 		for i in count + 1:
 			stroke.points[i] = screen[i] if i < screen.size() else Vector2.INF
-		stroke.projection_key = projection_key
-		stroke.endpoints_key = projection_key
 		stroke.head_screen = stroke.points[0]
 		stroke.tail_screen = stroke.points[count]
 	if recut:
@@ -6203,8 +6280,16 @@ func _prepare_path_stroke(chart: Chart, note: Note) -> PathStroke:
 	if stroke == null:
 		stroke = PathStroke.new()
 		_path_strokes[note] = stroke
-	if stroke.setup_stamp != _path_setup_stamp:
-		stroke.setup_stamp = _path_setup_stamp
+	if stroke.setup_stamp_version != _path_setup_version \
+			or stroke.setup_stamp_note_version != _path_setup_note_version \
+			or stroke.setup_stamp_ring_version != _path_setup_ring_version \
+			or stroke.setup_stamp_flow_scale != _path_setup_flow_scale \
+			or stroke.setup_stamp_fall_ms != _path_setup_fall_ms:
+		stroke.setup_stamp_version = _path_setup_version
+		stroke.setup_stamp_note_version = _path_setup_note_version
+		stroke.setup_stamp_ring_version = _path_setup_ring_version
+		stroke.setup_stamp_flow_scale = _path_setup_flow_scale
+		stroke.setup_stamp_fall_ms = _path_setup_fall_ms
 		stroke.setup_total = note.duration()
 		stroke.setup_group_mul = chart.group_alpha(note.group_id) / 255.0
 		stroke.setup_decorative = not chart.note_enabled(note)
@@ -6219,7 +6304,7 @@ func _prepare_path_stroke(chart: Chart, note: Note) -> PathStroke:
 	return stroke
 
 
-func _draw_one_path(canvas: DrawSink, chart: Chart, note: Note, t: float, projection_key: String,
+func _draw_one_path(canvas: DrawSink, chart: Chart, note: Note, t: float,
 		visible_count: int, accent: Color, trail_accent: Color, dim: float, active: bool,
 		selected: bool, screen_center: Vector2) -> void:
 	var stroke := _prepare_path_stroke(chart, note)
@@ -6248,7 +6333,7 @@ func _draw_one_path(canvas: DrawSink, chart: Chart, note: Note, t: float, projec
 	var trail_dim := dim * trail_fade * end_fade
 	if trail_fade > 0.001 and end_fade > 0.0:
 		var count: int = clampi(int(total * 12.0), 28, 64) if visible_count >= 4 else clampi(int(total * 18.0), 40, 96)
-		_draw_path_trail(canvas, chart, note, t, projection_key, visible_count, trail_accent,
+		_draw_path_trail(canvas, chart, note, t, visible_count, trail_accent,
 			count, progress, trail_dim, active)
 	if selected and trail_on:
 		# 中间判定点只在选中时绘制，避免多星星铺满采样点拖慢编辑器。
@@ -6280,7 +6365,7 @@ func _draw_one_path(canvas: DrawSink, chart: Chart, note: Note, t: float, projec
 	# 环上固定的落点（圆的中心）和滑动终点。
 	var ring_head: Vector2
 	var tail: Vector2
-	if stroke.endpoints_key == projection_key and stroke.count > 0:
+	if stroke.count > 0 and _path_projection_matches(stroke):
 		ring_head = stroke.head_screen
 		tail = stroke.tail_screen
 	else:
@@ -6939,104 +7024,51 @@ func _draw_hold_cap_band(canvas: DrawSink, band_a: Vector2, band_b: Vector2, fad
 		Color(1, 1, 0.94, 0.45 * a), band_w * 0.18, false)
 
 
-func _draw_hold_sector(canvas: DrawSink, chart: Chart, note: Note, t: float, pre: float, fade: float, hide_head: bool = false, tint: Color = UITheme.GOLD, part: int = 0, highlight: bool = false) -> void:
-	# 直长条 = 一个从圆心张开的扇形。整根条按**同一个径向速度**往判定环落：
-	# 头部（外缘）在 pre 拍内从圆心走到环上，尾部（内缘）晚 duration 拍跟随，
-	# 所以看起来是匀速下落，而不是"先快速长出来再慢慢收"。
-	# part 0 = 身体，1 = 头/尾/高亮；分两遍画，同角度的 Hold 头永远压在身体上层。
-	var st := _hold_static(chart, note)
-	var width := st.hold_width
-	var half := st.hold_half
-	var steps := st.hold_steps
-	var duration := st.hold_duration
-	var head_start := st.spawn_beat
-	var read := st.hold_read
-	# 视觉头和尾都要跟判定带一样吃 hs；否则 HS≠1 的导入谱上，头会画在判定位置后面。
-	var speed := st.speed
-	var outer_scale := clampf((t - head_start) / read * speed, 0.0, 1.0)
-	var inner_scale := clampf((t - note.beat - duration + read) / read * speed, 0.0, 1.0)
-	# 尾端压到环上（inner_scale 到 1）后不再返回：退化成零宽的最后一帧要留着，
-	# 让尾端光带停在环上淡出，而不是当帧消失。
-	if outer_scale <= 0.005:
+## 直长条 = 一个从圆心张开的扇形。整根条按**同一个径向速度**往判定环落：
+## 头部（外缘）在 pre 拍内从圆心走到环上，尾部（内缘）晚 duration 拍跟随，
+## 所以看起来是匀速下落，而不是"先快速长出来再慢慢收"。
+## part 0 = 身体，1 = 头/尾/高亮；分两遍画，同角度的 Hold 头永远压在身体上层。
+func _draw_hold_sector(canvas: DrawSink, fade: float, hide_head: bool, tint: Color, part: int,
+		highlight: bool, inner_scale: float, outer_from: int, inner_from: int, geom_len: int,
+		body_prefilled: bool) -> void:
+	if geom_len < 2:
 		return
-	var outer := PackedVector2Array()
-	var inner := PackedVector2Array()
-	var cached: Dictionary = _hold_arc_cache.get(note.id, {})
-	if not cached.is_empty() and is_equal_approx(float(cached["t"]), t) \
-			and is_equal_approx(float(cached["outer"]), outer_scale) \
-			and is_equal_approx(float(cached["inner"]), inner_scale):
-		outer = cached["points_outer"]
-		inner = cached["points_inner"]
-	else:
-		if _ring_arc_ready(chart, t):
-			# 外缘 + 内缘一次采样；split=false 时缺口点跳过、各保持一段。
-			var layer := NativeDraw.arc_runs_layer(_fx_table_points, _fx_table_gaps,
-				PackedFloat64Array([note.angle - half, note.angle - half]),
-				PackedFloat64Array([width, width]), PackedInt32Array([steps, steps]),
-				PackedFloat64Array([1.0, 1.0]),
-				PackedFloat64Array([outer_scale, inner_scale]), false,
-				_ring_root.transform, _camera.get_camera_transform(),
-				_camera.get_camera_projection(),
-				_camera.get_viewport().get_visible_rect().size)
-			if not layer.is_empty():
-				var lpts: PackedVector2Array = layer["points"]
-				var loffs: PackedInt32Array = layer["offsets"]
-				var lruns: PackedInt32Array = layer["runs"]
-				for r in lruns.size():
-					if loffs[r + 1] - loffs[r] < 2:
-						continue
-					if lruns[r] == 0:
-						outer = lpts.slice(loffs[r], loffs[r + 1])
-					else:
-						inner = lpts.slice(loffs[r], loffs[r + 1])
-		if outer.is_empty():
-			outer = PackedVector2Array()
-			inner = PackedVector2Array()
-			var center := project_design(Vector2.ZERO)
-			for i in steps + 1:
-				var angle := note.angle - half + width * float(i) / float(steps)
-				var data := _boundary_point(chart, fposmod(angle, 360.0) / 360.0, t)
-				if bool(data.get("gap", false)):
-					continue
-				var edge := project_design(data.point)
-				outer.append(center.lerp(edge, outer_scale))
-				inner.append(center.lerp(edge, inner_scale))
-		_hold_arc_cache[note.id] = {"t": t, "outer": outer_scale, "inner": inner_scale,
-			"points_outer": outer, "points_inner": inner}
-	if outer.size() < 2:
-		return
-	if canvas.atlas.size() > 0 and inner.size() >= 2:
+	var outer_pts := _hold_arc_outer_pts
+	var inner_pts := _hold_arc_inner_pts
+	if canvas.atlas.size() > 0:
 		if part == 0:
 			var body_color := Color(tint.r, tint.g, tint.b, fade)
-			var tail := inner.size() > 1 and inner_scale > 0.002
+			var tail := geom_len > 1 and inner_scale > 0.002
 			var tail_alpha := lerpf(0.35, 1.0, clampf(inner_scale, 0.0, 1.0)) if tail else 0.0
-			_hb_inner.append_array(inner)
-			_hb_inner_offsets.append(_hb_inner.size())
-			_hb_outer.append_array(outer)
-			_hb_outer_offsets.append(_hb_outer.size())
+			if not body_prefilled:
+				_hb_inner.append_array(inner_pts.slice(inner_from, inner_from + geom_len))
+				_hb_inner_offsets.append(_hb_inner.size())
+				_hb_outer.append_array(outer_pts.slice(outer_from, outer_from + geom_len))
+				_hb_outer_offsets.append(_hb_outer.size())
 			_hb_body_colors.append(body_color)
 			_hb_outer_white.append(Color(1, 1, 1, 0.72 * fade))
 			_hb_outer_tint.append(Color(tint.r, tint.g, tint.b, 0.95 * fade))
 			_hb_inner_tint.append(Color(tint.r, tint.g, tint.b, tail_alpha * fade))
 			_hb_inner_white.append(Color(1, 1, 1, 0.28 * tail_alpha * fade))
 			_hb_has_tail.append(1 if tail else 0)
-			var edge := outer.size() == inner.size() and outer.size() > 1
 			_hb_edge_colors.append(Color(1, 1, 1, 0.30 * fade))
-			_hb_has_edge.append(1 if edge else 0)
+			_hb_has_edge.append(1 if geom_len > 1 else 0)
 			return
-		if outer.size() > 1 and not hide_head:
-			_hc_a.append(outer[0])
-			_hc_b.append(outer[outer.size() - 1])
+		if not hide_head:
+			_hc_a.append(outer_pts[outer_from])
+			_hc_b.append(outer_pts[outer_from + geom_len - 1])
 			_hc_fade.append(fade)
 			_hc_tint.append(tint)
 			_hc_highlight.append(1 if highlight else 0)
-		if inner.size() > 1 and inner_scale > 0.002:
-			_hc_a.append(inner[0])
-			_hc_b.append(inner[inner.size() - 1])
+		if inner_scale > 0.002:
+			_hc_a.append(inner_pts[inner_from])
+			_hc_b.append(inner_pts[inner_from + geom_len - 1])
 			_hc_fade.append(fade * HOLD_TAIL_CAP_STRENGTH)
 			_hc_tint.append(tint)
 			_hc_highlight.append(0)
 		return
+	var outer := outer_pts.slice(outer_from, outer_from + geom_len)
+	var inner := inner_pts.slice(inner_from, inner_from + geom_len)
 	if part == 0:
 		# 身体是一张内暗外亮的横截面贴图，一条三角带画完；颜色和淡出走顶点色。
 		var body_color := Color(tint.r, tint.g, tint.b, fade)
@@ -7118,7 +7150,6 @@ static func hold_stack_alpha(lead_beats: float, pre_beats: float) -> float:
 
 
 func _draw_holds(canvas: DrawSink, chart: Chart, t: float, pre: float) -> void:
-	_hold_arc_cache.clear()
 	_hb_inner.resize(0)
 	_hb_outer.resize(0)
 	_hb_inner_offsets.resize(0)
@@ -7138,25 +7169,37 @@ func _draw_holds(canvas: DrawSink, chart: Chart, t: float, pre: float) -> void:
 	_hc_fade.resize(0)
 	_hc_tint.clear()
 	_hc_highlight.clear()
-	var ns := _note_scale()
-	var visible: Array[Note] = []
+	_hold_notes_buf.clear()
+	_hold_body_fades.clear()
+	_hold_cap_fades.clear()
+	_hold_hide_heads.clear()
+	_hold_tints.clear()
+	_hold_outer_scales.clear()
+	_hold_inner_scales.clear()
+	_hold_geom_outer_from.clear()
+	_hold_geom_inner_from.clear()
+	_hold_geom_len.clear()
+	_hold_arc_starts.clear()
+	_hold_arc_spans.clear()
+	_hold_arc_steps.clear()
+	_hold_arc_scales.clear()
+	_hold_pulls_outer.clear()
+	_hold_pulls_inner.clear()
 	# 回溯窗口按真实最长音符算：写死 128 拍会白扫上千颗短音符。
 	var back := pre * _max_group_speed_ratio(chart)
 	# 按拍降序遍历排序缓存（等价于旧的 sort_custom，但不再每帧排序）。
 	var slice := _notes_slice(chart, t - back - chart.max_note_length_beats(), t + pre + 0.3)
 	var cache := _sorted_notes_cache
+	var notes := _hold_notes_buf
+	var next_id := -1
+	var next_lead := INF
 	for i in range(slice.y - 1, slice.x - 1, -1):
 		var note: Note = cache[i]
 		if note.type != "hold":
 			continue
 		var st := _hold_static(chart, note)
-		if t >= st.spawn_beat and t <= note.end_beat + maxf(0.3, st.end_fade):
-			visible.append(note)
-	var draw: Dictionary = {}
-	var next_id := -1
-	var next_lead := INF
-	for note in visible:
-		var st := _hold_static(chart, note)
+		if t < st.spawn_beat or t > note.end_beat + maxf(0.3, st.end_fade):
+			continue
 		var state := note_state(note.id)
 		var tint := st.tint
 		var group_mul := chart.group_alpha(note.group_id) / 255.0
@@ -7178,35 +7221,129 @@ func _draw_holds(canvas: DrawSink, chart: Chart, t: float, pre: float) -> void:
 		var hide_head := state == "holding" or state == "slip" or t >= note.end_beat
 		var lead := note.beat - t
 		var depth := hold_stack_alpha(lead, pre)
-		draw[note.id] = {
-			"fade": fade, "hide_head": hide_head, "tint": tint,
-			"body_fade": fade * depth,
-			"cap_fade": fade * lerpf(1.0, 0.85, clampf(lead / maxf(0.5, pre * 2.0), 0.0, 1.0)),
-		}
 		if lead >= -0.02 and lead < next_lead:
 			next_lead = lead
 			next_id = note.id
-	# 身体按 beat 降序：先到的最后画，叠在上面；后到的整体更淡。
-	for note in visible:
-		var d: Dictionary = draw.get(note.id, {})
-		if d.is_empty():
+		# 视觉头和尾都要跟判定带一样吃 hs；否则 HS≠1 的导入谱上，头会画在判定位置后面。
+		var outer_scale := clampf((t - st.spawn_beat) / st.hold_read * st.speed, 0.0, 1.0)
+		if outer_scale <= 0.005:
 			continue
-		_draw_hold_sector(canvas, chart, note, t, pre, float(d["body_fade"]), bool(d["hide_head"]), d["tint"], 0, false)
+		var inner_scale := clampf((t - note.beat - st.hold_duration + st.hold_read) / st.hold_read * st.speed, 0.0, 1.0)
+		notes.append(note)
+		_hold_body_fades.append(fade * depth)
+		_hold_cap_fades.append(fade * lerpf(1.0, 0.85, clampf(lead / maxf(0.5, pre * 2.0), 0.0, 1.0)))
+		_hold_hide_heads.append(1 if hide_head else 0)
+		_hold_tints.append(tint)
+		_hold_outer_scales.append(outer_scale)
+		_hold_inner_scales.append(inner_scale)
+		_hold_geom_outer_from.append(0)
+		_hold_geom_inner_from.append(0)
+		_hold_geom_len.append(0)
+		_hold_arc_starts.append(note.angle - st.hold_half)
+		_hold_arc_spans.append(st.hold_width)
+		_hold_arc_steps.append(st.hold_steps)
+		_hold_arc_scales.append(1.0)
+		_hold_pulls_outer.append(outer_scale)
+		_hold_pulls_inner.append(inner_scale)
+	var count := notes.size()
+	if count == 0:
+		return
+	var outer_pts := PackedVector2Array()
+	var inner_pts := PackedVector2Array()
+	var outer_offsets := PackedInt32Array()
+	var inner_offsets := PackedInt32Array()
+	var prefilled := false
+	if _ring_arc_ready(chart, t):
+		# 整层外缘/内缘各一次采样；split=false 时缺口点跳过、各保持一段。
+		var ring_xform := _ring_root.transform
+		var cam_xform := _camera.get_camera_transform()
+		var cam_proj := _camera.get_camera_projection()
+		var view_size := _camera.get_viewport().get_visible_rect().size
+		var outer_layer := NativeDraw.arc_runs_layer(_fx_table_points, _fx_table_gaps,
+			_hold_arc_starts, _hold_arc_spans, _hold_arc_steps, _hold_arc_scales,
+			_hold_pulls_outer, false, ring_xform, cam_xform, cam_proj, view_size)
+		if not outer_layer.is_empty():
+			var inner_layer := NativeDraw.arc_runs_layer(_fx_table_points, _fx_table_gaps,
+				_hold_arc_starts, _hold_arc_spans, _hold_arc_steps, _hold_arc_scales,
+				_hold_pulls_inner, false, ring_xform, cam_xform, cam_proj, view_size)
+			if not inner_layer.is_empty():
+				outer_pts = outer_layer["points"]
+				outer_offsets = outer_layer["offsets"]
+				var oruns: PackedInt32Array = outer_layer["runs"]
+				inner_pts = inner_layer["points"]
+				inner_offsets = inner_layer["offsets"]
+				var iruns: PackedInt32Array = inner_layer["runs"]
+				for r in oruns.size():
+					var e := oruns[r]
+					if e < count:
+						_hold_geom_outer_from[e] = outer_offsets[r]
+				for r in iruns.size():
+					var e := iruns[r]
+					if e < count:
+						_hold_geom_inner_from[e] = inner_offsets[r]
+				var aligned := oruns.size() == count and iruns.size() == count
+				if aligned:
+					for r in count:
+						if oruns[r] != r or iruns[r] != r:
+							aligned = false
+							break
+				if aligned:
+					for r in count:
+						_hold_geom_len[r] = outer_offsets[r + 1] - outer_offsets[r]
+					prefilled = true
+				else:
+					for r in oruns.size():
+						var e := oruns[r]
+						if e < count:
+							_hold_geom_len[e] = outer_offsets[r + 1] - outer_offsets[r]
+	# 个别缺口/无效元素走逐颗回退，几何追加到同一份点阵末尾。
+	for e in count:
+		if _hold_geom_len[e] < 2:
+			var note := notes[e]
+			var st := _hold_static(chart, note)
+			var fallback_outer := PackedVector2Array()
+			var fallback_inner := PackedVector2Array()
+			var center := project_design(Vector2.ZERO)
+			for j in st.hold_steps + 1:
+				var angle := note.angle - st.hold_half + st.hold_width * float(j) / float(st.hold_steps)
+				var data := _boundary_point(chart, fposmod(angle, 360.0) / 360.0, t)
+				if bool(data.get("gap", false)):
+					continue
+				var edge := project_design(data.point)
+				fallback_outer.append(center.lerp(edge, _hold_outer_scales[e]))
+				fallback_inner.append(center.lerp(edge, _hold_inner_scales[e]))
+			_hold_geom_outer_from[e] = outer_pts.size()
+			outer_pts.append_array(fallback_outer)
+			_hold_geom_inner_from[e] = inner_pts.size()
+			inner_pts.append_array(fallback_inner)
+			_hold_geom_len[e] = fallback_outer.size()
+	_hold_arc_outer_pts = outer_pts
+	_hold_arc_inner_pts = inner_pts
+	if prefilled:
+		_hb_inner = inner_pts
+		_hb_outer = outer_pts
+		_hb_inner_offsets = inner_offsets
+		_hb_outer_offsets = outer_offsets
+	# 身体按 beat 降序：先到的最后画，叠在上面；后到的整体更淡。
+	for idx in count:
+		_draw_hold_sector(canvas, _hold_body_fades[idx], _hold_hide_heads[idx] != 0,
+			_hold_tints[idx], 0, false, _hold_inner_scales[idx],
+			_hold_geom_outer_from[idx], _hold_geom_inner_from[idx], _hold_geom_len[idx], prefilled)
 	if _hb_outer_offsets.size() > 1:
 		canvas.hold_body_layer(_hb_inner, _hb_inner_offsets, _hb_outer, _hb_outer_offsets,
 			_hb_body_colors, _hb_outer_white, _hb_outer_tint, _hb_inner_tint,
 			_hb_inner_white, _hb_edge_colors, _hb_has_tail, _hb_has_edge, "hold_grad")
 	# 头/尾/按住标记统一最后画：同角度叠在一起时，每个 Hold 的头都看得见。
-	for note in visible:
-		var d: Dictionary = draw.get(note.id, {})
-		if d.is_empty():
-			continue
-		_draw_hold_sector(canvas, chart, note, t, pre, float(d["cap_fade"]), bool(d["hide_head"]), d["tint"], 1, note.id == next_id)
+	for idx in count:
+		_draw_hold_sector(canvas, _hold_cap_fades[idx], _hold_hide_heads[idx] != 0,
+			_hold_tints[idx], 1, notes[idx].id == next_id, _hold_inner_scales[idx],
+			_hold_geom_outer_from[idx], _hold_geom_inner_from[idx], _hold_geom_len[idx], false)
 	if not _hc_a.is_empty():
-		var band_w := 16.0 * _note_scale()
-		var edge := 6.0 * _note_scale() * 0.5
+		var ns := _note_scale()
+		var band_w := 16.0 * ns
+		var edge := 6.0 * ns * 0.5
 		canvas.hold_cap_layer(_hc_a, _hc_b, _hc_fade, _hc_tint, _hc_highlight, band_w,
-			NoteSkin.hold_cap_outer(band_w, edge), _note_scale())
+			NoteSkin.hold_cap_outer(band_w, edge), ns)
 
 
 func _draw_notes(canvas: DrawSink, chart: Chart, t: float, pre: float) -> void:
@@ -7605,6 +7742,8 @@ static func ease_out_cubic(x: float) -> float:
 
 
 func _draw_seeks(canvas: Control, chart: Chart, t: float) -> void:
+	if not _chart_has_seek(chart):
+		return
 	var now_ms: float = chart.timing.beat_to_chart_ms(t)
 	_draw_seek_warnings(canvas, _seek_warnings(chart, t, now_ms))
 	var cursor: Vector2 = auto_cursor if auto_cursor.is_finite() else mouse_screen
@@ -7649,6 +7788,20 @@ func _draw_seeks(canvas: Control, chart: Chart, t: float) -> void:
 			if armed.size() >= 2:
 				canvas.draw_polyline(armed, Color(1, 1, 1, 0.30 * fade), 20.0 * size, true)
 				canvas.draw_polyline(armed, Color(color.lightened(0.55), 0.95 * fade), 2.6 * size, true)
+
+
+func _chart_has_seek(chart: Chart) -> bool:
+	if chart == _has_seek_chart and chart.note_version == _has_seek_version:
+		return _has_seek_value
+	var found := false
+	for note in chart.notes:
+		if note.type == "seek":
+			found = true
+			break
+	_has_seek_chart = chart
+	_has_seek_version = chart.note_version
+	_has_seek_value = found
+	return found
 
 
 ## 预告段：音符长出前一小节就把判定弧亮起来，亮度按余弦呼吸（最暗时留一层淡影，不熄灭）。
@@ -8140,7 +8293,7 @@ func _anim_ms() -> float:
 	var chart := get_chart()
 	if chart == null:
 		return 0.0
-	return chart.timing.beat_to_chart_ms(get_time_beat())
+	return _chart_ms_at(chart, get_time_beat())
 
 
 func request_redraw() -> void:
@@ -8461,6 +8614,8 @@ static func path_pop_scale(age: float, sec: float = NOTE_POP_SEC) -> float:
 
 ## Path 头/尾爆点画在 Path 层最前面：整颗星头/尾环放大 2.2×，随后画的本体压在上面。
 func _draw_path_head_pops(canvas: DrawSink) -> void:
+	if _note_pops.is_empty():
+		return
 	var beat_now := get_time_beat()
 	for pop in _note_pops:
 		var kind := String(pop.get("kind", ""))
@@ -8694,7 +8849,7 @@ static func judge_label_visible(label: String, filter: String) -> bool:
 
 ## 判定字/命中特效跟随当前环倾斜、形变和投影；没有 follow 的旧脉冲仍用命中瞬间的位置。
 func _follow_point(entry: Dictionary, beat: float) -> Vector2:
-	var follow: Variant = entry.get("follow", {})
+	var follow: Variant = entry.get("follow")
 	if follow is Dictionary:
 		var data := follow as Dictionary
 		var chart := get_chart()
@@ -8721,11 +8876,14 @@ func _follow_point(entry: Dictionary, beat: float) -> Vector2:
 				var center := project_design(Vector2.ZERO)
 				if _valid_point(center):
 					return center
-	var fallback: Vector2 = entry.get("pos", entry.get("point", Vector2.INF))
-	return fallback
+	if entry.has("pos"):
+		return entry["pos"]
+	return entry.get("point", Vector2.INF)
 
 
 func _draw_pulses(canvas: Control) -> void:
+	if _pulses.is_empty():
+		return
 	# 判定字位置（试玩可切）：跟音符 / 环内 / 环外 / 屏幕中心 / 关。
 	var judge_mode := "note"
 	var judge_filter := "all"
@@ -8743,14 +8901,22 @@ func _draw_pulses(canvas: Control) -> void:
 	# 判定字永远单独绘制，不跟特效预算一起消失。
 	var hit_fx_total := 0
 	for other in _pulses:
-		if is_hit_fx_pulse(other):
+		if String(other.get("kind", "tap")) != "lock" \
+				and not String(other.get("label", "")).is_empty():
 			hit_fx_total += 1
 	var crowded := fx_budget != "full" or hit_fx_total > 6
 	var remaining_hit_fx := hit_fx_total
 	var beat_now := get_time_beat()
+	var height_scale := clampf(canvas.size.y / 900.0, 0.8, 1.8)
+	var hud_scale := clampf(float(hud_options.get("scale", 100)) / 100.0, 0.5, 2.0)
+	var judge_base := 26.0 * height_scale * hud_scale
+	var detail_size := int(round(12.0 * height_scale)) if playtest_mode else 12
+	var bold_font := UITheme.bold_font()
 	for index in _pulses.size():
 		var pulse: Dictionary = _pulses[index]
-		var hit_fx := is_hit_fx_pulse(pulse)
+		var kind := String(pulse.get("kind", "tap"))
+		var label := String(pulse.get("label", ""))
+		var hit_fx := kind != "lock" and not label.is_empty()
 		if hit_fx:
 			remaining_hit_fx -= 1
 		var age := float(pulse.get("age", 0.0))
@@ -8759,12 +8925,11 @@ func _draw_pulses(canvas: Control) -> void:
 		if not _valid_point(point):
 			continue
 		var color: Color = pulse["color"]
-		var kind := String(pulse.get("kind", "tap"))
-		var label := String(pulse.get("label", ""))
 		# 星头和锁定环是功能性提示，不受「命中特效」三档影响；Seek 和其它音符一样。
-		var own_fx := kind in ["path", "lock"]
+		var own_fx := kind == "path" or kind == "lock"
 		# 「PERFECT 特效」关掉时，PERFECT 命中只留判定字。
-		var perfect_burst := label in ["CRITICAL", "PERFECT", "FULL"] and not show_perfect_fx and not own_fx
+		var perfect_burst := (label == "CRITICAL" or label == "PERFECT" or label == "FULL") \
+			and not show_perfect_fx and not own_fx
 		if (fx_budget != "off" or own_fx) and not perfect_burst:
 			if not own_fx and crowded and remaining_hit_fx >= 6:
 				canvas.draw_arc(point, 16.0 + age * 30.0, 0.0, TAU, 16, Color(color.r, color.g, color.b, 0.5 * alpha), 2.0, false)
@@ -8798,18 +8963,14 @@ func _draw_pulses(canvas: Control) -> void:
 		var detail_alpha := 0.72 * alpha
 		var outline_alpha := 0.55 * alpha
 		# 街机判定字：26px 基准（900 高），随 HUD 缩放；命中 0.1s 内从 1.25 倍缩回原大。
-		var hud_scale := clampf(float(hud_options.get("scale", 100)) / 100.0, 0.5, 2.0)
-		var judge_base := 26.0 * clampf(canvas.size.y / 900.0, 0.8, 1.8) * hud_scale
 		var font_size := int(round(judge_base * (1.0 + 0.25 * clampf(1.0 - age / 0.10, 0.0, 1.0))))
-		var detail_size := int(round(12.0 * clampf(canvas.size.y / 900.0, 0.8, 1.8))) if playtest_mode else 12
 		var outline_size := 6
 		if kind == "path":
 			# Path 保留专用字号；落点规则和 Tap/Hold/Bell/Anchor 完全一致。
 			font_size = _path_label_font_size()
 			outline_size = maxi(4, int(font_size * 0.24))
 		var main_key := "j:%s|%d|%d" % [label, font_size, outline_size]
-		var main_width := float(_judge_text_entry(main_key, label, UITheme.bold_font(),
-			font_size)[2])
+		var main_width := float(_judge_text_entry(main_key, label, bold_font, font_size)[2])
 		var detail_key := ""
 		var detail_width := 0.0
 		if not detail.is_empty():
@@ -8830,7 +8991,7 @@ func _draw_pulses(canvas: Control) -> void:
 		elif judge_mode == "off":
 			continue
 		_draw_cached_line(canvas, main_key, label,
-			UITheme.bold_font(), font_size, pos, Color(color.r, color.g, color.b, label_alpha),
+			bold_font, font_size, pos, Color(color.r, color.g, color.b, label_alpha),
 			outline_size, Color(0, 0, 0, outline_alpha))
 		# FAST / LATE 提示：判定反馈不清时，把偏差方向直接写在判定字下面。
 		if not detail.is_empty():
