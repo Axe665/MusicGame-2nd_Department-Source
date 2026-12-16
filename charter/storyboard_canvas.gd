@@ -39,6 +39,16 @@ var _normal_items: Dictionary = {}
 var _additive_items: Dictionary = {}
 var _texture_generation: int = -1
 var _texture_keepalive_ms: int = -500
+var _native_board: Storyboard = null
+var _native_structure_version := -1
+var _native_use_native := false
+var _native_ready := false
+var _native_paths := PackedStringArray()
+var _native_textures: Array = []
+var _native_sizes := PackedVector2Array()
+var _native_boost := PackedFloat64Array()
+var _native_tex_generation := -1
+var _native_layer_indices: Dictionary = {}
 var _fit_pending: Dictionary = {}
 var _fit_texture_sizes: Dictionary[String, Vector2] = {}
 var _fit_ms: float = 0.0
@@ -249,6 +259,7 @@ func set_board(value: Storyboard, path: String) -> void:
 	_index_of.clear()
 	_wide_cache = -1
 	_items = []
+	_reset_native()
 	_fit_pending.clear()
 	_fit_texture_sizes.clear()
 	_bounds_valid = false
@@ -302,6 +313,109 @@ func _texture(full: String) -> Texture2D:
 	return Preview3D.storyboard_texture(full)
 
 
+func _reset_native() -> void:
+	_native_board = null
+	_native_structure_version = -1
+	_native_use_native = false
+	_native_ready = false
+	_native_paths = PackedStringArray()
+	_native_textures.clear()
+	_native_sizes = PackedVector2Array()
+	_native_boost = PackedFloat64Array()
+	_native_tex_generation = -1
+	_native_layer_indices.clear()
+
+
+## 原生直绘就绪：只有结构变化/首次打开才重建素材与图层索引；
+## 拖拽命令走 invalidate_sprite() 不会递增 structure_version。
+func _ensure_native_layout() -> bool:
+	if board == null or dir.is_empty() or not board.use_native:
+		if _native_use_native or _native_board != board:
+			_reset_native()
+			_native_board = board
+			_native_structure_version = board.structure_version if board != null else -1
+		return false
+	if _native_board == board and _native_structure_version == board.structure_version \
+			and _native_use_native:
+		return _native_ready
+	_reset_native()
+	_native_board = board
+	_native_structure_version = board.structure_version
+	_native_use_native = true
+	if not board.has_native_draw() or not board.has_native_pick():
+		return false
+	var refs := board.texture_paths()
+	_native_paths.resize(refs.size())
+	for i in refs.size():
+		_native_paths[i] = Preview3D.storyboard_asset_path(dir, refs[i])
+	var buckets: Dictionary = {}
+	for i in board.sprites.size():
+		var layer_name: String = (board.sprites[i] as Storyboard.Sprite).layer
+		if not buckets.has(layer_name):
+			buckets[layer_name] = []
+		(buckets[layer_name] as Array).append(i)
+	for layer_name in buckets:
+		_native_layer_indices[layer_name] = PackedInt32Array(buckets[layer_name])
+	_native_ready = true
+	return true
+
+
+func _refresh_native_textures() -> bool:
+	if not _native_ready:
+		return false
+	if _native_tex_generation == Preview3D._tex_generation:
+		return true
+	_native_tex_generation = Preview3D._tex_generation
+	_native_textures.clear()
+	_native_sizes.resize(_native_paths.size())
+	_native_boost.resize(_native_paths.size())
+	for i in _native_paths.size():
+		var texture: Texture2D = Preview3D.storyboard_texture(_native_paths[i], false)
+		_native_textures.append(texture)
+		_native_sizes[i] = texture.get_size() if texture != null else Vector2.ZERO
+		_native_boost[i] = float(Preview3D._tex_boost.get(_native_paths[i], 1.0))
+	if not board.set_textures(_native_textures, _native_sizes, _native_boost, _native_tex_generation):
+		_native_tex_generation = -1
+		return false
+	return true
+
+
+func _native_draw_ready() -> bool:
+	return _ensure_native_layout() and _refresh_native_textures()
+
+
+func _hidden_layer_mask(include_locked: bool = false) -> int:
+	var mask := 0
+	for i in Storyboard.LAYERS.size():
+		var layer: String = Storyboard.LAYERS[i]
+		if hidden_layers.has(layer) or (include_locked and locked_layers.has(layer)):
+			mask |= 1 << i
+	return mask
+
+
+func _native_selected_geometry(index: int, layout: Dictionary) -> Dictionary:
+	if board == null or index < 0 or index >= board.sprites.size():
+		return {}
+	var state := board.sample_sprite(index, playhead_ms)
+	if state.is_empty():
+		return {}
+	var sprite := board.sprites[index] as Storyboard.Sprite
+	var full := Preview3D.storyboard_asset_path(dir, sprite.path)
+	var texture := _texture(full)
+	if texture == null:
+		return {}
+	var sprite_size := Vector2(texture.get_width(), texture.get_height())
+	var scale: float = layout["scale"]
+	var offset: Vector2 = layout["offset"]
+	return {
+		"pos": offset + (state["pos"] as Vector2) * scale,
+		"scale": (state["scale"] as Vector2) * scale * float(Preview3D._tex_boost.get(full, 1.0)),
+		"rotation": deg_to_rad(float(state["rotation"])),
+		"size": sprite_size,
+		"anchor": Preview3D._storyboard_anchor(sprite.origin, sprite_size),
+	}
+
+
 func _remember_fit_texture_size(full: String) -> void:
 	var texture: Texture2D = _texture(full)
 	# 保存设计尺寸，让贴图在其他异步加载完成前也可以被缓存淘汰。
@@ -315,9 +429,15 @@ func _process(_delta: float) -> void:
 	var now: int = Time.get_ticks_msec()
 	if now - _texture_keepalive_ms >= 500:
 		_texture_keepalive_ms = now
-		for item in _items:
-			if not hidden_layers.has(String(item["layer"])):
-				Preview3D.keep_storyboard_texture(Preview3D.storyboard_asset_path(dir, String(item["path"])), now)
+		if _ensure_native_layout() and board.has_native_pick():
+			var slots := board.visible_texture_indices(playhead_ms, hidden_layers)
+			for slot in slots:
+				if slot >= 0 and slot < _native_paths.size():
+					Preview3D.keep_storyboard_texture(_native_paths[slot], now)
+		else:
+			for item in _items:
+				if not hidden_layers.has(String(item["layer"])):
+					Preview3D.keep_storyboard_texture(Preview3D.storyboard_asset_path(dir, String(item["path"])), now)
 	Preview3D.pump_storyboard_textures()
 	if _texture_generation != Preview3D._tex_generation:
 		_texture_generation = Preview3D._tex_generation
@@ -384,13 +504,8 @@ func _draw() -> void:
 			while y <= y1 + 0.5:
 				draw_line(Vector2(x0, y), Vector2(x1, y), grid_colour, 1.0)
 				y += step
-	_items = board.sample(playhead_ms)
-	for item in _items:
-		var layer: String = item["layer"]
-		var layers: Dictionary = _additive_items if bool(item.get("additive", false)) else _normal_items
-		if not layers.has(layer):
-			layers[layer] = []
-		(layers[layer] as Array).append(item)
+	if not _native_draw_ready():
+		_prepare_fallback_items()
 	_draw_items(self, false)
 	if _add_layer != null:
 		(_add_layer as AdditiveLayer).queue_redraw()
@@ -404,6 +519,25 @@ func _draw() -> void:
 func _draw_items(ci: Control, additive_only: bool) -> void:
 	var layout := _layout()
 	var view := ci.size
+	if _native_draw_ready():
+		var native_scale: float = layout["scale"]
+		var native_offset: Vector2 = layout["offset"]
+		var native_ok := true
+		for layer in Storyboard.LAYERS:
+			if hidden_layers.has(layer):
+				continue
+			var indices: PackedInt32Array = _native_layer_indices.get(layer, PackedInt32Array())
+			if indices.is_empty():
+				continue
+			var drew := board.draw_layer(ci.get_canvas_item(), indices, playhead_ms,
+				native_scale, native_offset, additive_only, view)
+			if drew < 0:
+				native_ok = false
+				break
+		if native_ok:
+			return
+		# 原生层中途失败：重新采样并分组，不能拿上一帧（或空）的缓存回退。
+		_prepare_fallback_items()
 	var groups: Dictionary = _additive_items if additive_only else _normal_items
 	# 先画的在下：Video → Background → Fail → Pass → Foreground → Overlay。
 	for layer in Storyboard.LAYERS:
@@ -425,6 +559,19 @@ func _draw_items(ci: Control, additive_only: bool) -> void:
 			ci.draw_set_transform(pos, rot, sprite_scale)
 			ci.draw_texture(geo["texture"], -anchor, colour)
 	ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+
+
+## GDScript 回退路径的可见对象分组；原生绘制正常时不会走到。
+func _prepare_fallback_items() -> void:
+	_items = board.sample(playhead_ms)
+	_normal_items.clear()
+	_additive_items.clear()
+	for item in _items:
+		var layer: String = item["layer"]
+		var layers: Dictionary = _additive_items if bool(item.get("additive", false)) else _normal_items
+		if not layers.has(layer):
+			layers[layer] = []
+		(layers[layer] as Array).append(item)
 
 
 ## 框外压暗 + 高亮安全框。
@@ -452,28 +599,45 @@ func _draw_mask(ci: Control) -> void:
 ## 选中框 + 框选矩形。
 func _draw_ui(ci: Control) -> void:
 	var layout := _layout()
-	for item in _items:
-		var sprite = item.get("sprite")
-		if sprite == null or not selected_items.has(int(_index_of.get(sprite, -1))):
-			continue
-		var geo := _item_geometry(item, layout)
-		if geo.is_empty():
-			continue
-		var scale: Vector2 = geo["scale"]
-		var thin := 2.0 / maxf(0.001, maxf(scale.x, scale.y))
-		ci.draw_set_transform(geo["pos"], float(geo["rotation"]), scale)
-		ci.draw_rect(Rect2(-(geo["anchor"] as Vector2), geo["size"]),
-			Color(1.0, 0.85, 0.2, 0.95), false, thin)
-		ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	if _ensure_native_layout():
+		for index in selected_items:
+			var geo := _native_selected_geometry(int(index), layout)
+			if geo.is_empty():
+				continue
+			_draw_selection_box(ci, geo)
+	else:
+		for item in _items:
+			var sprite = item.get("sprite")
+			if sprite == null or not selected_items.has(int(_index_of.get(sprite, -1))):
+				continue
+			var geo := _item_geometry(item, layout)
+			if geo.is_empty():
+				continue
+			_draw_selection_box(ci, geo)
 	if _marquee_active and not (_marquee.size.x < 2.0 and _marquee.size.y < 2.0):
 		ci.draw_rect(_marquee, Color(0.37, 0.92, 0.86, 0.12))
 		ci.draw_rect(_marquee, Color(0.37, 0.92, 0.86, 0.85), false, 1.0)
+
+
+func _draw_selection_box(ci: Control, geo: Dictionary) -> void:
+	var scale: Vector2 = geo["scale"]
+	var thin := 2.0 / maxf(0.001, maxf(scale.x, scale.y))
+	ci.draw_set_transform(geo["pos"], float(geo["rotation"]), scale)
+	ci.draw_rect(Rect2(-(geo["anchor"] as Vector2), geo["size"]),
+		Color(1.0, 0.85, 0.2, 0.95), false, thin)
+	ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 
 ## 点在哪个对象上（逆序 = 最上层优先）；-1 表示空白或框外。
 func _hit(point: Vector2) -> int:
 	if not field_rect().has_point(point):
 		return -1
+	if _native_draw_ready():
+		var native_layout := _layout()
+		var design: Vector2 = (point - (native_layout["offset"] as Vector2)) / maxf(0.0001, float(native_layout["scale"]))
+		var native_hit := board.pick(design, playhead_ms, hidden_layers, locked_layers)
+		if native_hit != Storyboard.NATIVE_UNAVAILABLE:
+			return native_hit
 	if _items.is_empty() and board != null:
 		_items = board.sample(playhead_ms)
 	var layout := _layout()
@@ -533,16 +697,25 @@ func _commit_marquee() -> void:
 		return
 	var layout := _layout()
 	var hits: Array[int] = []
-	for item in _items:
-		if hidden_layers.has(String(item["layer"])) or locked_layers.has(String(item["layer"])):
-			continue
-		var sprite = item.get("sprite")
-		if sprite == null:
-			continue
-		if _marquee.intersects(_item_bounds(item, layout)):
-			var index := int(_index_of.get(sprite, -1))
+	if _native_draw_ready():
+		var scale: float = layout["scale"]
+		var offset: Vector2 = layout["offset"]
+		var design_rect := Rect2((_marquee.position - offset) / maxf(0.0001, scale),
+			_marquee.size / maxf(0.0001, scale))
+		for index in board.pick_rect(design_rect, playhead_ms, hidden_layers, locked_layers):
 			if index >= 0 and not hits.has(index):
 				hits.append(index)
+	else:
+		for item in _items:
+			if hidden_layers.has(String(item["layer"])) or locked_layers.has(String(item["layer"])):
+				continue
+			var sprite = item.get("sprite")
+			if sprite == null:
+				continue
+			if _marquee.intersects(_item_bounds(item, layout)):
+				var index := int(_index_of.get(sprite, -1))
+				if index >= 0 and not hits.has(index):
+					hits.append(index)
 	if not _marquee_additive:
 		selected_items.clear()
 	for index in hits:

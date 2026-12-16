@@ -688,13 +688,12 @@ func _build_ui() -> void:
 	_timeline.drag_started.connect(func() -> void: _end_drag_snapshot())
 	_timeline.drag_moved.connect(_begin_drag_snapshot)
 	_timeline.drag_finished.connect(func() -> void:
-		_board.invalidate()
 		_refresh_command_text()
 		_end_drag_snapshot()
 		edited.emit())
-	_timeline.changed.connect(func() -> void:
+	_timeline.changed.connect(func(index: int) -> void:
 		if _board != null:
-			_board.invalidate()
+			_board.invalidate_sprite(index)
 		_canvas.queue_redraw()
 		_set_dirty(true)
 		edited.emit()
@@ -990,10 +989,10 @@ func _update_readout(ms: float = -1.0) -> void:
 	var count := 0
 	var total := 0
 	if _board != null:
-		for item in _board.sample(at):
-			if _canvas == null or not _canvas.hidden_layers.has(String(item["layer"])):
-				count += 1
-			total += 1
+		var hidden: Dictionary = _canvas.hidden_layers if _canvas != null else {}
+		var counts := _board.visible_counts(at, hidden)
+		total = counts.x
+		count = counts.y
 	var zoom: float = _canvas.zoom if _canvas != null else 1.0
 	var mouse_text := "x — y —"
 	if _canvas != null and _canvas.mouse_design.x >= 0.0:
@@ -1141,7 +1140,7 @@ func _on_canvas_drag(indices: Array, _bases: Array, delta: Vector2) -> void:
 		if index < 0 or index >= _board.sprites.size():
 			continue
 		_shift_sprite(_board.sprites[index] as Storyboard.Sprite, step)
-	_board.invalidate()
+	_board.invalidate_sprites(indices)
 	var primary := _board.sprites[int(indices[0])] as Storyboard.Sprite
 	_pos_x.value = primary.pos.x
 	_pos_y.value = primary.pos.y
@@ -1192,7 +1191,7 @@ func _shift_sprite(sprite: Storyboard.Sprite, delta: Vector2) -> void:
 		if sprite.timeline.has("move"):
 			pos = sprite.sample_vec2("move", ms, pos)
 		_board.add_command(sprite, "move", 0, ms, ms,
-			[pos.x, pos.y], [pos.x + delta.x, pos.y + delta.y])
+			[pos.x, pos.y], [pos.x + delta.x, pos.y + delta.y], false)
 		return
 	sprite.build()
 
@@ -1235,8 +1234,8 @@ func _add_anchor() -> void:
 	var ms := float(_timeline.playhead_ms)
 	var values := _kind_values(sprite, kind, ms)
 	_push_undo()
-	_board.add_command(sprite, kind, 0, ms, ms, values, values)
-	_board.invalidate()
+	_board.add_command(sprite, kind, 0, ms, ms, values, values, false)
+	_board.invalidate_sprite(_selected)
 	_refresh_commands()
 	_timeline.queue_redraw()
 	_canvas.queue_redraw()
@@ -1268,7 +1267,7 @@ func _remove_anchor() -> void:
 	_push_undo()
 	Storyboard.remove_command(sprite, sprite.commands[best] as Storyboard.Command)
 	sprite.build()
-	_board.invalidate()
+	_board.invalidate_sprite(_selected)
 	_refresh_commands()
 	_timeline.queue_redraw()
 	_canvas.queue_redraw()
@@ -1617,11 +1616,11 @@ func _on_apply_command() -> void:
 		command.from = from_values
 		command.to = to_values
 		sprite.build()
-		_board.invalidate()
+		_board.invalidate_sprite(_selected)
 		_status.text = "已更新 %s" % kind
 	else:
-		_board.add_command(sprite, kind, easing, start, end, from_values, to_values)
-		_board.invalidate()
+		_board.add_command(sprite, kind, easing, start, end, from_values, to_values, false)
+		_board.invalidate_sprite(_selected)
 		_status.text = "已添加 %s" % kind
 	_refresh_commands()
 	_timeline.queue_redraw()
@@ -1639,7 +1638,7 @@ func _on_remove_command() -> void:
 	var sprite := _board.sprites[_selected] as Storyboard.Sprite
 	Storyboard.remove_command(sprite, sprite.commands[_cmd_map[picked[0]]] as Storyboard.Command)
 	sprite.build()
-	_board.invalidate()
+	_board.invalidate_sprite(_selected)
 	_refresh_commands()
 	if _timeline != null:
 		_timeline.queue_redraw()

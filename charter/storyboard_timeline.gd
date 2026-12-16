@@ -9,7 +9,7 @@ extends Control
 ## 3936 个 sprite 只画当前可见行（虚拟滚动），图层行聚合显示整层的覆盖范围。
 
 signal seek(ms: float)
-signal changed()
+signal changed(index: int)
 signal sprite_picked(index: int)
 signal command_picked(index: int, command: Storyboard.Command)
 signal layer_visibility_changed(layer: String, visible: bool)
@@ -71,6 +71,7 @@ var _layer_counts: Dictionary = {}
 var _drag_mode := 0  # 0=none 1=playhead 2=move 3=left 4=right 5=pan 6=hscroll
 var _drag_sprite: Storyboard.Sprite = null
 var _drag_command: Storyboard.Command = null
+var _drag_index := -1
 var _drag_start_ms := 0.0
 var _drag_origin_start := 0.0
 var _drag_origin_end := 0.0
@@ -732,6 +733,7 @@ func _begin_drag(pos: Vector2, double_click: bool = false) -> void:
 		drag_started.emit()
 		_drag_sprite = sprite
 		_drag_command = c
+		_drag_index = index
 		_drag_origin_start = c.start
 		_drag_origin_end = c.end
 		_drag_start_ms = ms
@@ -766,6 +768,7 @@ func cancel_drag() -> bool:
 	_drag_mode = 0
 	_drag_command = null
 	_drag_sprite = null
+	_drag_index = -1
 	if redraw_static:
 		_queue_timeline_redraw()
 	else:
@@ -798,6 +801,8 @@ func _drag_to(pos: Vector2) -> void:
 	var delta := ms - _drag_start_ms
 	if _drag_mode >= 2 and _drag_mode <= 4:
 		drag_moved.emit()
+	var old_start := _drag_command.start
+	var old_end := _drag_command.end
 	match _drag_mode:
 		2:
 			var length := _drag_origin_end - _drag_origin_start
@@ -808,9 +813,11 @@ func _drag_to(pos: Vector2) -> void:
 			_drag_command.start = clampf(snap_ms(_drag_origin_start + delta), 0.0, _drag_command.end)
 		4:
 			_drag_command.end = maxf(_drag_command.start, snap_ms(_drag_origin_end + delta))
+	if _drag_command.start == old_start and _drag_command.end == old_end:
+		return
 	_drag_sprite.build()
 	_queue_timeline_redraw()
-	changed.emit()
+	changed.emit(_drag_index)
 
 
 ## 图层中文名（时间轴和画布共用）。

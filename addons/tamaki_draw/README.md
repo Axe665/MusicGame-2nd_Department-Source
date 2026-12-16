@@ -23,6 +23,9 @@ Godot 4.7 GDExtension：把编辑器/试玩每帧重建的绘制几何和故事�
 | `project_points(points, ring_xform, camera_xform, projection, viewport)` | `PackedVector2Array` 屏幕点（非有限输入为 `Vector2.INF`） | `Preview3D.project_design` 逐点 |
 | `sparks(ring, gaps, angles, radii, sizes, ages, lives, colors, octagon, ring_xform, camera_xform, projection, viewport)` | `{points, colors, indices}` | `Preview3D._draw_track_sparks` |
 | `TamakiStoryboardSampler.setup(sprites, texture_index)` / `.sample(ms)` | `{count, indices, pos, scale, rotation, alpha, colour, frame, additive}` | `Storyboard.sample_flat()` 的逐帧状态求值 |
+| `.update_sprite(index, sprite, texture_index)` / `.sample_sprite(index, ms)` | 单只 sprite 的增量更新/采样（拖动时用） | 编辑器/预览的增量求值 |
+| `.counts(ms, hidden_mask)` / `.visible_texture_indices(ms, hidden_mask)` | 可见计数与去重贴图槽 | 编辑器读数与贴图保活 |
+| `.pick(point, ms, layer_mask)` / `.pick_rect(rect, ms, layer_mask)` | 原生命中/框选 | 编辑器画布拾取 |
 | `.set_textures(textures, sizes, boost, version)` / `.draw_layer(canvas, indices, ms, ...)` | 直接向 CanvasItem 提交一层故事板 | `Preview3D._draw_storyboard_layers` 的原生直绘 |
 | `local_points(ring, gaps, locals, ring_xform, camera_xform, projection, viewport)` | `PackedVector2Array` 屏幕点（Path 本地极坐标 → 设计 → 相机） | `Preview3D._path_local_design` + `project_design` 逐点 |
 | `arc_runs(ring, gaps, start_deg, span_deg, steps, scale, pull, split, ring_xform, camera_xform, projection, viewport)` | `Array[PackedVector2Array]`，按缺口切段（`split=false` 时跳过缺口保持一段） | `Preview3D._arc_point_scaled` 循环 + 屏幕中心 lerp |

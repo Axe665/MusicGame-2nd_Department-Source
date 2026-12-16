@@ -746,7 +746,13 @@ var _flat_sprites: Array = []
 ## 测试或扩展缺失时设为 false，退回下面的 GDScript 采样。
 var use_native := true
 var _sampler: Object = null
-var _sampler_ready := false
+var _sampler_full := true
+var _sampler_unavailable := false
+var _sampler_dirty: Array[int] = []
+var _sampler_dirty_set: Dictionary = {}
+## 结构版本：只有增删对象、改属性/顺序等全量 invalidate() 才递增。
+## 拖拽命令只走 invalidate_sprite()，调用方可以据此保留原生层索引。
+var structure_version := 0
 ## 每个 sprite 的贴图编号；同一条 path 共用一个编号，贴图按编号打包传给原生层。
 var _texture_paths := PackedStringArray()
 var _texture_index := PackedInt32Array()
@@ -781,10 +787,49 @@ func invalidate() -> void:
 	_cache_ms = -INF
 	_cache_result = []
 	_flat_ms = -INF
-	_sampler = null
-	_sampler_ready = false
+	structure_version += 1
+	_sampler_full = true
+	_sampler_dirty.clear()
+	_sampler_dirty_set.clear()
 	_texture_paths = PackedStringArray()
 	_texture_index = PackedInt32Array()
+
+
+## 单只 sprite 的命令/位置变了：GDScript 索引与缓存失效，但保留原生求值器，
+## 只把这一只重新读进 C++。拖拽时每个 changed 事件走这条，避免全量 setup()。
+func invalidate_sprite(index: int) -> void:
+	if index < 0 or index >= sprites.size():
+		return
+	_index_ready = false
+	_cache_ms = -INF
+	_cache_result = []
+	_flat_ms = -INF
+	if _sampler != null and not _sampler_full:
+		if not _sampler_dirty_set.has(index):
+			_sampler_dirty_set[index] = true
+			_sampler_dirty.append(index)
+
+
+func invalidate_sprites(indices: Array) -> void:
+	for raw in indices:
+		invalidate_sprite(int(raw))
+
+
+func _sync_sampler_dirty() -> void:
+	if _sampler == null or _sampler_dirty.is_empty():
+		return
+	if not _sampler.has_method("update_sprite"):
+		# 旧版扩展没有增量接口：退回一次全量 setup，保证状态仍正确。
+		_sampler_full = true
+		_sampler_dirty.clear()
+		_sampler_dirty_set.clear()
+		return
+	for index in _sampler_dirty:
+		if index >= 0 and index < sprites.size():
+			var slot := int(_texture_index[index]) if index < _texture_index.size() else -1
+			_sampler.call("update_sprite", index, sprites[index], slot)
+	_sampler_dirty.clear()
+	_sampler_dirty_set.clear()
 
 
 ## 同 path 的 sprite 共用一个贴图槽。路径顺序就是返回数组的顺序。
@@ -844,19 +889,112 @@ func warm_native() -> void:
 
 ## 懒建原生求值器：解析完成后第一次采样时 setup 一次，之后每帧 sample。
 func _ensure_sampler() -> bool:
-	if _sampler_ready:
-		return _sampler != null
-	_sampler_ready = true
 	if not use_native:
 		return false
-	var sampler := NativeDraw.storyboard_sampler()
-	if sampler == null:
-		return false
-	_ensure_texture_index()
-	if not bool(sampler.setup(sprites, _texture_index)):
-		return false
-	_sampler = sampler
+	if _sampler == null:
+		if _sampler_unavailable:
+			return false
+		_sampler = NativeDraw.storyboard_sampler()
+		if _sampler == null:
+			_sampler_unavailable = true
+			return false
+		_sampler_full = true
+	if _sampler_full:
+		_ensure_texture_index()
+		if not bool(_sampler.call("setup", sprites, _texture_index)):
+			return false
+		_sampler_full = false
+		_sampler_dirty.clear()
+		_sampler_dirty_set.clear()
+	else:
+		_sync_sampler_dirty()
+		# 旧版扩展没有增量接口：刚才退回了全量 setup，必须立刻重读，不能先采样旧状态。
+		if _sampler_full:
+			_ensure_texture_index()
+			if not bool(_sampler.call("setup", sprites, _texture_index)):
+				return false
+			_sampler_full = false
+			_sampler_dirty.clear()
+			_sampler_dirty_set.clear()
 	return true
+
+
+func has_native_pick() -> bool:
+	if not _ensure_sampler():
+		return false
+	return _sampler.has_method("pick") and _sampler.has_method("pick_rect") \
+		and _sampler.has_method("counts") and _sampler.has_method("visible_texture_indices") \
+		and _sampler.has_method("update_sprite") and _sampler.has_method("sample_sprite")
+
+
+func _hidden_mask(hidden: Dictionary) -> int:
+	var mask := 0
+	for i in LAYERS.size():
+		if hidden.has(LAYERS[i]):
+			mask |= 1 << i
+	return mask
+
+
+## 可见对象计数：x = 全部可见，y = 排除隐藏图层后的可见数。
+## 有原生扩展时由 C++ 一次扫完，不构建 GDScript 字典。
+func visible_counts(ms: float, hidden: Dictionary = {}) -> Vector2i:
+	if use_native and _ensure_sampler() and _sampler.has_method("counts"):
+		return _sampler.call("counts", ms, _hidden_mask(hidden))
+	var frame := sample_flat(ms, false)
+	var shown := 0
+	for k in frame.count:
+		if not hidden.has((frame.sprites[k] as Sprite).layer):
+			shown += 1
+	return Vector2i(frame.count, shown)
+
+
+## 当前时刻可见对象涉及的贴图槽（去重），供画布/预览做 keepalive。
+func visible_texture_indices(ms: float, hidden: Dictionary = {}) -> PackedInt32Array:
+	if use_native and _ensure_sampler() and _sampler.has_method("visible_texture_indices"):
+		return _sampler.call("visible_texture_indices", ms, _hidden_mask(hidden))
+	_ensure_texture_index()
+	var out := PackedInt32Array()
+	var seen: Dictionary = {}
+	for i in sprites.size():
+		var sprite := sprites[i] as Sprite
+		if hidden.has(sprite.layer) or sprite.state_fast(ms) == null:
+			continue
+		var slot := int(_texture_index[i])
+		if not seen.has(slot):
+			seen[slot] = true
+			out.append(slot)
+	return out
+
+
+## 原生命中测试：设计坐标点，mask 为允许的图层位（隐藏/锁定层传 0）。
+## 返回 sprite 下标；-1 没命中；-2 没有可用的原生接口。
+const NATIVE_UNAVAILABLE := -2
+
+func pick(point: Vector2, ms: float, hidden: Dictionary, locked: Dictionary) -> int:
+	if not use_native or not _ensure_sampler() or not _sampler.has_method("pick"):
+		return NATIVE_UNAVAILABLE
+	var mask := 0
+	for i in LAYERS.size():
+		if not hidden.has(LAYERS[i]) and not locked.has(LAYERS[i]):
+			mask |= 1 << i
+	return int(_sampler.call("pick", point, ms, mask))
+
+
+func pick_rect(rect: Rect2, ms: float, hidden: Dictionary, locked: Dictionary) -> PackedInt32Array:
+	if not use_native or not _ensure_sampler() or not _sampler.has_method("pick_rect"):
+		return PackedInt32Array()
+	var mask := 0
+	for i in LAYERS.size():
+		if not hidden.has(LAYERS[i]) and not locked.has(LAYERS[i]):
+			mask |= 1 << i
+	return _sampler.call("pick_rect", rect, ms, mask)
+
+
+func sample_sprite(index: int, ms: float) -> Dictionary:
+	if not use_native or index < 0 or index >= sprites.size() \
+			or not _ensure_sampler() or not _sampler.has_method("sample_sprite"):
+		return {}
+	return _sampler.call("sample_sprite", index, ms)
 
 
 func index_stats() -> Dictionary:
@@ -1354,7 +1492,9 @@ func add_sprite(path: String, layer: String = "Background", origin: int = 4, pos
 
 
 ## 编辑器：给 sprite 加一条命令（时间用绝对 ms）。
-func add_command(sprite: Sprite, kind: String, easing: int, start: float, end: float, from: Array, to: Array) -> Command:
+## rebuild_after = false 时调用方自己 invalidate_sprite()，拖拽时无需全量重建。
+func add_command(sprite: Sprite, kind: String, easing: int, start: float, end: float,
+		from: Array, to: Array, rebuild_after: bool = true) -> Command:
 	var command := Command.new()
 	command.kind_name = kind
 	command.easing = easing
@@ -1364,7 +1504,8 @@ func add_command(sprite: Sprite, kind: String, easing: int, start: float, end: f
 	command.to = to
 	sprite.add(command)
 	sprite.build()
-	invalidate()
+	if rebuild_after:
+		invalidate()
 	return command
 
 

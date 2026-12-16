@@ -271,6 +271,11 @@ var _sb_native_boost := PackedFloat64Array()
 var _sb_native_tex_generation := -1
 ## 图层名 → 该层 sprite 下标（文件顺序）。
 var _sb_layer_indices: Dictionary = {}
+## 最近一次同步到原生层/索引的故事板结构与目录；只改命令时
+## structure_version 不变，不会在这里触发全量重建。
+var _sb_synced_board: Storyboard = null
+var _sb_synced_version := -1
+var _sb_synced_dir := ""
 ## 引用文件的全路径只拼一次（以前每帧每张图都要 get_file() + 拼接）。
 var _sb_priority: PackedStringArray = PackedStringArray()
 var _sb_priority_index: int = 0
@@ -4232,6 +4237,7 @@ func set_storyboard_visible(on: bool) -> void:
 
 ## 编辑 / 换谱后重画所有故事板层（暂停时没有 time_changed，不会自动重绘）。
 func refresh_storyboard_layers() -> void:
+	_sync_storyboard_structure()
 	# 宽屏/普通场是解析完才确定的，安全框矩形要跟着重算，否则会停在 640×480。
 	_update_storyboard_clip_rects()
 	# 换谱/解析完成时相机取景半径可能还没算过，这里补一次（和故事板开关无关）。
@@ -4275,6 +4281,59 @@ func _build_storyboard_native_draw() -> void:
 	_sb_native_draw = _use_native_storyboard_draw and _storyboard.has_native_draw()
 
 
+## 结构（增删/改属性/换谱）变化时在这里重建一次；绘制和贴图更新都会先调用，
+## 因此保存/拖拽后的重建从每帧的 _on_storyboard_edited 移到了真正的采样点。
+func _sync_storyboard_structure() -> void:
+	if _storyboard == null:
+		_sb_synced_board = null
+		_sb_synced_version = -1
+		_sb_synced_dir = ""
+		return
+	if _sb_synced_board == _storyboard \
+			and _sb_synced_version == _storyboard.structure_version \
+			and _sb_synced_dir == _storyboard_dir:
+		return
+	_sb_synced_board = _storyboard
+	_sb_synced_version = _storyboard.structure_version
+	_sb_synced_dir = _storyboard_dir
+	_sb_paths.clear()
+	_sb_all_textures_cached = false
+	_sb_priority_ms = INF
+	_sb_priority.clear()
+	_sb_priority_index = 0
+	_sb_priority_until = -INF
+	_sb_sample_ms = -1.0e9
+	_sb_queued_ms = -1.0e9
+	_sb_render_items = []
+	_sb_layer_items.clear()
+	_sb_additive_layer_items.clear()
+	_sb_wide_detected = _detect_wide(_storyboard)
+	var chart := get_chart()
+	_storyboard_replaces_background = _storyboard.replaces_background(
+		String(chart.metadata.get("background", "")) if chart != null else "")
+	_storyboard.warm_native()
+	_build_storyboard_native_draw()
+	_refresh_background_layering()
+	_update_storyboard_clip_rects()
+	_queue_storyboard_redraw()
+
+
+## 编辑器把正在编辑的 board 交给预览：只换引用，结构重建延迟到
+## _sync_storyboard_structure 的采样/绘制点。
+func attach_editor_storyboard(board: Storyboard, dir: String, chart: Chart) -> void:
+	var same := board == _storyboard and dir == _storyboard_dir and chart == _storyboard_chart
+	if not same:
+		_sb_synced_board = null
+		_sb_synced_version = -1
+		_sb_synced_dir = ""
+	_storyboard = board
+	_storyboard_dir = dir
+	_storyboard_chart = chart
+	_sb_waiting_dir = ""
+	_sb_sample_ms = -1.0e9
+	_sb_queued_ms = -1.0e9
+
+
 ## 贴图缓存有变化时重排一次；数量是去重后的素材数，不是 sprite 数。
 func _refresh_storyboard_native_textures() -> void:
 	if _sb_native_tex_generation == _tex_generation:
@@ -4310,6 +4369,9 @@ func invalidate_storyboard() -> void:
 	_sb_additive_layer_items.clear()
 	_sb_native_draw = false
 	_sb_layer_indices.clear()
+	_sb_synced_board = null
+	_sb_synced_version = -1
+	_sb_synced_dir = ""
 	_refresh_background_layering()
 	_update_storyboard_clip_rects()
 	# 五个故事板层都要重画：以前漏了 add_fg，切谱后加色元素会留在画面上。
@@ -4336,6 +4398,11 @@ func _ensure_storyboard(chart: Chart) -> void:
 	_sb_paths.clear()
 	_sb_layer_items.clear()
 	_sb_additive_layer_items.clear()
+	_sb_native_draw = false
+	_sb_layer_indices.clear()
+	_sb_synced_board = null
+	_sb_synced_version = -1
+	_sb_synced_dir = ""
 	if chart == null:
 		_refresh_background_layering()
 		_queue_storyboard_redraw()
@@ -4359,8 +4426,6 @@ func _ensure_storyboard(chart: Chart) -> void:
 	_sb_wide_detected = _detect_wide(board)
 	_update_storyboard_clip_rects()
 	_storyboard_replaces_background = _storyboard.replaces_background(String(chart.metadata.get("background", "")))
-	_storyboard.warm_native()
-	_build_storyboard_native_draw()
 	_refresh_background_layering()
 
 ## READY 等待开场素材。后续素材跟着时间轴提前请求。
@@ -4379,20 +4444,25 @@ func _update_storyboard_textures(chart: Chart, beat: float, opening_end_ms: floa
 	_finish_storyboard_parses()
 	_ensure_storyboard(chart)
 	_take_parsed_board()
+	_sync_storyboard_structure()
 	if _storyboard == null:
 		_trim_storyboard_textures(now)
 		return _sb_waiting_dir.is_empty()
+	var ms: float = chart.timing.beat_to_chart_ms(beat) - chart.offset_ms
 	if now - _sb_keepalive_ms >= 500:
 		_sb_keepalive_ms = now
 		# CanvasItem keeps its draw commands while paused, so a visible
 		# sprite can remain on screen without touching the texture getter.
-		var live_items: Array = _sb_render_items
-		if _sb_native_draw:
-			var live_ms: float = chart.timing.beat_to_chart_ms(beat) - chart.offset_ms
-			live_items = _storyboard.sample_flat(live_ms).states
-		for state: Storyboard.State in live_items:
-			if show_storyboard_background or state.layer not in ["Background", "Video"]:
-				keep_storyboard_texture(_storyboard_asset_path(state.path), now)
+		var hidden: Dictionary = {}
+		if not show_storyboard_background:
+			hidden["Background"] = true
+			hidden["Video"] = true
+		if _sb_native_paths.size() != _storyboard.texture_paths().size():
+			_build_storyboard_native_draw()
+		var slots := _storyboard.visible_texture_indices(ms, hidden)
+		for slot in slots:
+			if slot >= 0 and slot < _sb_native_paths.size():
+				keep_storyboard_texture(_sb_native_paths[slot], now)
 		for full in _sb_priority:
 			keep_storyboard_texture(full, now)
 	pump_storyboard_textures()
@@ -4405,7 +4475,6 @@ func _update_storyboard_textures(chart: Chart, beat: float, opening_end_ms: floa
 		_sb_all_textures_cached = false
 	if _sb_all_textures_cached:
 		return true
-	var ms: float = chart.timing.beat_to_chart_ms(beat) - chart.offset_ms
 	if absf(ms - _sb_priority_ms) >= Storyboard.BUCKET_MS or opening_end_ms > _sb_priority_until:
 		_sb_priority_ms = ms
 		_sb_priority.clear()
@@ -4533,14 +4602,12 @@ func _take_parsed_board() -> void:
 	_storyboard = board
 	_storyboard_dir = dir
 	_sb_wide_detected = _detect_wide(board)
-	_storyboard.warm_native()
-	_build_storyboard_native_draw()
 	var chart := get_chart()
 	if chart != null:
 		_storyboard_replaces_background = _storyboard.replaces_background(String(chart.metadata.get("background", "")))
 	_refresh_background_layering()
 	_update_storyboard_clip_rects()
-	_queue_storyboard_redraw()
+	_sync_storyboard_structure()
 
 
 static func _cache_storyboard(dir: String, board: Storyboard) -> void:
@@ -4774,6 +4841,7 @@ func _draw_storyboard_layers(canvas: Control, chart: Chart, t: float, layers: Ar
 	_ensure_storyboard(chart)
 	if _storyboard == null:
 		return
+	_sync_storyboard_structure()
 	var skip_background := not show_storyboard_background
 	var ms := chart.timing.beat_to_chart_ms(t) - chart.offset_ms
 	var view_size := canvas.size

@@ -238,6 +238,8 @@ func _initialize() -> void:
 		"test_storyboard_command_cursor",
 		"test_storyboard_fast_state_matches_object_state",
 		"test_storyboard_native_sample_matches",
+		"test_storyboard_incremental_sampler",
+		"test_storyboard_editor_drag_incremental",
 		"test_storyboard_native_draw_layer",
 		"test_storyboard_texture_slots",
 		"test_storyboard_subfolder_asset_path",
@@ -6417,6 +6419,132 @@ Animation,Foreground,Centre,"anim.png",10,10,4,120,1
 	return true
 
 
+## 增量求值器：改单只 sprite 只 update_sprite；单只采样、计数、贴图槽、拾取都要和回退一致。
+func test_storyboard_incremental_sampler() -> bool:
+	ok(NativeDraw.available(), "native draw extension is loaded for incremental sampling")
+	var text := """[Events]
+Sprite,Background,Centre,"a.png",100,100
+ M,0,0,1000,20,30,220,240
+ F,0,0,1000,,1
+Sprite,Background,Centre,"a.png",100,100
+ M,0,0,1000,40,50,200,220
+ F,0,0,1000,,1
+Sprite,Overlay,TopLeft,"b.png",30,40
+ F,0,0,1000,,1
+"""
+	var board := Storyboard.parse(text, "t.osb")
+	board.invalidate()
+	if not board._ensure_sampler():
+		return false
+	if not board.has_native_pick():
+		# 旧版扩展缺少增量/拾取接口：画布会走 GDScript 回退，这里没有可测的原生行为。
+		return true
+	ok(board._sampler.has_method("update_sprite") and board._sampler.has_method("sample_sprite"),
+		"incremental sampler API is available")
+	var times := [0.0, 250.0, 500.0, 750.0, 1000.0, 1200.0]
+	var mismatches := 0
+	for i in board.sprites.size():
+		var sprite := board.sprites[i] as Storyboard.Sprite
+		for ms in times:
+			var ref := sprite.state_fast(ms)
+			var got := board.sample_sprite(i, ms)
+			if ref == null:
+				if not got.is_empty():
+					mismatches += 1
+				continue
+			if got.is_empty():
+				mismatches += 1
+				continue
+			var state := Storyboard.State.new()
+			state.pos = got["pos"]
+			state.scale = got["scale"]
+			state.rotation = float(got["rotation"])
+			state.alpha = float(got["alpha"])
+			state.colour = got["colour"]
+			state.additive = bool(got["additive"])
+			state.frame = int(got["frame"])
+			if not _state_matches(state, ref):
+				mismatches += 1
+	eq(mismatches, 0, "single-sprite native sampling matches GDScript")
+	# 计数、可见贴图槽、拾取与回退语义对照。
+	var frame := board.sample_flat(500.0, false)
+	var counts := board.visible_counts(500.0, {"Overlay": true})
+	eq(counts.x, frame.count, "visible count matches the fallback frame")
+	eq(counts.y, frame.count - 1, "hidden layer is excluded from the shown count")
+	eq(board.visible_counts(500.0).y, frame.count, "shown count includes every layer by default")
+	var slots := board.visible_texture_indices(500.0)
+	eq(slots.size(), 2, "both visible textures are returned once")
+	var image := Image.create(2, 2, false, Image.FORMAT_RGBA8)
+	image.fill(Color.WHITE)
+	var texture := ImageTexture.create_from_image(image)
+	ok(board.set_textures([texture, texture],
+		PackedVector2Array([Vector2(2, 2), Vector2(2, 2)]),
+		PackedFloat64Array([1.0, 1.0]), 1), "test textures are uploaded")
+	eq(board.pick(Vector2(120, 135), 500.0, {}, {}), 1,
+		"pick prefers the later sprite within a layer")
+	eq(board.pick(Vector2(120, 135), 500.0, {"Background": true}, {}), -1,
+		"pick skips hidden layers")
+	eq(board.pick_rect(Rect2(119.5, 134.5, 1, 1), 500.0, {}, {}), PackedInt32Array([0, 1]),
+		"rect pick returns visible sprites in file order")
+	# 改单只 sprite 后只同步这一只，另一只保持可用。
+	var moved := board.sprites[2] as Storyboard.Sprite
+	var version := board.structure_version
+	moved.pos = Vector2(200, 210)
+	board.invalidate_sprite(2)
+	eq(board.structure_version, version, "invalidate_sprite keeps the structure version")
+	var after := board.sample_sprite(2, 0.0)
+	ok(not after.is_empty() and (after["pos"] as Vector2).distance_to(Vector2(200, 210)) < 0.001,
+		"incremental update_sprite refreshes the edited sprite")
+	var other := board.sample_sprite(1, 0.0)
+	ok(not other.is_empty() and (other["pos"] as Vector2).distance_to(Vector2(40, 50)) < 0.001,
+		"other sprites keep their native state")
+	# 改命令后必须重新 build + invalidate_sprite，结果与 GDScript 一致。
+	board.add_command(moved, "move", 0, 0.0, 1000.0, [200.0, 210.0], [300.0, 400.0], false)
+	board.invalidate_sprite(2)
+	var moved_state := board.sample_sprite(2, 500.0)
+	var expected := moved.state_fast(500.0)
+	ok(not moved_state.is_empty() and expected != null
+		and (moved_state["pos"] as Vector2).distance_to(expected.pos) < 0.001,
+		"edited command is reflected by the incremental sampler")
+	return true
+
+
+## 编辑器画布拖动单只 sprite：不递增 structure_version、不重建完整原生求值器。
+func test_storyboard_editor_drag_incremental() -> bool:
+	var editor := _storyboard_editor_for_test()
+	var board := editor._board
+	var sprite := board.sprites[0] as Storyboard.Sprite
+	var version := board.structure_version
+	var native := board.has_native_pick()
+	var sampler: Object = null
+	if native:
+		ok(board._ensure_sampler(), "native sampler is ready before dragging")
+		sampler = board._sampler
+	editor._on_canvas_drag([0], [Vector2.ZERO], Vector2(12.0, 6.0))
+	eq(board.structure_version, version, "canvas drag does not invalidate the whole structure")
+	eq(sprite.commands.size(), 2, "dragging a sprite without a move command adds one")
+	if native:
+		ok(board._sampler == sampler, "canvas drag keeps the native sampler instance")
+		ok(not board._sampler_full, "canvas drag does not request a full native setup")
+		var state := board.sample_sprite(0, 500.0)
+		ok(not state.is_empty(), "incremental sampler serves the dragged sprite")
+		ok((state["pos"] as Vector2).distance_to(Vector2(332.0, 246.0)) < 0.01,
+			"dragged sprite samples its new position")
+	editor._end_drag_snapshot()
+	editor.free()
+	return true
+
+
+func _state_matches(a: Storyboard.State, b: Storyboard.State) -> bool:
+	return a.pos.distance_to(b.pos) <= 0.0001 \
+		and a.scale.distance_to(b.scale) <= 0.0001 \
+		and absf(a.rotation - b.rotation) <= 0.0001 \
+		and absf(a.alpha - b.alpha) <= 0.0001 \
+		and a.colour == b.colour \
+		and a.frame == b.frame \
+		and a.additive == b.additive
+
+
 ## 同 path 共用一个贴图槽；原生直绘按槽取 RID，不逐 sprite 查 Resource。
 func test_storyboard_texture_slots() -> bool:
 	var board := Storyboard.parse(
@@ -7281,6 +7409,9 @@ Sprite,Background,Centre,"bg.png",320,240
 	preview._sb_layer_indices["Stale"] = PackedInt32Array([9])
 	main._on_storyboard_edited()
 	ok(preview._storyboard == board, "edited board is pushed to preview")
+	# 结构重建延迟到采样/绘制点：只挂引用时不能每帧全量重排。
+	ok(preview._sb_layer_indices.has("Stale"), "edited board waits for lazy structure sync")
+	preview._sync_storyboard_structure()
 	ok(preview._storyboard_replaces_background, "background replacement flag refreshed")
 	eq(preview._sb_wide_detected, Preview3D._detect_wide(board), "wide detection refreshed")
 	ok(preview._sb_layer_items.is_empty(), "cached layer items cleared")
@@ -7290,10 +7421,12 @@ Sprite,Background,Centre,"bg.png",320,240
 		"native draw flag rebuilt")
 	board.add_sprite("fg.png", "Foreground", 4, Vector2(100, 100))
 	main._on_storyboard_edited()
+	preview._sync_storyboard_structure()
 	eq(preview._sb_layer_indices.get("Foreground"), PackedInt32Array([1]), "added sprite enters layer indices")
 	board.sprites.remove_at(0)
 	board.invalidate()
 	main._on_storyboard_edited()
+	preview._sync_storyboard_structure()
 	ok(not preview._sb_layer_indices.has("Background"), "removed background sprite leaves indices")
 	ok(not preview._storyboard_replaces_background, "background replacement flag clears")
 	eq(preview._sb_layer_indices.get("Foreground"), PackedInt32Array([0]), "remaining sprite index rebuilt")

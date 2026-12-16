@@ -2,6 +2,7 @@
 #define TAMAKI_STORYBOARD_SAMPLER_H
 
 #include <godot_cpp/classes/ref_counted.hpp>
+#include <godot_cpp/classes/object.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/color.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
@@ -10,8 +11,10 @@
 #include <godot_cpp/variant/packed_float64_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/packed_vector2_array.hpp>
+#include <godot_cpp/variant/rect2.hpp>
 #include <godot_cpp/variant/rid.hpp>
 #include <godot_cpp/variant/vector2.hpp>
+#include <godot_cpp/variant/vector2i.hpp>
 
 #include <vector>
 
@@ -46,6 +49,8 @@ private:
 		Vector2 base;
 		int origin = 0;
 		int texture_index = -1;
+		int layer = 1;
+		int order = 0;
 		bool has_commands = false;
 		bool has_alpha = false;
 		double start_time = 0.0;
@@ -65,9 +70,9 @@ private:
 		bool final_visible = false;
 		State initial_state;
 		bool initial_visible = false;
+		std::vector<Command> commands;
 	};
 
-	std::vector<Command> commands;
 	std::vector<Sprite> sprites;
 	bool configured = false;
 	// 每帧复用同一组 Packed 数组：调用方当场消费，下一帧可以原地重写。
@@ -86,6 +91,8 @@ private:
 	int texture_version = -1;
 
 	const Command *command_at(Sprite &p_sprite, int p_kind, double p_ms) const;
+	bool load_sprite(Object *p_obj, int p_texture_index, Sprite &r_sprite);
+	void finalize_sprite(Sprite &r_sprite) const;
 	State sample_state(Sprite &p_sprite, double p_ms, bool &r_visible) const;
 	void fill_state(Sprite &p_sprite, double p_ms, double p_alpha, State &r_out) const;
 	static double sample_float(const Command &p_command, double p_ms, double p_fallback);
@@ -104,6 +111,12 @@ protected:
 public:
 	bool setup(const Array &p_sprites, const PackedInt32Array &p_texture_index = PackedInt32Array());
 	Dictionary sample(double p_ms);
+	Dictionary sample_sprite(int p_index, double p_ms);
+	Vector2i counts(double p_ms, int p_hidden_mask = 0);
+	PackedInt32Array visible_texture_indices(double p_ms, int p_hidden_mask = 0);
+	int pick(Vector2 p_point, double p_ms, int p_layer_mask = 63);
+	PackedInt32Array pick_rect(const Rect2 &p_rect, double p_ms, int p_layer_mask = 63);
+	bool update_sprite(int p_index, Object *p_sprite, int p_texture_index = -1);
 	// 贴图数组和尺寸只在纹理代次变化时刷新，draw_layer 不再逐 sprite 查 Resource。
 	bool set_textures(const Array &p_textures, const PackedVector2Array &p_sizes,
 			const PackedFloat64Array &p_boost, int p_version);
