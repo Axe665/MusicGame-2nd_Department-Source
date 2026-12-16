@@ -263,6 +263,8 @@ var _replay_cursor: Vector2 = Vector2.INF
 ## replay 里的光标坐标系：v2 = 0..1 归一化，v1 = 录制窗口像素。
 var _replay_coords := Replay.COORDS_PIXELS
 var _replay_recorded_size := Vector2.ZERO
+## 录制时 anchor / 其余音符的图形判定半径；老回放没有该项时退回当前预览。
+var _replay_graphic_radius := Vector2.ZERO
 var _record_offset: float = 0.0
 ## 回放用录制里的 offset 序列，不去动用户的设置。
 var _offset_override: float = NAN
@@ -2025,6 +2027,9 @@ func _start_recording() -> void:
 		"rate": playback_rate,
 		# 光标坐标是相对试玩窗口记的；导出 1280x720 时要用它换算倾斜。
 		"cursor_size": [_preview.size.x, _preview.size.y],
+		# 换画幅时判定容差要带着录制时的音符图形半径一起缩放。
+		"judge_graphic": [_preview.note_graphic_radius("anchor"),
+			_preview.note_graphic_radius("path")],
 		# 报错/匹配时用：「这张回放是哪首曲子的哪个难度」。
 		"title": String(chart.metadata.get("title", "")) if chart != null else "",
 		"version": String(chart.metadata.get("version", "")) if chart != null else "",
@@ -2054,6 +2059,10 @@ func _enter_replay(data: Replay) -> void:
 	var recorded_size: Array = data.settings.get("cursor_size", [])
 	if recorded_size.size() >= 2:
 		_replay_recorded_size = Vector2(float(recorded_size[0]), float(recorded_size[1]))
+	_replay_graphic_radius = Vector2.ZERO
+	var judge_graphic: Array = data.settings.get("judge_graphic", [])
+	if judge_graphic.size() >= 2:
+		_replay_graphic_radius = Vector2(float(judge_graphic[0]), float(judge_graphic[1]))
 	_replay_index = 0
 	_replay_ms = chart.timing.beat_to_chart_ms(start_beat)
 	_replay_start_ms = _replay_ms
@@ -3541,8 +3550,7 @@ func _judge_anchor_pairs(ms: float, beat: float) -> void:
 		# 判定区跟着胶囊当前的位置：整段胶囊都接按键。
 		var band_a := _preview.note_judge_band(owner_note, beat)
 		var band_b := _preview.note_judge_band(partner_note, beat)
-		var tolerance := POSITION_TOLERANCE_PX * _judge_px_scale() \
-			+ float(_preview.note_graphic_radius("anchor"))
+		var tolerance := _judge_position_tolerance("anchor")
 		var pending: Array = state.get("anchor_pending", [])
 		# 第一键只留 40ms 等第二键；超时就不算同一组多押。
 		var fresh_pending: Array = []
@@ -3898,22 +3906,19 @@ func _press_target(note: Note, ms: float, beat: float) -> Dictionary:
 		"tap":
 			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
 				_preview.note_judge_band(note, beat, 0.0),
-				POSITION_TOLERANCE_PX * _judge_px_scale() \
-					+ float(_preview.note_graphic_radius(note.type)), 0.0)
+				_judge_position_tolerance(note.type), 0.0)
 		"hold":
 			if bool(state.get("started", false)):
 				return {}
 			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
 				_preview.note_judge_band(note, beat, HOLD_ARC_PAD),
-				POSITION_TOLERANCE_PX * _judge_px_scale() \
-					+ float(_preview.note_graphic_radius(note.type)), HOLD_ARC_PAD)
+				_judge_position_tolerance(note.type), HOLD_ARC_PAD)
 		"path":
 			if bool(state.get("head_judged", false)):
 				return {}
 			return _shape_target(note, target - EARLY_MS, target + HIT_WINDOW_MS, target,
 				_preview.path_head_arc(note, beat),
-				POSITION_TOLERANCE_PX * _judge_px_scale() \
-					+ float(_preview.note_graphic_radius("path")), 0.0)
+				_judge_position_tolerance("path"), 0.0)
 	return {}
 
 
@@ -4405,7 +4410,7 @@ func _input_interval(now_ms: float) -> Vector2:
 	return Vector2(now_ms - span, now_ms)
 
 
-## 屏幕像素 → 0..1 归一化坐标（v2 replay 用，和窗口大小无关）。
+## 屏幕像素 → 0..1 归一化坐标（v2 replay 用；按宽高分别归一化，读取时结合 cursor_size 换算）。
 func _unit_point(point: Vector2) -> Vector2:
 	var size := _preview.size
 	if size.x <= 1.0 or size.y <= 1.0:
@@ -4413,24 +4418,49 @@ func _unit_point(point: Vector2) -> Vector2:
 	return Vector2(point.x / size.x, point.y / size.y)
 
 
-## replay 里的坐标 → 当前窗口像素。v1 按录制时的窗口尺寸缩放。
+## replay 里的坐标 → 当前窗口像素。
+## 先还原成录制像素，再换算为「屏幕中心为原点、短边为 1」的舞台坐标；
+## 这样 16:9 / 竖屏 / 超宽屏之间，光标相对判定环的位置保持一致。
 func _replay_point(x: float, y: float) -> Vector2:
 	if _preview == null:
 		return Vector2(x, y)
+	if _replay_recorded_size.x > 1.0 and _replay_recorded_size.y > 1.0:
+		var recorded_stage := minf(_replay_recorded_size.x, _replay_recorded_size.y)
+		var recorded_point := Vector2(x, y)
+		if _replay_coords == Replay.COORDS_UNIT:
+			recorded_point = Vector2(x * _replay_recorded_size.x, y * _replay_recorded_size.y)
+		var stage := (recorded_point - _replay_recorded_size * 0.5) / recorded_stage
+		var current_stage := minf(_preview.size.x, _preview.size.y)
+		return _preview.size * 0.5 + stage * current_stage
 	if _replay_coords == Replay.COORDS_UNIT:
 		return Vector2(x * _preview.size.x, y * _preview.size.y)
-	if _replay_recorded_size.x > 1.0 and _replay_recorded_size.y > 1.0:
-		return Vector2(x / _replay_recorded_size.x * _preview.size.x,
-			y / _replay_recorded_size.y * _preview.size.y)
 	return Vector2(x, y)
 
 
-## 回放/导出按录制窗口的像素尺子判定：预览高度变了，绝对像素容差要等比缩放。
-## 本相机的取景按高度铺满判定环；aspect < 1 时宽度会成为限制，属于已接受的偏差。
+## 回放/导出按录制窗口的像素尺子判定：相机按短边铺满判定环，容差也按短边缩放。
 func _judge_px_scale() -> float:
-	if not replay_mode or _preview == null or _replay_recorded_size.y <= 1.0:
+	if not replay_mode or _preview == null:
 		return 1.0
-	return clampf(_preview.size.y / _replay_recorded_size.y, 0.25, 4.0)
+	if _replay_recorded_size.x <= 1.0 or _replay_recorded_size.y <= 1.0:
+		return 1.0
+	var recorded_stage := minf(_replay_recorded_size.x, _replay_recorded_size.y)
+	if recorded_stage <= 1.0:
+		return 1.0
+	var current_stage := minf(_preview.size.x, _preview.size.y)
+	return clampf(current_stage / recorded_stage, 0.25, 4.0)
+
+
+## 位置判定容差：基础像素 + 音符图形半径，统一按短边比例缩放。
+## 新回放记录录制时的图形半径；老回放没有记录时沿用当前预览的图形半径。
+func _judge_position_tolerance(kind: String) -> float:
+	var scale := _judge_px_scale()
+	var graphic := float(_preview.note_graphic_radius(kind))
+	if replay_mode:
+		var recorded_graphic := _replay_graphic_radius.x if kind == "anchor" \
+			else _replay_graphic_radius.y
+		if recorded_graphic > 0.0:
+			graphic = recorded_graphic * scale
+	return POSITION_TOLERANCE_PX * scale + graphic
 
 
 ## 鼠标按钮 → 合成键位；不是左右键返回 0。

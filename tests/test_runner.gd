@@ -485,6 +485,8 @@ func _initialize() -> void:
 		"test_replay_seek_matches_continuous_play",
 		"test_replay_judging_uses_recorded_scale",
 		"test_judge_px_scale",
+		"test_replay_stage_coordinates",
+		"test_replay_tolerance_uses_stage_scale",
 		"test_replay_file_name",
 		"test_playtest_ui_builds",
 		"test_retry_clears_playtest_visuals",
@@ -12847,7 +12849,7 @@ class FlatPreview extends Preview3D:
 	const DESIGN_RADIUS := 330.0
 
 	func _project(point: Vector2) -> Vector2:
-		var radius := size.y * (DESIGN_RADIUS / 900.0)
+		var radius := minf(size.x, size.y) * (DESIGN_RADIUS / 900.0)
 		return size * 0.5 + Vector2(point.x, -point.y) * radius
 
 	func _ring_point(angle_deg: float) -> Vector2:
@@ -12892,10 +12894,10 @@ class FlatPreview extends Preview3D:
 		return out
 
 	func path_judgement_scale() -> float:
-		return maxf(1.0, size.y * (DESIGN_RADIUS / 900.0))
+		return maxf(1.0, minf(size.x, size.y) * (DESIGN_RADIUS / 900.0))
 
 	func note_graphic_radius(kind: String) -> float:
-		return (16.0 if kind == "anchor" else 9.0) * size.y / 900.0
+		return (16.0 if kind == "anchor" else 9.0) * minf(size.x, size.y) / 900.0
 
 	func _update_cursor() -> void:
 		_avg_radius_cache = path_judgement_scale()
@@ -13022,7 +13024,7 @@ func test_replay_seek_matches_continuous_play() -> bool:
 	return true
 
 
-## 离线导出/回放按录制窗口的像素尺子判定：同一份回放在两种预览尺寸下结果一致。
+## 离线导出/回放按录制窗口的短边判定：同一份回放在任意画幅下结果一致。
 func test_replay_judging_uses_recorded_scale() -> bool:
 	var chart := Chart.new()
 	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
@@ -13035,19 +13037,33 @@ func test_replay_judging_uses_recorded_scale() -> bool:
 	chart.refresh_ids()
 	var recorded := Vector2(1600, 900)
 	var replay := _offset_replay_fixture(chart, recorded)
-	var small := _offline_replay_stats(chart, replay, recorded)
-	var large := _offline_replay_stats(chart, replay, Vector2(2560, 1440))
-	ok(int(small["hit"]) > 0, "the recorded-size run actually hits the offset taps")
-	eq(int(large["hit"]), int(small["hit"]), "hits do not change with the export resolution")
-	eq(int(large["miss"]), int(small["miss"]), "misses do not change with the export resolution")
-	eq(int(large["combo"]), int(small["combo"]), "max combo does not change with the export resolution")
-	eq(large["tiers"], small["tiers"], "tier counts do not change with the export resolution")
-	near(float(large["accuracy"]), float(small["accuracy"]), 0.0001,
-		"accuracy does not change with the export resolution")
+	var baseline := _offline_replay_stats(chart, replay, recorded)
+	ok(int(baseline["hit"]) > 0, "the recorded-size run actually hits the offset taps")
+	for target in [Vector2(2560, 1440), Vector2(1600, 1200), Vector2(2560, 1080),
+			Vector2(1200, 1600), Vector2(900, 1600), Vector2(1000, 1000)]:
+		var stats := _offline_replay_stats(chart, replay, target)
+		var label := "%dx%d" % [int(target.x), int(target.y)]
+		eq(int(stats["hit"]), int(baseline["hit"]), "hits stay consistent at %s" % label)
+		eq(int(stats["miss"]), int(baseline["miss"]), "misses stay consistent at %s" % label)
+		eq(int(stats["combo"]), int(baseline["combo"]), "max combo stays consistent at %s" % label)
+		eq(stats["tiers"], baseline["tiers"], "tier counts stay consistent at %s" % label)
+		near(float(stats["accuracy"]), float(baseline["accuracy"]), 0.0001,
+			"accuracy stays consistent at %s" % label)
+	# 竖屏录制回放到横屏/方屏也要保持同一套判定。
+	var portrait := _offset_replay_fixture(chart, Vector2(900, 1600))
+	var portrait_baseline := _offline_replay_stats(chart, portrait, Vector2(900, 1600))
+	ok(int(portrait_baseline["hit"]) > 0, "the portrait recording actually hits the offset taps")
+	for target in [Vector2(1600, 900), Vector2(2560, 1440), Vector2(1600, 1200)]:
+		var stats := _offline_replay_stats(chart, portrait, target)
+		var label := "%dx%d" % [int(target.x), int(target.y)]
+		eq(int(stats["hit"]), int(portrait_baseline["hit"]),
+			"portrait-recording hits stay consistent at %s" % label)
+		eq(int(stats["miss"]), int(portrait_baseline["miss"]),
+			"portrait-recording misses stay consistent at %s" % label)
 	return true
 
 
-## 回放/导出判定容差按录制窗口高度缩放；实时试玩保持绝对像素。
+## 回放/导出判定容差按录制窗口短边缩放；实时试玩保持绝对像素。
 func test_judge_px_scale() -> bool:
 	var run := Playtest.new()
 	var preview := Preview3D.new()
@@ -13055,7 +13071,13 @@ func test_judge_px_scale() -> bool:
 	run._preview = preview
 	run.replay_mode = true
 	run._replay_recorded_size = Vector2(1600, 900)
-	near(run._judge_px_scale(), 1.6, 0.0001, "replay judging scales with the recorded window height")
+	near(run._judge_px_scale(), 1.6, 0.0001, "16:9 replay judging scales with the short side")
+	preview.size = Vector2(900, 1600)
+	near(run._judge_px_scale(), 1.0, 0.0001, "portrait replay judging scales with the short side")
+	preview.size = Vector2(1200, 1600)
+	near(run._judge_px_scale(), 1.3333, 0.0001, "3:4 replay judging scales with the short side")
+	preview.size = Vector2(2560, 1080)
+	near(run._judge_px_scale(), 1.2, 0.0001, "ultrawide replay judging scales with the short side")
 	run.replay_mode = false
 	near(run._judge_px_scale(), 1.0, 0.0001, "live play keeps absolute pixels")
 	run.replay_mode = true
@@ -13066,13 +13088,86 @@ func test_judge_px_scale() -> bool:
 	near(run._judge_px_scale(), 4.0, 0.0001, "the scale is clamped at 4x")
 	preview.size = Vector2(1600, 10)
 	near(run._judge_px_scale(), 0.25, 0.0001, "the scale is clamped at 0.25x")
+	run._replay_recorded_size = Vector2(1600, 900)
+	run._replay_graphic_radius = Vector2(16.0, 9.0)
+	var flat := FlatPreview.new()
+	flat.size = Vector2(900, 1600)
+	run._preview = flat
+	run.replay_mode = true
+	near(run._judge_position_tolerance("anchor"), 136.0, 0.0001,
+		"replay tolerance uses the recorded anchor graphic radius")
+	near(run._judge_position_tolerance("tap"), 129.0, 0.0001,
+		"replay tolerance uses the recorded note graphic radius")
+	run.replay_mode = false
+	near(run._judge_position_tolerance("tap"), 120.0 + flat.note_graphic_radius("tap"), 0.0001,
+		"live play keeps the current note graphic radius")
+	run._preview = preview
+	flat.free()
 	preview.free()
 	run.free()
 	return true
 
 
-## 1600×900 下径向偏 120px 的按键：1600 窗口在容差内，换大窗口原始像素距离会变远。
-func _offset_replay_fixture(chart: Chart, recorded: Vector2) -> Replay:
+## 回放坐标先还原成录制像素，再按屏幕中心 + 短边舞台坐标映射到当前窗口。
+func test_replay_stage_coordinates() -> bool:
+	var run := Playtest.new()
+	var preview := Preview3D.new()
+	run._preview = preview
+	run.replay_mode = true
+	run._replay_coords = Replay.COORDS_UNIT
+	run._replay_recorded_size = Vector2(1600, 900)
+	preview.size = Vector2(900, 1600)
+	var point := run._replay_point(0.6, 0.4)
+	near(point.x, 610.0, 0.001, "portrait replay keeps the horizontal stage offset")
+	near(point.y, 710.0, 0.001, "portrait replay keeps the vertical stage offset")
+	preview.size = Vector2(1600, 1200)
+	point = run._replay_point(0.6, 0.4)
+	near(point.x, 800.0 + 160.0 / 900.0 * 1200.0, 0.001,
+		"4:3 replay keeps the horizontal stage offset")
+	near(point.y, 600.0 - 90.0 / 900.0 * 1200.0, 0.001,
+		"4:3 replay keeps the vertical stage offset")
+	run._replay_coords = Replay.COORDS_PIXELS
+	point = run._replay_point(960.0, 360.0)
+	near(point.x, 800.0 + 160.0 / 900.0 * 1200.0, 0.001,
+		"v1 replay pixels use the same stage mapping")
+	near(point.y, 600.0 - 90.0 / 900.0 * 1200.0, 0.001,
+		"v1 replay pixels keep the vertical stage offset")
+	run._replay_coords = Replay.COORDS_UNIT
+	run._replay_recorded_size = Vector2.ZERO
+	preview.size = Vector2(900, 1600)
+	point = run._replay_point(0.6, 0.4)
+	near(point.x, 540.0, 0.001, "a v2 replay without cursor_size keeps the legacy mapping")
+	near(point.y, 640.0, 0.001, "a v2 replay without cursor_size keeps the legacy vertical mapping")
+	preview.free()
+	run.free()
+	return true
+
+
+## 录制时刚好在容差外的按键，换竖屏/超宽屏后仍应保持相同判失。
+func test_replay_tolerance_uses_stage_scale() -> bool:
+	var chart := Chart.new()
+	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
+	chart.metadata["title"] = "stage tolerance"
+	chart.metadata["version"] = "1"
+	for i in 4:
+		var note := Note.new("tap", 1.0 + float(i) * 2.0, float(i) * 90.0, 60.0)
+		note.id = i + 1
+		chart.notes.append(note)
+	chart.refresh_ids()
+	var replay := _offset_replay_fixture(chart, Vector2(1600, 900), 140.0)
+	var baseline := _offline_replay_stats(chart, replay, Vector2(1600, 900))
+	ok(int(baseline["miss"]) > 0, "the recorded-size run misses the out-of-tolerance taps")
+	for target in [Vector2(900, 1600), Vector2(1200, 1600), Vector2(2560, 1080),
+			Vector2(1600, 1200)]:
+		var stats := _offline_replay_stats(chart, replay, target)
+		var label := "%dx%d" % [int(target.x), int(target.y)]
+		eq(int(stats["hit"]), int(baseline["hit"]), "hits stay out of tolerance at %s" % label)
+		eq(int(stats["miss"]), int(baseline["miss"]), "misses stay consistent at %s" % label)
+	return true
+
+
+## 1600×900 下径向偏 offset_px 的按键：1600 窗口在容差内，换大窗口原始像素距离会变远。
+func _offset_replay_fixture(chart: Chart, recorded: Vector2, offset_px: float = 120.0) -> Replay:
 	var preview := FlatPreview.new()
 	preview.size = recorded
 	preview.chart_override = chart
@@ -13084,12 +13179,14 @@ func _offset_replay_fixture(chart: Chart, recorded: Vector2) -> Replay:
 	replay.start_beat = 0.0
 	replay.settings = {"title": "scale", "version": "1", "offset_ms": 0.0,
 		"mirror": "off", "rate": 1.0, "cursor_size": [recorded.x, recorded.y]}
+	replay.settings["judge_graphic"] = [preview.note_graphic_radius("anchor"),
+		preview.note_graphic_radius("path")]
 	for note in chart.notes:
 		preview.prepare_playtest_frame(note.beat, 0.0)
 		var head := preview.note_head_screen(note, note.beat)
 		var center := preview.project_design(Vector2.ZERO)
 		var outward := (head - center).normalized()
-		var press := head + outward * 120.0
+		var press := head + outward * offset_px
 		var unit := Vector2(press.x / recorded.x, press.y / recorded.y)
 		var hit_ms := chart.timing.beat_to_chart_ms(note.beat)
 		replay.add_move(hit_ms - 60.0, unit)
