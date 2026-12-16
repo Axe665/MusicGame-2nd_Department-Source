@@ -742,11 +742,15 @@ var _flat_ms := -INF
 var _flat_frame := Frame.new()
 var _flat_states: Array = []
 var _flat_sprites: Array = []
+## 编辑代次：每次 invalidate/invalidate_values 加一，画布据此判断采样/几何缓存是否失效。
+var generation := 0
 ## 原生求值器：可用时每帧只算一次 C++，GDScript 只把结果写回 State。
 ## 测试或扩展缺失时设为 false，退回下面的 GDScript 采样。
 var use_native := true
 var _sampler: Object = null
 var _sampler_ready := false
+## 每建一次原生求值器加一；画布用它在重建后重传贴图。
+var sampler_serial := 0
 ## 每个 sprite 的贴图编号；同一条 path 共用一个编号，贴图按编号打包传给原生层。
 var _texture_paths := PackedStringArray()
 var _texture_index := PackedInt32Array()
@@ -775,16 +779,41 @@ func build_index() -> void:
 ## 索引统计（调试/测试用）。
 ## 编辑后调用：索引与采样缓存都要重算（否则改完还画旧状态）。
 func invalidate() -> void:
+	generation += 1
 	_index_ready = false
 	_buckets.clear()
 	_persistent.clear()
 	_cache_ms = -INF
 	_cache_result = []
 	_flat_ms = -INF
+	_flat_states.clear()
+	_flat_sprites.clear()
+	_flat_frame.count = 0
 	_sampler = null
 	_sampler_ready = false
 	_texture_paths = PackedStringArray()
 	_texture_index = PackedInt32Array()
+
+
+## 只改了命令数值（拖动位置等，时间跨度/对象列表没变）：
+## 保留分桶索引和贴图槽，只清采样缓存并临时禁用原生求值器，
+## 编辑拖动时不会每帧重建 3936 个 sprite 的原生采样器。
+## 显式 warm_native() 或 invalidate() 才会重建。
+func invalidate_values() -> void:
+	generation += 1
+	_cache_ms = -INF
+	_cache_result = []
+	_flat_ms = -INF
+	_flat_states.clear()
+	_flat_sprites.clear()
+	_flat_frame.count = 0
+	_sampler = null
+	_sampler_ready = true
+
+
+## 原生求值器当前是否就绪（不触发 60ms 级别的懒建）。
+func native_ready() -> bool:
+	return use_native and _sampler_ready and _sampler != null
 
 
 ## 同 path 的 sprite 共用一个贴图槽。路径顺序就是返回数组的顺序。
@@ -839,6 +868,8 @@ func draw_layer(canvas_rid: RID, indices: PackedInt32Array, ms: float,
 
 ## 换谱/准备阶段预热原生求值器：大谱面 setup 要几十毫秒，别留到第一帧游玩。
 func warm_native() -> void:
+	if _sampler_ready and _sampler == null:
+		_sampler_ready = false
 	_ensure_sampler()
 
 
@@ -856,6 +887,7 @@ func _ensure_sampler() -> bool:
 	if not bool(sampler.setup(sprites, _texture_index)):
 		return false
 	_sampler = sampler
+	sampler_serial += 1
 	return true
 
 
@@ -902,8 +934,11 @@ static func load_file(path: String) -> Storyboard:
 static func parse(text: String, source_name_in: String = "") -> Storyboard:
 	var sb := Storyboard.new()
 	sb.source_name = source_name_in
+	if text.begins_with(String.chr(0xFEFF)):
+		text = text.substr(1)
 	var clean := text.replace("\r\n", "\n").replace("\r", "\n")
 	var lines := clean.split("\n")
+	var variables := _collect_variables(lines)
 	var current: Sprite = null
 	var loop: Dictionary = {}
 	var trigger: Dictionary = {}
@@ -933,12 +968,21 @@ static func parse(text: String, source_name_in: String = "") -> Storyboard:
 				depth += 1
 			else:
 				break
-		var parts := raw.split(",")
+		var parsed_line := _substitute_variables(raw, variables)
+		var parts := _split_csv(parsed_line)
 		if depth == 0:
 			loop = {}
 			trigger = {}
 			current = null
 			var type := String(parts[0]).strip_edges()
+			# osu! 事件别名：4=Sprite, 6=Animation, 1=Video, 0=Background, 2=Break, 3=Colour, 5=Sample。
+			match type:
+				"4":
+					type = "Sprite"
+				"6":
+					type = "Animation"
+				"1":
+					type = "Video"
 			if type == "Sprite" and parts.size() >= 6:
 				current = Sprite.new()
 				current.layer = _clean_layer(parts[1])
@@ -956,7 +1000,7 @@ static func parse(text: String, source_name_in: String = "") -> Storyboard:
 				current.path = _clean_path(parts[3])
 				current.pos = Vector2(_float(parts[4]), _float(parts[5]))
 				current.frames = maxi(1, int(_float_at(parts, 6, 1.0)))
-				current.frame_delay = _float_at(parts, 7, 0.0)
+				current.frame_delay = maxf(1.0, _float_at(parts, 7, 100.0))
 				current.loop_type = int(_float_at(parts, 8, 0.0))
 				current.order = sb.sprites.size()
 				sb.sprites.append(current)
@@ -1005,6 +1049,62 @@ static func parse(text: String, source_name_in: String = "") -> Storyboard:
 		_expand_loops(sprite)
 		(sprite as Sprite).build()
 	return sb
+
+
+## RhyDive/稳定版都接受带引号的逗号路径；简单的 CSV 拆分会把它截断。
+static func _split_csv(line: String) -> PackedStringArray:
+	var out := PackedStringArray()
+	var current := ""
+	var quoted := false
+	for i in line.length():
+		var ch := line[i]
+		if ch == "\"":
+			quoted = not quoted
+			current += ch
+		elif ch == "," and not quoted:
+			out.append(current)
+			current = ""
+		else:
+			current += ch
+	out.append(current)
+	return out
+
+
+## [Variables] 里的 `$name = value`，按变量名长度降序替换（避免 $a 吃掉 $ab）。
+static func _collect_variables(lines: PackedStringArray) -> Array:
+	var found: Dictionary = {}
+	var in_variables := false
+	for line in lines:
+		var raw := line.strip_edges()
+		if raw.is_empty() or raw.begins_with("//"):
+			continue
+		if raw.begins_with("[") and raw.ends_with("]"):
+			in_variables = raw.substr(1, raw.length() - 2).to_lower() == "variables"
+			continue
+		if not in_variables:
+			continue
+		var eq := raw.find("=")
+		if eq <= 0:
+			continue
+		var key := raw.substr(0, eq).strip_edges()
+		if not key.begins_with("$") or key.length() < 2:
+			continue
+		found[key] = raw.substr(eq + 1).strip_edges()
+	if found.is_empty():
+		return []
+	var pairs: Array = []
+	for key: String in found.keys():
+		pairs.append([key, found[key]])
+	pairs.sort_custom(func(a: Array, b: Array) -> bool: return String(a[0]).length() > String(b[0]).length())
+	return pairs
+
+
+static func _substitute_variables(line: String, variables: Array) -> String:
+	if variables.is_empty() or not line.contains("$"):
+		return line
+	for pair in variables:
+		line = line.replace(String(pair[0]), String(pair[1]))
+	return line
 
 
 ## 把每个 L 块展开成绝对时间的命令。
@@ -1179,7 +1279,13 @@ static func _clean_path(value: String) -> String:
 
 static func _clean_layer(value: String) -> String:
 	var layer := value.strip_edges()
-	return layer if layer in LAYERS else "Background"
+	if layer in LAYERS:
+		return layer
+	var lower := layer.to_lower()
+	for known in LAYERS:
+		if String(known).to_lower() == lower:
+			return String(known)
+	return "Background"
 
 
 static func _clean_origin(value: String) -> int:
@@ -1442,8 +1548,8 @@ func sample_flat(ms: float, use_sampler: bool = true) -> Frame:
 func sample(ms: float) -> Array[Dictionary]:
 	if ms == _cache_ms:
 		return _cache_result
-	# 编辑器画布每次编辑都会 invalidate()；不能每帧重建原生求值器。
-	var frame := sample_flat(ms, false)
+	# 原生求值器已就绪时直接用；编辑后失效则走 GDScript 回退，避免主线程重建。
+	var frame := sample_flat(ms, native_ready())
 	_cache_ms = ms
 	var result: Array[Dictionary] = []
 	for k in frame.count:

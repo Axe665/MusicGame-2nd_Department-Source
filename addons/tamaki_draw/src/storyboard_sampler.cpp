@@ -85,6 +85,11 @@ void TamakiStoryboardSampler::_bind_methods() {
 void TamakiStoryboardSampler::clear() {
 	commands.clear();
 	sprites.clear();
+	buckets.clear();
+	persistent_indices.clear();
+	active_indices.clear();
+	active_mark.clear();
+	active_cache_ms = -1.0e300;
 	configured = false;
 }
 
@@ -167,8 +172,55 @@ bool TamakiStoryboardSampler::setup(const Array &p_sprites,
 			sprite.cursor[kind] = -1;
 		}
 	}
+	// 时间桶：空命令/起点晚于终点不会可见，和 GDScript build_index 一致。
+	const double bucket_ms = 500.0;
+	const double max_span_ms = 20000.0;
+	active_mark.assign(sprites.size(), 0);
+	active_cache_ms = -1.0e300;
+	for (int i = 0; i < (int)sprites.size(); i++) {
+		const Sprite &sprite = sprites[i];
+		if (!sprite.has_commands || sprite.end_time < sprite.start_time) {
+			continue;
+		}
+		if (sprite.end_time - sprite.start_time > max_span_ms) {
+			persistent_indices.push_back(i);
+			continue;
+		}
+		const int from_bucket = (int)std::floor(sprite.start_time / bucket_ms);
+		const int to_bucket = (int)std::floor(sprite.end_time / bucket_ms);
+		for (int b = from_bucket; b <= to_bucket; b++) {
+			buckets[b].push_back(i);
+		}
+	}
 	configured = true;
 	return true;
+}
+
+void TamakiStoryboardSampler::rebuild_active(double p_ms) {
+	for (const int index : active_indices) {
+		if (index >= 0 && index < (int)active_mark.size()) {
+			active_mark[index] = 0;
+		}
+	}
+	active_indices.clear();
+	const auto found = buckets.find((int)std::floor(p_ms / 500.0));
+	const std::vector<int> *bucket = found != buckets.end() ? &found->second : nullptr;
+	size_t i = 0;
+	size_t j = 0;
+	while (i < persistent_indices.size() || (bucket != nullptr && j < bucket->size())) {
+		int index;
+		if (bucket == nullptr || j >= bucket->size()
+				|| (i < persistent_indices.size() && persistent_indices[i] < (*bucket)[j])) {
+			index = persistent_indices[i++];
+		} else {
+			index = (*bucket)[j++];
+		}
+		active_indices.push_back(index);
+		if (index >= 0 && index < (int)active_mark.size()) {
+			active_mark[index] = 1;
+		}
+	}
+	active_cache_ms = p_ms;
 }
 
 const TamakiStoryboardSampler::Command *TamakiStoryboardSampler::command_at(
@@ -449,10 +501,16 @@ int TamakiStoryboardSampler::draw_layer(const RID &p_canvas, const PackedInt32Ar
 	if (rs == nullptr) {
 		return 0;
 	}
+	if (p_ms != active_cache_ms) {
+		rebuild_active(p_ms);
+	}
 	int drawn = 0;
 	for (int k = 0; k < p_indices.size(); k++) {
 		const int index = p_indices[k];
 		if (index < 0 || index >= (int)sprites.size()) {
+			continue;
+		}
+		if (active_mark[index] == 0) {
 			continue;
 		}
 		Sprite &sprite = sprites[index];
@@ -507,7 +565,10 @@ Dictionary TamakiStoryboardSampler::sample(double p_ms) {
 	out_frames.clear();
 	out_additive.clear();
 
-	for (int i = 0; i < (int)sprites.size(); i++) {
+	if (p_ms != active_cache_ms) {
+		rebuild_active(p_ms);
+	}
+	for (const int i : active_indices) {
 		bool visible = false;
 		const State state = sample_state(sprites[i], p_ms, visible);
 		if (!visible) {

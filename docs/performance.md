@@ -803,3 +803,64 @@ p99 1.8–2.0ms，GPU busy **79–81%**，主线程 91–93%，渲染线程 24�
 冻结帧对照（固定时间、隐藏随系统鼠标位置变化的光标）改前改后 0 像素差；
 原生小节线缓冲与 GDScript 回退逐元素一致（`test_native_bar_instances`）。
 Linux/Windows debug+release 四份库已按新源码重编。
+
+### 2026-12-16 第三轮：视频显存泄漏根治 + 故事板编辑器/管线 + RhyDive 时间桶
+
+**REA 对照**（RhyDive 0.9.13 安装包提取的 Electron/ASAR 渲染器与 `ESTELLA.dll` 托管元数据；
+分析记录见本地工作区）：
+RhyDive 的故事板是独立 WebGL1 批处理（4096 quads/批、8 float/顶点、500ms 分桶、>8 桶进常驻、
+按 1920×1080 像素封顶渲染、脏标记 + 60Hz 累积），视频交给 Chromium 媒体进程硬解；渲染本身仍是
+单 JS 线程，且贴图全量常驻无 LRU、后处理整帧 2D 合成后 `texImage2D` 上传——后面这些不照搬。
+Estella 同为 Godot 4.7.2 + 同一套 EIRTeam.FFmpeg，视频退出显式 `Stop(); Stream=null`、漂移
+>0.1s 才 seek，音符用持久 MultiMesh；其 RenderingServer 录制同样全在主线程。开源 Godot 音游
+能上规模的都用 MultiMesh/对象池/预解析数组，没有自定义多线程渲染。
+
+**视频显存泄漏（已复现并修复）**
+- 根因：`addons/ffmpeg` 旧二进制 `autobuild-2026-10-07` 的 `YUVGPUConverter` 在调用线程直接操作
+  RenderingDevice；`thread_model=2` 下每次重建视频流都会泄漏 RD uniform set/texture。上游
+  `c13d11db` 的 `1ae9054` 把 GPU 转换/释放移回渲染线程；已重编 Linux/Windows debug+release 四个库
+  （Windows 为 MinGW 交叉编译）。
+- 本地生命周期：路径未变（编辑提交/撤销/切谱）不再重建视频流；`set_suspended()`、无谱面、
+  `_exit_tree()`、切故事板显式 stop + `stream = null`；不再每帧 `get_video_texture()`；
+  播放漂移 seek 加 600ms 冷却；断开 `VideoStreamPlayer` 监听渲染线程 `Texture2DRD.changed`
+  引起的 `queue_redraw/update_minimum_size` 跨线程报错，改为主线程每帧重绘。
+- 实测（RX 7600M XT / test_bga 1080p H.264 / `thread_model=2`）：
+  - 独立流重建 8 次：`TEXTURE_MEM` 42→248MB、`VIDEO_MEM` 61→267MB、137 次 render-thread 报错
+    → 重建 100 次保持 **8.2MB / 20.7MB**，RD 报错 **0**（剩余退出时 `finalize` 提示为
+    thread_model=2 引擎自身，空 SceneTree 同样出现）。
+  - 带视频真实谱面 `chart.tmc`（1280×720）：编辑循环 8 次 415→1845MB、1905 次报错、退出泄漏
+    484 uniform/488 texture → 编辑 100 次保持 **79.2MB / 110.7MB**、`queue_redraw` 报错 0。
+  - 固定时间点 1280×720 预览截图与改前 **0 像素差**；相隔 0.5s 两帧有 7926 像素差（视频仍在更新）。
+
+**故事板打开 / 编辑卡顿**
+- 编辑器打开主线程：旧 `StoryboardEditor.new()` 380–399ms、`add_child` 520–538ms（OptionButton
+  离树填充项目、两个 FileDialog 同步创建、MenuButton 项目、未清空文本进入树时逐 Label 排版）。
+  改为项目进入树后填充、FileDialog 懒创建、菜单延后、文本批量延后恢复、主界面预加载脚本后：
+  `new` 3ms、`add_child` 4.7–5.1ms；再加“先显示编辑器外壳（解析仍在加载线程）”后，3936-sprite
+  故事板在真实主界面点击到首帧可见 **14–16ms**、内容就绪（`opened`）606–626ms（加载线程
+  parse+预热），全程主线程最大帧 **14.4–15.9ms**（0 帧 >25ms），settle 最大 11.8–11.9ms，
+  编辑器画布播放 120 帧均帧 **0.32–0.33ms**（旧实现打开阶段单帧可阻塞 0.9s+）。
+- 画布改扁平 State 数组/原生直绘/签名去重，缩略图后台解码（缓存 96、分帧上传），对象列表分帧，
+  拖动改 `invalidate_values()`，撤销改结构快照；解析与原生预热在加载线程完成（3936 sprite 约
+  0.5s）。冷打开首帧出现仍等这段加载（约 0.6s），但不再阻塞主线程。
+
+**RhyDive 时间桶**
+- `TamakiStoryboardSampler::setup()` 预建 500ms 桶 + >20s 常驻表；`draw_layer`/`sample` 只评估
+  活跃对象，`test.tmc` 每时刻从 3936 个降到约 61–515 个；新增 `test_storyboard_native_time_buckets`
+  在桶边界/长驻对象与 GDScript 回退逐字段一致。解析新增 BOM、带引号逗号 CSV、`[Variables]`
+  变量替换、数字别名、Animation 缺省 100ms 延迟（`test_storyboard_rhydive_parse_compat`）。
+
+**验收状态**
+- 全套测试：主 **4321**、Path **200**、alpha **268**、SFX **224**、replay 全过；新增视频生命周期、
+  贴图淘汰代次、时间桶、解析兼容、延后 UI 初始化用例。
+- 冻结帧：test.tmc 1600×900 三个时间点对基线 **0 像素差**（视频点同样 0 像素差）。
+- 帧时间（2560×1440，test.tmc，`--bench --bench-unlimited --hitch-log`，同机同会话）：
+  改后 p50 **0.87–0.96ms**、p95 **1.40–1.49ms**、GPU busy **79–80%**、主线程 **87–93%**、
+  渲染线程 **26–30%**；同脚本改前基线 p50 0.88–0.97ms、p95 1.42–1.50ms，无回退。
+  `playtest_fx` 10000 音符全特效 1600×900 实测 p50 1.69ms / p95 2.15ms / 0 stall / GPU 22%；
+  2560×1440 叠加 3936-sprite 故事板的全特效压力脚本实测帧间隔 p50 5.31ms、p95 6.51ms、
+  p99 8.01ms、max 9.50ms、无 >16.7ms 帧（满足 60fps 压力门禁）。
+- 收紧 B 的 p50≤0.50 / p95≤0.80 仍未达到：关闭 2D MSAA（改为关）实测 p50 0.80–0.84ms /
+  p95 1.28ms；文档已记录“去掉 6 个绘制层” p50 下限约 0.50ms，当前受 Godot 主循环/CanvasItem
+  录制与 GPU 光栅化共同限制。推进下一阶段（原生多进程渲染器/内部分辨率策略）前需按 RFC
+  风险门确认目标与画质取舍。

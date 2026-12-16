@@ -19,12 +19,15 @@
 - 视频用作环后面的背景层，默认 35% 不透明度，再乘以全局的「背景明暗」。`videoOffset` 独立于音频的 offset。
 - 导入入口：「文件 → 导入视频…」，或检查器里的「视图/设置 → 视频 → 选择视频…」。导入时显示百分比进度，谱面仍然保存原始路径。
 - 检测到 BGA 时，不再叠加谱面的静态背景图。
-- 视频只在出现漂移时才 seek。
+- 视频只在出现漂移时 seek，并加了 600ms 冷却（对照 RhyDive：防止一次追赶/拖播放头时每帧反复 seek）。
+- 改谱面编辑/撤销/切谱时，解析后的视频路径没变就不重建流；进入故事板编辑器、试玩、退出预览时显式 stop + 释放流；视频纹理尺寸缓存，不再每帧查 `get_video_texture()`。
+- Godot 4.7 的 `VideoStreamPlayer` 会因 `Texture2DRD` 在渲染线程换 RID 而调用 `queue_redraw()/update_minimum_size()` 并报调用线程错误；Preview3D 在主线程断开内部 `texture.changed` 回调，自己每帧提交一次重绘，视频内容仍按同一 RID 原地更新。
 
 **直接解码**
 
 `addons/ffmpeg` 里带有 [EIRTeam.FFmpeg](https://github.com/EIRTeam/EIRTeam.FFmpeg)（MIT 许可，GDExtension + libav）。仓库里已经提交了 Windows 和 Linux x86_64 的库以及 FFmpeg 运行时，克隆下来就能用。
 
+- 二进制已升级到上游 master `c13d11db`（2026-11-20），包含 `1ae9054` 的 GPU 转换器渲染线程生命周期修复：上游旧的 `autobuild-2026-10-07` 在 `thread_model=2` 下每次重建视频流都会泄漏显存并报 `texture_clear/free_rid ... render thread`；现在 `YUVGPUConverter` 的 RD 创建/释放都留在渲染线程，重建/关闭不再泄漏。Linux 与 Windows 的 debug/release 四个库均已重编（Windows 为 MinGW 交叉编译，未做实机运行）。
 - `.ogv` 仍然使用引擎自带的 Theora 解码。
 - mp4、webm、mov、mkv、avi 直接交给 gdffmpeg 解码，所以**导入带 BGA 的谱面不会卡住，也不会产生转码缓存**。
 

@@ -42,6 +42,18 @@ class HudInvalidateProbe:
 		hud_invalidations += 1
 
 
+## 视频生命周期测试：只数真实加载调用，不创建 FFmpeg 解码器。
+class VideoReloadPreviewProbe:
+	extends Preview3D
+	var loads := 0
+
+	func _start_video_load(_resolved: String, _token: int) -> void:
+		loads += 1
+		# 不实例化解码器：保持 stream=null 但 loading=true，真实播放路径由验收脚本覆盖。
+		_video_loading = true
+		_video.visible = true
+
+
 func _initialize() -> void:
 	var tests := [
 		"test_timing",
@@ -234,12 +246,17 @@ func _initialize() -> void:
 		"test_storyboard_editor_fit_size",
 		"test_ring_tilt_target",
 		"test_storyboard_editor_transport",
+		"test_storyboard_editor_deferred_ui",
 		"test_storyboard_build_recomputes_bounds",
 		"test_storyboard_command_cursor",
 		"test_storyboard_fast_state_matches_object_state",
 		"test_storyboard_native_sample_matches",
 		"test_storyboard_native_draw_layer",
+		"test_storyboard_native_time_buckets",
+		"test_storyboard_rhydive_parse_compat",
 		"test_storyboard_texture_slots",
+		"test_storyboard_texture_eviction_generation",
+		"test_preview_video_reload_lifecycle",
 		"test_storyboard_subfolder_asset_path",
 		"test_storyboard_replaces_packaged_background",
 		"test_storyboard_timeline_rows",
@@ -6417,6 +6434,160 @@ Animation,Foreground,Centre,"anim.png",10,10,4,120,1
 	return true
 
 
+## RhyDive 时间桶：跨桶边界、短命对象和长驻对象都必须与 GDScript 回退逐项一致。
+func test_storyboard_native_time_buckets() -> bool:
+	var board := Storyboard.parse("""[Events]
+Sprite,Background,Centre,"a.png",320,240
+ F,0,0,1000,,1
+Sprite,Background,Centre,"long.png",100,100
+ F,0,0,25100,,1
+Sprite,Background,Centre,"short.png",200,200
+ F,0,400,600,,1
+Sprite,Background,Centre,"later.png",300,300
+ F,0,5000,5100,,1
+""")
+	var times := [0.0, 250.0, 499.9, 500.0, 750.0, 999.9, 1000.0, 1000.1,
+		1500.0, 4999.9, 5000.0, 25099.9, 25150.0]
+	board.use_native = false
+	board.invalidate()
+	var slow: Array = []
+	for ms in times:
+		var frame := board.sample_flat(float(ms))
+		var rows: Array = []
+		for i in frame.count:
+			var state: Storyboard.State = frame.states[i]
+			rows.append([frame.sprites[i], state.pos, state.scale, state.rotation,
+				state.alpha, state.colour, state.frame, state.additive])
+		slow.append(rows)
+	board.use_native = true
+	board.invalidate()
+	ok(board.native_ready() == false, "native sampler is built lazily")
+	var mismatches := 0
+	for ti in times.size():
+		var frame := board.sample_flat(float(times[ti]), true)
+		var rows: Array = slow[ti]
+		if frame.count != rows.size():
+			mismatches += 1
+			continue
+		for i in frame.count:
+			var state: Storyboard.State = frame.states[i]
+			var ref: Array = rows[i]
+			if frame.sprites[i] != ref[0] or state.pos != ref[1] or state.scale != ref[2] \
+					or state.rotation != ref[3] or state.alpha != ref[4] \
+					or state.colour != ref[5] or state.frame != ref[6] \
+					or state.additive != ref[7]:
+				mismatches += 1
+	eq(mismatches, 0, "time-bucket native sampling matches GDScript at every boundary")
+	# 桶外对象被过滤：1500ms 只有长驻对象。
+	board.invalidate()
+	var mid := board.sample_flat(1500.0, true)
+	eq(mid.count, 1, "time buckets exclude expired sprites and keep long sprites")
+	return true
+
+
+## RhyDive 兼容解析：BOM、带引号逗号路径、[Variables]$变量、数字事件别名、Animation 缺省帧间隔。
+func test_storyboard_rhydive_parse_compat() -> bool:
+	var text := String.chr(0xFEFF) + """[Variables]
+$img = pic.png
+[Events]
+4,Background,Centre,"$img",320,240
+ F,0,0,1000,0,1
+4,Foreground,Centre,"a,b.png",100,100
+ F,0,0,1000,0,1
+Animation,Foreground,Centre,"anim.png",10,10,3,,1
+ F,0,0,1000,0,1
+1,0,"bga.mp4",0,0
+"""
+	var board := Storyboard.parse(text, "compat.osb")
+	eq(board.sprites.size(), 3, "numeric aliases create sprites and animations")
+	if board.sprites.size() == 3:
+		var first := board.sprites[0] as Storyboard.Sprite
+		var second := board.sprites[1] as Storyboard.Sprite
+		var anim := board.sprites[2] as Storyboard.Sprite
+		eq(first.path, "pic.png", "Variables section expands in event paths")
+		eq(second.path, "a,b.png", "quoted comma stays inside one CSV field")
+		ok(anim.animation, "numeric 6 parses as Animation")
+		eq(anim.frames, 3, "animation frame count survives")
+		near(anim.frame_delay, 100.0, 0.001, "missing animation delay defaults to 100ms")
+		eq(anim.loop_type, 1, "animation loop type survives")
+	ok(board.event_lines.has("1,0,\"bga.mp4\",0,0"), "video alias stays in lossless event lines")
+	var out := board.to_osb_text()
+	ok(out.contains("[Variables]") and out.contains("$img = pic.png"), "variables section round-trips raw")
+	var reloaded := Storyboard.parse(out, "compat2.osb")
+	eq(reloaded.sprites.size(), 3, "compat board reparses from serialized text")
+	return true
+
+
+## 故事板 LRU 淘汰必须推进 generation，原生采样器才会丢掉已淘汰的贴图引用。
+func test_storyboard_texture_eviction_generation() -> bool:
+	var saved := {
+		"cache": Preview3D._tex_cache, "boost": Preview3D._tex_boost,
+		"sizes": Preview3D._tex_sizes, "used": Preview3D._tex_last_used,
+		"bytes": Preview3D._tex_cache_bytes, "next": Preview3D._tex_next_trim_ms,
+		"gen": Preview3D._tex_generation, "evict": Preview3D._tex_eviction_generation,
+	}
+	Preview3D._tex_cache = {}
+	Preview3D._tex_boost = {}
+	Preview3D._tex_sizes = {}
+	Preview3D._tex_last_used = {}
+	Preview3D._tex_cache_bytes = 0
+	Preview3D._tex_next_trim_ms = 0
+	var image := Image.create_empty(8, 8, false, Image.FORMAT_RGBA8)
+	var bytes: int = image.get_data_size()
+	Preview3D._cache_storyboard_texture("old", image, 1.0, 1000)
+	Preview3D._cache_storyboard_texture("keep", image, 1.0, 9000)
+	var before: int = Preview3D._tex_generation
+	Preview3D._trim_storyboard_textures(10000, bytes)
+	ok(not Preview3D._tex_cache.has("old"), "older texture is evicted over budget")
+	ok(Preview3D._tex_generation > before, "eviction bumps the shared texture generation")
+	ok(Preview3D._tex_eviction_generation > 0, "eviction generation also advances")
+	Preview3D._tex_cache = saved["cache"]
+	Preview3D._tex_boost = saved["boost"]
+	Preview3D._tex_sizes = saved["sizes"]
+	Preview3D._tex_last_used = saved["used"]
+	Preview3D._tex_cache_bytes = saved["bytes"]
+	Preview3D._tex_next_trim_ms = saved["next"]
+	Preview3D._tex_generation = saved["gen"]
+	Preview3D._tex_eviction_generation = saved["evict"]
+	return true
+
+
+## 视频路径不变时编辑/切谱不重建流；清空与暂停释放只做一次。
+func test_preview_video_reload_lifecycle() -> bool:
+	var preview := VideoReloadPreviewProbe.new()
+	preview._video = VideoStreamPlayer.new()
+	preview.add_child(preview._video)
+	var chart := Chart.new()
+	chart.video_path = "bga.mp4"
+	preview._update_video(chart, 0.0)
+	eq(preview.loads, 1, "first video path triggers one load")
+	preview._update_video(chart, 0.0)
+	eq(preview.loads, 1, "same chart/path does not reload")
+	preview._on_chart_changed()
+	var other := Chart.new()
+	other.video_path = "bga.mp4"
+	preview._update_video(other, 0.0)
+	eq(preview.loads, 1, "edit/chart switch with unchanged path does not reload")
+	var token_before: int = preview._video_job_token
+	chart.video_path = ""
+	preview._update_video(chart, 0.0)
+	var token_after: int = preview._video_job_token
+	eq(preview.loads, 1, "clearing video path does not load")
+	eq(token_after, token_before + 1, "clearing releases the video once")
+	preview._update_video(chart, 0.0)
+	eq(preview._video_job_token, token_after, "repeated clear is a no-op")
+	chart.video_path = "bga.mp4"
+	preview._update_video(chart, 0.0)
+	eq(preview.loads, 2, "re-adding the lecture path reloads once")
+	preview.set_suspended(true)
+	ok(preview._video.stream == null and not preview._video.visible, "suspend releases and hides video")
+	preview.set_suspended(false)
+	preview._update_video(chart, 0.0)
+	eq(preview.loads, 3, "resume restores video for a chart with video")
+	preview.free()
+	return true
+
+
 ## 同 path 共用一个贴图槽；原生直绘按槽取 RID，不逐 sprite 查 Resource。
 func test_storyboard_texture_slots() -> bool:
 	var board := Storyboard.parse(
@@ -6652,6 +6823,22 @@ func test_video_export_start_from_replay() -> bool:
 	near(VideoExport.start_ms_for(chart, replay), chart.timing.beat_to_chart_ms(8.0), 0.01,
 		"export starts at the recorded beat")
 	eq(VideoExport.start_ms_for(chart, null), 0.0, "AUTO export still starts at zero")
+	return true
+
+
+## 编辑器 UI 的延后初始化：OptionButton 项目进入树后补齐、默认吸附保留、FileDialog 懒创建。
+func test_storyboard_editor_deferred_ui() -> bool:
+	var editor := StoryboardEditor.new()
+	ok(editor._export_dialog == null and editor._add_dialog == null, "file dialogs are created lazily")
+	editor._ready()
+	eq(editor._layer_option.item_count, 6, "layer option gets items after entering tree")
+	eq(editor._origin_option.item_count, 9, "origin option gets items after entering tree")
+	eq(editor._kind_option.item_count, 11, "command option gets items after entering tree")
+	eq(editor._easing_option.item_count, 36, "easing option gets 36 items after entering tree")
+	eq(editor._snap_option.item_count, 5, "snap option gets items after entering tree")
+	eq(editor._snap_option.selected, 3, "snap default stays 1/4 beat")
+	eq(editor._filter_edit.placeholder_text, "按文件名 / 图层筛选", "placeholder is restored in tree")
+	editor.free()
 	return true
 
 

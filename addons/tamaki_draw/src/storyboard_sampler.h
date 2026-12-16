@@ -13,6 +13,7 @@
 #include <godot_cpp/variant/rid.hpp>
 #include <godot_cpp/variant/vector2.hpp>
 
+#include <map>
 #include <vector>
 
 namespace godot {
@@ -69,6 +70,14 @@ private:
 
 	std::vector<Command> commands;
 	std::vector<Sprite> sprites;
+	// 500ms 时间桶 + 长驻列表（对照 osu! storyboard / RhyDive 的 500ms bucket）：
+	// 3936 个 sprite 里每个时刻只活跃几百个，draw/sample 不再逐帧求值全部对象。
+	std::map<int, std::vector<int>> buckets;
+	std::vector<int> persistent_indices;
+	std::vector<int> active_indices;
+	std::vector<uint8_t> active_mark;
+	double active_cache_ms = -1.0e300;
+	void rebuild_active(double p_ms);
 	bool configured = false;
 	// 每帧复用同一组 Packed 数组：调用方当场消费，下一帧可以原地重写。
 	PackedInt32Array out_indices;

@@ -220,6 +220,10 @@ const STORYBOARD_BOARD_CACHE_LIMIT: int = 4
 const STORYBOARD_TEXTURE_BUDGET: int = 128 * 1024 * 1024
 const STORYBOARD_TEXTURE_ENTRY_LIMIT: int = 512
 const STORYBOARD_TEXTURE_GRACE_MS: int = 2000
+const STORYBOARD_DECODE_CONCURRENCY: int = 4
+const STORYBOARD_UPLOAD_BUDGET_USEC: int = 2500
+const STORYBOARD_UPLOAD_MAX: int = 8
+const STORYBOARD_ASSET_CACHE_LIMIT: int = 4096
 static var _tex_sizes: Dictionary[String, int] = {}
 static var _tex_last_used: Dictionary[String, int] = {}
 static var _tex_cache_bytes: int = 0
@@ -265,10 +269,14 @@ var _sb_additive_layer_items: Dictionary = {}
 var _use_native_storyboard_draw := true
 var _sb_native_draw := false
 var _sb_native_paths := PackedStringArray()
+var _sb_sprite_slots := PackedInt32Array()
 var _sb_native_textures: Array = []
 var _sb_native_sizes := PackedVector2Array()
 var _sb_native_boost := PackedFloat64Array()
 var _sb_native_tex_generation := -1
+var _sb_keepalive_paths := PackedStringArray()
+var _sb_keepalive_live_ms: float = -INF
+var _sb_keepalive_show_bg: bool = true
 ## 图层名 → 该层 sprite 下标（文件顺序）。
 var _sb_layer_indices: Dictionary = {}
 ## 引用文件的全路径只拼一次（以前每帧每张图都要 get_file() + 拼接）。
@@ -366,6 +374,14 @@ var _mesh_dirty: bool = true
 var _last_chart_ref: Chart = null
 var _last_video_path: String = ""
 var _video_load_failed: bool = false
+var _video_loading: bool = false
+var _suspended: bool = false
+var _video_tex_size := Vector2.ZERO
+var _video_layout_size := Vector2.ZERO
+var _video_layout_tex_size := Vector2.ZERO
+## 播放中漂移 seek 的节流（对照 RhyDive：>0.2s 漂移且距上次 seek 超过 600ms）。
+var _video_last_seek_ms: int = -1000000
+const VIDEO_SEEK_COOLDOWN_MS: int = 600
 ## 静图默认 32% 不透明度；改成全局系数后由设置推动。
 ## 谱面背景（静图/BGA）的基准不透明度。osu 里背景是实心的，暗度只由「背景明暗」控制，
 ## 所以这里不再乘一个 0.32 的基准值——那个值会让默认设置下背景几乎看不见。
@@ -826,6 +842,8 @@ func _ready() -> void:
 func _exit_tree() -> void:
 	if not playtest_mode:
 		Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
+	_stop_video(true)
+	_clear_storyboard_native_textures()
 
 
 ## 画质档：0 = 全开，1 = 省电（只降 3D 背景的渲染分辨率，音符永远按全画质画）。
@@ -980,6 +998,13 @@ func freeze_ring_3d(frozen: bool) -> void:
 
 func set_suspended(suspended: bool) -> void:
 	set_process(not suspended)
+	_suspended = suspended
+	if suspended:
+		# Hidden previews must not keep decoding/uploading video or holding textures.
+		_stop_video(true)
+		if _video != null:
+			_video.visible = false
+		_drop_storyboard_native_texture_refs()
 	if _subviewport == null:
 		return
 	if suspended:
@@ -1388,15 +1413,16 @@ func _process(_delta: float) -> void:
 			_set_filter_visible(false)
 	var chart := get_chart()
 	if chart == null:
+		if not _last_video_path.is_empty() or _video_loading or _video_load_failed \
+				or (_video != null and (_video.stream != null or _video.visible)):
+			_stop_video(true)
+			_refresh_background_layering()
 		_trim_storyboard_textures(Time.get_ticks_msec())
 		_update_filter_visibility(null, 0.0)
 		return
 	if follow_app and _app != null and _app.chart != _last_chart_ref:
 		_last_chart_ref = _app.chart
 		_mesh_dirty = true
-		_last_video_path = ""
-		_last_background_path = ""
-		_video_load_failed = false
 		_last_fit_key = ""
 		_last_mesh_key = ""
 	var local_mouse := auto_cursor if auto_cursor.is_finite() else get_local_mouse_position()
@@ -2101,43 +2127,83 @@ func set_video_paused(value: bool) -> void:
 ## VideoStreamPlayer 4.7 没有 stretch_mode；按视频纹理尺寸给一个 cover 矩形，
 ## 和曲绘的 STRETCH_KEEP_ASPECT_COVERED 一致，避免 4:3/21:9 把 BGA 拉扁。
 func _update_video_aspect() -> void:
-	var texture := _video.get_video_texture()
-	if texture == null:
+	if _video == null:
 		return
-	var video_size := texture.get_size()
-	if video_size.x <= 0.0 or video_size.y <= 0.0 or size.x <= 0.0 or size.y <= 0.0:
+	if _video_tex_size.x <= 0.0 or _video_tex_size.y <= 0.0:
+		var texture := _video.get_video_texture()
+		if texture == null:
+			return
+		var queried := texture.get_size()
+		if queried.x <= 0.0 or queried.y <= 0.0:
+			return
+		_video_tex_size = queried
+		_video_layout_size = Vector2.ZERO
+	if size.x <= 0.0 or size.y <= 0.0:
 		return
+	if _video_layout_size == size and _video_layout_tex_size == _video_tex_size:
+		return
+	_video_layout_size = size
+	_video_layout_tex_size = _video_tex_size
 	_video.set_anchors_and_offsets_preset(Control.PRESET_TOP_LEFT)
-	var scale := maxf(size.x / video_size.x, size.y / video_size.y)
-	var draw_size := video_size * scale
+	var scale := maxf(size.x / _video_tex_size.x, size.y / _video_tex_size.y)
+	var draw_size := _video_tex_size * scale
 	_video.position = (size - draw_size) * 0.5
 	_video.size = draw_size
 
 
-func _update_video(chart: Chart, beat: float) -> void:
+func _resolve_video_path(chart: Chart) -> String:
 	var path := chart.video_path
 	if path.is_empty():
-		_video_job_token += 1
-		_video.visible = false
+		return ""
+	if not path.begins_with("res://") and not path.begins_with("user://") and not path.is_absolute_path():
+		if _app != null and not _app.chart_path.is_empty():
+			return ChartIO.resolve_path(_app.chart_path, path)
+	return path
+
+
+## Stops playback, drops the stream/decoder and invalidates any pending async load.
+func _stop_video(clear_path: bool) -> void:
+	_video_job_token += 1
+	_video_loading = false
+	_video_tex_size = Vector2.ZERO
+	_video_layout_size = Vector2.ZERO
+	_video_layout_tex_size = Vector2.ZERO
+	_video_last_seek_ms = -1000000
+	if _video != null:
+		_video.stop()
 		_video.stream = null
-		_refresh_background_layering()
-		return
-	if path != _last_video_path:
-		_last_video_path = path
+		_video.visible = false
+		_video.paused = false
+	if clear_path:
+		_last_video_path = ""
 		_video_load_failed = false
-		_video.stream = null
-		_video.visible = false
-		_video_job_token += 1
-		var resolved := path
-		if not path.begins_with("res://") and not path.begins_with("user://") and not path.is_absolute_path():
-			if _app != null and not _app.chart_path.is_empty():
-				resolved = ChartIO.resolve_path(_app.chart_path, path)
+
+
+func _update_video(chart: Chart, beat: float) -> void:
+	var resolved := _resolve_video_path(chart)
+	if resolved.is_empty():
+		if not _last_video_path.is_empty() or _video_loading or _video_load_failed \
+				or (_video != null and (_video.stream != null or _video.visible)):
+			_stop_video(true)
+			_refresh_background_layering()
+		return
+	if resolved != _last_video_path:
+		_stop_video(false)
+		_last_video_path = resolved
+		_video_load_failed = false
+		_video_loading = true
+		_start_video_load(resolved, _video_job_token)
+	elif _video != null and _video.stream == null and not _video_loading and not _video_load_failed:
+		_stop_video(false)
+		_video_loading = true
 		_start_video_load(resolved, _video_job_token)
 	_refresh_background_layering()
-	if _video.stream == null:
+	if _video == null or _video.stream == null:
 		return
 	_video.modulate = Color(1, 1, 1, video_alpha(chart.video_opacity, background_brightness))
 	_update_video_aspect()
+	# 纹理 changed 回调已断开，主线程自己刷新视频矩形；内容仍由同一 RID 更新。
+	_video.queue_redraw()
 	if not is_equal_approx(_video.speed_scale, playback_rate):
 		_video.speed_scale = maxf(0.1, playback_rate)
 	if video_paused:
@@ -2151,11 +2217,15 @@ func _update_video(chart: Chart, beat: float) -> void:
 		_video.paused = true
 		if absf(_video.stream_position - seconds) > 0.05:
 			_video.stream_position = seconds
+			_video_last_seek_ms = Time.get_ticks_msec()
 	elif _video.paused:
 		_video.paused = false
 		_video.stream_position = seconds
-	elif absf(_video.stream_position - seconds) > 0.20:
+		_video_last_seek_ms = Time.get_ticks_msec()
+	elif absf(_video.stream_position - seconds) > 0.20 \
+			and Time.get_ticks_msec() - _video_last_seek_ms >= VIDEO_SEEK_COOLDOWN_MS:
 		_video.stream_position = seconds
+		_video_last_seek_ms = Time.get_ticks_msec()
 
 
 ## 有 BGA 时不叠加谱面背景图：两张背景一起画既脏又浪费。
@@ -2169,46 +2239,77 @@ func _refresh_background_layering() -> void:
 		_bg.modulate = Color(0.0, 0.0, 0.0, 1.0) if sb_active else Color.WHITE
 	# 和 lazer 的 Storyboard.ReplacesBackground 一致：storyboard 的 Background 层里有谱面背景图时，
 	# 静态背景层要关掉——否则故事板想做的「黑屏 / 淡入」永远被一张不漏的底图垫住。
-	if sb_active and _storyboard_replaces_background and show_storyboard_background:
-		_background_image.visible = false
-		return
-	_background_image.visible = background_image_visible(_background_image.texture != null, _video.stream != null)
+	if _background_image != null:
+		if sb_active and _storyboard_replaces_background and show_storyboard_background:
+			_background_image.visible = false
+			return
+		_background_image.visible = background_image_visible(_background_image.texture != null,
+			_video != null and _video.stream != null)
 
 
 ## 优先直接解码（gdffmpeg）：mp4 / webm 等不再转码；解码库缺失才退回转码缓存。
 func _start_video_load(resolved: String, token: int) -> void:
+	if token != _video_job_token or _suspended:
+		return
 	var direct := ChartIO.video_stream_from_path(resolved)
 	if direct != null:
-		_attach_video(direct)
+		_attach_video(direct, token)
 		return
 	if MediaIO.is_native_video(resolved):
+		_video_loading = false
 		_video_load_failed = true
 		notice.emit("视频无法解码：%s" % resolved.get_file(), "warning")
 		return
 	if FileAccess.file_exists(MediaIO.video_cache_path(resolved)):
-		_attach_video(ChartIO.video_stream_from_path(MediaIO.video_cache_path(resolved)))
+		_attach_video(ChartIO.video_stream_from_path(MediaIO.video_cache_path(resolved)), token)
 		return
 	var tree := get_tree()
 	if tree == null:
+		_video_loading = false
 		return
 	notice.emit("没有直接解码库，后台转码中（不阻塞编辑）：%s" % resolved.get_file(), "info")
 	var result := await MediaIO.prepare_video_async(resolved, tree)
-	if token != _video_job_token or not is_inside_tree():
+	if token != _video_job_token or not is_inside_tree() or _suspended:
 		return
 	if result.is_empty():
+		_video_loading = false
 		_video_load_failed = true
 		notice.emit("视频不可用：%s" % MediaIO.last_error, "warning")
 		return
-	_attach_video(ChartIO.video_stream_from_path(result))
+	_attach_video(ChartIO.video_stream_from_path(result), token)
 
 
-func _attach_video(stream: VideoStream) -> void:
+## Godot 4.7 的 VideoStreamPlayer 会监听纹理 changed；FFmpeg 插件的 Texture2DRD
+## 在渲染线程换 RID 时触发这个信号，queue_redraw/update_minimum_size 就会从错误线程调用。
+## 我们自己每帧在主线程 queue_redraw，断掉该回调，视频内容仍按同一 RID 原地更新。
+func _detach_video_texture_signal() -> void:
+	if _video == null:
+		return
+	var texture := _video.get_video_texture()
+	if texture == null:
+		return
+	for connection in texture.changed.get_connections():
+		var callback: Callable = connection.get("callable", Callable())
+		if callback.is_valid() and callback.get_object() == _video:
+			texture.changed.disconnect(callback)
+
+
+func _attach_video(stream: VideoStream, token: int = -1) -> void:
+	if token >= 0 and token != _video_job_token:
+		return
+	_video_loading = false
+	if _suspended or _video == null:
+		return
 	if stream == null:
 		_video_load_failed = true
 		_video.visible = false
 		notice.emit("视频无法解码；保留路径，不影响编辑。", "warning")
 		return
+	_video_tex_size = Vector2.ZERO
+	_video_layout_size = Vector2.ZERO
+	_video_layout_tex_size = Vector2.ZERO
 	_video.stream = stream
+	_detach_video_texture_signal()
 	_video.visible = true
 	_video.play()
 	_video.paused = true
@@ -2295,10 +2396,7 @@ func _on_chart_changed() -> void:
 	_max_design_radius = -1.0
 	_avg_radius_key = ""
 	_mesh_dirty = true
-	_last_video_path = ""
-	_video_job_token += 1
 	video_paused = false
-	_last_background_path = ""
 	_last_fit_key = ""
 	_last_mesh_key = ""
 	_force_3d_frame = true
@@ -2378,6 +2476,8 @@ func _on_tool_changed(_tool: String) -> void:
 func _on_resized() -> void:
 	_last_fit_key = ""
 	_avg_radius_key = ""
+	_video_layout_size = Vector2.ZERO
+	_video_layout_tex_size = Vector2.ZERO
 	_render_mode = -1
 	_force_3d_frame = true
 	if _subviewport != null:
@@ -4249,24 +4349,48 @@ func _queue_storyboard_redraw() -> void:
 			layer.queue_redraw()
 
 
-## 原生直绘的静态索引：素材路径去重、每层 sprite 下标。换谱时建一次。
-func _build_storyboard_native_draw() -> void:
-	_sb_native_draw = false
-	_sb_native_paths = PackedStringArray()
-	_sb_native_textures = []
+## Drops GDScript texture refs and tells the native sampler to forget its RIDs.
+func _drop_storyboard_native_texture_refs() -> void:
+	var had_native := _sb_native_tex_generation >= 0
+	_sb_native_textures.clear()
 	_sb_native_sizes = PackedVector2Array()
 	_sb_native_boost = PackedFloat64Array()
 	_sb_native_tex_generation = -1
+	if _storyboard != null and had_native:
+		# Sampler skips set_textures when the version matches; bump so it clears.
+		_tex_generation += 1
+		_storyboard.set_textures([], PackedVector2Array(), PackedFloat64Array(), _tex_generation)
+
+
+## Drops texture refs and the cached per-storyboard path/slot index.
+func _clear_storyboard_native_textures() -> void:
+	_drop_storyboard_native_texture_refs()
+	_sb_native_paths = PackedStringArray()
+	_sb_sprite_slots = PackedInt32Array()
+	_sb_keepalive_paths = PackedStringArray()
+	_sb_keepalive_live_ms = -INF
+
+
+## 原生直绘的静态索引：素材路径去重、每层 sprite 下标。换谱时建一次。
+func _build_storyboard_native_draw() -> void:
+	_clear_storyboard_native_textures()
+	_sb_native_draw = false
 	_sb_layer_indices.clear()
 	if _storyboard == null:
 		return
 	var refs := _storyboard.texture_paths()
 	_sb_native_paths.resize(refs.size())
+	var slots: Dictionary = {}
 	for i in refs.size():
 		_sb_native_paths[i] = _storyboard_asset_path(refs[i])
+		slots[refs[i]] = i
 	var buckets: Dictionary = {}
-	for i in _storyboard.sprites.size():
-		var layer_name: String = (_storyboard.sprites[i] as Storyboard.Sprite).layer
+	var sprites := _storyboard.sprites
+	_sb_sprite_slots.resize(sprites.size())
+	for i in sprites.size():
+		var sprite := sprites[i] as Storyboard.Sprite
+		_sb_sprite_slots[i] = int(slots.get(sprite.path, -1))
+		var layer_name: String = sprite.layer
 		if not buckets.has(layer_name):
 			buckets[layer_name] = []
 		(buckets[layer_name] as Array).append(i)
@@ -4280,21 +4404,36 @@ func _refresh_storyboard_native_textures() -> void:
 	if _sb_native_tex_generation == _tex_generation:
 		return
 	_sb_native_tex_generation = _tex_generation
-	_sb_native_textures.clear()
-	_sb_native_sizes.resize(_sb_native_paths.size())
-	_sb_native_boost.resize(_sb_native_paths.size())
-	for i in _sb_native_paths.size():
-		var texture: Texture2D = storyboard_texture(_sb_native_paths[i], false)
-		_sb_native_textures.append(texture)
-		_sb_native_sizes[i] = texture.get_size() if texture != null else Vector2.ZERO
-		_sb_native_boost[i] = float(_tex_boost.get(_sb_native_paths[i], 1.0))
-	_storyboard.set_textures(_sb_native_textures, _sb_native_sizes, _sb_native_boost,
-		_sb_native_tex_generation)
+	var count := _sb_native_paths.size()
+	if _sb_native_textures.size() != count:
+		_sb_native_textures.resize(count)
+		_sb_native_sizes.resize(count)
+		_sb_native_boost.resize(count)
+	var changed := false
+	for i in count:
+		var full := _sb_native_paths[i]
+		var texture: Texture2D = storyboard_texture(full, false)
+		if _sb_native_textures[i] != texture:
+			changed = true
+			_sb_native_textures[i] = texture
+		var texture_size := texture.get_size() if texture != null else Vector2.ZERO
+		if _sb_native_sizes[i] != texture_size:
+			changed = true
+			_sb_native_sizes[i] = texture_size
+		var boost := float(_tex_boost.get(full, 1.0))
+		if not is_equal_approx(_sb_native_boost[i], boost):
+			changed = true
+			_sb_native_boost[i] = boost
+	if changed and _storyboard != null:
+		_storyboard.set_textures(_sb_native_textures, _sb_native_sizes, _sb_native_boost,
+			_sb_native_tex_generation)
 
 
 ## 谱面切换时重建 storyboard 缓存。
 ## 换谱/切标签后把故事板缓存清掉并重画（否则会一直显示上一个谱的故事板层）。
 func invalidate_storyboard() -> void:
+	_stop_video(true)
+	_clear_storyboard_native_textures()
 	_storyboard_chart = null
 	_storyboard = null
 	_storyboard_dir = ""
@@ -4303,6 +4442,7 @@ func invalidate_storyboard() -> void:
 	_sb_sample_ms = -1.0e9
 	_sb_queued_ms = -1.0e9
 	_sb_priority_ms = INF
+	_sb_priority_until = -INF
 	_sb_all_textures_cached = false
 	_sb_paths.clear()
 	_sb_render_items = []
@@ -4321,6 +4461,7 @@ func invalidate_storyboard() -> void:
 func _ensure_storyboard(chart: Chart) -> void:
 	if chart == _storyboard_chart:
 		return
+	_clear_storyboard_native_textures()
 	_storyboard_chart = chart
 	_storyboard = null
 	_storyboard_dir = ""
@@ -4386,13 +4527,22 @@ func _update_storyboard_textures(chart: Chart, beat: float, opening_end_ms: floa
 		_sb_keepalive_ms = now
 		# CanvasItem keeps its draw commands while paused, so a visible
 		# sprite can remain on screen without touching the texture getter.
-		var live_items: Array = _sb_render_items
 		if _sb_native_draw:
 			var live_ms: float = chart.timing.beat_to_chart_ms(beat) - chart.offset_ms
-			live_items = _storyboard.sample_flat(live_ms).states
-		for state: Storyboard.State in live_items:
-			if show_storyboard_background or state.layer not in ["Background", "Video"]:
-				keep_storyboard_texture(_storyboard_asset_path(state.path), now)
+			# Reuse the visible path list while time/layer visibility is unchanged.
+			if live_ms != _sb_keepalive_live_ms or _sb_keepalive_show_bg != show_storyboard_background:
+				_sb_keepalive_live_ms = live_ms
+				_sb_keepalive_show_bg = show_storyboard_background
+				_sb_keepalive_paths = PackedStringArray()
+				for state: Storyboard.State in _storyboard.sample_flat(live_ms).states:
+					if show_storyboard_background or state.layer not in ["Background", "Video"]:
+						_sb_keepalive_paths.append(_storyboard_asset_path(state.path))
+			for full in _sb_keepalive_paths:
+				keep_storyboard_texture(full, now)
+		else:
+			for state: Storyboard.State in _sb_render_items:
+				if show_storyboard_background or state.layer not in ["Background", "Video"]:
+					keep_storyboard_texture(_storyboard_asset_path(state.path), now)
 		for full in _sb_priority:
 			keep_storyboard_texture(full, now)
 	pump_storyboard_textures()
@@ -4414,10 +4564,12 @@ func _update_storyboard_textures(chart: Chart, beat: float, opening_end_ms: floa
 		_sb_priority_until = end_ms
 		var seen: Dictionary = {}
 		var has_missing_texture: bool = false
-		for sprite: Storyboard.Sprite in _storyboard.sprites:
+		var sprites := _storyboard.sprites
+		for i in sprites.size():
+			var sprite := sprites[i] as Storyboard.Sprite
 			if sprite.commands.is_empty():
 				continue
-			var full: String = _storyboard_asset_path(sprite.path)
+			var full: String = _sb_sprite_full_path(i)
 			var cached: bool = _tex_cache.has(full)
 			has_missing_texture = has_missing_texture or not cached
 			if not show_storyboard_background and sprite.layer in ["Background", "Video"]:
@@ -4431,15 +4583,23 @@ func _update_storyboard_textures(chart: Chart, beat: float, opening_end_ms: floa
 				seen[full] = true
 				_sb_priority.append(full)
 		_sb_all_textures_cached = not has_missing_texture
-	while _sb_priority_index < _sb_priority.size():
-		var full: String = _sb_priority[_sb_priority_index]
-		if _tex_cache.has(full):
-			_sb_priority_index += 1
-			continue
-		for i in range(_sb_priority_index, mini(_sb_priority_index + 2, _sb_priority.size())):
-			request_storyboard_texture(_sb_priority[i])
-		return false
-	return true
+	while _sb_priority_index < _sb_priority.size() and _tex_cache.has(_sb_priority[_sb_priority_index]):
+		_sb_priority_index += 1
+	if _sb_priority_index >= _sb_priority.size():
+		return true
+	for i in range(_sb_priority_index, mini(_sb_priority_index + STORYBOARD_DECODE_CONCURRENCY, _sb_priority.size())):
+		request_storyboard_texture(_sb_priority[i])
+	return false
+
+
+func _sb_sprite_full_path(index: int) -> String:
+	if index >= 0 and index < _sb_sprite_slots.size():
+		var slot := _sb_sprite_slots[index]
+		if slot >= 0 and slot < _sb_native_paths.size():
+			return _sb_native_paths[slot]
+	if _storyboard == null or index < 0 or index >= _storyboard.sprites.size():
+		return ""
+	return _storyboard_asset_path((_storyboard.sprites[index] as Storyboard.Sprite).path)
 
 
 ## 故事板图片路径：先按相对路径找（osu 的 sb/jpReg/x.png），找不到再退回扁平文件名
@@ -4456,10 +4616,14 @@ static func storyboard_asset_path(dir: String, reference: String) -> String:
 		return cached
 	var full := dir.path_join(reference)
 	if FileAccess.file_exists(full):
+		if _sb_asset_cache.size() >= STORYBOARD_ASSET_CACHE_LIMIT:
+			_sb_asset_cache.erase(_sb_asset_cache.keys()[0])
 		_sb_asset_cache[key] = full
 		return full
 	var flat := dir.path_join(reference.get_file())
 	if FileAccess.file_exists(flat):
+		if _sb_asset_cache.size() >= STORYBOARD_ASSET_CACHE_LIMIT:
+			_sb_asset_cache.erase(_sb_asset_cache.keys()[0])
 		_sb_asset_cache[key] = flat
 		return flat
 	return full
@@ -4607,6 +4771,8 @@ static func _trim_storyboard_textures(now: int, byte_budget: int = STORYBOARD_TE
 		_tex_boost.erase(full)
 		_tex_cache.erase(full)
 		_tex_eviction_generation += 1
+		# Invalidate native sampler/texture arrays so evicted textures can be freed.
+		_tex_generation += 1
 		if _tex_cache_bytes <= byte_budget and _tex_cache.size() <= STORYBOARD_TEXTURE_ENTRY_LIMIT:
 			break
 
@@ -4615,19 +4781,24 @@ static func _trim_storyboard_textures(now: int, byte_budget: int = STORYBOARD_TE
 static func request_storyboard_texture(full: String) -> void:
 	if _tex_cache.has(full) or _tex_pending.has(full):
 		return
-	if _tex_pending.size() >= 2:
+	if _tex_pending.size() >= STORYBOARD_DECODE_CONCURRENCY:
 		return
 	_tex_pending[full] = WorkerThreadPool.add_task(_decode_texture.bind(full), false, "storyboard texture")
 
 
-## 限制所有消费者合计每帧只上传一张大图，解码完成的任务也占队列位置。
+## 所有消费者合计每帧按时间预算上传一批，避免开场/首帧一张一张等几秒。
 static func pump_storyboard_textures() -> void:
 	var now: int = Time.get_ticks_msec()
 	_trim_storyboard_textures(now)
 	var frame: int = Engine.get_process_frames()
 	if _tex_upload_frame == frame:
 		return
+	var start := Time.get_ticks_usec()
+	var uploads := 0
 	for full: String in _tex_pending.keys():
+		if uploads > 0 and (uploads >= STORYBOARD_UPLOAD_MAX \
+				or Time.get_ticks_usec() - start >= STORYBOARD_UPLOAD_BUDGET_USEC):
+			break
 		var task: int = _tex_pending[full]
 		if not WorkerThreadPool.is_task_completed(task):
 			continue
@@ -4641,8 +4812,8 @@ static func pump_storyboard_textures() -> void:
 		var boost: float = float(entry[1]) if image != null else 1.0
 		_cache_storyboard_texture(full, image, boost, now)
 		if image != null:
+			uploads += 1
 			_tex_upload_frame = frame
-			return
 
 
 static func _decode_texture(full: String) -> void:
