@@ -60,12 +60,10 @@ func _draw() -> void:
 	var chart: Chart = _app.chart
 	var visible_start := canvas.scroll_beat
 	var visible_end := canvas.scroll_beat + canvas._visible_beats()
-	var first_bar := floori(visible_start / float(chart.timing.beats_per_bar_at(visible_start))) * chart.timing.beats_per_bar_at(visible_start)
-	for bar_beat in range(first_bar, ceili(visible_end) + chart.timing.beats_per_bar_at(visible_end) * 2):
-		var bpb := chart.timing.beats_per_bar_at(float(bar_beat))
-		if bar_beat % bpb != 0:
+	for entry in chart.timing.beat_lines(visible_start, visible_end):
+		if not bool(entry["bar_line"]):
 			continue
-		var x := _beat_to_x(float(bar_beat))
+		var x := _beat_to_x(float(entry["beat"]))
 		if x < 0.0 or x > size.x:
 			continue
 		draw_line(Vector2(x, 1), Vector2(x, size.y - 1), Color(1, 1, 1, 0.10), 1.0)

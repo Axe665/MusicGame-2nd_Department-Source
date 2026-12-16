@@ -87,7 +87,19 @@ static func pair_at(chart: Chart, beat: float) -> Dictionary:
 			intro = Ease.apply_curve(String(first.get("easing", "in-out")), first.get("curve", []),
 				(beat - intro_start) / intro_duration)
 		return {"from": base, "to": first_shape, "p": intro}
-	for i in keys.size() - 1:
+	# 二分找最后一个 beat <= 当前拍的 key：shape key 多的时候不用从头线性扫。
+	var lo := 0
+	var hi := keys.size() - 2
+	while lo < hi:
+		var mid := (lo + hi + 1) >> 1
+		if float(keys[mid].get("beat", 0.0)) <= beat:
+			lo = mid
+		else:
+			hi = mid - 1
+	if lo < 0 or lo > keys.size() - 2:
+		return {}
+	# 同拍重复 key 的极端情况下继续往后找，语义和线性扫描一致。
+	for i in range(lo, keys.size() - 1):
 		var a: Dictionary = keys[i]
 		var b: Dictionary = keys[i + 1]
 		var a_beat := float(a.get("beat", 0.0))

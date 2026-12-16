@@ -6,10 +6,12 @@ extends RefCounted
 
 const PATH := "user://playtest_pb.json"
 const REPLAY_DIR := "user://replays"
-const SCHEMA := 1
+## v2：音符数改用稳定的谱面音符总数；旧记录（判定样本数口径）作废。
+const SCHEMA := 2
 
 ## 测试把它指向临时文件；正常运行保持空。
 static var path_override: String = ""
+static var replay_dir_override: String = ""
 
 
 static func storage_path() -> String:
@@ -25,8 +27,12 @@ static func key(chart_path: String, difficulty: String) -> String:
 
 
 ## 每张谱面只留一份最佳回放：文件名由键的哈希决定，新纪录直接覆盖。
+static func replay_dir() -> String:
+	return replay_dir_override if not replay_dir_override.is_empty() else REPLAY_DIR
+
+
 static func replay_path(chart_key: String) -> String:
-	return "%s/%s.replay" % [REPLAY_DIR, chart_key.md5_text()]
+	return "%s/%s.replay" % [replay_dir(), chart_key.md5_text()]
 
 
 static func load_all() -> Dictionary:
@@ -36,8 +42,25 @@ static func load_all() -> Dictionary:
 	var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(path))
 	if not parsed is Dictionary:
 		return {}
-	var entries: Variant = (parsed as Dictionary).get("entries", {})
+	var data: Dictionary = parsed
+	if int(data.get("schema_version", 0)) < SCHEMA:
+		# 旧口径（判定样本数）和新口径（谱面音符总数）对不上，旧 PB 和最佳回放一起作废。
+		_clear_legacy()
+		return {}
+	var entries: Variant = data.get("entries", {})
 	return entries if entries is Dictionary else {}
+
+
+static func _clear_legacy() -> void:
+	var path := ProjectSettings.globalize_path(storage_path())
+	DirAccess.remove_absolute(path)
+	DirAccess.remove_absolute(path + ".tmp")
+	var dir := ProjectSettings.globalize_path(replay_dir())
+	if not DirAccess.dir_exists_absolute(dir):
+		return
+	for file in DirAccess.get_files_at(dir):
+		DirAccess.remove_absolute(dir.path_join(file))
+	DirAccess.remove_absolute(dir)
 
 
 ## 取一条仍然有效的记录；音符数对不上就当没有。

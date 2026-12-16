@@ -9,7 +9,8 @@ const LEFT_MARGIN := 58.0
 const TOP_MARGIN := 24.0
 const BOTTOM_MARGIN := 12.0
 const RIGHT_MARGIN := 58.0
-const WAVE_WIDTH := 24.0
+## 波形解码失败后的重试冷却：ffmpeg 可能还没就绪，或文件正被别的进程占用。
+const WAVE_RETRY_MS := 15000
 const NOTE_TOOLS := ["tap", "hold", "path", "seek", "anchor", "bell"]
 const PATH_HIT_RADIUS := 12.0
 const PATH_CHAIN_BLUE := Color("#4D8DFF")
@@ -17,6 +18,11 @@ const DIVISION_WIDTH := 42.0
 const DIVISION_ITEM_HEIGHT := 22.0
 const DIVISION_GAP := 3.0
 const DIVISION_MARGIN := 8.0
+## 音符行间距小于这个值时，点/刻度/描边已经互相压住（字形高约 18px）。
+const NOTE_CHEAP_PX := 20.0
+const NOTE_CHEAP_WIDTH := 5.0
+## 低缩放下一批最多画多少个音符；整谱缩到底时按步长抽样（节奏音轨用的是同一招）。
+const NOTE_DETAIL_LIMIT := 420
 
 var _app: Node = null
 var px_per_beat: float = 28.0
@@ -42,6 +48,9 @@ var _drag_start: Vector2 = Vector2.ZERO
 var _drag_start_beat: float = 0.0
 var _drag_start_u: float = 0.0
 var _drag_notes: Array[Dictionary] = []
+## _draw_notes 的两份临时容器：每帧新建空 Array/Dictionary 也是分配，复用即可。
+var _draw_drag_notes: Array[Note] = []
+var _draw_drag_set: Dictionary = {}
 var _drag_region: Region = null
 var _drag_width_side: int = 0
 var _drag_width_note: Note = null
@@ -70,12 +79,11 @@ var _pending_hold: Note = null
 var _waveform_peaks: PackedFloat32Array = PackedFloat32Array()
 var _waveform_duration: float = 0.0
 var _waveform_audio_path: String = ""
-var _wave_key: String = ""
-## 波形按「音频位置 → 拍」采样一次（与滚动无关），每帧只做拍→y 映射。
-var _wave_beats: PackedFloat32Array = PackedFloat32Array()
-var _wave_vals: PackedFloat32Array = PackedFloat32Array()
-var _wave_right: PackedVector2Array = PackedVector2Array()
-var _wave_left: PackedVector2Array = PackedVector2Array()
+## 非 WAV 的峰值在后台算（解码要几百毫秒）；WAV 仍走 AudioStreamWAV 的快速路径。
+var _wave_job: WaveformJob = null
+var _wave_pending_path: String = ""
+## > 0 表示上一次解码失败，到这个时刻之后再试同一条路径。
+var _wave_retry_at: int = -1
 var _last_playhead_redraw: int = 0
 var _overlay: Control
 var _sorted_notes: Array[Note] = []
@@ -95,6 +103,9 @@ var _ghost_last_scroll: float = -INF
 var _ghost_last_px: float = -INF
 var _ghost_last_stretch: float = -INF
 var _ghost_last_size: Vector2 = Vector2.ZERO
+## 低缩放的音符折线（一批提交，见 _dense_note）。
+var _dense_pts: PackedVector2Array = PackedVector2Array()
+var _dense_colors: PackedColorArray = PackedColorArray()
 var _division_rects: Array[Rect2] = []
 var _division_hover: int = -1
 var _flow_button: Button
@@ -136,6 +147,7 @@ func _ready() -> void:
 
 
 func _process(_delta: float) -> void:
+	_poll_waveform()
 	if not _clipboard_active or _ghost_layer == null:
 		return
 	var stretch: float = float(_app.vertical_stretch) if _app != null else 0.0
@@ -398,8 +410,6 @@ func cancel_clipboard(show_notice: bool = true) -> void:
 func _note_u(note: Note) -> float:
 	if note == null:
 		return 0.0
-	if note.type == "bell":
-		return fposmod(note.center_u, 1.0)
 	return fposmod(note.angle, 360.0) / 360.0
 
 
@@ -573,48 +583,109 @@ func _refresh_waveform() -> void:
 		return
 	var chart: Chart = _app.chart
 	var path := chart.audio_path
-	if path == _waveform_audio_path:
-		return
-	_waveform_audio_path = path
-	_waveform_peaks.clear()
-	_waveform_duration = 0.0
-	_wave_key = ""
-	if path.is_empty() or not path.to_lower().ends_with(".wav"):
-		return
 	var resolved := path
-	if not path.begins_with("res://") and not path.begins_with("user://") and not path.is_absolute_path():
+	if not path.is_empty() and not path.begins_with("res://") and not path.begins_with("user://") and not path.is_absolute_path():
 		if _app.chart_path != "":
 			resolved = ChartIO.resolve_path(_app.chart_path, path)
+	# 同路径重新导入时文件内容会变：键里带 mtime，波形才会跟着重算。
+	var stamp := "%s|%d" % [path, FileAccess.get_modified_time(resolved)]
+	if stamp == _waveform_audio_path:
+		# 上次解码失败（ffmpeg 未就绪 / 文件被占用）：冷却后重试同一条路径。
+		if _wave_retry_at < 0 or Time.get_ticks_msec() < _wave_retry_at:
+			return
+		_wave_retry_at = -1
+	_waveform_audio_path = stamp
+	_waveform_peaks.clear()
+	_waveform_duration = 0.0
+	_wave_pending_path = ""
+	if path.is_empty():
+		return
 	# 导出后的 res:// 里只有导入资源，raw .wav 不在包内；统一走 load() 那条路。
 	var stream: AudioStream = ChartIO.audio_stream_from_path(resolved)
-	if stream is AudioStreamWAV:
-		var wav := stream as AudioStreamWAV
-		if wav.format != AudioStreamWAV.FORMAT_16_BITS:
-			return
+	var wav := stream as AudioStreamWAV
+	if wav != null and wav.format == AudioStreamWAV.FORMAT_16_BITS:
 		var data := wav.data
 		var channels := 2 if wav.stereo else 1
 		var frame_bytes := 2 * channels
 		var frames := data.size() / frame_bytes
 		if frames <= 0:
 			return
-		var peak_count := 512
-		for i in peak_count:
-			var start := int(float(i) / peak_count * frames)
-			var finish := int(float(i + 1) / peak_count * frames)
-			finish = maxi(finish, start + 1)
+		# 与 AudioPCM 用同一个 20ms 桶宽，两条路径的波形分辨率一致。
+		var frames_per_bucket := maxi(1, int(float(wav.mix_rate) * float(AudioPCM.PEAK_BUCKET_MS) / 1000.0))
+		var buckets := int(ceil(float(frames) / float(frames_per_bucket)))
+		for i in buckets:
+			var start := i * frames_per_bucket
+			var finish := mini(frames, start + frames_per_bucket)
 			var peak := 0.0
 			var step := maxi(1, (finish - start) / 32)
-			for frame in range(start, mini(finish, frames), step):
+			for frame in range(start, finish, step):
 				var offset := frame * frame_bytes
-				var value := absf(float(data.decode_s16(offset)))
-				peak = maxf(peak, value)
+				for channel in channels:
+					peak = maxf(peak, absf(float(data.decode_s16(offset + channel * 2))))
 			_waveform_peaks.append(clampf(peak / 32768.0, 0.0, 1.0))
 		_waveform_duration = wav.get_length()
+	if _waveform_peaks.is_empty():
+		# OGG/MP3/FLAC/M4A，ADPCM 等非 16-bit WAV，以及 Godot 根本载不进来的容器：
+		# AudioPCM 自己解码（WAV 直读，其余走 ffmpeg），不依赖 stream 是否存在。
+		if stream != null:
+			_waveform_duration = stream.get_length()
+		var real := AudioPCM.resolve(resolved)
+		if real.is_empty():
+			_wave_retry_at = Time.get_ticks_msec() + WAVE_RETRY_MS
+		else:
+			if _wave_job == null:
+				_wave_job = WaveformJob.new()
+			_wave_pending_path = real
+			_wave_job.begin(real)
 	# 没有存过音频长度时顺手补上：老谱面打开就能滚到正确的终点。
 	if stream != null and stream.get_length() > 0.0:
 		var length_ms := stream.get_length() * 1000.0
 		if absf(chart.audio_length_ms() - length_ms) > 1.0:
 			chart.editor["audio_length_ms"] = length_ms
+
+
+## 后台峰值算完就换成完整峰值数组；换谱时丢掉旧结果、接着算新的。
+func _poll_waveform() -> void:
+	if _wave_job == null:
+		if _wave_retry_at >= 0 and Time.get_ticks_msec() >= _wave_retry_at:
+			_wave_retry_at = -1
+			_refresh_waveform()
+		return
+	var state := _wave_job.poll()
+	if state == 0:
+		return
+	# 旧谱面的任务：丢弃结果，接着算当前路径的。
+	if _wave_job.path != _wave_pending_path:
+		if not _wave_pending_path.is_empty():
+			_wave_job.begin(_wave_pending_path)
+		return
+	_wave_pending_path = ""
+	if state == 1:
+		_apply_waveform_peaks(_wave_job.peaks)
+	else:
+		_wave_retry_at = Time.get_ticks_msec() + WAVE_RETRY_MS
+
+
+func _apply_waveform_peaks(peaks: PackedFloat32Array) -> void:
+	# 保留全分辨率（20ms 一桶）：再压成 512 段的话，放大后两小节里只剩几个采样点，
+	# 波形就变成一块实心方块。绘制时按可见区间采样（见 _draw_waveform）。
+	_waveform_peaks = peaks
+	if peaks.is_empty():
+		return
+	# stream 载不进来（FLAC/M4A）或没报长度时，用 20ms 一个桶反推时长，否则波形画不出来。
+	if _waveform_duration <= 0.0:
+		_waveform_duration = float(peaks.size()) * float(AudioPCM.PEAK_BUCKET_MS) / 1000.0
+	queue_redraw()
+
+
+## 标签统一入口：走 TextLine 缓存（每帧几十个刻度/单位标签，重排比绘制贵）。
+var _text := DrawSink.LabelCache.new()
+
+
+func _str(font: Font, pos: Vector2, text: String,
+		alignment: HorizontalAlignment = HORIZONTAL_ALIGNMENT_LEFT, width: float = -1.0,
+		font_size: int = 16, modulate: Color = Color(1, 1, 1, 1)) -> void:
+	_text.draw(self, font, pos, text, font_size, modulate, alignment, width)
 
 
 func _draw() -> void:
@@ -625,56 +696,89 @@ func _draw() -> void:
 	_draw_waveform(plot)
 	_draw_grid(plot)
 	_draw_regions(plot)
-	_draw_events(plot)
 	_draw_notes(plot)
 	_draw_legend(plot)
 
 
+## 可见拍区间内的波形包络（0..1，每行一个值）。
+## 一行对应一段音频，取这段里峰值的最大值：缩到全曲时短促的鼓点也不会被抽掉。
+func _wave_envelope(chart: Chart, top_beat: float, bottom_beat: float, rows: int) -> PackedFloat32Array:
+	var out := PackedFloat32Array()
+	if _waveform_peaks.is_empty() or rows <= 0:
+		return out
+	var timing := chart.timing
+	timing.sort_points()
+	var bucket_ms := float(AudioPCM.PEAK_BUCKET_MS)
+	var last := _waveform_peaks.size() - 1
+	# 音频首尾之外没有采样：不封顶的话尾部会把最后一桶的峰值拉成一条长线。
+	# 流长度可能比峰值长（AudioPCM 只解前 10 分钟），所以以实际峰值为准。
+	var duration_ms := minf(_waveform_duration * 1000.0 if _waveform_duration > 0.0 else INF,
+		float(_waveform_peaks.size()) * bucket_ms)
+	var ms := timing.beat_to_ms_sorted(top_beat) - chart.offset_ms
+	for row in range(1, rows + 1):
+		var beat := lerpf(top_beat, bottom_beat, float(row) / float(rows))
+		var next_ms := timing.beat_to_ms_sorted(beat) - chart.offset_ms
+		var peak := 0.0
+		if ms >= 0.0 and ms < duration_ms:
+			var from := clampi(int(ms / bucket_ms), 0, last)
+			var to := clampi(int(next_ms / bucket_ms), from, last)
+			if from == to and from < last:
+				# 一行比一桶还窄：在相邻两桶间插值，边缘才不是一级级台阶。
+				var frac := clampf(ms / bucket_ms - float(from), 0.0, 1.0)
+				peak = lerpf(_waveform_peaks[from], _waveform_peaks[from + 1], frac)
+			else:
+				for i in range(from, to + 1):
+					peak = maxf(peak, _waveform_peaks[i])
+		out.append(peak)
+		ms = next_ms
+	return out
+
+
+## 波形横线的半幅（绘图区中线到左右尖端的距离）。
+## 绘图区窄到放不下时返回 <= 0，调用方就不画。
+static func wave_half_width(plot: Rect2) -> float:
+	return plot.size.x * 0.5 - 8.0
+
+
+## 峰值到横线半幅的映射：按平方压低弱信号（对齐 Visual Maimai 的 pow(sample, 2)）。
+## peak 按 0..1 夹紧；half <= 0 时照算，结果 <= 0 由调用方跳过。
+static func wave_span(peak: float, half: float) -> float:
+	var p := clampf(peak, 0.0, 1.0)
+	return p * p * half
+
+
+## 网格内的音频振幅：每个可见时间行画一条以绘图区中线为轴的横线。
+## 画在网格之前，网格线、区域和音符都压在它上面。
 func _draw_waveform(plot: Rect2) -> void:
-	if _app == null or _app.chart == null:
+	if _app == null or _app.chart == null or _waveform_peaks.is_empty():
 		return
-	var strip := Rect2(plot.position.x - WAVE_WIDTH - 6.0, plot.position.y, WAVE_WIDTH, plot.size.y)
-	draw_rect(strip, Color("#0A0C11"))
-	draw_line(Vector2(strip.end.x, strip.position.y), Vector2(strip.end.x, strip.end.y), Color(1, 1, 1, 0.08), 1.0)
-	if _waveform_peaks.is_empty() or _waveform_duration <= 0.0:
-		draw_line(Vector2(strip.position.x, strip.get_center().y), Vector2(strip.end.x, strip.get_center().y), Color(1, 1, 1, 0.10), 1.0)
-		draw_string(UITheme.mono_font(), Vector2(strip.position.x - 2, plot.position.y + 12), "WAVE", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.22))
+	var half := wave_half_width(plot)
+	if half <= 0.0:
 		return
 	var chart: Chart = _app.chart
-	var timing_sig := "%.3f|%d" % [chart.offset_ms, chart.timing.points.size()]
-	for point in chart.timing.points:
-		timing_sig += "|%.4f" % point.bpm
-	# 采样只依赖音频与 BPM 表：滚动/缩放不再让它每帧重建。
-	var key := "%s|%.4f|%d|%s" % [
-		_waveform_audio_path, _waveform_duration, _waveform_peaks.size(), timing_sig,
-	]
-	if key != _wave_key:
-		_wave_key = key
-		_wave_beats = PackedFloat32Array()
-		_wave_vals = PackedFloat32Array()
-		chart.timing.sort_points()
-		var count := mini(800, _waveform_peaks.size())
-		for i in count:
-			var frac := float(i) / float(maxi(1, count - 1))
-			var audio_ms := frac * _waveform_duration * 1000.0
-			_wave_beats.append(chart.timing.chart_ms_to_beat(audio_ms + chart.offset_ms))
-			_wave_vals.append(_waveform_peaks[mini(_waveform_peaks.size() - 1,
-				int(frac * float(_waveform_peaks.size())))])
-	var center_x := strip.position.x + strip.size.x * 0.5
-	var half := strip.size.x * 0.5 - 2.0
-	_wave_right = PackedVector2Array()
-	_wave_left = PackedVector2Array()
-	for i in _wave_beats.size():
-		var y := _beat_to_y(_wave_beats[i])
-		if y < plot.position.y or y > plot.end.y:
+	var center_x := plot.get_center().x
+	draw_line(Vector2(center_x, plot.position.y), Vector2(center_x, plot.end.y),
+		Color(UITheme.MUTED.r, UITheme.MUTED.g, UITheme.MUTED.b, 0.25), 1.0)
+	var top_beat := minf(_y_to_beat(plot.position.y), _y_to_beat(plot.end.y))
+	var bottom_beat := maxf(_y_to_beat(plot.position.y), _y_to_beat(plot.end.y))
+	# 一行一像素：再稀就是一条条横杠，填不出包络。
+	var rows := maxi(1, int(plot.size.y))
+	var envelope := _wave_envelope(chart, top_beat, bottom_beat, rows)
+	var lines := PackedVector2Array()
+	lines.resize(envelope.size() * 2)
+	var count := 0
+	for i in envelope.size():
+		var span := wave_span(envelope[i], half)
+		if span < 0.5:
 			continue
-		var peak := _wave_vals[i]
-		_wave_right.append(Vector2(center_x + peak * half, y))
-		_wave_left.append(Vector2(center_x - peak * half, y))
-	if _wave_right.size() > 1:
-		draw_polyline(_wave_right, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.42), 1.0, true)
-	if _wave_left.size() > 1:
-		draw_polyline(_wave_left, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.26), 1.0, true)
+		var y := _beat_to_y(lerpf(top_beat, bottom_beat, float(i + 1) / float(rows)))
+		lines[count] = Vector2(center_x - span, y)
+		lines[count + 1] = Vector2(center_x + span, y)
+		count += 2
+	if count == 0:
+		return
+	lines.resize(count)
+	draw_multiline(lines, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.14), 1.0)
 
 
 ## 全谱 4/4 时的拍线粗细：小节线 2.5、四分线 2.0；其余谱面维持 1.5 / 1.0。
@@ -691,10 +795,8 @@ static func is_eighth_offset(offset: float) -> bool:
 
 ## 每条拍号都是 4/4 才算；中途换拍号就整体退回普通拍线。
 static func is_uniform_four_four(timing: TimingMap) -> bool:
-	for point in timing.points:
-		if point.beats_per_bar != 4:
-			return false
-	return true
+	return timing.uniform_bar_length() == 4.0 and timing.beat_unit_at(0.0) == 1.0 \
+		and timing.uniform_beats_per_bar() == 4
 
 
 ## 每几小节强调一次（小节底色与加粗线）。
@@ -719,23 +821,23 @@ func _draw_grid(plot: Rect2) -> void:
 			draw_line(Vector2(x, plot.position.y), Vector2(x, plot.end.y), color, 1.0)
 		if major:
 			var label := "%d°" % (i * 30)
-			draw_string(font, Vector2(x - 12, plot.position.y - 7), label, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.52))
+			_str(font, Vector2(x - 12, plot.position.y - 7), label, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.52))
 	# 全谱 4/4 时：四条四分线一起加粗，每拍中点（小节八分位）画红线。
 	var emphasize := is_uniform_four_four(chart.timing)
-	var uniform_bpb := chart.timing.uniform_beats_per_bar()
+	var uniform_bar := chart.timing.uniform_bar_length()
 	var top_beat := scroll_beat
 	var bottom_beat := scroll_beat + _plot_visible_beats()
 	var limit_beat := chart.end_limit_beat()
 	var audio_end := chart.audio_end_beat()
 	# 每 4 小节交替一块极淡底色：段落起止不用数拍就能看出来。
-	if uniform_bpb > 0 and absf(_effective_px_per_beat() * uniform_bpb) >= 6.0:
-		var first_bar := floori(top_beat / uniform_bpb)
-		var last_bar := ceili(bottom_beat / uniform_bpb)
+	if uniform_bar > 0.0 and absf(_effective_px_per_beat() * uniform_bar) >= 6.0:
+		var first_bar := floori(top_beat / uniform_bar)
+		var last_bar := ceili(bottom_beat / uniform_bar)
 		for bar in range(first_bar, last_bar + 1):
 			if posmod(int(bar / BAR_ACCENT_EVERY), 2) == 0:
 				continue
-			var y0 := _beat_to_y(float(bar * uniform_bpb))
-			var y1 := _beat_to_y(float((bar + 1) * uniform_bpb))
+			var y0 := _beat_to_y(float(bar) * uniform_bar)
+			var y1 := _beat_to_y(float(bar + 1) * uniform_bar)
 			draw_rect(Rect2(plot.position.x, minf(y0, y1), plot.size.x, absf(y1 - y0)), Color(1, 1, 1, 0.028))
 	# 音频结束后的 4 小节余量压暗：告诉作者再往后没有声音。
 	if audio_end > 0.0 and audio_end < limit_beat:
@@ -745,43 +847,71 @@ func _draw_grid(plot: Rect2) -> void:
 			draw_rect(Rect2(plot.position.x, minf(y0, y1), plot.size.x, absf(y1 - y0)), Color(0, 0, 0, 0.22))
 	var beat_px := _effective_px_per_beat()
 	var label_step := 1
-	if uniform_bpb > 0:
-		var bar_px := beat_px * float(uniform_bpb)
+	if uniform_bar > 0.0:
+		var bar_px := beat_px * uniform_bar
 		if bar_px > 0.0:
 			while float(label_step) * bar_px < 26.0 and label_step < 64:
 				label_step *= 2
-	var first_beat := maxi(0, floori(top_beat) - 1)
-	var last_beat := ceili(bottom_beat) + 1
 	# 缩到 4px/拍 以下时拍线已经糊成一片，只留小节线，省掉成百上千条线。
+	# 这一步也不再逐拍遍历：beat_lines() 每拍建一个字典，一屏 400+ 拍就是 0.4ms。
+	# 一屏几百条拍线，逐条走 _beat_to_y 要多花两次调用（每帧 0.1ms）；这里把
+	# 「拍 → y」展开成同一套算式，滚动/缩放当帧一致。
+	var y_base := plot.position.y if flow_down else plot.end.y
+	var y_sign := 1.0 if flow_down else -1.0
 	var hide_beat_lines := beat_px < 4.0
-	for beat in range(first_beat, last_beat + 1):
-		var bpb := chart.timing.beats_per_bar_at(float(beat))
-		var is_bar := beat % bpb == 0
-		if hide_beat_lines and not is_bar:
-			continue
-		var y := _beat_to_y(float(beat))
-		if y < plot.position.y - 2.0 or y > plot.end.y + 2.0:
-			continue
-		var bar_index := int(beat / bpb) if bpb > 0 else 0
-		var accent := is_bar and uniform_bpb > 0 and bar_index % BAR_ACCENT_EVERY == 0
-		var width := 3.2 if accent else beat_line_width(is_bar, emphasize)
-		# 4/4 谱把拍线提到和红线同一观感，普通谱面维持原来的淡线。
-		var beat_alpha := (0.55 if accent else (0.38 if is_bar else 0.30)) if emphasize else (0.17 if is_bar else 0.075)
-		var label_alpha := (0.92 if accent else (0.78 if is_bar else 0.52)) if emphasize else (0.62 if is_bar else 0.38)
-		draw_line(Vector2(plot.position.x, y), Vector2(plot.end.x, y), Color(1, 1, 1, beat_alpha), width)
-		# 左侧标尺：小节线写小节号，其余拍写「小节内第几拍」，标签太密就只留小节号。
-		if is_bar:
+	if not hide_beat_lines:
+		var packed := chart.timing.beat_lines_packed(top_beat, bottom_beat)
+		var line_beats: PackedFloat64Array = packed[0]
+		var line_bars: PackedInt32Array = packed[1]
+		var line_units: PackedInt32Array = packed[2]
+		var line_flags: PackedByteArray = packed[4]
+		for i in line_beats.size():
+			var is_bar := line_flags[i] != 0
+			var y := y_base + y_sign * (line_beats[i] - scroll_beat) * beat_px
+			if y < plot.position.y - 2.0 or y > plot.end.y + 2.0:
+				continue
+			var bar_index := line_bars[i]
+			var accent := is_bar and uniform_bar > 0.0 and bar_index % BAR_ACCENT_EVERY == 0
+			var width := 3.2 if accent else beat_line_width(is_bar, emphasize)
+			# 4/4 谱把拍线提到和红线同一观感，普通谱面维持原来的淡线。
+			var beat_alpha := (0.55 if accent else (0.38 if is_bar else 0.30)) if emphasize else (0.17 if is_bar else 0.075)
+			var label_alpha := (0.92 if accent else (0.78 if is_bar else 0.52)) if emphasize else (0.62 if is_bar else 0.38)
+			draw_line(Vector2(plot.position.x, y), Vector2(plot.end.x, y), Color(1, 1, 1, beat_alpha), width)
+			# 左侧标尺：小节线写小节号，其余拍写「小节内第几拍」，标签太密就只留小节号。
+			if is_bar:
+				if bar_index % label_step == 0:
+					_str(font, Vector2(1, y + 4), str(bar_index + 1), HORIZONTAL_ALIGNMENT_RIGHT, 24, 11, Color(1, 1, 1, label_alpha))
+			elif beat_px >= 24.0:
+				# 拍内序号只在放得下时才写：12px/拍 时 9px 字号会糊成一列，白算 0.3ms。
+				_str(font, Vector2(6, y + 3), str(line_units[i]), HORIZONTAL_ALIGNMENT_RIGHT, 19, 9, Color(1, 1, 1, label_alpha * 0.8))
+	elif uniform_bar > 0.0:
+		# 只留小节线时不必逐拍走 beat_lines（每拍一个字典）。同一小节号区间直接算。
+		_draw_bar_lines_only(plot, top_beat, bottom_beat, uniform_bar, emphasize, label_step, font)
+	else:
+		var packed := chart.timing.beat_lines_packed(top_beat, bottom_beat)
+		var line_beats: PackedFloat64Array = packed[0]
+		var line_bars: PackedInt32Array = packed[1]
+		var line_flags: PackedByteArray = packed[4]
+		for i in line_beats.size():
+			if line_flags[i] == 0:
+				continue
+			var y := y_base + y_sign * (line_beats[i] - scroll_beat) * beat_px
+			if y < plot.position.y - 2.0 or y > plot.end.y + 2.0:
+				continue
+			var bar_index := line_bars[i]
+			var accent := uniform_bar > 0.0 and bar_index % BAR_ACCENT_EVERY == 0
+			var width := 3.2 if accent else beat_line_width(true, emphasize)
+			var beat_alpha := (0.55 if accent else 0.38) if emphasize else 0.17
+			var label_alpha := (0.92 if accent else 0.78) if emphasize else 0.62
+			draw_line(Vector2(plot.position.x, y), Vector2(plot.end.x, y), Color(1, 1, 1, beat_alpha), width)
 			if bar_index % label_step == 0:
-				draw_string(font, Vector2(1, y + 4), str(bar_index + 1), HORIZONTAL_ALIGNMENT_RIGHT, 24, 11, Color(1, 1, 1, label_alpha))
-		elif beat_px >= 11.0:
-			var within := beat % bpb + 1
-			draw_string(font, Vector2(6, y + 3), str(within), HORIZONTAL_ALIGNMENT_RIGHT, 19, 9, Color(1, 1, 1, label_alpha * 0.8))
-	draw_string(font, Vector2(2, plot.position.y - 8), "小节", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.45))
+				_str(font, Vector2(1, y + 4), str(bar_index + 1), HORIZONTAL_ALIGNMENT_RIGHT, 24, 11, Color(1, 1, 1, label_alpha))
+	_str(font, Vector2(2, plot.position.y - 8), "小节", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.45))
 	if audio_end > 0.0:
 		var ay := _beat_to_y(audio_end)
 		if ay > plot.position.y - 1.0 and ay < plot.end.y + 1.0:
 			draw_dashed_line(Vector2(plot.position.x, ay), Vector2(plot.end.x, ay), Color(UITheme.CORAL.r, UITheme.CORAL.g, UITheme.CORAL.b, 0.65), 1.0, 5.0)
-			draw_string(font, Vector2(plot.end.x - 52, ay - 6), "音频结束", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(UITheme.CORAL.r, UITheme.CORAL.g, UITheme.CORAL.b, 0.85))
+			_str(font, Vector2(plot.end.x - 52, ay - 6), "音频结束", HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(UITheme.CORAL.r, UITheme.CORAL.g, UITheme.CORAL.b, 0.85))
 	var limit_y := _beat_to_y(limit_beat)
 	if limit_y > plot.position.y - 1.0 and limit_y < plot.end.y + 1.0:
 		draw_line(Vector2(plot.position.x, limit_y), Vector2(plot.end.x, limit_y), Color(1, 1, 1, 0.22), 1.5)
@@ -795,7 +925,35 @@ func _draw_grid(plot: Rect2) -> void:
 		var text := "BPM %.1f" % point.bpm
 		var text_width := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, 10).x
 		draw_rect(Rect2(Vector2(plot.position.x + 4, y + 1), Vector2(text_width + 6, 14)), Color(0.05, 0.06, 0.08, 0.85))
-		draw_string(font, Vector2(plot.position.x + 7, y + 12), text, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, UITheme.GOLD)
+		_str(font, Vector2(plot.position.x + 7, y + 12), text, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, UITheme.GOLD)
+
+
+## 低缩放的快路径：只画小节线，按小节号直接算，不再逐拍建字典。
+## 线和标签与 beat_lines 那条路逐像素一致（同一批 y、同一套粗细/透明度/标签条件）。
+func _draw_bar_lines_only(plot: Rect2, top_beat: float, bottom_beat: float, uniform_bar: float,
+		emphasize: bool, label_step: int, font: Font) -> void:
+	var normal := PackedVector2Array()
+	var accent_points := PackedVector2Array()
+	for bar in range(floori(top_beat / uniform_bar), ceili(bottom_beat / uniform_bar) + 1):
+		var y := _beat_to_y(float(bar) * uniform_bar)
+		if y < plot.position.y - 2.0 or y > plot.end.y + 2.0:
+			continue
+		var accent := bar % BAR_ACCENT_EVERY == 0
+		if accent:
+			accent_points.append(Vector2(plot.position.x, y))
+			accent_points.append(Vector2(plot.end.x, y))
+		else:
+			normal.append(Vector2(plot.position.x, y))
+			normal.append(Vector2(plot.end.x, y))
+		if bar % label_step == 0:
+			var label_alpha := (0.92 if accent else 0.78) if emphasize else 0.62
+			_str(font, Vector2(1, y + 4), str(bar + 1),
+				HORIZONTAL_ALIGNMENT_RIGHT, 24, 11, Color(1, 1, 1, label_alpha))
+	var width := beat_line_width(true, emphasize)
+	if normal.size() > 1:
+		draw_multiline(normal, Color(1, 1, 1, 0.38 if emphasize else 0.17), width)
+	if accent_points.size() > 1:
+		draw_multiline(accent_points, Color(1, 1, 1, 0.55 if emphasize else 0.17), 3.2)
 
 
 func _draw_beat_subdivisions(plot: Rect2, emphasize: bool) -> void:
@@ -803,16 +961,29 @@ func _draw_beat_subdivisions(plot: Rect2, emphasize: bool) -> void:
 		return
 	if _effective_px_per_beat() < 4.0:
 		return
-	var offsets := TimingMap.beat_subdivision_offsets(int(_app.beat_subdivisions))
+	var divisions := int(_app.beat_subdivisions)
+	var offsets := TimingMap.beat_subdivision_offsets(divisions)
 	if offsets.is_empty():
+		return
+	# 细分线自己也要够宽才画：12px/拍 + 16 细分 = 每 0.75px 一条，糊成一片还白跑
+	# 上千次 _beat_to_y / is_signature_line（实测 0.4ms）。
+	if _effective_px_per_beat() / float(maxi(1, divisions)) < 3.0:
 		return
 	var first_beat := floori(scroll_beat)
 	var last_beat := ceili(scroll_beat + _visible_beats() + 1.0)
 	var points := PackedVector2Array()
 	var eighths := PackedVector2Array()
+	var timing: TimingMap = _app.chart.timing if _app.chart != null else null
+	var px := _effective_px_per_beat()
+	var y_base := plot.position.y if flow_down else plot.end.y
+	var y_sign := 1.0 if flow_down else -1.0
 	for beat in range(first_beat, last_beat + 1):
+		var beat_y := y_base + y_sign * (float(beat) - scroll_beat) * px
 		for offset in offsets:
-			var y := _beat_to_y(float(beat) + offset)
+			# 分母拍线（6/8 的每个八分）已经由主网格画出，细分线不要叠上去。
+			if timing != null and timing.is_signature_line(float(beat) + offset):
+				continue
+			var y := beat_y + y_sign * offset * px
 			if y < plot.position.y - 0.5 or y > plot.end.y + 0.5:
 				continue
 			# 4/4 谱的半拍线单独抽出来画红：其余细分线保持极淡。
@@ -835,16 +1006,24 @@ func _draw_vertical_lines(plot: Rect2) -> void:
 	if offsets.is_empty():
 		return
 	var color := Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.09)
+	var segments := PackedVector2Array()
 	for u in offsets:
 		var x := _u_to_x(u)
-		draw_line(Vector2(x, plot.position.y), Vector2(x, plot.end.y), color, 1.0)
+		segments.append(Vector2(x, plot.position.y))
+		segments.append(Vector2(x, plot.end.y))
+	if not segments.is_empty():
+		draw_multiline(segments, color, 1.0)
 
 
 func _draw_dashed_vertical(x: float, y0: float, y1: float, color: Color) -> void:
+	var segments := PackedVector2Array()
 	var y := y0
 	while y < y1:
-		draw_line(Vector2(x, y), Vector2(x, minf(y + 5.0, y1)), color, 1.0)
+		segments.append(Vector2(x, y))
+		segments.append(Vector2(x, minf(y + 5.0, y1)))
 		y += 10.0
+	if not segments.is_empty():
+		draw_multiline(segments, color, 1.0)
 
 
 func _draw_regions(plot: Rect2) -> void:
@@ -867,7 +1046,7 @@ func _draw_regions(plot: Rect2) -> void:
 			var rect := Rect2(Vector2(x0, top), Vector2(maxf(2.0, x1 - x0), height))
 			draw_rect(rect, Color(color.r, color.g, color.b, 0.16))
 			_draw_rect_outline(rect, Color(color.r, color.g, color.b, 0.55), 1.0)
-			draw_string(UITheme.mono_font(), Vector2(x0 + 4, top + 12), "LIMIT %d" % region.id, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, color)
+			_str(UITheme.mono_font(), Vector2(x0 + 4, top + 12), "LIMIT %d" % region.id, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, color)
 		if _is_region_selected(region.id):
 			_draw_rect_outline(Rect2(Vector2(_u_to_x(0.0), top), Vector2(plot.size.x, height)), Color(1, 1, 1, 0.35), 1.0)
 			# 宽度手柄：上下两条边上各画一对，抓到任意一条都能改宽度。
@@ -879,28 +1058,6 @@ func _draw_regions(plot: Rect2) -> void:
 						_draw_rect_outline(handle, UITheme.BG, 1.5)
 
 
-func _draw_events(plot: Rect2) -> void:
-	if _app == null or _app.chart == null:
-		return
-	var chart: Chart = _app.chart if _app != null else null
-	if chart == null:
-		return
-	for event in chart.events:
-		var y0 := _beat_to_y(event.start_beat)
-		var y1 := _beat_to_y(event.end_beat + event.restore_duration)
-		var top := minf(y0, y1)
-		var height := maxf(2.0, absf(y1 - y0))
-		if top + height < plot.position.y or top > plot.end.y:
-			continue
-		var x0 := _u_to_x(event.target_u0)
-		var x1 := _u_to_x(event.target_u1)
-		var rect := Rect2(Vector2(x0, top), Vector2(maxf(2.0, x1 - x0), height))
-		draw_rect(rect, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.07))
-		_draw_rect_outline(rect, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.30), 1.0)
-		if height > 14.0:
-			draw_string(UITheme.mono_font(), Vector2(x0 + 3, top + 10), "%s → %s" % [event.from_shape, event.to_shape], HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(UITheme.CYAN.r, UITheme.CYAN.g, UITheme.CYAN.b, 0.7))
-
-
 func _draw_notes(plot: Rect2) -> void:
 	if _app == null or _app.chart == null:
 		return
@@ -909,50 +1066,158 @@ func _draw_notes(plot: Rect2) -> void:
 		return
 	var first_beat := scroll_beat - 2.0
 	var last_beat := scroll_beat + _visible_beats() + 2.0
+	# 轨迹点/撤销这类结构性改动会 bump version：缓存整表作废。
+	if chart.version != _path_design_version:
+		_path_design_version = chart.version
+		_path_design_cache.clear()
+	# 拖动只改被拖那几颗的拍：二分索引对其它音符仍然成立，把它们单独补画就行。
+	# 以前拖动时整屏重扫 1 万音符（实测 4.8ms，走索引 1.1ms）。
+	# 两份容器复用：不拖动时每帧也不新建空 Array/Dictionary（两份分配纯属白给）。
+	var dragging := _draw_drag_notes
+	dragging.clear()
+	var drag_set := _draw_drag_set
+	drag_set.clear()
 	if _drag_mode != "" or _drag_width_note != null:
-		# 拖拽时音符会临时改变 beat，直接全量绘制，避免二分索引顺序失效。
-		for note in chart.notes:
-			var note_end := note.end_beat if note.type in ["hold", "path"] else note.beat
-			if note.beat <= last_beat and note_end >= first_beat:
-				if note.group_id != chart.current_group:
-					_draw_other_group_note(note)
-				else:
-					_draw_note(note, plot)
-	else:
-		if _sorted_dirty or _sorted_chart != chart or _sorted_count != chart.notes.size():
-			_sorted_chart = chart
-			_sorted_count = chart.notes.size()
-			_sorted_notes = chart.notes.duplicate()
-			_sorted_notes.sort_custom(func(a: Note, b: Note) -> bool: return a.beat < b.beat)
-			_sorted_max_duration = 0.0
-			for note in _sorted_notes:
-				if note.type in ["hold", "path"]:
-					_sorted_max_duration = maxf(_sorted_max_duration, note.end_beat - note.beat)
-			_sorted_dirty = false
-		var search_start := first_beat - _sorted_max_duration
-		var low := 0
-		var high := _sorted_notes.size()
-		while low < high:
-			var mid := (low + high) / 2
-			if _sorted_notes[mid].beat < search_start:
-				low = mid + 1
-			else:
-				high = mid
-		for i in range(low, _sorted_notes.size()):
-			var note := _sorted_notes[i]
-			if note.beat > last_beat:
-				break
-			var note_end := note.end_beat if note.type in ["hold", "path"] else note.beat
-			if note_end < first_beat:
-				continue
-			if note.group_id != chart.current_group:
-				_draw_other_group_note(note)
-			else:
-				_draw_note(note, plot)
+		for item in _drag_notes:
+			dragging.append(item["note"])
+		for note: Note in [_drag_tail_note, _drag_head_note, _drag_width_note]:
+			if note != null and not dragging.has(note):
+				dragging.append(note)
+		for note in dragging:
+			drag_set[note] = true
+	# 被拖音符的拍在变，但只有它一颗：拖动中不重建排序（1 万音符排序是每帧几毫秒）。
+	var reuse := not dragging.is_empty() and _sorted_chart == chart \
+		and _sorted_count == chart.notes.size() and not _sorted_notes.is_empty()
+	if not reuse and (_sorted_dirty or _sorted_chart != chart or _sorted_count != chart.notes.size()):
+		_sorted_chart = chart
+		_sorted_count = chart.notes.size()
+		_sorted_notes = chart.notes.duplicate()
+		_sorted_notes.sort_custom(func(a: Note, b: Note) -> bool: return a.beat < b.beat)
+		_sorted_max_duration = 0.0
+		for note in _sorted_notes:
+			if note.type in ["hold", "path"]:
+				_sorted_max_duration = maxf(_sorted_max_duration, note.end_beat - note.beat)
+		_sorted_dirty = false
+	var search_start := first_beat - _sorted_max_duration
+	var low := 0
+	var high := _sorted_notes.size()
+	while low < high:
+		var mid := (low + high) / 2
+		if _sorted_notes[mid].beat < search_start:
+			low = mid + 1
+		else:
+			high = mid
+	# 可见音符超过上限时缩细节：只画判定弧那条横线（点/刻度/描边在这个密度下已经叠死），
+	# 再按步长抽样，把一批折线的成本封在 NOTE_DETAIL_LIMIT 条以内。
+	var upper := low
+	var scan_end := _sorted_notes.size()
+	while upper < scan_end:
+		var probe := (upper + scan_end) / 2
+		if _sorted_notes[probe].beat > last_beat:
+			scan_end = probe
+		else:
+			upper = probe + 1
+	var visible := upper - low
+	# 两个条件都会让逐音符细节失去意义：音符多到叠在一起，或者一行不到一个字形高。
+	var eff_px := _effective_px_per_beat()
+	var cheap := visible > NOTE_DETAIL_LIMIT or eff_px < NOTE_CHEAP_PX
+	var top_y := plot.position.y if flow_down else plot.end.y
+	var sign := 1.0 if flow_down else -1.0
+	var step := 1
+	if cheap:
+		_dense_pts.clear()
+		_dense_colors.clear()
+		step = ceili(float(visible) / float(NOTE_DETAIL_LIMIT))
+	for i in range(low, _sorted_notes.size(), step):
+		var note := _sorted_notes[i]
+		if note.beat > last_beat:
+			break
+		var note_end := note.end_beat if note.type in ["hold", "path"] else note.beat
+		if note_end < first_beat:
+			continue
+		if not drag_set.is_empty():
+			drag_set.erase(note)
+		if note.group_id != chart.current_group:
+			_draw_other_group_note(note)
+		elif cheap:
+			_dense_note(note, plot, eff_px, top_y, sign)
+		else:
+			_draw_note(note, plot)
+	# 被拖出可见区间的音符（排序位置已经失效）在这里补一次。
+	for note in dragging:
+		if not drag_set.has(note):
+			continue
+		var note_end := note.end_beat if note.type in ["hold", "path"] else note.beat
+		if note.beat > last_beat or note_end < first_beat:
+			continue
+		if note.group_id != chart.current_group:
+			_draw_other_group_note(note)
+		elif cheap:
+			_dense_note(note, plot, eff_px, top_y, sign)
+		else:
+			_draw_note(note, plot)
+	if cheap and _dense_pts.size() > 1:
+		draw_multiline_colors(_dense_pts, _dense_colors, NOTE_CHEAP_WIDTH)
 	if _pending_path != null:
 		var head := Vector2(_u_to_x(_pending_path.angle / 360.0), _beat_to_y(_pending_path.beat))
 		var tail := Vector2(_u_to_x(_hover_u), _beat_to_y(_hover_beat))
 		draw_dashed_line(head, tail, UITheme.CYAN, 1.5, 6.0)
+
+
+## 低缩放的音符：判定弧宽那一条横线按类型上色；Hold/Path 再补一条持续长度的竖线。
+## px/top_y/sign 由调用方按帧算好传进来，一屏几百颗音符时省掉每颗三次映射调用。
+func _dense_note(note: Note, plot: Rect2, px: float, top_y: float, sign: float) -> void:
+	var y := top_y + sign * (note.beat - scroll_beat) * px
+	var tint := note_flat_colour(note)
+	var left := plot.position.x
+	var width := plot.size.x
+	# 判定弧 → u 区间：低缩放一屏几百颗音符，不能每颗建两份 Array[Vector2]（实测占一半）。
+	var span := maxf(note.arc_width(), 0.0)
+	var half := span * 0.5
+	var full := span >= 360.0 or half >= 180.0
+	var u0 := fposmod(note.angle - half, 360.0) / 360.0
+	var u1 := fposmod(note.angle + half, 360.0) / 360.0
+	var wraps := not full and u0 > u1
+	var pieces := 2 if wraps else 1
+	var long_body := note.type in ["hold", "path"]
+	var y2 := 0.0
+	var top := y
+	var height := 0.0
+	if long_body:
+		y2 = top_y + sign * (note.end_beat - scroll_beat) * px
+		top = minf(y, y2)
+		height = maxf(2.0, absf(y2 - y))
+	for k in pieces:
+		var from_u := (0.0 if full else u0) if k == 0 else 0.0
+		var to_u := (1.0 if (full or wraps) else u1) if k == 0 else u1
+		var x0 := left + from_u * width
+		var x1 := left + to_u * width
+		_dense_pts.append(Vector2(x0, y))
+		_dense_pts.append(Vector2(x1, y))
+		_dense_colors.append(tint)
+		_dense_colors.append(tint)
+		# 长条/轨迹补一条本体：这个尺度上直接按判定弧宽铺成矩形，和逐音符绘制的本体同色。
+		if long_body:
+			draw_rect(Rect2(Vector2(x0, top), Vector2(maxf(1.0, x1 - x0), height)),
+				Color(tint.r, tint.g, tint.b, 0.32))
+
+
+## 低缩放下每类音符的代表色（和逐音符绘制的主色一致）。
+static func note_flat_colour(note: Note, fallback: Color = Color.WHITE) -> Color:
+	match note.type:
+		"tap":
+			return UITheme.CORAL
+		"hold":
+			return UITheme.AMBER
+		"path":
+			return UITheme.CYAN
+		"seek":
+			return UITheme.SEEK_OUT if note.seek_orien == 0 else UITheme.SEEK_IN
+		"anchor":
+			return UITheme.VIOLET
+		"bell":
+			return UITheme.KEY_YELLOW
+	return fallback
 
 
 func _draw_note(note: Note, plot: Rect2) -> void:
@@ -1005,10 +1270,14 @@ func _draw_tap(note: Note) -> void:
 		draw_line(Vector2(x0, y), Vector2(x1, y), Color(UITheme.CORAL.r, UITheme.CORAL.g, UITheme.CORAL.b, 0.92), 10.0, true)
 		_draw_dot(Vector2(x0, y), 5.0, UITheme.CORAL)
 		_draw_dot(Vector2(x1, y), 5.0, UITheme.CORAL)
+		var tick_points := PackedVector2Array()
 		var tick_x := x0 + 5.0
 		while tick_x < x1 - 4.0:
-			draw_line(Vector2(tick_x, y - 4.0), Vector2(tick_x, y + 4.0), Color(0, 0, 0, 0.24), 1.0)
+			tick_points.append(Vector2(tick_x, y - 4.0))
+			tick_points.append(Vector2(tick_x, y + 4.0))
 			tick_x += 7.0
+		if not tick_points.is_empty():
+			draw_multiline(tick_points, Color(0, 0, 0, 0.24), 1.0)
 		if selected:
 			draw_line(Vector2(x0, y - 7.0), Vector2(x1, y - 7.0), UITheme.INK, 1.0)
 			draw_line(Vector2(x0, y + 7.0), Vector2(x1, y + 7.0), UITheme.INK, 1.0)
@@ -1062,6 +1331,36 @@ func _path_screen_point(note: Note, local: float) -> Vector2:
 	)
 
 
+## 相邻采样点跨过 0°/360° 接缝时会横穿整个画布：绘制、点击、框选都要断开。
+static func _path_seam_gap(a: Vector2, b: Vector2, plot_width: float) -> bool:
+	return absf(a.x - b.x) > maxf(1.0, plot_width) * 0.5
+
+
+## Path 的设计坐标采样（只跟音符几何有关，和滚动/缩放无关）。一帧 30 条 Path
+## 要取近 400 个点，每次现算 trace 插值实测吃掉 0.9ms；按音符存一份，滚动/缩放
+## 时照样命中。谱面版本变了（改轨迹点/撤销）整表作废，拖动只改拍/角度由每条的戳挡住。
+var _path_design_cache: Dictionary = {}
+var _path_design_version := -1
+
+
+func _path_design(note: Note, steps: int) -> PackedVector2Array:
+	if _path_design_cache.has(note):
+		var cached: Array = _path_design_cache[note]
+		if int(cached[0]) == steps and cached[1] == note.beat \
+				and cached[2] == note.end_beat and cached[3] == note.angle \
+				and cached[4] == note.tail_angle:
+			return cached[5]
+	var total := maxf(0.001, note.duration())
+	var points := PackedVector2Array()
+	points.resize(steps)
+	for i in steps:
+		points[i] = note.path_local_at(total * float(i) / float(steps - 1))
+	if _path_design_cache.size() > 4096:
+		_path_design_cache.clear()
+	_path_design_cache[note] = [steps, note.beat, note.end_beat, note.angle, note.tail_angle, points]
+	return points
+
+
 func _draw_path(note: Note) -> void:
 	var total := maxf(0.001, note.duration())
 	var y0 := _beat_to_y(note.beat)
@@ -1085,6 +1384,14 @@ func _draw_path(note: Note) -> void:
 	var run := PackedVector2Array()
 	# 采样点数按屏幕长度走：缩小看时 41 点已经是每像素一个点，白算。
 	var steps := clampi(int(absf(y1 - y0) / 5.0) + 2, 8, 41)
+	var plot := _plot_rect()
+	var plot_width := plot.size.x
+	# 采样点只跟几何有关：缓存设计坐标，滚动/缩放的每帧只做一次映射。
+	var design := _path_design(note, steps)
+	var px := _effective_px_per_beat()
+	var base_y := plot.position.y if flow_down else plot.end.y
+	var down := 1.0 if flow_down else -1.0
+	var note_beat := note.beat
 	for i in steps:
 		var local := total * float(i) / float(steps - 1)
 		if note.erased_at(local):
@@ -1092,7 +1399,16 @@ func _draw_path(note: Note) -> void:
 				runs.append(run)
 			run = PackedVector2Array()
 			continue
-		run.append(_path_screen_point(note, local))
+		var p := design[i]
+		var angle := rad_to_deg(atan2(p.y, p.x))
+		var point := Vector2(
+			plot.position.x + clampf(fposmod(angle, 360.0) / 360.0, 0.0, 1.0) * plot_width,
+			base_y + down * (note_beat + local - scroll_beat) * px)
+		if run.size() > 0 and _path_seam_gap(run[run.size() - 1], point, plot_width):
+			if run.size() > 1:
+				runs.append(run)
+			run = PackedVector2Array()
+		run.append(point)
 	if run.size() > 1:
 		runs.append(run)
 	for piece in runs:
@@ -1268,13 +1584,13 @@ func _draw_anchor(note: Note) -> void:
 	draw_line(p + Vector2(0, -2), p + Vector2(0, 4), tint, 1.2, true)
 	draw_line(p + Vector2(0, 4), p + Vector2(4, 6), tint, 1.2, true)
 	if not note.pair_id.is_empty():
-		draw_string(UITheme.mono_font(), p + Vector2(9, 12), "A %s" % note.pair_id, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(tint.r, tint.g, tint.b, 0.85))
+		_str(UITheme.mono_font(), p + Vector2(9, 12), "A %s" % note.pair_id, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(tint.r, tint.g, tint.b, 0.85))
 	if _show_type_label(note):
 		_draw_type_label("ANCHOR", p + Vector2(9, -9), tint)
 
 
 func _draw_bell(note: Note) -> void:
-	var p := Vector2(_u_to_x(note.center_u), _beat_to_y(note.beat))
+	var p := Vector2(_u_to_x(fposmod(note.angle, 360.0) / 360.0), _beat_to_y(note.beat))
 	var selected := _is_note_selected(note.id)
 	# 时间轴里的金键 = 游戏内那段弧带的俯视图：白壳 + 金色核心 + 圆头。
 	var span := _bell_span(note)
@@ -1313,7 +1629,7 @@ func _show_type_label(note: Note) -> bool:
 
 
 func _draw_type_label(text: String, pos: Vector2, color: Color) -> void:
-	draw_string(UITheme.mono_font(), pos, text, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(color.r, color.g, color.b, 0.9))
+	_str(UITheme.mono_font(), pos, text, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(color.r, color.g, color.b, 0.9))
 
 
 func _draw_star(p: Vector2, r: float, color: Color) -> void:
@@ -1393,24 +1709,26 @@ func _u_intervals(angle: float, width: float) -> Array[Vector2]:
 	return result
 
 
+const LEGEND: Array = [
+	["tap", "Tap", UITheme.CORAL],
+	["hold", "Hold", UITheme.AMBER],
+	["path", "Path", UITheme.CYAN],
+	["seek", "Seek", UITheme.SEEK_IN],
+	["anchor", "Anchor", UITheme.VIOLET],
+	["bell", "Bell", UITheme.GOLD],
+	["limit", "Limit", UITheme.RED],
+]
+
+
 func _draw_legend(plot: Rect2) -> void:
 	if _app == null:
 		return
 	var y := plot.end.y + 8.0
-	var entries := [
-		{"type": "tap", "label": "Tap", "color": UITheme.CORAL},
-		{"type": "hold", "label": "Hold", "color": UITheme.AMBER},
-		{"type": "path", "label": "Path", "color": UITheme.CYAN},
-		{"type": "seek", "label": "Seek", "color": UITheme.SEEK_IN},
-		{"type": "anchor", "label": "Anchor", "color": UITheme.VIOLET},
-		{"type": "bell", "label": "Bell", "color": UITheme.GOLD},
-		{"type": "limit", "label": "Limit", "color": UITheme.RED},
-	]
 	var x := plot.position.x + 4.0
-	for entry in entries:
-		var color: Color = entry["color"]
+	for entry in LEGEND:
+		var color: Color = entry[2]
 		var p := Vector2(x, y)
-		match String(entry["type"]):
+		match String(entry[0]):
 			"tap":
 				draw_line(p + Vector2(-5, 0), p + Vector2(5, 0), color, 4.0, true)
 				draw_line(p + Vector2(0, -4), p + Vector2(0, 4), UITheme.INK, 1.0)
@@ -1428,7 +1746,7 @@ func _draw_legend(plot: Rect2) -> void:
 				_draw_dot(p, 1.5, color)
 			"limit":
 				draw_arc(p, 4.0, -PI * 0.8, PI * 0.2, 12, color, 3.0, true)
-		draw_string(UITheme.mono_font(), Vector2(x + 9, y + 4), String(entry["label"]), HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.48))
+		_str(UITheme.mono_font(), Vector2(x + 9, y + 4), String(entry[1]), HORIZONTAL_ALIGNMENT_LEFT, -1, 9, Color(1, 1, 1, 0.48))
 		x += 88.0
 
 
@@ -1458,7 +1776,9 @@ func _gui_input(event: InputEvent) -> void:
 		if _pending_hold != null:
 			var end_beat := _snap_beat_to_subdivision(_y_to_beat(event.position.y), _snap_bypass(event))
 			_pending_hold.end_beat = maxf(_pending_hold.beat, end_beat)
-			_app.touch_chart()
+			_app.touch_chart([_pending_hold])
+		if _drag_mode in ["note", "width", "hold_end", "path_tail", "path_head", "region_body", "region_width"] and _app != null:
+			_app.note_drag_active = true
 		if _drag_mode == "note":
 			_drag_notes_update(event.position, event)
 		elif _drag_mode == "width":
@@ -1659,13 +1979,13 @@ func _snap_dragged_notes(bypass: bool) -> void:
 			continue
 		if note.lock:
 			continue
-		var now_u := note.center_u * 360.0 if note.type == "bell" else note.angle
+		var now_u := fposmod(note.angle, 360.0)
 		var moved_beat := absf(note.beat - float(item["beat"])) > 0.000001
 		var moved_angle := absf(now_u - float(item["angle"])) > 0.001
 		# 只是点了一下没拖动：不动它，免得单击选中就把音符吸走。
 		if not moved_beat and not moved_angle:
 			continue
-		var raw_u := note.center_u if note.type == "bell" else fposmod(note.angle, 360.0) / 360.0
+		var raw_u := fposmod(note.angle, 360.0) / 360.0
 		var snapped := _snap_beat_u(note.beat, raw_u, false)
 		# 只回吸真的动过的那个轴：Ctrl 只改时间时别把角度也拽到竖线上。
 		if not moved_beat:
@@ -1679,11 +1999,8 @@ func _snap_dragged_notes(bypass: bool) -> void:
 		note.beat = snapped.x
 		if note.type in ["hold", "path"]:
 			note.end_beat = maxf(note.beat + 0.25, note.end_beat + beat_delta)
-		if note.type == "bell":
+		if note.type != "seek":
 			note.angle = fposmod(snapped.y * 360.0, 360.0)
-			note.center_u = snapped.y
-		elif note.type != "seek":
-			note.angle = fposmod(note.angle + angle_delta, 360.0)
 			if note.type == "path":
 				note.tail_angle = fposmod(note.tail_angle + angle_delta, 360.0)
 		changed = true
@@ -1819,8 +2136,6 @@ func _on_left_press(event: InputEventMouseButton) -> void:
 			_begin_red(beat, u)
 		"boundary":
 			notice.emit("边界形状在左侧预览中拖拽控制点；双击分段可拆分。", "info")
-		"event":
-			_create_event_at(beat, u)
 
 
 func _on_left_release(event: InputEventMouseButton) -> void:
@@ -1832,6 +2147,7 @@ func _on_left_release(event: InputEventMouseButton) -> void:
 		_snap_dragged_region(_snap_bypass(event))
 	if _drag_mode in ["note", "width", "limit", "hold_end", "path_tail", "path_head", "region_body", "region_width"]:
 		_app.finish_edit()
+	_app.note_drag_active = false
 	if _drag_mode == "marquee":
 		_finish_marquee()
 		_marquee = Rect2()
@@ -1900,8 +2216,6 @@ func _select_press(event: InputEventMouseButton) -> void:
 			var region_id := int(hit["id"])
 			_app.select_region(region_id)
 			_begin_region_drag(region_id, String(hit.get("part", "body")), event.position)
-		"event":
-			_app.select_event(String(hit["id"]))
 
 
 func _other_group_note_at(pos: Vector2) -> int:
@@ -1955,14 +2269,6 @@ func _hit_test(pos: Vector2) -> Dictionary:
 					part = "width"
 					break
 		return {"kind": "region", "id": region.id, "part": part}
-	for event in chart.events:
-		var y0 := _beat_to_y(event.start_beat)
-		var y1 := _beat_to_y(event.end_beat)
-		if pos.y < minf(y0, y1) or pos.y > maxf(y0, y1):
-			continue
-		var u := _x_to_u(pos.x)
-		if u >= event.target_u0 and u <= event.target_u1:
-			return {"kind": "event", "id": event.id}
 	return {}
 
 
@@ -1983,7 +2289,7 @@ func _note_hit(note: Note, pos: Vector2) -> Dictionary:
 			var distance := p.distance_to(pos)
 			return {"part": "body", "distance": distance} if distance <= 11.0 else {}
 		"bell":
-			var center := Vector2(_u_to_x(note.center_u), _beat_to_y(note.beat))
+			var center := Vector2(_u_to_x(fposmod(note.angle, 360.0) / 360.0), _beat_to_y(note.beat))
 			var half := _bell_span(note) * 0.5
 			if absf(pos.y - center.y) <= 8.0 and _is_note_selected(note.id):
 				var edge := minf(absf(pos.x - (center.x - half)), absf(pos.x - (center.x + half)))
@@ -2066,13 +2372,21 @@ func _path_body_distance(note: Note, pos: Vector2) -> float:
 	var total := maxf(0.001, note.duration())
 	var run: Array[Vector2] = []
 	var best := INF
+	var plot_width := _plot_rect().size.x
+	var previous := Vector2.INF
 	for i in 41:
 		var local := total * float(i) / 40.0
 		if note.erased_at(local):
 			best = minf(best, _path_run_distance(run, pos))
 			run = []
+			previous = Vector2.INF
 			continue
-		run.append(_path_screen_point(note, local))
+		var point := _path_screen_point(note, local)
+		if previous.is_finite() and _path_seam_gap(previous, point, plot_width):
+			best = minf(best, _path_run_distance(run, pos))
+			run = []
+		run.append(point)
+		previous = point
 	return minf(best, _path_run_distance(run, pos))
 
 
@@ -2105,7 +2419,7 @@ func _update_hover_cursor() -> void:
 	if _app != null and _drag_mode == "":
 		for note in _app.get_selected_notes():
 			if note.type == "bell":
-				var center := Vector2(_u_to_x(note.center_u), _beat_to_y(note.beat))
+				var center := Vector2(_u_to_x(fposmod(note.angle, 360.0) / 360.0), _beat_to_y(note.beat))
 				var half := _bell_span(note) * 0.5
 				var edge := minf(absf(_mouse_pos.x - (center.x - half)), absf(_mouse_pos.x - (center.x + half)))
 				if absf(_mouse_pos.y - center.y) <= 8.0 and edge <= 8.0:
@@ -2136,7 +2450,7 @@ func _note_positions(note: Note) -> Array[Dictionary]:
 			result.append({"point": _path_screen_point(note, 0.0), "part": "head"})
 			result.append({"point": _path_tail_screen_point(note), "part": "tail"})
 		"bell":
-			result.append({"point": Vector2(_u_to_x(note.center_u), _beat_to_y(note.beat)), "part": "head"})
+			result.append({"point": Vector2(_u_to_x(fposmod(note.angle, 360.0) / 360.0), _beat_to_y(note.beat)), "part": "head"})
 		"tap":
 			result.append({"point": Vector2(_u_to_x(fposmod(note.angle, 360.0) / 360.0), _beat_to_y(note.beat)), "part": "head"})
 		_:
@@ -2146,6 +2460,8 @@ func _note_positions(note: Note) -> Array[Dictionary]:
 
 func _begin_note_drag(screen: Vector2) -> void:
 	_drag_mode = "note"
+	if _app != null:
+		_app.note_drag_active = true
 	_drag_start = screen
 	_drag_start_beat = _y_to_beat(screen.y)
 	_drag_start_u = _x_to_u(screen.x)
@@ -2155,11 +2471,9 @@ func _begin_note_drag(screen: Vector2) -> void:
 		_drag_notes.append({
 			"note": note,
 			"beat": note.beat,
-			# Bell 的实际位置在 center_u，angle 可能还是旧值。
-			"angle": note.center_u * 360.0 if note.type == "bell" else note.angle,
+			"angle": note.angle,
 			"end": note.end_beat,
 			"tail": note.tail_angle,
-			"center": note.center_u,
 		})
 	_app.begin_edit()
 
@@ -2173,6 +2487,7 @@ func _drag_notes_update(screen: Vector2, event: InputEventMouseMotion) -> void:
 	var delta_u := u - _drag_start_u
 	if event.ctrl_pressed:
 		delta_u = 0.0
+	var moved: Array[Note] = []
 	for item in _drag_notes:
 		var note: Note = item["note"]
 		if note.lock:
@@ -2183,13 +2498,12 @@ func _drag_notes_update(screen: Vector2, event: InputEventMouseMotion) -> void:
 		var beat_delta := new_beat - note.beat
 		note.beat = new_beat
 		note.angle = new_angle
-		if note.type == "bell":
-			note.center_u = new_angle / 360.0
 		if note.type in ["hold", "path"]:
 			note.end_beat = maxf(note.beat + 0.25, float(item["end"]) + beat_delta)
 		if note.type == "path":
 			note.tail_angle = fposmod(float(item["tail"]) + delta_u * 360.0, 360.0)
-	_app.touch_chart()
+		moved.append(note)
+	_app.touch_chart(moved)
 
 
 func _drag_hold_update(screen: Vector2, event: InputEventMouseMotion) -> void:
@@ -2198,7 +2512,7 @@ func _drag_hold_update(screen: Vector2, event: InputEventMouseMotion) -> void:
 	var note: Note = _drag_notes[0]["note"]
 	var beat: float = _snap_beat_to_subdivision(_y_to_beat(screen.y), _snap_bypass(event))
 	note.end_beat = maxf(note.beat + 0.25, beat)
-	_app.touch_chart()
+	_app.touch_chart([note])
 
 
 ## 抓尾巴：Hold 只拉长短；Path 横向改尾角、纵向改结束拍。
@@ -2224,7 +2538,7 @@ func _drag_path_tail_update(screen: Vector2, event: InputEventMouseMotion) -> vo
 		_drag_tail_start + (_x_to_u(screen.x) - _drag_tail_origin) * 360.0, _snap_bypass(event)), 360.0)
 	_drag_tail_note.end_beat = maxf(_drag_tail_note.beat + 0.25,
 		_snap_beat_to_subdivision(_y_to_beat(screen.y), _snap_bypass(event)))
-	_app.touch_chart()
+	_app.touch_chart([_drag_tail_note])
 
 
 ## Path 头：横向改头角、纵向改起始拍；头永远贴在环上（半径 1.0）。
@@ -2259,7 +2573,7 @@ func _drag_path_head_update(screen: Vector2, event: InputEventMouseMotion) -> vo
 		# 手绘 Path：只挪头那一点，中间形状不动。
 		note.trace_pts[0]["x"] = cos(deg_to_rad(note.angle))
 		note.trace_pts[0]["y"] = sin(deg_to_rad(note.angle))
-	_app.touch_chart()
+	_app.touch_chart([note])
 
 
 ## 头不能越过尾巴：至少留 0.25 拍。
@@ -2273,8 +2587,7 @@ func _begin_width_drag(note_id: int, screen: Vector2) -> void:
 		return
 	_drag_mode = "width"
 	_drag_width_note = note
-	# Bell 的位置在 center_u（检查器只改它，angle 可能是旧值），左右手柄要按画出来的中心算。
-	var center_u := note.center_u if note.type == "bell" else fposmod(note.angle, 360.0) / 360.0
+	var center_u := fposmod(note.angle, 360.0) / 360.0
 	var center_x := _u_to_x(center_u)
 	_drag_width_side = -1 if screen.x < center_x else 1
 	_drag_width_origin = _x_to_u(screen.x)
@@ -2296,7 +2609,7 @@ func _drag_width_update(screen: Vector2) -> void:
 		width = dragged_width(
 			_drag_width_start, delta_u, _drag_width_side, _drag_width_note.length_ratio())
 	_drag_width_note.width = width
-	_app.touch_chart()
+	_app.touch_chart([_drag_width_note])
 
 
 ## 画出来的是 width × length_ratio，鼠标位移要换算回 width，边缘才跟手；
@@ -2319,7 +2632,6 @@ func _create_simple(type: String, beat: float, u: float) -> void:
 		note.id = chart.next_note_id()
 		if type == "bell":
 			note.width = 0.0
-			note.center_u = u
 			note.radius = 26.0
 		added = [note]
 	_app.begin_edit()
@@ -2596,18 +2908,6 @@ func _drag_red_update(screen: Vector2, _event: InputEventMouseMotion) -> void:
 	_app.touch_chart()
 
 
-func _create_event_at(beat: float, u: float) -> void:
-	var chart: Chart = _app.chart
-	if chart == null:
-		return
-	var event := BoundaryEvent.new(chart.next_event_id(), beat, beat + 4.0, u, minf(1.0, u + 0.5), chart.default_shape_id, chart.default_shape_id)
-	_app.begin_edit()
-	chart.events.append(event)
-	_app.finish_edit()
-	_app.select_event(event.id)
-	notice.emit("事件已创建；在事件页选择目标形状与恢复方式。", "info")
-
-
 func _finish_marquee() -> void:
 	if _marquee.size.x < 3.0 and _marquee.size.y < 3.0:
 		_app.clear_selection()
@@ -2652,17 +2952,19 @@ func _note_in_marquee(note: Note) -> bool:
 			return true
 		var total := maxf(0.001, note.duration())
 		var previous := Vector2.INF
+		var plot_width := _plot_rect().size.x
 		for i in 41:
 			var local := total * float(i) / 40.0
 			if note.erased_at(local):
 				previous = Vector2.INF
 				continue
 			var point := _path_screen_point(note, local)
-			if previous.is_finite() and _segment_hits_marquee(previous, point):
-				return true
+			if previous.is_finite() and not _path_seam_gap(previous, point, plot_width):
+				if _segment_hits_marquee(previous, point):
+					return true
 			previous = point
 	if note.type == "bell":
-		var bell_center := Vector2(_u_to_x(note.center_u), _beat_to_y(note.beat))
+		var bell_center := Vector2(_u_to_x(fposmod(note.angle, 360.0) / 360.0), _beat_to_y(note.beat))
 		var bell_half := _bell_span(note) * 0.5
 		if _marquee.intersects(Rect2(bell_center - Vector2(bell_half, 7.0), Vector2(bell_half * 2.0, 14.0))):
 			return true
@@ -2759,11 +3061,6 @@ func _delete_hit(hit: Dictionary) -> void:
 			for region in chart.regions.duplicate():
 				if region.id == region_id:
 					chart.regions.erase(region)
-		"event":
-			var event_id := String(hit.get("id", ""))
-			for event in chart.events.duplicate():
-				if event.id == event_id:
-					chart.events.erase(event)
 	_app.finish_edit()
 	_app.clear_selection()
 	_pending_path = null
@@ -2784,10 +3081,6 @@ func _delete_selection() -> void:
 		for region in chart.regions.duplicate():
 			if region.id == _app.selected_region_id:
 				chart.regions.erase(region)
-	if not _app.selected_event_id.is_empty():
-		for event in chart.events.duplicate():
-			if event.id == _app.selected_event_id:
-				chart.events.erase(event)
 	_app.finish_edit()
 	_app.clear_selection()
 	_pending_path = null
@@ -2813,6 +3106,7 @@ func _cancel_pending() -> void:
 		if _drag_mode == "marquee":
 			_marquee = Rect2()
 		_drag_mode = ""
+		_app.note_drag_active = false
 		_app.finish_edit()
 	queue_redraw()
 	if _overlay != null:

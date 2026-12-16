@@ -39,6 +39,7 @@ func _ready() -> void:
 	preview.show_hud = true
 	preview.time_beat = 400.0
 	await _frames(12)
+	preview.reset_bench()
 	var frames_before: int = preview._perf_frames
 	var draw_before: int = preview._perf_draw_usec
 	for i in 60:
@@ -133,7 +134,6 @@ func _make_chart(count: int, segments: int) -> Chart:
 				{"x": cos(deg_to_rad(angle + 90.0)), "y": sin(deg_to_rad(angle + 90.0)), "db": 2.0},
 			]
 		elif type == "bell":
-			note.center_u = angle / 360.0
 			note.radius = 40.0
 		chart.notes.append(note)
 	return chart

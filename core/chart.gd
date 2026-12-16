@@ -40,12 +40,19 @@ var project_main_path: String = ""
 ## 缓存版本：音符/关键帧/红区/事件/音频长度/offset 一旦变化就 +1。
 ## App.touch_chart()（拖动中）与 App._after_change()（提交）都会调 mark_dirty()。
 var version: int = 0
+## 演出指令排序/分类缓存：jline/filter 每帧都要查，别每帧 duplicate+sort。
+var _sorted_commands_cache: Array[AlphaCommand] = []
+var _sorted_commands_version := -1
+var _category_commands_cache: Dictionary = {}
+var _category_commands_version := -1
 ## 音符/形状两套版本：拖形状帧时只让形状缓存失效，不能把 1 万音符的排序缓存也冲掉。
 var note_version: int = 0
 var ring_version: int = 0
 var _stamp_notes := -1
 var _stamp_shapes := -1
 var _stamp_keys := -1
+## 关键帧集合结构变了（增删/换谱）：排序缓存必须整表重排。只改拍（拖动）不用。
+var _keys_order_dirty := true
 var _stamp_views := -1
 var _stamp_duration := -1
 var _stamp_anchors := -1
@@ -62,6 +69,8 @@ var _max_len_cache: float = 0.0
 var _duration_cache: float = 0.0
 var _content_end_cache: float = 0.0
 var _anchor_index: Dictionary = {}
+## 双押索引里每颗 Anchor 落桶时用的拍：live 拖动后只按这几颗换桶，不必全表重建。
+var _anchor_note_beats: Dictionary = {}
 
 
 func mark_dirty() -> void:
@@ -71,12 +80,34 @@ func mark_dirty() -> void:
 	_stamp_notes = -1
 	_stamp_shapes = -1
 	_stamp_keys = -1
+	_keys_order_dirty = true
 	_stamp_views = -1
 	_stamp_duration = -1
 	_stamp_anchors = -1
 	_stamp_by_id = -1
 	_stamp_roots = -1
 	_stamp_max_len = -1
+
+
+## live 拖动：只有 moved 里的几颗音符变了。note_version / version 都不动——1 万音符的
+## 排序、时长、路径、id 表都还有效，只给双押索引换桶。位置由 Note 对象实时读取，
+## 路径笔画的几何缓存在 _on_chart_live_changed 里按需清掉。
+func mark_note_live(moved: Array) -> void:
+	if _stamp_anchors != _note_stamp():
+		return
+	for note in moved:
+		if not note is Note or note.type != "anchor" or note.pair_id.is_empty():
+			continue
+		if not _anchor_note_beats.has(note):
+			continue
+		var old_key := "%s|%d" % [note.pair_id, roundi(float(_anchor_note_beats[note]) * 10000.0)]
+		var bucket: Array = _anchor_index.get(old_key, [])
+		bucket.erase(note)
+		var new_key := "%s|%d" % [note.pair_id, roundi(note.beat * 10000.0)]
+		if not _anchor_index.has(new_key):
+			_anchor_index[new_key] = []
+		(_anchor_index[new_key] as Array).append(note)
+		_anchor_note_beats[note] = note.beat
 
 
 ## 只动形状/镜头：音符缓存保持有效，拖关键帧时不会每帧重排 1 万音符。
@@ -118,6 +149,7 @@ func anchor_partner(note: Note) -> Note:
 	if stamp != _stamp_anchors:
 		_stamp_anchors = stamp
 		_anchor_index.clear()
+		_anchor_note_beats.clear()
 		for other in notes:
 			if other.type != "anchor" or other.pair_id.is_empty():
 				continue
@@ -125,6 +157,7 @@ func anchor_partner(note: Note) -> Note:
 			if not _anchor_index.has(key):
 				_anchor_index[key] = []
 			(_anchor_index[key] as Array).append(other)
+			_anchor_note_beats[other] = other.beat
 	var base := roundi(note.beat * 10000.0)
 	for delta in [-1, 0, 1]:
 		var bucket: Array = _anchor_index.get("%s|%d" % [note.pair_id, base + delta], [])
@@ -299,6 +332,16 @@ func ensure_note_local_ids() -> void:
 	reassign_note_ids()
 
 
+## 保存前检查：id 已唯一就直接保留，避免保存把内存里的选中/回放哈希改掉。
+func has_unique_note_ids() -> bool:
+	var seen := {}
+	for note in notes:
+		if note.id < 0 or seen.has(note.id):
+			return false
+		seen[note.id] = true
+	return true
+
+
 ## 组 0 的 BPM 点就是全谱时间轴（timing）。新增/删除/排序后必须写回 timing，
 ## 否则试玩和存盘还在用旧的速度表（删掉的点会“复活”、改的数值不生效）。
 ## 两边共享同一批 TimingPoint，所以改 bpm 这类数值会自动一起变。
@@ -320,7 +363,17 @@ func sync_group_bpm_points(group_id: int, points: Array[TimingPoint]) -> void:
 	timing.sort_points()
 
 
+var _group_bpm_cache: Dictionary = {}
+var _group_bpm_version := -1
+
+
 func group_bpm_points_for(group_id: int) -> Array[TimingPoint]:
+	if _group_bpm_version != version:
+		_group_bpm_cache.clear()
+		_group_bpm_version = version
+	var cached: Variant = _group_bpm_cache.get(group_id)
+	if cached != null:
+		return cached
 	ensure_groups()
 	var raw: Variant = group_bpm_points.get(group_id, [])
 	var result: Array[TimingPoint] = []
@@ -333,6 +386,7 @@ func group_bpm_points_for(group_id: int) -> Array[TimingPoint]:
 	if result.is_empty():
 		result.append(TimingPoint.new(0.0, float(group_data(group_id).get("bpm", timing.bpm_at(0.0))), 4))
 	result.sort_custom(func(a: TimingPoint, b: TimingPoint) -> bool: return a.beat < b.beat)
+	_group_bpm_cache[group_id] = result
 	return result
 
 
@@ -463,6 +517,18 @@ func sorted_shape_keys() -> Array[Dictionary]:
 	if stamp == _stamp_keys:
 		return _sorted_keys_cache
 	_stamp_keys = stamp
+	# 拖动只改拍：上一帧的顺序通常还是升序，扫一遍（0.03ms）比重排 200 帧
+	#（sort_custom 每帧 0.19ms）便宜得多；跨过邻帧真乱序了才整表重排。
+	if not _keys_order_dirty and _sorted_keys_cache.size() == shape_keys.size():
+		var ordered := _sorted_keys_cache
+		var sorted_ok := true
+		for i in range(1, ordered.size()):
+			if float(ordered[i - 1].get("beat", 0.0)) > float(ordered[i].get("beat", 0.0)):
+				sorted_ok = false
+				break
+		if sorted_ok:
+			return ordered
+	_keys_order_dirty = false
 	var result: Array[Dictionary] = []
 	for key in shape_keys:
 		if key is Dictionary:
@@ -528,13 +594,10 @@ func merge_center_bells() -> void:
 		var angle := donor[i]
 		if angle >= 0.0:
 			note.angle = fposmod(angle, 360.0)
-			note.center_u = fposmod(note.angle / 360.0, 1.0)
 		note.bell_radius = 1.0
 
 
 static func _position_angle(note: Note) -> float:
-	if note.type == "bell":
-		return fposmod(note.center_u * 360.0, 360.0)
 	return fposmod(note.angle, 360.0)
 
 
@@ -705,19 +768,20 @@ func path_chain(note: Note) -> Array[Note]:
 	for other in notes:
 		by_id[other.id] = other
 	var root := note
-	var guard := 0
-	while root.path_prev_id >= 0 and by_id.has(root.path_prev_id) and guard < 64:
+	var seen := {}
+	while root.path_prev_id >= 0 and by_id.has(root.path_prev_id) and not seen.has(root.path_prev_id):
+		seen[root.path_prev_id] = true
 		root = by_id[root.path_prev_id]
-		guard += 1
 	chain = [root]
 	var current := root
-	guard = 0
-	while current.path_next_id >= 0 and by_id.has(current.path_next_id) and guard < 64:
+	seen.clear()
+	seen[current.id] = true
+	while current.path_next_id >= 0 and by_id.has(current.path_next_id) and not seen.has(current.path_next_id):
 		current = by_id[current.path_next_id]
 		if current.type != "path":
 			break
+		seen[current.id] = true
 		chain.append(current)
-		guard += 1
 	return chain
 func notes_at(beat: float, tolerance: float = 0.001) -> Array[Note]:
 	var result: Array[Note] = []
@@ -728,17 +792,25 @@ func notes_at(beat: float, tolerance: float = 0.001) -> Array[Note]:
 
 
 func sorted_commands() -> Array[AlphaCommand]:
-	var result := commands.duplicate()
-	result.sort_custom(func(a: AlphaCommand, b: AlphaCommand) -> bool: return a.beat < b.beat)
-	return result
+	if _sorted_commands_version != version:
+		_sorted_commands_cache = commands.duplicate()
+		_sorted_commands_cache.sort_custom(func(a: AlphaCommand, b: AlphaCommand) -> bool: return a.beat < b.beat)
+		_sorted_commands_version = version
+	return _sorted_commands_cache
 
 
 func commands_in(category: String) -> Array[AlphaCommand]:
+	if _category_commands_version != version:
+		_category_commands_cache.clear()
+		_category_commands_version = version
+	if _category_commands_cache.has(category):
+		return _category_commands_cache[category]
 	var result: Array[AlphaCommand] = []
 	for command in commands:
 		if command.category() == category:
 			result.append(command)
 	result.sort_custom(func(a: AlphaCommand, b: AlphaCommand) -> bool: return a.beat < b.beat)
+	_category_commands_cache[category] = result
 	return result
 
 
@@ -747,6 +819,7 @@ func add_command(command_name: String, beat: float) -> AlphaCommand:
 	var command := AlphaCommand.new(command_name, maxf(0.0, beat))
 	command.id = next_command_id()
 	commands.append(command)
+	version += 1
 	return command
 
 
@@ -755,6 +828,7 @@ func remove_command(command: AlphaCommand) -> bool:
 	if index < 0:
 		return false
 	commands.remove_at(index)
+	version += 1
 	return true
 
 
@@ -800,7 +874,7 @@ func duration_beats() -> float:
 
 
 func bar_length() -> float:
-	return float(timing.beats_per_bar_at(0.0))
+	return maxf(1.0, timing.bar_length_at(0.0))
 
 
 ## 音频长度（毫秒）：导入歌曲或加载播放流时写入 editor，没有就返回 0。
@@ -825,8 +899,8 @@ func content_end_beat() -> float:
 ## 编辑器可滚动/可跳转的终点：内容末尾再留 4 小节。
 func end_limit_beat() -> float:
 	var last := content_end_beat()
-	var bpb := maxf(1.0, float(timing.beats_per_bar_at(last)))
-	return last + bpb * 4.0
+	var bar := maxf(1.0, timing.bar_length_at(last))
+	return last + bar * 4.0
 
 
 # ---------------------------------------------------------------- 配色分组

@@ -169,9 +169,14 @@ func point_at(u: float) -> Dictionary:
 	return {"point": point, "gap": segment.gap, "segment": segment}
 
 
-func sample_points(count: int) -> Array[Dictionary]:
-	var result: Array[Dictionary] = []
+## 环上采样：分离的点/缺口数组。每帧 192 个采样点，走字典版本会分配
+## 192 个 Dictionary；热路径（环带网格、特效采样表）只用这两个数组。
+func sample_ring(count: int) -> Array:
 	var safe_count := maxi(count, 2)
+	var points := PackedVector2Array()
+	var gaps := PackedByteArray()
+	points.resize(safe_count)
+	gaps.resize(safe_count)
 	var sorted := sorted_segments()
 	var index := 0
 	for i in safe_count:
@@ -185,9 +190,21 @@ func sample_points(count: int) -> Array[Dictionary]:
 		elif closed and i == 0 and not sorted.is_empty():
 			segment = sorted[-1]
 		if segment == null:
-			result.append({"point": Vector2.ZERO, "gap": true, "segment": null})
+			points[i] = Vector2.ZERO
+			gaps[i] = 1
 		else:
-			result.append({"point": segment.point_at(segment.local_t(u)), "gap": segment.gap, "segment": segment})
+			points[i] = segment.point_at(segment.local_t(u))
+			gaps[i] = 1 if segment.gap else 0
+	return [points, gaps]
+
+
+func sample_points(count: int) -> Array[Dictionary]:
+	var ring := sample_ring(count)
+	var points: PackedVector2Array = ring[0]
+	var gaps: PackedByteArray = ring[1]
+	var result: Array[Dictionary] = []
+	for i in points.size():
+		result.append({"point": points[i], "gap": gaps[i] != 0, "segment": null})
 	return result
 
 

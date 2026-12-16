@@ -378,8 +378,7 @@ static func _parse_touch(body: String, beat: float) -> Note:
 			radius = 1.0
 		_:
 			return null
-	var bell := Note.new("bell", beat, angle, Note.BELL_MAX_WIDTH)
-	bell.center_u = fposmod(angle, 360.0) / 360.0
+	var bell := Note.new("bell", beat, fposmod(angle, 360.0), Note.BELL_MAX_WIDTH)
 	bell.bell_radius = radius
 	bell.radius = 50.0
 	bell.end_beat = beat

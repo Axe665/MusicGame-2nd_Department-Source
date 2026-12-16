@@ -19,6 +19,8 @@ signal pause_requested()
 signal mute_changed(silent: bool)
 ## 打开/关闭（主界面据此隐藏/恢复主编辑区）。
 signal opened()
+## 打开流程开始（先显示编辑器外壳，大故事板解析仍在加载线程进行）。
+signal opening()
 signal closed()
 
 ## 播放到末尾时的动作。
@@ -46,6 +48,8 @@ var _app: Node = null
 var _board: Storyboard = null
 var _chart: Chart = null
 var _opening_chart: Chart
+var _opening_generation := 0
+var _shell_shown := false
 var _open_jobs: Array[Thread] = []
 var _dir := ""
 var _selected := -1
@@ -80,6 +84,8 @@ var _cmd_editing := -1
 var _dirty := false
 
 var _status: Label = null
+var _pending_texts: Array = []
+var _options_populated := false
 var _export_dialog: FileDialog = null
 var _add_dialog: FileDialog = null
 ## 关闭提示只能有一个；再按 Esc/关闭不再叠对话框。
@@ -91,13 +97,16 @@ var _timeline = null
 var _canvas = null
 var _drag_undo_pushed := false
 var _drag_last_delta := Vector2.ZERO
-## Esc 取消拖拽时恢复到这里（拖动开始时/第一次移动前抓的快照）。
-var _drag_snapshot := ""
+## Esc 取消拖拽时恢复到这里（拖动开始时/第一次移动前抓的局部状态快照）。
+var _drag_snapshot: Dictionary = {}
 var _drag_dirty_before := false
-var _redo_before_drag: Array[String] = []
+var _redo_before_drag: Array = []
 var _syncing_selection := false
-var _undo: Array[String] = []
-var _redo: Array[String] = []
+## 撤销/重做快照：只存受影响的 sprite 状态或对象表引用，不再整谱序列化/重解析。
+var _undo: Array = []
+var _redo: Array = []
+## 拖动期间合并 edited 信号，松手时只通知主界面一次。
+var _edited_pending := false
 var _snap_option: OptionButton = null
 ## 素材库：故事板目录里的图片，点两下加一个 Sprite。
 var _library: ItemList = null
@@ -116,16 +125,66 @@ var _filter_edit: LineEdit = null
 var _obj_map: Array[int] = []
 var _thumb_cache: Dictionary = {}
 var _last_readout_msec := 0
+## 素材库缩略图后台解码：任务数有界，主线程按时间预算上传图标。
+const THUMB_CACHE_LIMIT := 96
+const THUMB_PENDING_LIMIT := 2
+var _thumb_queue: Array[String] = []
+var _thumb_pending: Dictionary = {}
+var _thumb_decoded: Dictionary = {}
+var _thumb_mutex: Mutex = Mutex.new()
+var _library_paths: Array[String] = []
+var _library_generation := 0
+## 对象列表超过阈值时分帧填充，避免打开 3936 行的谱面卡死主线程。
+const OBJECT_SYNC_LIMIT := 256
+const OBJECT_CHUNK_BUDGET_USEC := 2500
+var _object_chunk_cursor := -1
+var _object_pending_select := -1
+## 对象列表选中同步：sprite 下标 → 行下标（O(1)）。
+var _sprite_row := PackedInt32Array()
 
 
 func _init() -> void:
 	_app = null
 	_build_ui()
+	hide()
 
 
 func _ready() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	hide()
+	# 占位文本离树时量尺寸要走系统中文字体（~40ms）；进树套上主题后再设几乎免费。
+	_filter_edit.placeholder_text = "按文件名 / 图层筛选"
+	_populate_options()
+	for entry in _pending_texts:
+		if is_instance_valid(entry[0]):
+			entry[0].text = entry[1]
+	_pending_texts.clear()
+
+
+## OptionButton 选项在进树前添加会让整棵树排版卡 200ms+；进树后再填几乎免费。
+func _populate_options() -> void:
+	if _options_populated:
+		return
+	_options_populated = true
+	var layer_selected := _layer_option.selected
+	for layer in LAYERS:
+		_layer_option.add_item(layer)
+	_layer_option.selected = clampi(layer_selected, 0, LAYERS.size() - 1)
+	var origin_selected := _origin_option.selected
+	for origin in ORIGINS:
+		_origin_option.add_item(origin)
+	_origin_option.selected = clampi(origin_selected, 0, ORIGINS.size() - 1)
+	var kind_selected := _kind_option.selected
+	for pair in COMMANDS:
+		_kind_option.add_item(String(pair[0]))
+	_kind_option.selected = clampi(kind_selected, 0, COMMANDS.size() - 1)
+	var easing_selected := _easing_option.selected
+	for id in 36:
+		_easing_option.add_item("%d %s" % [id, Storyboard.Easing.name_of(id)])
+	_easing_option.selected = clampi(easing_selected, 0, 35)
+	for label in ["关", "1/1 拍", "1/2 拍", "1/4 拍", "1/8 拍"]:
+		_snap_option.add_item(label)
+	_snap_option.selected = 3
 
 
 func _set_dirty(on: bool) -> void:
@@ -176,7 +235,16 @@ func _request_close() -> void:
 func _close() -> void:
 	if not visible:
 		return
+	_opening_generation += 1
+	_opening_chart = null
+	_shell_shown = false
 	_stop_playback()
+	_flush_edited()
+	_reset_thumb_jobs()
+	_thumb_cache.clear()
+	if _library != null:
+		_library.clear()
+	_library_paths.clear()
 	hide()
 	closed.emit()
 
@@ -251,6 +319,7 @@ func _cancel_current() -> bool:
 
 func _clear_selection() -> void:
 	_selected = -1
+	_object_pending_select = -1
 	if _objects != null:
 		_objects.deselect_all()
 	if _canvas != null:
@@ -267,22 +336,52 @@ func _clear_selection() -> void:
 	_status.text = "已取消选择"
 
 
-## 第一次真正拖动时抓快照并压 undo；单纯按下/单击不产生撤销记录。
-func _begin_drag_snapshot() -> void:
+## 第一次真正拖动时抓受影响 sprite 的状态并压 undo；单纯按下/单击不产生撤销记录。
+func _begin_drag_snapshot(indices: Array = []) -> void:
 	if _drag_undo_pushed or _board == null:
 		return
-	_drag_snapshot = _board.to_osb_text()
+	var targets: Array = indices
+	if targets.is_empty():
+		if _timeline != null and _timeline._drag_sprite != null:
+			var dragged := _board.sprites.find(_timeline._drag_sprite)
+			if dragged >= 0:
+				targets = [dragged]
+		elif _selected >= 0 and _selected < _board.sprites.size():
+			targets = [_selected]
 	_drag_dirty_before = _dirty
 	_redo_before_drag = _redo.duplicate()
-	_push_undo()
+	_set_dirty(true)
+	var entry := _capture_patch(targets)
+	_drag_snapshot = entry
+	_undo.append(entry)
+	if _undo.size() > 50:
+		_undo.pop_front()
+	_redo.clear()
 	_drag_undo_pushed = true
 
 
-func _end_drag_snapshot() -> void:
+func _end_drag_snapshot(emit_pending_edited: bool = true) -> void:
 	_drag_undo_pushed = false
 	_drag_last_delta = Vector2.ZERO
-	_drag_snapshot = ""
+	_drag_snapshot = {}
 	_redo_before_drag.clear()
+	if emit_pending_edited:
+		_flush_edited()
+	else:
+		_edited_pending = false
+
+
+func _queue_edited() -> void:
+	if _drag_undo_pushed:
+		_edited_pending = true
+	else:
+		edited.emit()
+
+
+func _flush_edited() -> void:
+	if _edited_pending:
+		_edited_pending = false
+		edited.emit()
 
 
 ## Esc 取消拖动：撤销刚才压进去的快照，把数据和脏标记都恢复到拖动前。
@@ -292,11 +391,11 @@ func _finish_drag_cancel() -> void:
 			_undo.pop_back()
 		_redo = _redo_before_drag.duplicate()
 		if not _drag_snapshot.is_empty():
-			_board = Storyboard.parse(_drag_snapshot, "cancel.osb")
+			_restore_patch(_drag_snapshot)
 			_refresh_objects()
 			_set_dirty(_drag_dirty_before)
 		_status.text = "已取消拖动"
-	_end_drag_snapshot()
+	_end_drag_snapshot(false)
 	_update_readout()
 
 
@@ -306,12 +405,15 @@ func _select_sprite(index: int, jump: bool = false) -> void:
 	if _board == null or index < 0 or index >= _board.sprites.size():
 		return
 	_selected = index
-	var list_index := _obj_map.find(index)
-	if list_index >= 0:
+	_object_pending_select = -1
+	var list_index := _list_index_of(index)
+	if list_index >= 0 and list_index < _objects.item_count:
 		_syncing_selection = true
 		_objects.deselect_all()
 		_objects.select(list_index, false)
 		_syncing_selection = false
+	elif list_index >= 0:
+		_object_pending_select = list_index
 	_fill_inspector(index)
 	_timeline.set_selected(index)
 	_timeline.queue_redraw()
@@ -370,6 +472,11 @@ func _main_is_playing() -> bool:
 
 
 func _build_ui() -> void:
+	# 容器重排子面板时会立刻量整棵子树的文本；先把各子面板文字清空再挂进去，
+	# 打开后逐帧还原，避免建树和首次显示各卡一帧。
+	var clear_text := func(node: Node) -> void:
+		_pending_texts.append_array(UITheme.take_tree_text(node))
+
 	var background := ColorRect.new()
 	background.color = Color(0.045, 0.05, 0.065, 1.0)
 	background.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -391,7 +498,6 @@ func _build_ui() -> void:
 	# ── 顶部：标题 / 传送 / 保存 ─────────────────────────────────────
 	var header := HBoxContainer.new()
 	header.add_theme_constant_override("separation", 6)
-	column.add_child(header)
 	_title_label = Label.new()
 	_title_label.text = "故事板编辑器"
 	UITheme.style_section(_title_label)
@@ -399,11 +505,13 @@ func _build_ui() -> void:
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	header.add_child(spacer)
-	header.add_child(_transport_button("↶ 撤销", "Ctrl+Z", _on_undo))
-	header.add_child(_transport_button("↷ 重做", "Ctrl+Shift+Z", _on_redo))
+	header.add_child(_transport_button("◀ 撤销", "Ctrl+Z", _on_undo))
+	header.add_child(_transport_button("重做 ▶", "Ctrl+Shift+Z", _on_redo))
 	header.add_child(_button("保存并应用", _on_save, 110))
 	header.add_child(_button("导出 .osb…", _on_export, 100))
 	header.add_child(_button("关闭", _request_close, 64))
+	clear_text.call(header)
+	column.add_child(header)
 
 	_status = Label.new()
 	UITheme.style_mono(_status, 10, UITheme.MUTED)
@@ -418,13 +526,11 @@ func _build_ui() -> void:
 	var left := VBoxContainer.new()
 	left.custom_minimum_size = Vector2i(330, 0)
 	left.add_theme_constant_override("separation", 4)
-	body.add_child(left)
 	var left_title := Label.new()
 	left_title.text = "对象"
 	UITheme.style_section(left_title)
 	left.add_child(left_title)
 	_filter_edit = LineEdit.new()
-	_filter_edit.placeholder_text = "按文件名 / 图层筛选"
 	_filter_edit.text_changed.connect(func(_text: String) -> void: _refresh_objects())
 	left.add_child(_filter_edit)
 	_objects = ItemList.new()
@@ -461,13 +567,14 @@ func _build_ui() -> void:
 	var library_row := HBoxContainer.new()
 	left.add_child(library_row)
 	library_row.add_child(_button("刷新素材", _refresh_library, 0))
+	clear_text.call(left)
+	body.add_child(left)
 
 	# 中：画布
 	var center := VBoxContainer.new()
 	center.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	center.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	center.add_theme_constant_override("separation", 4)
-	body.add_child(center)
 	var canvas_tools := HBoxContainer.new()
 	center.add_child(canvas_tools)
 	canvas_tools.add_child(_button("适配安全框", func() -> void: _canvas.fit_field(), 0))
@@ -490,15 +597,18 @@ func _build_ui() -> void:
 	_canvas.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_canvas.selection_changed.connect(_on_canvas_selection)
 	_canvas.dragged.connect(_on_canvas_drag)
-	_canvas.released.connect(func() -> void: _end_drag_snapshot())
+	_canvas.released.connect(func() -> void:
+		_end_drag_snapshot()
+		_update_readout())
 	_canvas._on_hover_changed = func() -> void: _update_readout()
 	center.add_child(_canvas)
+	clear_text.call(center)
+	body.add_child(center)
 
 	# 右：属性（选中才显示）
 	_inspector = VBoxContainer.new()
 	_inspector.custom_minimum_size = Vector2i(360, 0)
 	_inspector.visible = false
-	body.add_child(_inspector)
 	var inspector_scroll := ScrollContainer.new()
 	inspector_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_inspector.add_child(inspector_scroll)
@@ -518,13 +628,9 @@ func _build_ui() -> void:
 	grid.add_child(_path_edit)
 	grid.add_child(_label("图层"))
 	_layer_option = OptionButton.new()
-	for layer in LAYERS:
-		_layer_option.add_item(layer)
 	grid.add_child(_layer_option)
 	grid.add_child(_label("原点"))
 	_origin_option = OptionButton.new()
-	for origin in ORIGINS:
-		_origin_option.add_item(origin)
 	grid.add_child(_origin_option)
 	grid.add_child(_label("位置 X / Y"))
 	var pos_row := HBoxContainer.new()
@@ -549,8 +655,6 @@ func _build_ui() -> void:
 	props.add_child(cmd_grid)
 	cmd_grid.add_child(_label("类型"))
 	_kind_option = OptionButton.new()
-	for pair in COMMANDS:
-		_kind_option.add_item(String(pair[0]))
 	_kind_option.item_selected.connect(func(_i: int) -> void: _update_value_fields(_current_kind()))
 	cmd_grid.add_child(_kind_option)
 	cmd_grid.add_child(_label("开始 ms"))
@@ -564,8 +668,6 @@ func _build_ui() -> void:
 	props.add_child(ease_row)
 	ease_row.add_child(_label("缓动"))
 	_easing_option = OptionButton.new()
-	for id in 36:
-		_easing_option.add_item("%d %s" % [id, Storyboard.Easing.name_of(id)])
 	_easing_option.item_selected.connect(func(_i: int) -> void: _easing_curve.queue_redraw())
 	ease_row.add_child(_easing_option)
 	_easing_curve = Control.new()
@@ -611,20 +713,21 @@ func _build_ui() -> void:
 	anchor_row.add_child(_button("+ 锚点", _add_anchor, 0))
 	anchor_row.add_child(_button("− 锚点", _remove_anchor, 0))
 	anchor_row.add_child(_button("锚点 ▶", func() -> void: _jump_anchor(1), 0))
+	clear_text.call(_inspector)
+	body.add_child(_inspector)
 
 	# ── 底部：播放条 + 时间轴 + 操作说明（和环编辑器同一套排布）─────────
 	var transport := HBoxContainer.new()
 	transport.add_theme_constant_override("separation", 6)
-	column.add_child(transport)
 	_play_button = Button.new()
 	_play_button.text = "▶ 播放"
 	_play_button.tooltip_text = "从播放头开始播放（走主界面音频，时间轴和画布跟着动画走）"
 	_play_button.pressed.connect(_toggle_play)
 	transport.add_child(_play_button)
-	transport.add_child(_transport_button("⏮", "回到开头", func() -> void: _seek_to(0.0)))
+	transport.add_child(_transport_button("◀◀", "回到开头", func() -> void: _seek_to(0.0)))
 	transport.add_child(_transport_button("◀ 关键帧", "跳到当前对象上一个关键帧", func() -> void: _jump_anchor(-1)))
 	transport.add_child(_transport_button("关键帧 ▶", "跳到当前对象下一个关键帧", func() -> void: _jump_anchor(1)))
-	transport.add_child(_transport_button("⏭", "跳到结尾", func() -> void: _seek_to(_timeline.span_ms if _timeline != null else 0.0)))
+	transport.add_child(_transport_button("▶▶", "跳到结尾", func() -> void: _seek_to(_timeline.span_ms if _timeline != null else 0.0)))
 	var loop_check := CheckBox.new()
 	loop_check.text = "循环"
 	loop_check.button_pressed = true
@@ -636,12 +739,6 @@ func _build_ui() -> void:
 	UITheme.style_mono(snap_label, 10, UITheme.MUTED)
 	transport.add_child(snap_label)
 	_snap_option = OptionButton.new()
-	_snap_option.add_item("关")
-	_snap_option.add_item("1/1 拍")
-	_snap_option.add_item("1/2 拍")
-	_snap_option.add_item("1/4 拍")
-	_snap_option.add_item("1/8 拍")
-	_snap_option.selected = 3
 	_snap_option.add_theme_font_size_override("font_size", 10)
 	_snap_option.tooltip_text = "拖动命令条/播放头时吸附到拍点"
 	_snap_option.item_selected.connect(func(index: int) -> void:
@@ -668,6 +765,8 @@ func _build_ui() -> void:
 	UITheme.style_mono(_time_label, 12, UITheme.CYAN)
 	_time_label.text = "0:00.000 / 0:00.000"
 	transport.add_child(_time_label)
+	clear_text.call(transport)
+	column.add_child(transport)
 
 	_timeline = TimelineScript.new()
 	_timeline.custom_minimum_size = Vector2i(0, 250)
@@ -684,42 +783,29 @@ func _build_ui() -> void:
 	_timeline.layer_lock_changed.connect(func(layer: String, locked: bool) -> void:
 		_canvas.set_layer_locked(layer, locked)
 		_update_readout())
-	_timeline.drag_started.connect(func() -> void: _end_drag_snapshot())
-	_timeline.drag_moved.connect(_begin_drag_snapshot)
+	_timeline.drag_started.connect(func() -> void: _end_drag_snapshot(false))
+	_timeline.drag_moved.connect(func() -> void: _begin_drag_snapshot())
 	_timeline.drag_finished.connect(func() -> void:
-		_board.invalidate()
+		if _board != null:
+			_board.invalidate()
 		_refresh_command_text()
+		_canvas.queue_redraw()
 		_end_drag_snapshot()
-		edited.emit())
+		_update_readout())
 	_timeline.changed.connect(func() -> void:
 		if _board != null:
 			_board.invalidate()
 		_canvas.queue_redraw()
 		_set_dirty(true)
-		edited.emit()
-		_update_readout())
+		_queue_edited())
 	column.add_child(_timeline)
 
 	var help := Label.new()
 	help.text = "点标尺/空白跳到该时间 单击对象条只选中 双击对象条跳到起点 拖条改时间 眼睛=显隐 锁=只读 箭头=展开图层 滚轮滚动 / Ctrl+滚轮缩放 / Shift+滚轮平移"
 	help.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	UITheme.style_mono(help, 10, UITheme.FAINT)
+	clear_text.call(help)
 	column.add_child(help)
-
-	_export_dialog = FileDialog.new()
-	_export_dialog.file_mode = FileDialog.FILE_MODE_SAVE_FILE
-	_export_dialog.access = FileDialog.ACCESS_FILESYSTEM
-	_export_dialog.filters = PackedStringArray(["*.osb ; osu! storyboard"])
-	_export_dialog.file_selected.connect(_export_to)
-	add_child(_export_dialog)
-
-	_add_dialog = FileDialog.new()
-	_add_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILE
-	_add_dialog.access = FileDialog.ACCESS_FILESYSTEM
-	_add_dialog.filters = PackedStringArray(["*.png, *.jpg, *.jpeg, *.webp ; 故事板图片"])
-	_add_dialog.title = "添加故事板图片"
-	_add_dialog.file_selected.connect(_add_image_file)
-	add_child(_add_dialog)
 
 
 func _button(text: String, target: Callable, width: int = 0) -> Button:
@@ -755,30 +841,51 @@ func _spin(low: float, high: float, step: float, value: float) -> SpinBox:
 	spin.custom_minimum_size = Vector2i(96, 0)
 	return spin
 
+## 后台线程里解析并在同一线程预热原生采样器，避免第一帧主线程 setup 卡顿。
+static func _load_board_file(path: String) -> Storyboard:
+	var loaded := Storyboard.load_file(path)
+	if loaded != null:
+		loaded.warm_native()
+	return loaded
+
+
 func open_for(chart: Chart, can_open: Callable = Callable()) -> void:
 	if _opening_chart == chart:
 		return
 	var directory: String = String(chart.metadata.get("storyboard", ""))
 	var board: Storyboard = null
 	_opening_chart = chart
+	_opening_generation += 1
+	var generation := _opening_generation
 	if not directory.is_empty():
+		# 先把编辑器外壳显示出来，解析/预热留在加载线程；大故事板（3936 sprite）冷解析约 0.5s。
+		_show_opening_shell(chart, directory)
 		var path: String = directory.path_join("storyboard.osb")
 		var job := Thread.new()
-		if is_inside_tree() and job.start(Storyboard.load_file.bind(path), Thread.PRIORITY_LOW) == OK:
+		if is_inside_tree() and job.start(_load_board_file.bind(path), Thread.PRIORITY_NORMAL) == OK:
 			_open_jobs.append(job)
 			while job.is_alive():
 				await get_tree().process_frame
 				if not is_inside_tree():
 					return
+				if generation != _opening_generation:
+					return
 			board = job.wait_to_finish()
 			_open_jobs.erase(job)
 		else:
-			board = Storyboard.load_file(path)
-	if _opening_chart != chart:
+			board = _load_board_file(path)
+	if _opening_chart != chart or generation != _opening_generation:
 		return
 	_opening_chart = null
 	if can_open.is_valid() and not bool(can_open.call()):
+		_abort_opening_shell()
 		return
+	_reset_thumb_jobs()
+	_thumb_cache.clear()
+	_library_paths.clear()
+	_library_generation += 1
+	if _library != null:
+		_library.clear()
 	_chart = chart
 	_dir = directory
 	_board = board
@@ -790,15 +897,22 @@ func open_for(chart: Chart, can_open: Callable = Callable()) -> void:
 	_timeline.expanded.clear()
 	_canvas.hidden_layers.clear()
 	_canvas.locked_layers.clear()
-	_refresh_objects()
 	_timeline.set_chart(chart)
 	_timeline.set_board(_board)
 	_timeline.set_zoom(0.0, 0.0)
+	_canvas.set_chart(chart)
 	_canvas.set_board(_board, _canvas_dir())
+	_canvas.set_selected(-1)
+	_timeline.set_selected(-1)
+	_refresh_objects(false)
 	_inspector.visible = false
 	_undo.clear()
 	_redo.clear()
+	_edited_pending = false
 	_set_dirty(false)
+	_shell_shown = false
+	if _status != null:
+		_status.text = ""
 	show()
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	var osb_ms := 0.0
@@ -807,7 +921,8 @@ func open_for(chart: Chart, can_open: Callable = Callable()) -> void:
 		osb_ms = chart.beat_to_ms(float(app.playhead_beat)) - chart.offset_ms
 	_timeline.set_playhead(osb_ms)
 	_canvas.set_playhead(osb_ms)
-	_canvas.fit_content()
+	# 默认严格按实际游玩画面（320,240 居中、宽屏 -107..747），不再默认缩到内容包围盒。
+	_canvas.fit_field()
 	_reset_command_fields()
 	# 打开时不要打断正在播放的音频；只有暂停时才让主预览跟过来。
 	if not _main_is_playing():
@@ -815,14 +930,76 @@ func open_for(chart: Chart, can_open: Callable = Callable()) -> void:
 	_update_readout(osb_ms)
 	if _time_label != null:
 		_time_label.text = "%s / %s" % [_fmt_time_ms(osb_ms), _fmt_time_ms(_timeline.span_ms)]
-	call_deferred("_refresh_library")
+	call_deferred("_refresh_library_next_frame")
 	opened.emit()
+
+
+## 打开大故事板时先显示空白外壳和加载提示，避免点击后 0.5s 无反馈。
+func _show_opening_shell(chart: Chart, directory: String) -> void:
+	_reset_thumb_jobs()
+	_thumb_cache.clear()
+	_library_paths.clear()
+	_library_generation += 1
+	if _library != null:
+		_library.clear()
+	_chart = chart
+	_dir = directory
+	_board = Storyboard.create_blank()
+	_selected = -1
+	_timeline.hidden_layers.clear()
+	_timeline.locked_layers.clear()
+	_timeline.expanded.clear()
+	_canvas.hidden_layers.clear()
+	_canvas.locked_layers.clear()
+	_timeline.set_chart(chart)
+	_timeline.set_board(_board)
+	_timeline.set_zoom(0.0, 0.0)
+	_canvas.set_chart(chart)
+	_canvas.set_board(_board, _canvas_dir())
+	_canvas.set_selected(-1)
+	_timeline.set_selected(-1)
+	_refresh_objects(false)
+	_inspector.visible = false
+	_undo.clear()
+	_redo.clear()
+	_edited_pending = false
+	_set_dirty(false)
+	if _status != null:
+		_status.text = "正在解析故事板…"
+	show()
+	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_timeline.set_playhead(0.0)
+	_canvas.set_playhead(0.0)
+	_canvas.fit_field()
+	_reset_command_fields()
+	_update_readout(0.0)
+	if _time_label != null:
+		_time_label.text = "%s / %s" % [_fmt_time_ms(0.0), _fmt_time_ms(_timeline.span_ms)]
+	_shell_shown = true
+	opening.emit()
+
+
+func _abort_opening_shell() -> void:
+	_opening_chart = null
+	if not _shell_shown:
+		return
+	_shell_shown = false
+	hide()
+	closed.emit()
+
+
+## 晚一帧刷新素材库，别和打开后的首帧排版/绘制撞在同一帧。
+func _refresh_library_next_frame() -> void:
+	await get_tree().process_frame
+	if is_inside_tree():
+		_refresh_library()
 
 
 func _exit_tree() -> void:
 	for job in _open_jobs:
 		job.wait_to_finish()
 	_open_jobs.clear()
+	_reset_thumb_jobs()
 
 
 ## 对话框尺寸：不超出窗口，也不超出屏幕可用区域（含标题栏/面板余量）。
@@ -838,33 +1015,40 @@ func _refresh_objects(rebuild_timeline: bool = true) -> void:
 	var filter := _filter_edit.text.strip_edges().to_lower() if _filter_edit != null else ""
 	_objects.clear()
 	_obj_map.clear()
-	for i in _board.sprites.size():
+	_object_chunk_cursor = -1
+	_object_pending_select = -1
+	var count := _board.sprites.size() if _board != null else 0
+	_sprite_row.resize(count)
+	_sprite_row.fill(-1)
+	for i in count:
 		var s := _board.sprites[i] as Storyboard.Sprite
 		if not filter.is_empty() and not ("%s %s" % [s.path, s.layer]).to_lower().contains(filter):
 			continue
-		var visible_commands := 0
-		for command in s.commands:
-			if not (command as Storyboard.Command).in_block:
-				visible_commands += 1
-		var line := "%s  [%s]  %s ~ %s  %d 条命令" % [
-			s.path.get_file() if not s.path.is_empty() else "(未填路径)", s.layer,
-			_fmt_ms(s.start_time), _fmt_ms(s.end_time), visible_commands]
-		if s.commands.is_empty():
-			line += "  ⚠ 无命令（不会显示）"
-		_objects.add_item(line)
+		_sprite_row[i] = _obj_map.size()
 		_obj_map.append(i)
+	if _obj_map.size() <= OBJECT_SYNC_LIMIT:
+		for row in _obj_map.size():
+			_objects.add_item(_object_line(int(_obj_map[row])))
+	else:
+		_object_chunk_cursor = 0
 	if rebuild_timeline:
 		if _timeline != null:
 			_timeline.set_board(_board)
 			_timeline.set_selected(-1)
 		if _canvas != null:
+			_canvas.set_chart(_chart)
 			_canvas.set_board(_board, _canvas_dir())
 			_canvas.set_selected(-1)
 	_selected = -1
 	if keep >= 0:
-		var list_index := _obj_map.find(keep)
+		var list_index := _list_index_of(keep)
 		if list_index >= 0:
-			_objects.select(list_index, false)
+			if list_index < _objects.item_count:
+				_syncing_selection = true
+				_objects.select(list_index, false)
+				_syncing_selection = false
+			else:
+				_object_pending_select = list_index
 			_selected = keep
 			_fill_inspector(keep)
 			if _timeline != null:
@@ -873,6 +1057,47 @@ func _refresh_objects(rebuild_timeline: bool = true) -> void:
 				_canvas.ensure_selected(keep)
 	_refresh_commands()
 	_inspector.visible = _selected >= 0
+
+
+func _object_line(index: int) -> String:
+	var s := _board.sprites[index] as Storyboard.Sprite
+	var visible_commands := 0
+	for command in s.commands:
+		if not (command as Storyboard.Command).in_block:
+			visible_commands += 1
+	var line := "%s  [%s]  %s ~ %s  %d 条命令" % [
+		s.path.get_file() if not s.path.is_empty() else "(未填路径)", s.layer,
+		_fmt_ms(s.start_time), _fmt_ms(s.end_time), visible_commands]
+	if s.commands.is_empty():
+		line += "  ⚠ 无命令（不会显示）"
+	return line
+
+
+func _list_index_of(sprite_index: int) -> int:
+	if sprite_index < 0 or sprite_index >= _sprite_row.size():
+		return -1
+	return _sprite_row[sprite_index]
+
+
+## 大对象列表分帧填充：每帧最多花几百微秒，选中/筛选仍立即响应。
+func _process_object_chunk() -> void:
+	if _object_chunk_cursor < 0 or _object_chunk_cursor >= _obj_map.size():
+		_object_chunk_cursor = -1
+		return
+	var start := Time.get_ticks_usec()
+	while _object_chunk_cursor < _obj_map.size():
+		var sprite_index := int(_obj_map[_object_chunk_cursor])
+		_objects.add_item(_object_line(sprite_index))
+		_object_chunk_cursor += 1
+		if _object_pending_select == _objects.item_count - 1:
+			_syncing_selection = true
+			_objects.select(_object_pending_select, false)
+			_syncing_selection = false
+			_object_pending_select = -1
+		if Time.get_ticks_usec() - start >= OBJECT_CHUNK_BUDGET_USEC:
+			break
+	if _object_chunk_cursor >= _obj_map.size():
+		_object_chunk_cursor = -1
 
 
 static func _fmt_time_ms(ms: float) -> String:
@@ -984,10 +1209,17 @@ func _update_readout(ms: float = -1.0) -> void:
 	var count := 0
 	var total := 0
 	if _board != null:
-		for item in _board.sample(at):
-			if _canvas == null or not _canvas.hidden_layers.has(String(item["layer"])):
-				count += 1
-			total += 1
+		if _canvas != null:
+			var counts: Vector2i = _canvas.counts_at(at)
+			count = counts.x
+			total = counts.y
+		else:
+			var frame := _board.sample_flat(at, _board.native_ready())
+			for k in frame.count:
+				var state := frame.states[k] as Storyboard.State
+				total += 1
+				if not _canvas.hidden_layers.has(state.layer):
+					count += 1
 	var zoom: float = _canvas.zoom if _canvas != null else 1.0
 	var mouse_text := "x — y —"
 	if _canvas != null and _canvas.mouse_design.x >= 0.0:
@@ -995,10 +1227,15 @@ func _update_readout(ms: float = -1.0) -> void:
 	_readout.text = "  %s  %s  可见 %d / %d  缩放 %d%%" % [
 		_fmt_ms(at), mouse_text, count, total, roundi(zoom * 100.0)]
 
+
 func _refresh_library() -> void:
 	if _library == null:
 		return
+	_reset_thumb_jobs()
+	_library_generation += 1
 	_library.clear()
+	_library_paths.clear()
+	_thumb_queue.clear()
 	var dir := _canvas_dir()
 	if dir.is_empty() or not DirAccess.dir_exists_absolute(dir):
 		return
@@ -1009,8 +1246,12 @@ func _refresh_library() -> void:
 			continue
 		_library.add_item(file_name)
 		_library.set_item_metadata(_library.item_count - 1, file_name)
-		if _library.item_count <= 200:
-			_library.set_item_icon(_library.item_count - 1, _thumb(dir + "/" + file_name))
+		var full := dir + "/" + file_name
+		_library_paths.append(full)
+		if _thumb_cache.has(full):
+			_library.set_item_icon(_library.item_count - 1, _thumb_cache[full])
+		elif _library.item_count <= 200:
+			_thumb_queue.append(full)
 
 
 ## 素材缩略图（官方 Sprite Library 也是带图的）。32px 足够认图。
@@ -1018,14 +1259,89 @@ func _refresh_library() -> void:
 func _thumb(path: String) -> Texture2D:
 	if _thumb_cache.has(path):
 		return _thumb_cache[path]
-	var image := Image.load_from_file(ProjectSettings.globalize_path(path))
 	var texture: Texture2D = null
+	var image := _decode_thumb_image(path)
+	if image != null and not image.is_empty():
+		texture = ImageTexture.create_from_image(image)
+	_cache_thumb(path, texture)
+	return texture
+
+
+## 后台线程只解码+缩放到 32px；ImageTexture 在 _process 主线程按预算创建上传。
+func _decode_thumb_image(path: String) -> Image:
+	if not FileAccess.file_exists(path):
+		return null
+	var image := Image.load_from_file(ProjectSettings.globalize_path(path))
 	if image != null and not image.is_empty():
 		image.resize(32, maxi(1, roundi(32.0 * float(image.get_height()) / float(maxi(1, image.get_width())))),
 			Image.INTERPOLATE_BILINEAR)
-		texture = ImageTexture.create_from_image(image)
+	else:
+		image = null
+	return image
+
+
+func _thumb_worker(path: String) -> void:
+	var image := _decode_thumb_image(path)
+	_thumb_mutex.lock()
+	_thumb_decoded[path] = image
+	_thumb_mutex.unlock()
+
+
+func _cache_thumb(path: String, texture: Texture2D) -> void:
+	if not _thumb_cache.has(path):
+		while _thumb_cache.size() >= THUMB_CACHE_LIMIT:
+			_thumb_cache.erase(_thumb_cache.keys()[0])
 	_thumb_cache[path] = texture
-	return texture
+
+
+func _reset_thumb_jobs() -> void:
+	for path: String in _thumb_pending.keys():
+		WorkerThreadPool.wait_for_task_completion(int(_thumb_pending[path]))
+	_thumb_pending.clear()
+	_thumb_mutex.lock()
+	_thumb_decoded.clear()
+	_thumb_mutex.unlock()
+	_thumb_queue.clear()
+
+
+func _pump_thumbnails() -> void:
+	if _library == null:
+		return
+	# 收已完成任务（每帧最多 2 张上传，避免主线程一次性建几百个纹理）。
+	var uploaded := 0
+	for path: String in _thumb_pending.keys():
+		var task: int = _thumb_pending[path]
+		if not WorkerThreadPool.is_task_completed(task):
+			continue
+		WorkerThreadPool.wait_for_task_completion(task)
+		_thumb_pending.erase(path)
+		_thumb_mutex.lock()
+		var image: Image = _thumb_decoded.get(path, null)
+		_thumb_decoded.erase(path)
+		_thumb_mutex.unlock()
+		var texture: Texture2D = null
+		if image != null and not image.is_empty():
+			texture = ImageTexture.create_from_image(image)
+		_cache_thumb(path, texture)
+		var row := _library_paths.find(path)
+		if row >= 0 and row < _library.item_count:
+			_library.set_item_icon(row, texture)
+		uploaded += 1
+		if uploaded >= 2:
+			break
+	# 有界并发：最多 THUMB_PENDING_LIMIT 个后台任务。
+	while _thumb_pending.size() < THUMB_PENDING_LIMIT and not _thumb_queue.is_empty():
+		var next: String = _thumb_queue.pop_front()
+		if _thumb_cache.has(next):
+			continue
+		_thumb_pending[next] = WorkerThreadPool.add_task(_thumb_worker.bind(next), false, "storyboard thumbnail")
+	# 队列空后可以清掉解码结果里已不在当前库的遗留项。
+	if _thumb_pending.is_empty() and _thumb_queue.is_empty():
+		_thumb_mutex.lock()
+		for key in _thumb_decoded.keys():
+			if not _thumb_cache.has(String(key)):
+				_thumb_decoded.erase(key)
+		_thumb_mutex.unlock()
 
 
 func _on_library_pick(index: int) -> void:
@@ -1041,7 +1357,7 @@ func _on_library_pick(index: int) -> void:
 func _add_sprite_from_asset(file_name: String, layer: String = "Foreground") -> void:
 	if _board == null or file_name.is_empty():
 		return
-	_push_undo()
+	_push_structure_undo()
 	var ms := float(_timeline.playhead_ms)
 	var sprite := _board.add_sprite(file_name, layer, 4, Vector2(320, 240))
 	# 没有 alpha 命令的对象在 osu 和本编辑器里都不画；加进来就该立刻看见。
@@ -1102,8 +1418,8 @@ func _on_canvas_selection(indices: Array) -> void:
 	_objects.deselect_all()
 	_selected = -1
 	for sprite_index in indices:
-		var list_index := _obj_map.find(int(sprite_index))
-		if list_index >= 0:
+		var list_index := _list_index_of(int(sprite_index))
+		if list_index >= 0 and list_index < _objects.item_count:
 			_objects.select(list_index, false)
 		if _selected < 0:
 			_selected = int(sprite_index)
@@ -1125,39 +1441,74 @@ func _on_canvas_drag(indices: Array, _bases: Array, delta: Vector2) -> void:
 	if _board == null or indices.is_empty():
 		return
 	if not _drag_undo_pushed:
-		_begin_drag_snapshot()
+		_begin_drag_snapshot(indices)
 	var step := delta - _drag_last_delta
 	_drag_last_delta = delta
 	if step == Vector2.ZERO:
 		return
+	var timing_changed := false
 	for raw in indices:
 		var index := int(raw)
 		if index < 0 or index >= _board.sprites.size():
 			continue
-		_shift_sprite(_board.sprites[index] as Storyboard.Sprite, step)
-	_board.invalidate()
-	var primary := _board.sprites[int(indices[0])] as Storyboard.Sprite
-	_pos_x.value = primary.pos.x
-	_pos_y.value = primary.pos.y
+		if _shift_sprite(_board.sprites[index] as Storyboard.Sprite, step):
+			timing_changed = true
+	if timing_changed:
+		_board.invalidate()
+	else:
+		_board.invalidate_values()
+	_sync_inspector_labels(indices)
 	_timeline.queue_redraw()
 	_canvas.queue_redraw()
-	_update_readout()
-	edited.emit()
+	_queue_edited()
 
 
-func _shift_sprite(sprite: Storyboard.Sprite, delta: Vector2) -> void:
+## 拖动只改选中对象的移动关键帧数值，不必每帧重填整个属性面板。
+func _sync_inspector_labels(indices: Array) -> void:
+	var index := int(indices[0]) if not indices.is_empty() else -1
+	if index < 0 or index >= _board.sprites.size():
+		return
+	var sprite := _board.sprites[index] as Storyboard.Sprite
+	_pos_x.value = sprite.pos.x
+	_pos_y.value = sprite.pos.y
+
+
+## 返回 true 表示新增了命令（时间索引变了，需要完整 invalidate）。
+func _shift_sprite(sprite: Storyboard.Sprite, delta: Vector2) -> bool:
 	var ms := float(_timeline.playhead_ms)
 	var touched := false
 	for command in sprite.commands:
 		var c := command as Storyboard.Command
 		# 解析器写入的是 "move"/"x"/"y"，不是文件名里的大写命令字母。
-		if not (c.kind_name in ["move", "x", "y"]):
+		if c.in_block or not (c.kind_name in ["move", "x", "y"]):
 			continue
 		if ms < c.start - 0.5 or ms > c.end + 0.5:
 			continue
 		c.from = _shift_values(c.from, delta, c.kind_name)
 		c.to = _shift_values(c.to, delta, c.kind_name)
 		touched = true
+	# L / T 块里的原始命令不在 sprite.commands 的顶层对象里：也要一起改，否则保存重建后拖动丢失。
+	var loop_touched := false
+	for block in sprite.blocks:
+		var kind := String((block as Dictionary).get("kind", ""))
+		if kind == "loop":
+			var loop: Dictionary = (block as Dictionary)["loop"]
+			if _shift_loop_commands(loop, ms, delta):
+				touched = true
+				loop_touched = true
+		elif kind == "trigger":
+			var trigger: Dictionary = (block as Dictionary)["trigger"]
+			for command in trigger["commands"]:
+				var tc := command as Storyboard.Command
+				if not (tc.kind_name in ["move", "x", "y"]):
+					continue
+				if ms < tc.start - 0.5 or ms > tc.end + 0.5:
+					continue
+				tc.from = _shift_values(tc.from, delta, tc.kind_name)
+				tc.to = _shift_values(tc.to, delta, tc.kind_name)
+				touched = true
+	if loop_touched:
+		Storyboard.rebuild_loop_commands(sprite)
 	if not touched:
 		# 播放头处没有移动关键帧：就地补一条零时长 M，否则改了 pos 也会被 M 覆盖、画面不动。
 		var pos := sprite.pos
@@ -1165,7 +1516,39 @@ func _shift_sprite(sprite: Storyboard.Sprite, delta: Vector2) -> void:
 			pos = sprite.sample_vec2("move", ms, pos)
 		_board.add_command(sprite, "move", 0, ms, ms,
 			[pos.x, pos.y], [pos.x + delta.x, pos.y + delta.y])
+		return true
 	sprite.build()
+	return false
+
+
+## 循环块里的原始命令时间是相对循环起始的；播放头落在任意一轮区间里就平移。
+func _shift_loop_commands(loop: Dictionary, ms: float, delta: Vector2) -> bool:
+	var commands: Array = loop["commands"]
+	if commands.is_empty() or int(loop["count"]) <= 0:
+		return false
+	var length := 0.0
+	for command in commands:
+		length = maxf(length, (command as Storyboard.Command).end)
+	if length <= 0.0:
+		return false
+	var loop_start := float(loop["start"])
+	var touched := false
+	for command in commands:
+		var c := command as Storyboard.Command
+		if not (c.kind_name in ["move", "x", "y"]):
+			continue
+		var active := false
+		for iteration in int(loop["count"]):
+			var offset := loop_start + float(iteration) * length
+			if ms >= c.start + offset - 0.5 and ms <= c.end + offset + 0.5:
+				active = true
+				break
+		if not active:
+			continue
+		c.from = _shift_values(c.from, delta, c.kind_name)
+		c.to = _shift_values(c.to, delta, c.kind_name)
+		touched = true
+	return touched
 
 func _add_anchor() -> void:
 	if _board == null or _selected < 0 or _selected >= _board.sprites.size():
@@ -1175,7 +1558,7 @@ func _add_anchor() -> void:
 	var kind := _current_kind()
 	var ms := float(_timeline.playhead_ms)
 	var values := _kind_values(sprite, kind, ms)
-	_push_undo()
+	_push_patch_undo([_selected])
 	_board.add_command(sprite, kind, 0, ms, ms, values, values)
 	_board.invalidate()
 	_refresh_commands()
@@ -1206,8 +1589,8 @@ func _remove_anchor() -> void:
 	if best < 0:
 		_status.text = "%.0fms 附近没有 %s 锚点" % [ms, kind]
 		return
-	_push_undo()
-	sprite.commands.remove_at(best)
+	_push_patch_undo([_selected])
+	Storyboard.remove_command(sprite, sprite.commands[best] as Storyboard.Command)
 	sprite.build()
 	_board.invalidate()
 	_refresh_commands()
@@ -1283,24 +1666,208 @@ static func _shift_values(values: Array, delta: Vector2, kind: String) -> Array:
 		out[1] = float(out[1]) + delta.y
 	return out
 
-func _push_undo() -> void:
+## ── 轻量撤销/重做 ────────────────────────────────────────────────
+## 快照只记录受影响的 sprite 或对象表引用，不再整谱 to_osb_text/parse（3986 个对象
+## 时一次序列化/解析要 100~400ms，拖动第一步和撤销都会被卡住）。
+
+static func _encode_command(command: Storyboard.Command) -> Array:
+	return [command.kind_name, command.start, command.end, command.easing,
+		command.from.duplicate(), command.to.duplicate(), command.in_block]
+
+
+static func _decode_command(data: Array) -> Storyboard.Command:
+	var command := Storyboard.Command.new()
+	command.kind_name = String(data[0])
+	command.start = float(data[1])
+	command.end = float(data[2])
+	command.easing = int(data[3])
+	command.from = (data[4] as Array).duplicate()
+	command.to = (data[5] as Array).duplicate()
+	command.in_block = bool(data[6])
+	return command
+
+
+static func _encode_block(block: Dictionary) -> Dictionary:
+	match String(block.get("kind", "")):
+		"cmd":
+			return {"k": "cmd", "c": _encode_command(block["command"] as Storyboard.Command)}
+		"loop":
+			var loop: Dictionary = block["loop"]
+			var cmds: Array = []
+			for command in loop["commands"]:
+				cmds.append(_encode_command(command as Storyboard.Command))
+			return {"k": "loop", "start": float(loop.get("start", 0.0)),
+				"count": int(loop.get("count", 0)), "cmds": cmds}
+		"trigger":
+			var trigger: Dictionary = block["trigger"]
+			var cmds: Array = []
+			for command in trigger["commands"]:
+				cmds.append(_encode_command(command as Storyboard.Command))
+			return {"k": "trigger", "header": String(trigger.get("header", "")), "cmds": cmds}
+		"raw":
+			return {"k": "raw", "text": String(block.get("text", ""))}
+	return {"k": "raw", "text": ""}
+
+
+static func _encode_sprite(sprite: Storyboard.Sprite) -> Dictionary:
+	var blocks: Array = []
+	for block in sprite.blocks:
+		blocks.append(_encode_block(block as Dictionary))
+	return {"path": sprite.path, "layer": sprite.layer, "origin": sprite.origin,
+		"pos": sprite.pos, "frames": sprite.frames, "frame_delay": sprite.frame_delay,
+		"loop_type": sprite.loop_type, "animation": sprite.animation,
+		"order": sprite.order, "blocks": blocks}
+
+
+static func _decode_into_sprite(sprite: Storyboard.Sprite, data: Dictionary) -> void:
+	sprite.path = String(data.get("path", ""))
+	sprite.layer = String(data.get("layer", "Background"))
+	sprite.origin = int(data.get("origin", 0))
+	sprite.pos = data.get("pos", Vector2.ZERO) as Vector2
+	sprite.frames = int(data.get("frames", 0))
+	sprite.frame_delay = float(data.get("frame_delay", 0.0))
+	sprite.loop_type = int(data.get("loop_type", 0))
+	sprite.animation = bool(data.get("animation", false))
+	sprite.order = int(data.get("order", 0))
+	sprite.blocks.clear()
+	sprite.commands.clear()
+	sprite.loops.clear()
+	for raw in data.get("blocks", []):
+		var block := raw as Dictionary
+		match String(block.get("k", "")):
+			"cmd":
+				var command := _decode_command(block["c"] as Array)
+				sprite.blocks.append({"kind": "cmd", "command": command})
+				sprite.commands.append(command)
+			"loop":
+				var commands: Array = []
+				for command_data in block["cmds"]:
+					commands.append(_decode_command(command_data as Array))
+				var loop := {"start": float(block.get("start", 0.0)),
+					"count": int(block.get("count", 0)), "commands": commands}
+				sprite.loops.append(loop)
+				sprite.blocks.append({"kind": "loop", "loop": loop})
+			"trigger":
+				var commands: Array = []
+				for command_data in block["cmds"]:
+					commands.append(_decode_command(command_data as Array))
+				var trigger := {"header": String(block.get("header", "")), "commands": commands}
+				sprite.blocks.append({"kind": "trigger", "trigger": trigger})
+			"raw":
+				sprite.blocks.append({"kind": "raw", "text": String(block.get("text", ""))})
+	Storyboard._expand_loops(sprite)
+	sprite.build()
+
+
+func _capture_patch(indices: Array) -> Dictionary:
+	var clean: Array[int] = []
+	var states: Array = []
+	for raw in indices:
+		var index := int(raw)
+		if index < 0 or index >= _board.sprites.size() or clean.has(index):
+			continue
+		clean.append(index)
+		states.append(_encode_sprite(_board.sprites[index] as Storyboard.Sprite))
+	return {"type": "patch", "indices": clean, "states": states, "after": null}
+
+
+func _capture_patch_states(indices: Array) -> Array:
+	var states: Array = []
+	for raw in indices:
+		var index := int(raw)
+		if index >= 0 and index < _board.sprites.size():
+			states.append(_encode_sprite(_board.sprites[index] as Storyboard.Sprite))
+		else:
+			states.append({})
+	return states
+
+
+func _restore_patch(entry: Dictionary) -> void:
+	var indices: Array = entry.get("indices", [])
+	var states: Array = entry.get("states", [])
+	for k in indices.size():
+		var index := int(indices[k])
+		if index < 0 or index >= _board.sprites.size():
+			continue
+		_decode_into_sprite(_board.sprites[index] as Storyboard.Sprite, states[k] as Dictionary)
+	if _board != null:
+		_board.invalidate()
+
+
+func _capture_structure() -> Dictionary:
+	var refs: Array[String] = []
+	refs.assign(_board.referenced_files)
+	var orders := PackedInt32Array()
+	orders.resize(_board.sprites.size())
+	for i in _board.sprites.size():
+		orders[i] = (_board.sprites[i] as Storyboard.Sprite).order
+	return {"sprites": _board.sprites.duplicate(), "orders": orders, "referenced_files": refs}
+
+
+func _restore_structure(state: Dictionary) -> void:
+	_board.sprites = (state.get("sprites", []) as Array).duplicate()
+	var orders: PackedInt32Array = state.get("orders", PackedInt32Array())
+	for i in mini(_board.sprites.size(), orders.size()):
+		(_board.sprites[i] as Storyboard.Sprite).order = orders[i]
+	_board.referenced_files.clear()
+	_board.referenced_files.assign(state.get("referenced_files", []))
+	if _board != null:
+		_board.invalidate()
+
+
+func _push_patch_undo(indices: Array) -> Dictionary:
 	if _board == null:
-		return
+		return {}
 	_set_dirty(true)
-	_undo.append(_board.to_osb_text())
+	var entry := _capture_patch(indices)
+	_undo.append(entry)
 	if _undo.size() > 50:
 		_undo.pop_front()
 	_redo.clear()
+	return entry
+
+
+func _push_structure_undo() -> Dictionary:
+	if _board == null:
+		return {}
+	_set_dirty(true)
+	var entry := {"type": "structure", "before": _capture_structure(), "after": null}
+	_undo.append(entry)
+	if _undo.size() > 50:
+		_undo.pop_front()
+	_redo.clear()
+	return entry
+
+
+func _apply_undo_entry(entry: Dictionary) -> void:
+	if String(entry.get("type", "")) == "structure":
+		if entry.get("after") == null:
+			entry["after"] = _capture_structure()
+		_restore_structure(entry["before"] as Dictionary)
+	else:
+		if entry.get("after") == null:
+			entry["after"] = _capture_patch_states(entry.get("indices", []))
+		_restore_patch(entry)
+
+
+func _apply_redo_entry(entry: Dictionary) -> void:
+	if String(entry.get("type", "")) == "structure":
+		if entry.get("after") != null:
+			_restore_structure(entry["after"] as Dictionary)
+	else:
+		if entry.get("after") != null:
+			var entry_after: Dictionary = {"indices": entry.get("indices", []), "states": entry["after"]}
+			_restore_patch(entry_after)
 
 
 func _on_undo() -> void:
 	if _undo.is_empty():
 		_status.text = "没有可撤销的操作"
 		return
-	_redo.append(_board.to_osb_text())
-	_board = Storyboard.parse(_undo.pop_back(), "undo.osb")
+	var entry: Dictionary = _undo.pop_back()
+	_apply_undo_entry(entry)
+	_redo.append(entry)
 	_refresh_objects()
-	_timeline.set_board(_board)
 	_set_dirty(true)
 	edited.emit()
 	_status.text = "已撤销"
@@ -1310,13 +1877,25 @@ func _on_redo() -> void:
 	if _redo.is_empty():
 		_status.text = "没有可重做的操作"
 		return
-	_undo.append(_board.to_osb_text())
-	_board = Storyboard.parse(_redo.pop_back(), "redo.osb")
+	var entry: Dictionary = _redo.pop_back()
+	_apply_redo_entry(entry)
+	_undo.append(entry)
 	_refresh_objects()
-	_timeline.set_board(_board)
 	_set_dirty(true)
 	edited.emit()
 	_status.text = "已重做"
+
+
+func _ensure_add_dialog() -> FileDialog:
+	if _add_dialog == null:
+		_add_dialog = FileDialog.new()
+		_add_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILE
+		_add_dialog.access = FileDialog.ACCESS_FILESYSTEM
+		_add_dialog.filters = PackedStringArray(["*.png, *.jpg, *.jpeg, *.webp ; 故事板图片"])
+		_add_dialog.title = "添加故事板图片"
+		_add_dialog.file_selected.connect(_add_image_file)
+		add_child(_add_dialog)
+	return _add_dialog
 
 
 func _on_add_sprite() -> void:
@@ -1324,20 +1903,33 @@ func _on_add_sprite() -> void:
 		return
 	# 先复制进故事板目录再建对象：直接写一个不存在的路径，画布上什么都看不到。
 	var dir := _canvas_dir()
-	_add_dialog.current_dir = ProjectSettings.globalize_path(dir) if not dir.is_empty() else OS.get_system_dir(OS.SYSTEM_DIR_PICTURES)
-	_add_dialog.popup_centered(Vector2i(820, 560))
+	var dialog := _ensure_add_dialog()
+	dialog.current_dir = ProjectSettings.globalize_path(dir) if not dir.is_empty() else OS.get_system_dir(OS.SYSTEM_DIR_PICTURES)
+	dialog.popup_centered(Vector2i(820, 560))
 
 
 func _on_duplicate_sprite() -> void:
 	if _selected < 0 or _selected >= _board.sprites.size():
 		_status.text = "先选一个对象"
 		return
-	_push_undo()
+	_push_structure_undo()
 	var source := _board.sprites[_selected] as Storyboard.Sprite
 	var copy := _board.add_sprite(source.path, source.layer, source.origin, source.pos)
-	for command in source.commands:
-		var c := command as Storyboard.Command
-		copy.add(c.duplicate())
+	copy.animation = source.animation
+	copy.frames = source.frames
+	copy.frame_delay = source.frame_delay
+	copy.loop_type = source.loop_type
+	copy.blocks.clear()
+	copy.loops.clear()
+	for block in source.blocks:
+		copy.blocks.append(_clone_block(block))
+	for block in copy.blocks:
+		match String((block as Dictionary).get("kind", "")):
+			"cmd":
+				copy.commands.append((block as Dictionary)["command"])
+			"loop":
+				copy.loops.append((block as Dictionary)["loop"])
+	Storyboard._expand_loops(copy)
 	copy.build()
 	_board.invalidate()
 	_selected = _board.sprites.size() - 1
@@ -1347,11 +1939,45 @@ func _on_duplicate_sprite() -> void:
 	edited.emit()
 
 
+static func _clone_command(source: Storyboard.Command) -> Storyboard.Command:
+	var copy := Storyboard.Command.new()
+	copy.kind_name = source.kind_name
+	copy.start = source.start
+	copy.end = source.end
+	copy.easing = source.easing
+	copy.from = source.from.duplicate()
+	copy.to = source.to.duplicate()
+	copy.in_block = source.in_block
+	return copy
+
+
+static func _clone_block(block: Dictionary) -> Dictionary:
+	match String(block.get("kind", "")):
+		"cmd":
+			return {"kind": "cmd", "command": _clone_command(block["command"] as Storyboard.Command)}
+		"loop":
+			var source_loop: Dictionary = block["loop"]
+			var loop := {"start": float(source_loop.get("start", 0.0)),
+				"count": int(source_loop.get("count", 0)), "commands": []}
+			for command in source_loop["commands"]:
+				(loop["commands"] as Array).append(_clone_command(command as Storyboard.Command))
+			return {"kind": "loop", "loop": loop}
+		"trigger":
+			var source_trigger: Dictionary = block["trigger"]
+			var trigger := {"header": String(source_trigger.get("header", "")), "commands": []}
+			for command in source_trigger["commands"]:
+				(trigger["commands"] as Array).append(_clone_command(command as Storyboard.Command))
+			return {"kind": "trigger", "trigger": trigger}
+		"raw":
+			return {"kind": "raw", "text": String(block.get("text", ""))}
+	return block.duplicate(true)
+
+
 func _on_remove_sprite() -> void:
 	if _selected < 0 or _selected >= _board.sprites.size():
 		_status.text = "先选一个对象"
 		return
-	_push_undo()
+	_push_structure_undo()
 	_board.sprites.remove_at(_selected)
 	for i in _board.sprites.size():
 		(_board.sprites[i] as Storyboard.Sprite).order = i
@@ -1368,7 +1994,7 @@ func _on_apply_props() -> void:
 	if _selected < 0 or _selected >= _board.sprites.size():
 		_status.text = "先选一个对象"
 		return
-	_push_undo()
+	_push_patch_undo([_selected])
 	var sprite := _board.sprites[_selected] as Storyboard.Sprite
 	sprite.path = _path_edit.text.strip_edges()
 	sprite.layer = LAYERS[clampi(_layer_option.selected, 0, LAYERS.size() - 1)]
@@ -1502,7 +2128,7 @@ func _on_apply_command() -> void:
 		_:
 			from_values = [_from_a.value]
 			to_values = [_to_a.value]
-	_push_undo()
+	_push_patch_undo([_selected])
 	if _cmd_editing >= 0 and _cmd_editing < sprite.commands.size():
 		var command := sprite.commands[_cmd_editing] as Storyboard.Command
 		command.kind_name = kind
@@ -1530,9 +2156,9 @@ func _on_remove_command() -> void:
 		return
 	if picked[0] >= _cmd_map.size():
 		return
-	_push_undo()
+	_push_patch_undo([_selected])
 	var sprite := _board.sprites[_selected] as Storyboard.Sprite
-	sprite.commands.remove_at(_cmd_map[picked[0]])
+	Storyboard.remove_command(sprite, sprite.commands[_cmd_map[picked[0]]] as Storyboard.Command)
 	sprite.build()
 	_board.invalidate()
 	_refresh_commands()
@@ -1563,7 +2189,7 @@ func _move_order(direction: int) -> void:
 	if target < 0:
 		_status.text = "同图层里已经到头了"
 		return
-	_push_undo()
+	_push_structure_undo()
 	_board.sprites.remove_at(_selected)
 	_board.sprites.insert(target, sprite)
 	for i in _board.sprites.size():
@@ -1609,7 +2235,11 @@ func _app_node() -> Node:
 
 
 func _process(_delta: float) -> void:
-	if not visible or _chart == null or _app_node() == null:
+	if not visible:
+		return
+	_process_object_chunk()
+	_pump_thumbnails()
+	if _chart == null or _app_node() == null:
 		return
 	var playing := _main_is_playing()
 	if _play_button != null:
@@ -1662,6 +2292,7 @@ func _ensure_edit_dir() -> String:
 	if not _dir.is_empty():
 		_copy_dir_flat(_dir, target, 0)
 	_dir = target
+	_thumb_cache.clear()
 	if _canvas != null:
 		_canvas.set_board(_board, _canvas_dir())
 	return _dir
@@ -1705,17 +2336,27 @@ func _on_save() -> void:
 		return
 	file.store_string(_board.to_osb_text())
 	file.close()
-	if _chart != null:
-		_chart.metadata["storyboard"] = _dir
 	_set_dirty(false)
 	saved.emit(path)
 	_refresh_library()
 	_status.text = "已保存：%d 个对象 → %s" % [_board.sprites.size(), path]
 
 
+func _ensure_export_dialog() -> FileDialog:
+	if _export_dialog == null:
+		_export_dialog = FileDialog.new()
+		_export_dialog.file_mode = FileDialog.FILE_MODE_SAVE_FILE
+		_export_dialog.access = FileDialog.ACCESS_FILESYSTEM
+		_export_dialog.filters = PackedStringArray(["*.osb ; osu! storyboard"])
+		_export_dialog.file_selected.connect(_export_to)
+		add_child(_export_dialog)
+	return _export_dialog
+
+
 func _on_export() -> void:
-	_export_dialog.current_file = "storyboard.osb"
-	_export_dialog.popup_centered(Vector2i(800, 600))
+	var dialog := _ensure_export_dialog()
+	dialog.current_file = "storyboard.osb"
+	dialog.popup_centered(Vector2i(800, 600))
 
 
 func _export_to(path: String) -> void:

@@ -7,7 +7,7 @@ extends Control
 var preview: Control
 ## true 时只画光标层（鼠标移动时不必重绘整个场景）。
 var cursor_only: bool = false
-## 只画某一层（stage/bars/combo/seek/limit/path/hold/notes/fx/hud）。
+## 只画某一层（stage/track/combo/seek/limit/path/hold/bars/notes/preview/fx/hud）。
 ## 空字符串 = 旧的全量 draw_overlay；Overlay 根节点不再自己绘制。
 var layer_name: String = ""
 ## true 时只画 storyboard 的背景层（垫在 3D 环下面）。

@@ -6,7 +6,6 @@ extends Control
 
 signal closed
 signal play_toggled
-signal loop_requested(start: float, end: float, enabled: bool)
 
 const MIN_VIEW_BEATS := 1.0
 const MAX_VIEW_BEATS := 4096.0
@@ -64,6 +63,8 @@ var _app: Node = null
 var _preview: Preview3D = null
 var _preview_slot: Control = null
 var _restore_preview: Callable = Callable()
+## 隐藏期间先空文本排版；第一次打开时还原。
+var _restore_texts: Callable = Callable()
 var _thumbs: GridContainer = null
 var _panel: VBoxContainer = null
 var _inspector: RingInspector = null
@@ -82,8 +83,6 @@ var _view_start := 0.0
 var onion_skin := false
 var onion_range := 2
 var _play_button: Button = null
-var _loop_button: Button = null
-var _loop_on := false
 var _pad: ShapePadOverlay = null
 var _insert_menu: PopupMenu = null
 var _shape_pick: PopupMenu = null
@@ -517,6 +516,9 @@ func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_STOP
 	focus_mode = Control.FOCUS_ALL
 	_build()
+	# 全屏工作区在打开前一直是隐藏的，但容器照样会排版；先空文本排一遍，
+	# 第一次打开时再还原文字，避免点“环形编辑”时卡 1 秒。
+	_restore_texts = UITheme.stash_tree_text(self)
 	_pad = ShapePadOverlay.new(self)
 	add_child(_pad)
 	_preview_gesture_timer = Timer.new()
@@ -652,8 +654,6 @@ func _build() -> void:
 	time_row.add_child(_button("帧 ▶", func() -> void: _step_frame(1)))
 	_play_button = _button("播放 / 暂停", func() -> void: play_toggled.emit())
 	time_row.add_child(_play_button)
-	_loop_button = _button("循环本段", _toggle_loop)
-	time_row.add_child(_loop_button)
 	time_row.add_child(_button("−", func() -> void: zoom_timeline(1)))
 	time_row.add_child(_button("＋", func() -> void: zoom_timeline(-1)))
 	time_row.add_child(_button("适配帧 (F)", fit_key_range_timeline))
@@ -709,6 +709,10 @@ func _build() -> void:
 ## 复用主预览：把同一个 Preview3D 挪进来，省掉第二个 3D 视口。
 func open_workspace(preview: Preview3D = null, restore: Callable = Callable()) -> void:
 	visible = true
+	# 隐藏期间是空文本排版的，第一次打开时把文字还原（之后置空，避免重复）。
+	if _restore_texts.is_valid():
+		_restore_texts.call()
+		_restore_texts = Callable()
 	# 每次打开都要重新搬入预览并记录恢复回调；只搬第一次会导致第二次打开时预览槽为空。
 	if preview != null:
 		if preview.get_parent() != _preview_slot:
@@ -1035,7 +1039,7 @@ func _sync_time_tool(force: bool = false) -> void:
 				_sync_last_spin = spin_value
 				_beat_spin.set_value_no_signal(spin_value)
 		if _time_label != null and chart() != null:
-			var bpb := maxf(1.0, chart().timing.beats_per_bar_at(beat))
+			var bpb := maxf(1.0, chart().timing.bar_length_at(beat))
 			var text := "第 %d 小节，拍 %.1f / %d" % [int(floorf(beat / bpb)) + 1, fmod(beat, bpb), int(bpb)]
 			if _time_label.text != text:
 				_time_label.text = text
@@ -1546,27 +1550,6 @@ func _delete_shape() -> void:
 		chart_data.shapes.erase(shape.id)
 	)
 	_refresh()
-
-
-func _toggle_loop() -> void:
-	_loop_on = not _loop_on
-	var start := 0.0
-	var end := 0.0
-	var beats: Array[float] = []
-	for key in chart().sorted_shape_keys():
-		beats.append(float(key.get("beat", 0.0)))
-	var beat := playhead()
-	for b in beats:
-		if b < beat - 0.0005:
-			start = b
-		elif b > beat + 0.0005:
-			end = b
-			break
-	if end <= start:
-		start = maxf(0.0, beat - 2.0)
-		end = beat + 2.0
-	loop_requested.emit(start, end, _loop_on)
-	_loop_button.text = "循环中 %.1f–%.1f 拍" % [start, end] if _loop_on else "循环本段"
 
 
 func _key_beats() -> Array[float]:

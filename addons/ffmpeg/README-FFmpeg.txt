@@ -3,7 +3,15 @@ EIRTeam.FFmpeg（BGA 直接解码）
 
 来源：https://github.com/EIRTeam/EIRTeam.FFmpeg
 许可：MIT（扩展本身）
-二进制版本：autobuild-2026-10-07（eirteam-ffmpeg-84ea333）
+二进制版本：master c13d11db（2026-11-20，含 1ae9054 GPU 转换器渲染线程安全修复）
+构建方式：从源码构建。上游最新预编译 Release 仍是 autobuild-2026-10-07（84ea333），
+          不含该修复。Linux 用宿主 g++ 11.4 + scons；Windows 在
+          node:22-bookworm-slim 容器内用 MinGW-w64 GCC 12-posix 交叉编译
+          （use_mingw=yes，静态链接 C/C++ 运行时）。FFmpeg 运行时库来自
+          EIRTeam/FFmpeg-Builds latest（2023-07-24），与旧目录逐字节一致。
+          为编译上游 c13d11db 的 GDExtension，本地仅做了两处构建修补：
+          command_queue_mt.h 的 core_bind 命名空间改为 CoreBind；
+          register_types.cpp 增加 libavcodec/avformat 头文件引用。
 
 目录内容
 --------

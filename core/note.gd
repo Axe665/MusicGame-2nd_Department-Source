@@ -2,6 +2,8 @@ class_name Note
 extends RefCounted
 
 const TYPES := ["tap", "hold", "path", "seek", "anchor", "bell"]
+## 批量改类型的目标；Anchor 不在列表里，改它会把配对拆散。
+const CONVERT_TYPES := ["tap", "hold", "path", "bell", "seek"]
 
 ## 本作把"长度"统一到 l 上：l = 旧版 tap 与判定环重合时的条带长度，
 ## 也就是 note.width 这个角度（默认 60°）画出来的弧长。
@@ -42,11 +44,13 @@ var end_beat: float = 0.0
 var wait_beat: float = 0.0
 var tail_angle: float = 0.0
 var tail_width: float = 45.0
+## 旧版 JSON 兼容字段：当前编辑器/紧凑格式不使用，保存时不单独写回。
 var hold: bool = true
 var radius: float = 44.0
 var tolerance: float = 0.24
 var samples_per_beat: float = 4.0
 var path_speed: float = 1.0
+## 旧版 Path 风格占位字段：当前绘制不读取，紧凑格式不保存。
 var path_style: String = "arc"
 var path_gaps: Array[Dictionary] = []
 var visual_pts: Array[Dictionary] = []
@@ -85,7 +89,6 @@ var show_trail: bool = true
 ## 手绘 / 外部导入的轨迹：为 true 时 centrifuge / axis 不覆盖它。
 var path_custom_shape: bool = false
 var lock: bool = false
-var center_u: float = 0.25
 ## Seek: 0 = outward (wheel up), 1 = inward (wheel down).
 var seek_orien: int = 0
 ## Transient editor state: freshly placed Seek waiting for W/S orientation.
@@ -518,7 +521,6 @@ func _short_delta(from_angle: float, to_angle: float) -> float:
 func mirror_lr() -> void:
 	angle = fposmod(180.0 - angle, 360.0)
 	tail_angle = fposmod(180.0 - tail_angle, 360.0)
-	center_u = fposmod(1.0 - center_u, 1.0)
 	path_axis = -path_axis
 	for point in trace_pts:
 		point["x"] = -float(point.get("x", 0.0))
@@ -535,7 +537,6 @@ func mirror_u() -> void:
 	## wrapped back into 0–360. Time, widths and judging radii are unchanged.
 	angle = fposmod(angle + 180.0, 360.0)
 	tail_angle = fposmod(tail_angle + 180.0, 360.0)
-	center_u = fposmod(center_u + 0.5, 1.0)
 	for point in trace_pts:
 		# Plane/trace coordinates are centred on the ring: a 180° rotation
 		# negates both axes.
@@ -552,7 +553,6 @@ func mirror_u() -> void:
 func rotate_u(degrees: float) -> void:
 	angle = fposmod(angle + degrees, 360.0)
 	tail_angle = fposmod(tail_angle + degrees, 360.0)
-	center_u = fposmod(center_u + degrees / 360.0, 1.0)
 	var rad := deg_to_rad(degrees)
 	var c := cos(rad)
 	var s := sin(rad)
@@ -564,6 +564,54 @@ func rotate_u(degrees: float) -> void:
 	if path_part > 0 and path_head_local.is_finite():
 		path_head_local = Vector2(path_head_local.x * c - path_head_local.y * s,
 			path_head_local.x * s + path_head_local.y * c)
+
+
+## 批量改类型：保留 beat / angle / width / 颜色 / 组 / 锁定 / 大小 Tap，
+## 只按目标类型补齐必要字段。Anchor 不参与（会拆散配对）。
+## 返回 false 表示未改动（目标非法、本来就是该类型，或源是 Anchor）。
+static func convert_type(note: Note, target: String) -> bool:
+	if note == null or note.type == "anchor" or target == note.type:
+		return false
+	if not target in CONVERT_TYPES:
+		return false
+	var source := note.type
+	note.type = target
+	if target != "path":
+		note.space = "ring"
+		if source == "path":
+			# 留下的链接只会指向一颗已不是 Path 的音符，断开本段的引用。
+			note.path_part = 0
+			note.path_prev_id = -1
+			note.path_next_id = -1
+			note.path_head_local = Vector2.INF
+	if target in ["tap", "bell", "seek"]:
+		note.end_beat = note.beat
+	else:
+		# Hold / Path 需要一个可判定的时长；原来的单点音符补默认 1 拍。
+		if note.end_beat <= note.beat:
+			note.end_beat = note.beat + 1.0
+		else:
+			note.end_beat = maxf(note.end_beat, note.beat + 0.25)
+	match target:
+		"path":
+			note.space = "plane"
+			note.wait_beat = 0.0
+			if note.trace_pts.is_empty() and not note.path_controls_set:
+				note.tail_angle = note.angle
+				note.tail_width = 45.0
+				note.tolerance = 0.24
+				note.samples_per_beat = 4.0
+				note.path_centrifuge = 0.72
+				note.path_axis = 0.0
+				note.generate_path_shape()
+		"bell":
+			note.width = clampf(note.width if note.width > 0.0 else BELL_MAX_WIDTH, BELL_MIN_WIDTH, BELL_MAX_WIDTH)
+			note.radius = 26.0
+			note.bell_radius = 1.0
+		"seek":
+			note.seek_orien = 0
+			note.seek_pending = false
+	return true
 
 
 ## 演出修饰的序列化：只写非默认值，写进 note_extras / JSON 的 "mods"。
@@ -671,7 +719,6 @@ func to_dict() -> Dictionary:
 			if not pair_id.is_empty():
 				data["pair_id"] = pair_id
 		"bell":
-			data["center_u"] = snappedf(center_u, 0.0001)
 			data["radius"] = snappedf(radius, 0.001)
 			if absf(bell_radius - 1.0) > 0.0001:
 				data["bell_radius"] = snappedf(bell_radius, 0.001)
@@ -685,12 +732,18 @@ static func from_dict(raw: Dictionary) -> Note:
 	var kind := String(raw.get("type", "tap"))
 	# Anchor 以前没存过宽度：缺字段时按 0（= 默认 30°）读，而不是像 Tap 那样默认 60°。
 	var default_width := 0.0 if kind == "anchor" else 60.0
+	var note_angle := float(raw.get("angle", 0.0))
+	# 旧文件只存了 center_u（0..1）：没有 angle 时换算成角度。
+	if not raw.has("angle") and raw.has("center_u"):
+		note_angle = float(raw.get("center_u", 0.25)) * 360.0
 	var note := Note.new(
 		kind,
 		float(raw.get("beat", 0.0)),
-		float(raw.get("angle", 0.0)),
+		note_angle,
 		float(raw.get("width", default_width))
 	)
+	if note.type == "bell":
+		note.angle = fposmod(note.angle, 360.0)
 	note.id = int(raw.get("id", 1))
 	note.color = int(raw.get("color", 0))
 	note.lock = bool(raw.get("lock", false))
@@ -709,7 +762,6 @@ static func from_dict(raw: Dictionary) -> Note:
 	note.space = "plane" if note.type == "path" else "ring"
 	note.anchor_pair = int(raw.get("pair", -1))
 	note.pair_id = String(raw.get("pair_id", ""))
-	note.center_u = float(raw.get("center_u", 0.25))
 	note.bell_radius = float(raw.get("bell_radius", 1.0))
 	note.sized = bool(raw.get("sized", false)) and note.type == "tap"
 	note.size_ratio = clampf(float(raw.get("size", 1.0)), SIZED_TAP_MIN, SIZED_TAP_MAX)
@@ -917,10 +969,9 @@ static func from_code(code: String) -> Note:
 		"bell":
 			note.beat = float(parts[0]) if parts.size() > 0 else 0.0
 			note.end_beat = note.beat
-			note.angle = float(parts[1]) if parts.size() > 1 else 0.0
+			note.angle = fposmod(float(parts[1]), 360.0) if parts.size() > 1 else 0.0
 			if parts.size() > 2:
 				note.width = float(parts[2])
-			note.center_u = fposmod(note.angle / 360.0, 1.0)
 			note.radius = 26.0
 			if parts.size() > 3:
 				note.radius = float(parts[3])

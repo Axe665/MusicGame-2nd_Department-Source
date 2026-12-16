@@ -8,6 +8,7 @@
 - `audio/`：每个难度用到的音频副本（不同难度可以用不同音频，例如原曲和 Nightcore 版）。
 - `cover/`：曲绘。
 - `video/`：视频（可选）。
+- `storyboard/`：故事板目录（`storyboard.osb` 和贴图，可选）；`metadata.storyboard` 在工程里保存为相对路径。
 
 整个文件夹拷走就能用，`set.json` 里的素材路径都是相对的。
 
@@ -39,6 +40,27 @@ group_bpm_points, current_group, editor, note_extras
 - `metadata.storyboard`：故事板素材路径。
 
 JSON 往返（保存 → 加载 → 保存）是字节稳定的。
+
+### 拍号 `timing.signatures`
+
+拍号关键帧是可选的：
+
+```json
+"timing": {
+  "offset_ms": 0.0,
+  "points": [{"beat": 0.0, "bpm": 120.0, "beats_per_bar": 4}],
+  "signatures": [
+    {"beat": 0.0, "numerator": 4, "denominator": 4},
+    {"beat": 8.0, "numerator": 3, "denominator": 4},
+    {"beat": 16.0, "numerator": 6, "denominator": 8}
+  ]
+}
+```
+
+- `beat` 是新拍号的第一个拍，同时是新的小节线。拍号变化处小节编号继续累加，不从 1 重来。
+- 一小节 = `numerator × 4 / denominator` 个四分音符：6/8 = 6 × 1/2 = 3 拍。拍线按 `denominator` 细分（6/8 每个八分一条）。
+- 分母只接受 1/2/4/8/16/32/64。
+- 没有 `signatures` 键的旧谱按每个 BPM 点的 `beats_per_bar` 当作 x/4 读入，行为与旧版本一致；保存时也不会凭空写出这个键。显式编辑拍号后才开始写 `signatures`。
 
 ## 紧凑代码
 
@@ -83,7 +105,7 @@ shape{[id,closed,segments{...}];...}
 
 - 工程主文件 `set.json` 采用原子写入，保留 `.bak.1` 到 `.bak.5` 五份备份。
 - 每 60 秒或每 20 条命令自动保存一次，写到 `user://autosave.json`，需要时手动恢复。
-- 转谱子窗口的自动保存写到 `user://autosave_import.json`，见 [导入与导出](import-export.md#转谱流程)。
+- 转谱子窗口的自动保存写到 `user://autosave_import.json`，在对应窗口用「恢复自动保存」读回，见 [导入与导出](import-export.md#转谱流程)。
 
 ## 用户数据目录
 

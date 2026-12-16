@@ -26,31 +26,70 @@ var mirror_mode := "off"
 
 var _running := false
 var _cancel := false
+## 编辑器传进来：导出结束按用户设置恢复帧率/垂直同步，而不是硬编码回 60。
+var restore_frame_cap: Callable
 ## 编码器探测要真编码一帧（~2s）。缓存跨实例复用：同一台机器反复导出不必重探。
 static var _chosen: Dictionary = {}
-static var _listed: Dictionary = {}
+## 探测结果按「二进制 × 编码器」缓存：内置 ffmpeg 崩掉时不必每次导出都再崩一遍。
+static var _smoked: Dictionary = {}
+## 探测一帧的最长等待：驱动卡死时 kill 掉，别把编辑器一起冻住。
+const PROBE_TIMEOUT_MS := 3000
+
+## 写线程独占 stdin（FileAccess 不是线程安全的），主线程只往有界队列里放帧。
+## 队列满时渲染停下等编码，编码变慢不会再让每帧都卡在管道写里。
+const WRITE_QUEUE_FRAMES := 6
+var _stdin: FileAccess = null
+var _write_pid := -1
+var _writer: Thread = null
+var _write_mutex := Mutex.new()
+var _write_sem := Semaphore.new()
+var _write_queue: Array[PackedByteArray] = []
+var _write_stop := false
+var _write_abort := false
+var _write_failed := false
+var _written := 0
 
 
 ## 当前机器上能用的编码器（先真编码一帧，结果缓存）。
 func pick_encoder() -> Dictionary:
 	if not _chosen.is_empty():
 		return _chosen
-	var ffmpeg := _ffmpeg()
-	if ffmpeg.is_empty():
-		return {}
-	var listed := _list_encoders(ffmpeg)
+	_chosen = _pick()
+	if not _chosen.is_empty():
+		print("[ve] 使用编码器 %s（%s）" % [
+			String(_chosen["name"]), String(_chosen["ffmpeg"])])
+	return _chosen
+
+
+## 每个二进制都用整份 _candidates() 顺序试：先内置 ffmpeg 的硬件编码，
+## 再系统 ffmpeg 的硬件编码，最后才轮到 libx264。
+## 同一个编码器在内置那份崩了、换系统那份能跑，也必须换二进制重试。
+func _pick() -> Dictionary:
+	var binaries := _ffmpeg_binaries()
 	var wanted := _pref_name()
+	# 显式指定优先，但仍然逐二进制试：跑不了就按下面的兜底顺序回退。
 	if not wanted.is_empty():
+		for ffmpeg in binaries:
+			for cand in _candidates():
+				if String(cand["name"]) != wanted:
+					continue
+				var forced := _try(ffmpeg, cand)
+				if not forced.is_empty():
+					return forced
+	for ffmpeg in binaries:
 		for cand in _candidates():
-			if String(cand["name"]) == wanted and listed.has(wanted) and _smoke(ffmpeg, cand):
-				_chosen = cand
-				return _chosen
-	for cand in _candidates():
-		if not listed.has(String(cand["name"])):
-			continue
-		if _smoke(ffmpeg, cand):
-			_chosen = cand
-			return _chosen
+			if String(cand["name"]) == "libx264":
+				continue
+			var hit := _try(ffmpeg, cand)
+			if not hit.is_empty():
+				return hit
+	for ffmpeg in binaries:
+		for cand in _candidates():
+			if String(cand["name"]) != "libx264":
+				continue
+			var sw := _try(ffmpeg, cand)
+			if not sw.is_empty():
+				return sw
 	return {}
 
 
@@ -89,20 +128,42 @@ func _ffmpeg() -> String:
 	# 必须走 exe()：ffmpeg_exe 只是「用户手动指定」的设置值，默认是哨兵 "ffmpeg"。
 	# 直接返回它的话，装了内置 ffmpeg 但 PATH 里没有 ffmpeg 的机器会拿到一个执行不起来的字符串，
 	# 打击音轨会静默丢掉。
-	return MediaIO.exe() if MediaIO.has_ffmpeg() else ""
+	if MediaIO.has_ffmpeg():
+		return MediaIO.exe()
+	# 内置那份跑不起来（例如 libva 版本对不上会 SIGABRT）时，封装/转码仍可交给系统那份额外的。
+	return _path_ffmpeg()
 
 
-func _list_encoders(ffmpeg: String) -> Dictionary:
-	if not _listed.is_empty():
-		return _listed
-	var out: Array = []
-	OS.execute(ffmpeg, ["-hide_banner", "-encoders"], out, true, false)
-	var text := "\n".join(out)
-	var names := {}
-	for cand in _candidates():
-		names[String(cand["name"])] = text.contains(String(cand["name"]))
-	_listed = names
-	return _listed
+## 编码候选二进制：内置（或用户指定）那份优先，再 PATH 里的系统 ffmpeg。
+## 内置 ffmpeg 在部分驱动上会直接崩，所以两者都要独立探测。
+static func _ffmpeg_binaries() -> Array:
+	var list: Array = []
+	var primary := MediaIO.exe().strip_edges()
+	# 哨兵 "ffmpeg" 表示没有内置/手动指定的路径，交给下面的 PATH 搜索，避免重复探测。
+	if not primary.is_empty() and primary != "ffmpeg" and FileAccess.file_exists(primary):
+		list.append(primary)
+	var system := _path_ffmpeg()
+	if not system.is_empty() and not list.has(system):
+		list.append(system)
+	return list
+
+
+## PATH 里第一个 ffmpeg（Windows 是 ffmpeg.exe）。找不到返回空串。
+static func _path_ffmpeg() -> String:
+	var exe_name := "ffmpeg.exe" if OS.get_name() == "Windows" else "ffmpeg"
+	var sep := ";" if OS.get_name() == "Windows" else ":"
+	for dir in OS.get_environment("PATH").split(sep, false):
+		var path := dir.path_join(exe_name)
+		if FileAccess.file_exists(path):
+			return path
+	return ""
+
+
+## 提示里要能看出用的是哪份 ffmpeg：内置那份路径很长，只写「内置」。
+func _bin_label(ffmpeg: String) -> String:
+	if ffmpeg == MediaIO.exe():
+		return "内置 ffmpeg"
+	return "系统 ffmpeg（%s）" % ffmpeg
 
 
 ## VAAPI 的设备名各机器不同，逐个 renderD* 试一遍。
@@ -123,26 +184,70 @@ static func _vaapi_devices() -> Array:
 func _probe_args(cand: Dictionary, device: String) -> Array:
 	if String(cand["name"]) == "h264_vaapi":
 		return ["-vaapi_device", device, "-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "23"]
-	return cand["args"]
+	var args: Array = (cand["args"] as Array).duplicate()
+	# 输入是 rgb24：让编码器自己转 yuv420p，别在主线程做全图转换。
+	# qsv/vaapi 已带自己的 -vf，不能叠加两个。
+	if not args.has("-vf"):
+		args += ["-vf", "format=yuv420p"]
+	return args
 
 
-## 真编码一帧到 null（不落盘、能拿退出码）。只写文件再看大小会把
+## 用某个二进制真编码一帧到 null（不落盘、能拿退出码）。只写文件再看大小会把
 ## 「ffmpeg 装坏了」和「这台机器没这个硬件」混在一起。
-func _smoke(ffmpeg: String, cand: Dictionary) -> bool:
-	var devices := _vaapi_devices() if String(cand["name"]) == "h264_vaapi" else [""]
-	for device in devices:
-		var args: Array = ["-hide_banner", "-loglevel", "error",
-			"-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1:r=10",
-			"-frames:v", "1"] + _probe_args(cand, String(device)) + ["-f", "null", "-"]
-		var code := OS.execute(ffmpeg, args, [], true, false)
-		if code == 0:
-			return true
-	return false
+## 结果按 (二进制, 编码器) 缓存；命中缓存时连进程都不起。
+func _try(ffmpeg: String, cand: Dictionary) -> Dictionary:
+	var name := String(cand["name"])
+	var key := ffmpeg + "\n" + name
+	if not _smoked.has(key):
+		var devices := _vaapi_devices() if name == "h264_vaapi" else [""]
+		var hit := {}
+		for device in devices:
+			var args: Array = ["-hide_banner", "-loglevel", "error",
+				"-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1:r=10",
+				"-frames:v", "1"] + _probe_args(cand, String(device)) + ["-f", "null", "-"]
+			var code := _run_probe(ffmpeg, args)
+			if code == 0:
+				hit = cand.duplicate()
+				hit["ffmpeg"] = ffmpeg
+				hit["device"] = String(device)
+				break
+			print("[ve] 编码器 %s 在 %s 上不可用（退出码 %d）" % [name, ffmpeg, code])
+		_smoked[key] = hit
+	return _smoked[key]
 
 
+## 探测子进程。OS.execute 没有超时，驱动卡住时会把编辑器一起冻住；
+## 自己轮询退出码，超时就 kill（kill 会顺带收尸，之后不要再 is_process_running）。
+func _run_probe(ffmpeg: String, args: Array) -> int:
+	var pid := OS.create_process(ffmpeg, args)
+	if pid <= 0:
+		return -1
+	var deadline := Time.get_ticks_msec() + PROBE_TIMEOUT_MS
+	while OS.is_process_running(pid):
+		if Time.get_ticks_msec() >= deadline:
+			OS.kill(pid)
+			return -2
+		OS.delay_msec(10)
+	return OS.get_process_exit_code(pid)
+
+
+## 输入用 Viewport 回读的 rgb24：Forward+ 的 get_image() 本来就是 RGB8，
+## 再转 rgba 只会多一次全图转换 + 33% 管道字节（实测更慢）。
 func _input_args(input_size: Vector2i) -> Array:
 	return ["-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
 		"-s", "%dx%d" % [input_size.x, input_size.y], "-r", str(fps), "-i", "-"]
+
+
+## yuv420p 要求宽高都是偶数：自定义尺寸向下取偶，最多各丢 1px。
+static func _even_size(value: Vector2i) -> Vector2i:
+	return Vector2i(maxi(2, value.x - value.x % 2), maxi(2, value.y - value.y % 2))
+
+
+## 写入帧数少于预期时返回硬失败文案，空串表示帧数完整。
+static func _shortfall_message(written: int, total: int, encoder_name: String) -> String:
+	if written == total:
+		return ""
+	return "导出中断：只写入 %d/%d 帧（编码器 %s）" % [written, total, encoder_name]
 
 
 ## 帧数是硬约定：给定跨度与帧率，导出的 nb_frames 必须等于它。
@@ -170,12 +275,24 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 		_running = false
 		finished.emit("", "找不到可用的 H.264 编码器（需要外部 ffmpeg）")
 		return
-	var device := ""
-	if String(encoder["name"]) == "h264_vaapi":
-		device = String(_smoke_device(String(encoder["name"])))
+	var device := String(encoder.get("device", ""))
+	# yuv420p 要求宽高都是偶数：自定义尺寸向下取偶，最多各丢 1px。
+	var out_size := _even_size(size)
+	var span := maxf(1.0, end_ms - start_ms)
+	var total := frame_total(span, fps)
+	# 4K/高帧率几分钟就能写几个 GB：开录前先看剩余空间，别录到一半才失败。
+	var need := _estimate_bytes(total, out_size)
+	var free := _free_bytes(ProjectSettings.globalize_path(out_path))
+	if free >= 0 and free < need:
+		_running = false
+		finished.emit("", "磁盘剩余空间不足：需要约 %.1f GB，仅剩 %.1f GB" % [
+			float(need) / 1073741824.0, float(free) / 1073741824.0])
+		return
 	var temp := out_path.get_basename() + ".part.mp4"
-	var args: Array = _input_args(size) + _probe_args(encoder, device) + ["-an", "-y", temp]
-	var pipe := OS.execute_with_pipe(_ffmpeg(), args, false)
+	# -frames:v：少写帧时让 ffmpeg 自己按下限收尾，和下面 written != total 一起兜底。
+	var args: Array = _input_args(out_size) + _probe_args(encoder, device) + [
+		"-an", "-frames:v", str(total), "-y", temp]
+	var pipe := OS.execute_with_pipe(String(encoder["ffmpeg"]), args, false)
 	if pipe.is_empty():
 		_running = false
 		finished.emit("", "启动 ffmpeg 失败")
@@ -184,7 +301,7 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 	var pid := int(pipe.get("pid", -1))
 
 	var viewport := SubViewport.new()
-	viewport.size = size
+	viewport.size = out_size
 	viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	viewport.disable_3d = false
 	add_child(viewport)
@@ -214,6 +331,9 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 	preview.set_background_brightness(background_brightness)
 	preview.show_storyboard = show_storyboard
 	preview.show_storyboard_background = show_storyboard
+	# 导出期间没有真实鼠标：倾斜归零，同一份回放两次导出才能逐帧一致。
+	preview.mouse_tilt = false
+	preview.clear_mouse_tilt()
 	preview.set_process(false)
 	# 导出按目标 fps 逐帧采样，不要被主界面的帧率上限节流。
 	preview.storyboard_sample_hz = fps
@@ -222,18 +342,30 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 	var previous_mute := AudioServer.is_bus_mute(AudioServer.get_bus_index("Master"))
 	AudioServer.set_bus_mute(AudioServer.get_bus_index("Master"), true)
 
-	var span := maxf(1.0, end_ms - start_ms)
-	var total := frame_total(span, fps)
 	var step_ms := 1000.0 / float(fps)
-	var written := 0
 
 	# SubViewport 要渲染过一帧才会分配贴图。
 	await _await_draw()
 	await _await_draw()
 
+	# 导出不该被用户的「60/垂直同步」钉住：渲染/回读能吃多快就多快。
+	# 结束后按用户设置恢复（编辑器传 restore_frame_cap；没有就回到导出前的值）。
+	var previous_frames := _unlimit_frames()
+	_stdin = stdin
+	_write_pid = pid
+	_written = 0
+	_write_failed = false
+	_write_stop = false
+	_write_abort = false
+	_write_queue.clear()
+	_writer = Thread.new()
+	_writer.start(_write_loop)
+
 	for frame in total:
-		if _cancel or stdin == null:
+		if _cancel or _get_write_failed():
 			break
+		# 主界面的空闲降频可能在导出中途写回 Engine.max_fps，这里每帧钉一次。
+		Engine.max_fps = 0
 		# 帧号决定时间：同一份 replay 在任何机器、任何速度下都得到同一批时间点。
 		var ms := start_ms + float(frame) * step_ms
 		playtest.offline_ms = ms
@@ -243,15 +375,18 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 		if image != null and not image.is_empty():
 			if image.get_format() != Image.FORMAT_RGB8:
 				image.convert(Image.FORMAT_RGB8)
-			if not await _write_frame(stdin, image.get_data()):
+			if not await _enqueue_frame(image.get_data()):
 				break
-			written += 1
 		if frame % 10 == 0:
 			progress.emit(frame, total)
 
+	_stop_writer()
+	var written := _written
+	_restore_frames(previous_frames)
 	AudioServer.set_bus_mute(AudioServer.get_bus_index("Master"), previous_mute)
-	stdin.close()
-	print("[ve] %dx%d@%d total=%d written=%d device=%s" % [size.x, size.y, fps, total, written, device])
+	print("[ve] %dx%d@%d total=%d written=%d device=%s encoder=%s(%s)" % [
+		out_size.x, out_size.y, fps, total, written, device,
+		String(encoder["name"]), String(encoder["ffmpeg"])])
 
 	var deadline := Time.get_ticks_msec() + 120000
 	while pid > 0 and OS.is_process_running(pid) and Time.get_ticks_msec() < deadline:
@@ -280,9 +415,10 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 		finished.emit("", "已取消")
 		return
 	# 帧数对不上就是丢了帧：绝不改名成功，否则会出现「后半段没了但提示已导出」。
-	if written != total:
+	var shortfall := _shortfall_message(written, total, String(encoder["name"]))
+	if not shortfall.is_empty():
 		_remove_quietly(temp)
-		finished.emit("", "导出中断：只写入 %d/%d 帧（编码器 %s）" % [written, total, String(encoder["name"])])
+		finished.emit("", shortfall)
 		return
 	if not FileAccess.file_exists(temp) or FileAccess.get_file_as_bytes(temp).size() < 1024:
 		finished.emit("", "ffmpeg 没有产出视频（编码器：%s）" % String(encoder["name"]))
@@ -292,20 +428,50 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 	var audio_note := ""
 	var muxed := ""
 	var sfx := ""
-	if not sfx_events.is_empty():
-		sfx = out_path.get_basename() + ".sfx.wav"
-		if not _render_sfx(sfx_events, sfx_muted, start_ms, span, sfx, sfx_head, sfx_slide):
-			sfx = ""
-	var audio := _audio_source(chart)
-	if not audio.is_empty() or not sfx.is_empty():
-		muxed = out_path.get_basename() + ".mux.mp4"
-		if _mux_audio(temp, audio, sfx, muxed, start_ms, span, chart.offset_ms):
-			audio_note = " 含音轨" + ("（含打击音）" if not sfx.is_empty() else "")
+	var music := _audio_source(chart)
+	# audio/export_engine=engine：BGM+打击音由同一个混音器离线渲染成一条 wav，
+	# 不再「源音频 + 另一套 _render_sfx」两条实现。默认仍走 legacy。
+	var engine_mix := AudioMix.export_setting() == "engine" and AudioMix.has_native()
+	if engine_mix:
+		sfx = out_path.get_basename() + ".mix.wav"
+		var mix_events: Array = [] if sfx_muted else sfx_events
+		if AudioMix.render_wav(music, mix_events, start_ms, span, chart.offset_ms,
+				fps, sfx, sfx_head, sfx_slide):
+			muxed = out_path.get_basename() + ".mux.mp4"
+			if _mux_audio(temp, "", sfx, muxed, start_ms, span, chart.offset_ms):
+				audio_note = " 含统一混音音轨"
+			else:
+				_remove_quietly(muxed)
+				muxed = ""
+				audio_note = " 音轨封装失败（仅视频）"
 		else:
-			_remove_quietly(muxed)
-			audio_note = " 音轨封装失败（仅视频）"
+			sfx = ""
+			engine_mix = false
+			audio_note = " 统一混音不可用，回退旧音轨"
+	if not engine_mix:
+		if not sfx_events.is_empty():
+			sfx = out_path.get_basename() + ".sfx.wav"
+			if not _render_sfx(sfx_events, sfx_muted, start_ms, span, sfx, sfx_head, sfx_slide):
+				sfx = ""
+		if not music.is_empty() or not sfx.is_empty():
+			muxed = out_path.get_basename() + ".mux.mp4"
+			if _mux_audio(temp, music, sfx, muxed, start_ms, span, chart.offset_ms):
+				audio_note = " 含音轨" + ("（含打击音）" if not sfx.is_empty() else "")
+			else:
+				_remove_quietly(muxed)
+				audio_note = " 音轨封装失败（仅视频）"
 	_remove_quietly(sfx)
-	var source := muxed if not muxed.is_empty() and FileAccess.file_exists(muxed) else temp
+	var muxed_ok := not muxed.is_empty() and FileAccess.file_exists(muxed)
+	var source := muxed if muxed_ok else temp
+	# 硬件编码器（以及封装失败、只剩无声视频时）没有 faststart：copy 补一次。
+	# libx264 和 _mux_audio 已经写过，不重复搬运。
+	if not muxed_ok and String(encoder["name"]) != "libx264":
+		var fast := out_path.get_basename() + ".fast.mp4"
+		if _faststart(source, fast):
+			_remove_quietly(source)
+			source = fast
+		else:
+			_remove_quietly(fast)
 	_remove_quietly(out_path)
 	var err := DirAccess.rename_absolute(ProjectSettings.globalize_path(source),
 		ProjectSettings.globalize_path(out_path))
@@ -318,7 +484,7 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 	var actual := _probe_duration(out_path)
 	if actual > 0.0 and absf(actual - expected) > maxf(0.12, 2.0 / float(fps)):
 		finished.emit(out_path, "已导出 %s，但时长 %.2fs ≠ 预期 %.2fs（%s %dx%d@%d%s）" % [
-			out_path.get_file(), actual, expected, String(encoder["name"]), size.x, size.y, fps, audio_note])
+			out_path.get_file(), actual, expected, String(encoder["name"]), out_size.x, out_size.y, fps, audio_note])
 		return
 	# 成绩对不上说明这局回放没从录制起点/同一张谱面重跑，直接写进提示，别让人以为「导出的就是本局」。
 	var mismatch := ""
@@ -331,8 +497,9 @@ func export_chart(chart: Chart, start_ms: float, end_ms: float, out_path: String
 			mismatch = " ⚠ 判定与录制不一致（命中 %d/%d，失误 %d/%d，最大连击 %d/%d）" % [
 				int(judged["hit"]), want_hit, int(judged["miss"]), want_miss,
 				int(judged["combo"]), want_combo]
-	finished.emit(out_path, "已导出 %s（%s %dx%d@%d %.2fs%s%s）" % [
-		out_path.get_file(), String(encoder["name"]), size.x, size.y, fps, expected, audio_note, mismatch])
+	finished.emit(out_path, "已导出 %s（%s · %s %dx%d@%d %.2fs%s%s）" % [
+		out_path.get_file(), String(encoder["name"]), _bin_label(String(encoder["ffmpeg"])),
+		out_size.x, out_size.y, fps, expected, audio_note, mismatch])
 
 
 ## 等一帧画完。窗口被遮挡/最小化时引擎可能不再发 frame_post_draw，
@@ -535,18 +702,6 @@ func _probe_duration(path: String) -> float:
 	return MediaIO.probe_video_duration(ProjectSettings.globalize_path(path))
 
 
-func _smoke_device(encoder_name: String) -> String:
-	var ffmpeg := _ffmpeg()
-	for device in _vaapi_devices():
-		var args: Array = ["-hide_banner", "-loglevel", "error",
-			"-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1:r=10", "-frames:v", "1",
-			"-vaapi_device", device, "-vf", "format=nv12,hwupload", "-c:v", encoder_name,
-			"-qp", "23", "-f", "null", "-"]
-		if OS.execute(ffmpeg, args, [], true, false) == 0:
-			return device
-	return ""
-
-
 func _remove_quietly(path: String) -> void:
 	if FileAccess.file_exists(path):
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
@@ -563,22 +718,168 @@ func _fail(stdin: FileAccess, viewport: SubViewport, playtest: Node, temp: Strin
 	finished.emit("", message)
 
 
+## 导出期间解除帧率上限与垂直同步。返回导出前的状态，结束后恢复。
+func _unlimit_frames() -> Dictionary:
+	var previous := {"max_fps": Engine.max_fps, "vsync": -1}
+	if DisplayServer.get_name() != "headless":
+		previous["vsync"] = DisplayServer.window_get_vsync_mode()
+		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
+	Engine.max_fps = 0
+	return previous
+
+
+## 优先让编辑器按用户设置重设（restore_frame_cap）；没有编辑器时回到导出前的值。
+func _restore_frames(previous: Dictionary) -> void:
+	if restore_frame_cap.is_valid():
+		restore_frame_cap.call()
+		return
+	Engine.max_fps = int(previous.get("max_fps", 0))
+	if DisplayServer.get_name() != "headless" and int(previous.get("vsync", -1)) >= 0:
+		DisplayServer.window_set_vsync_mode(int(previous["vsync"]))
+
+
+## 主线程只入队；队列满就等编码线程消化。帧内容仍由帧号决定，不丢帧。
+func _enqueue_frame(data: PackedByteArray) -> bool:
+	while true:
+		_write_mutex.lock()
+		var full := _write_queue.size() >= WRITE_QUEUE_FRAMES
+		var failed := _write_failed or _cancel
+		_write_mutex.unlock()
+		if failed:
+			return false
+		if not full:
+			break
+		await get_tree().process_frame
+	return _push_frame(data)
+
+
+## 单次入队（不等待）。测试也用它验证写线程本身。
+func _push_frame(data: PackedByteArray) -> bool:
+	_write_mutex.lock()
+	if _write_failed:
+		_write_mutex.unlock()
+		return false
+	_write_queue.append(data)
+	_write_mutex.unlock()
+	_write_sem.post()
+	return true
+
+
+## 写线程：独占 stdin。正常结束会先把队列写完；取消/失败则丢弃剩余帧。
+func _write_loop() -> void:
+	while true:
+		_write_sem.wait()
+		_write_mutex.lock()
+		var abort := _write_abort
+		var empty := _write_queue.is_empty()
+		var stop := _write_stop
+		_write_mutex.unlock()
+		if abort:
+			_write_mutex.lock()
+			_write_queue.clear()
+			_write_mutex.unlock()
+			return
+		if empty:
+			# stop 信号：队列已空且主线程不会再入队。
+			if stop:
+				return
+			continue
+		_write_mutex.lock()
+		var data: PackedByteArray = _write_queue.pop_front()
+		_write_mutex.unlock()
+		if not _write_blocking(data):
+			_write_mutex.lock()
+			_write_failed = true
+			_write_mutex.unlock()
+			return
+		_write_mutex.lock()
+		_written += 1
+		_write_mutex.unlock()
+
+
+func _stop_writer() -> void:
+	_write_mutex.lock()
+	_write_stop = true
+	if _cancel or _write_failed:
+		_write_abort = true
+		_write_queue.clear()
+	_write_mutex.unlock()
+	_write_sem.post()
+	if _writer != null:
+		_writer.wait_to_finish()
+		_writer = null
+	if _stdin != null:
+		_stdin.close()
+		_stdin = null
+
+
+func _get_write_failed() -> bool:
+	_write_mutex.lock()
+	var failed := _write_failed
+	_write_mutex.unlock()
+	return failed
+
+
 ## Godot 的管道写入是非阻塞的：一次丢几 MB 会直接失败（EAGAIN）。
 ## 拆成 4KB 小块重试；只有超过墙钟期限才认定 ffmpeg 死了。
-func _write_frame(stdin: FileAccess, data: PackedByteArray) -> bool:
+## 这一段只在写线程里跑，所以用 delay 而不是 await。
+func _write_blocking(data: PackedByteArray) -> bool:
 	var offset := 0
 	var start := Time.get_ticks_msec()
 	# 4KB 一块不是性能选择：管道一次 store_buffer 只吃下有限字节且返回值不报
 	# 实际写入量，块再大就会悄悄丢帧（实测 256KB 只写进 565KB/2.7MB）。
 	while offset < data.size():
+		if _write_abort:
+			return false
 		var chunk := data.slice(offset, mini(offset + 4096, data.size()))
-		if stdin.store_buffer(chunk):
+		if _stdin.store_buffer(chunk):
 			offset += chunk.size()
 			continue
 		if Time.get_ticks_msec() - start > 30000:
 			return false
-		await get_tree().process_frame
+		# ffmpeg 已经退出（崩溃/被取消）就不必再等满 30 秒。
+		if _write_pid > 0 and not OS.is_process_running(_write_pid):
+			return false
+		OS.delay_usec(1000)
 	return true
+
+
+## 磁盘估算：按每像素 0.08 bit 的 H.264 码率，再给临时文件/封装留 2.5 倍余量。
+## 宁可估高一点也不要中途写满；4K/120fps 几分钟确实能到几个 GB。
+static func _estimate_bytes(total: int, s: Vector2i) -> int:
+	var bits_per_frame := maxf(1.0e6, float(s.x) * float(s.y) * 0.08)
+	return int(float(total) * bits_per_frame / 8.0 * 2.5)
+
+
+## 输出目录的剩余字节；拿不到（或平台不支持）返回 -1，跳过检查。
+func _free_bytes(path: String) -> int:
+	var dir := path.get_base_dir()
+	var out: Array = []
+	if OS.get_name() == "Windows":
+		var ps := "(Get-PSDrive -Name ([IO.Path]::GetPathRoot('%s').TrimEnd('\\'))).Free" % dir.replace("'", "''")
+		if OS.execute("powershell", ["-NoProfile", "-Command", ps], out, true, false) != 0:
+			return -1
+		return int(String(out[0] if not out.is_empty() else "").strip_edges())
+	if OS.execute("df", ["-Pk", dir], out, true, false) != 0:
+		return -1
+	var lines := "\n".join(out).strip_edges().split("\n")
+	if lines.size() < 2:
+		return -1
+	var fields := lines[1].split(" ", false)
+	if fields.size() < 4:
+		return -1
+	return int(fields[3]) * 1024
+
+
+## 硬件编码器没有 faststart：用 -c copy 补一次，不重编码、失败就保留原文件。
+func _faststart(src: String, dst: String) -> bool:
+	var ffmpeg := _ffmpeg()
+	if ffmpeg.is_empty():
+		return false
+	var code := OS.execute(ffmpeg, ["-hide_banner", "-loglevel", "error", "-y",
+		"-i", ProjectSettings.globalize_path(src), "-c", "copy", "-movflags", "+faststart",
+		ProjectSettings.globalize_path(dst)], [], true, false)
+	return code == 0 and FileAccess.file_exists(dst)
 
 
 func cancel() -> void:
@@ -637,14 +938,15 @@ func plan_hits(chart: Chart, events: Array) -> Array:
 	return hits
 
 
-## 0=PERFECT 1=GREAT 2=GOOD 3=MISS/BAD，和试玩窗口一致。
+## 0=PERFECT 1=GREAT 2=GOOD 3=MISS/BAD，档位窗口统一读 JudgeMath。
 static func _tier_for(error: float) -> int:
-	if error <= 65.0:
-		return 0
-	if error <= 115.0:
-		return 1
-	if error <= 170.0:
-		return 2
+	match JudgeMath.tier_for(error):
+		"CRITICAL", "PERFECT":
+			return 0
+		"GREAT":
+			return 1
+		"GOOD":
+			return 2
 	return 3
 
 

@@ -24,6 +24,8 @@ signal flow_changed(down: bool)
 signal stretch_changed(value: float)
 signal audio_import_requested
 signal audio_detect_requested(path: String)
+## 输出设备在运行中发生变化（丢失回退/重新接入/手动切换）。
+signal audio_device_changed(device: String)
 
 var chart: Chart = null
 var chart_path: String = ""
@@ -36,6 +38,8 @@ var audio_latency_ms: float = 0.0
 ## Music / SFX 总线音量（0–100），编辑器「音频」弹窗和试玩设置共用。
 var music_volume: float = 100.0
 var sfx_volume: float = 100.0
+## 暂停菜单/设置弹窗打开时压低 BGM（音量 0.25 + 300Hz 低通）；只对统一混音生效。
+var audio_duck: bool = true
 ## 音符速度倍率：飞行时长 = Chart.NOTE_FALL_MS / flow_scale（和 BPM 无关）。
 var flow_scale: float = 1.0
 var ffmpeg_path: String = "ffmpeg"
@@ -84,10 +88,9 @@ var hud_scale: int = 100
 ## center / corner / off
 var hud_combo_mode: String = "center"
 ## ring / off
-var hud_progress_style: String = "ring"
 ## note / ring_in / ring_out / center / off
 var hud_judge_position: String = "ring_out"
-## 判定字档位筛选：all / below_perfect / below_great / below_good / miss_only
+## 判定字档位筛选：all / below_critical / below_perfect / below_great / below_good / miss_only
 var hud_judge_filter: String = "all"
 ## 100 / 85 / 70
 var hud_opacity: int = 100
@@ -96,6 +99,8 @@ var hud_show_difficulty: bool = true
 var hud_show_percent: bool = false
 var hud_show_time: bool = false
 var hud_show_watermark: bool = false
+## HUD 准度显示：static（最终准确率）/ add（从 0 累加）/ down（从 102 递减）。
+var accuracy_mode: String = "static"
 ## 背景明暗（百分比，100 = 默认观感）：静图和 BGA 共用。
 
 ## 试玩时鼠标左右键是否算 Tap（关掉后移动/滚轮照常）。
@@ -128,7 +133,8 @@ var cursor_scale: float = 1.0
 var frame_cap: String = "120"
 ## 视频导出编码器：auto 按 nvenc → qsv → videotoolbox → vaapi → libx264 探测。
 var video_encoder: String = "auto"
-## 音频缓冲（ms）。Godot 只在启动时读它，改动写进 override.cfg，重启生效。
+## 音频缓冲，按引擎要的毫秒存；设置页按采样数（period）选，旧配置继续读毫秒。
+## Godot 只在启动时读它，改动写进 override.cfg，重启生效。
 var audio_buffer_ms: int = 3
 ## 输出设备名；空 = 跟随系统默认。运行时可切，下次启动恢复。
 var audio_device: String = ""
@@ -154,7 +160,6 @@ var osu_favorites: Array[int] = []
 var selected_notes: Array[int] = []
 var clipboard_notes: Array[Dictionary] = []
 var selected_region_id: int = -1
-var selected_event_id: String = ""
 var selected_shape_id: String = "S0"
 var selected_segment_index: int = -1
 var selected_view_index: int = -1
@@ -189,6 +194,13 @@ var _live_change_pending: bool = false
 var _ring_live_pending: bool = false
 ## 环工作区打开时，被盖住的检查器不用跟着重建。
 var ring_editor_open: bool = false
+## 拖音符时 preview 不重建 1 万音符排序缓存，改用线性窗口扫描；松手后一次重建。
+var note_drag_active: bool = false
+## 本次 live 变更实际改动过的音符（拖动时只有几颗）。preview 只修补这几颗，
+## 不必让 1 万音符的排序/路径/双押缓存整表失效。
+var live_moved_notes: Array[Note] = []
+## 有一次 live 变更没报告改动音符（区域拖动、检查器），preview 退回整表失效。
+var live_change_full: bool = false
 var _validation_pending: bool = false
 var _validation_timer: float = 0.0
 var _validated_chart: Chart
@@ -202,6 +214,11 @@ var _job_version: int = -1
 var _commands_since_autosave: int = 0
 var _autosave_timer: Timer
 var _settings_save_timer: Timer
+## 运行时设备轮询：设备丢失时自动退回 Default，保存的设备重新出现时自动恢复。
+var _audio_poll: Timer = null
+var _audio_device_list: PackedStringArray = PackedStringArray()
+var _audio_device_lost: bool = false
+var _audio_device_attempt: String = ""
 
 ## ── 转谱窗口 ─────────────────────────────────────────────────────────────
 ## 导入（osu / 舞萌）不再覆盖当前谱面：另开一个窗口，窗口顶部能切难度。
@@ -231,6 +248,7 @@ var active_tab: int = -1
 func _ready() -> void:
 	_load_settings()
 	_apply_saved_audio_device()
+	_start_audio_device_poll()
 	_autosave_timer = Timer.new()
 	_autosave_timer.wait_time = 60.0
 	_autosave_timer.autostart = true
@@ -404,6 +422,7 @@ func open_import_source(source: String, star_hints: Dictionary = {}) -> bool:
 	# 先把所有转好的谱面落盘成一个难度套组文件，再切第一个进去。
 	set_path = import_set_target(source)
 	ChartIO.save_set(set_path, difficulties, String((difficulties[0].get("chart") as Chart).metadata.get("title", "")), source)
+	dirty = false
 	import_set_changed.emit()
 	return switch_difficulty(0)
 
@@ -426,7 +445,11 @@ func import_set_target(source: String) -> String:
 
 ## 打开一个谱面工程文件夹（包含 main.json / chartN.json）。
 func open_project(path: String) -> bool:
-	var loaded := ChartIO.load_project(path)
+	return apply_project(path, ChartIO.load_project(path))
+
+
+## 应用已经解析好的工程结果；主线程只做切换与素材准备。
+func apply_project(path: String, loaded: Dictionary) -> bool:
 	if not bool(loaded.get("ok", false)):
 		notice.emit("打开谱面工程失败：%s" % String(loaded.get("error", "")), "error")
 		return false
@@ -436,13 +459,18 @@ func open_project(path: String) -> bool:
 	difficulty_index = 0
 	set_path = String(loaded.get("main_path", ChartIO.project_main_path(path)))
 	import_source = String(loaded.get("source", ""))
+	dirty = false
 	import_set_changed.emit()
 	return switch_difficulty(0)
 
 
 ## 打开一个难度套组文件（.set.json）。
 func open_set_file(path: String) -> bool:
-	var loaded := ChartIO.load_set(path)
+	return apply_set_file(path, ChartIO.load_set(path))
+
+
+## 应用已经解析好的套组结果。
+func apply_set_file(path: String, loaded: Dictionary) -> bool:
 	if not bool(loaded.get("ok", false)):
 		notice.emit("打开难度套组失败：%s" % String(loaded.get("error", "")), "error")
 		return false
@@ -452,6 +480,7 @@ func open_set_file(path: String) -> bool:
 	difficulty_index = 0
 	set_path = path
 	import_source = String(loaded.get("source", ""))
+	dirty = false
 	import_set_changed.emit()
 	if not switch_difficulty(0):
 		return false
@@ -502,7 +531,7 @@ func switch_difficulty(index: int) -> bool:
 	var keep_path := set_path if not set_path.is_empty() else chart_path
 	var keep_source := source_path
 	_switching_difficulty = true
-	set_chart(target, keep_path, false)
+	set_chart(target, keep_path, dirty)
 	_switching_difficulty = false
 	# 谱面包没有 chart_path/set_path：切难度时别把来源路径洗掉。
 	source_path = keep_source
@@ -532,6 +561,7 @@ func _append_difficulty(copy: Chart, name: String) -> int:
 	switch_difficulty(difficulty_index)
 	difficulties_changed.emit()
 	import_set_changed.emit()
+	_mark_document_dirty()
 	return difficulty_index
 
 
@@ -576,6 +606,7 @@ func rename_difficulty(index: int, name: String) -> bool:
 		target.metadata["version"] = clean
 	difficulties_changed.emit()
 	import_set_changed.emit()
+	_mark_document_dirty()
 	if index == difficulty_index and target != null:
 		_update_window_title()
 	return true
@@ -587,6 +618,7 @@ func set_difficulty_stars(index: int, stars: float) -> bool:
 	(difficulties[index] as Dictionary)["stars"] = snappedf(stars, 0.01)
 	difficulties_changed.emit()
 	import_set_changed.emit()
+	_mark_document_dirty()
 	return true
 
 
@@ -602,6 +634,7 @@ func move_difficulty(index: int, delta: int) -> bool:
 		difficulty_index = target
 	difficulties_changed.emit()
 	import_set_changed.emit()
+	_mark_document_dirty()
 	return true
 
 
@@ -611,7 +644,18 @@ func remove_difficulty(index: int) -> bool:
 	difficulties.remove_at(index)
 	difficulty_index = clampi(difficulty_index, 0, difficulties.size() - 1)
 	switch_difficulty(difficulty_index)
+	_mark_document_dirty()
 	return true
+
+
+func _mark_document_dirty() -> void:
+	dirty = true
+	_commands_since_autosave += 1
+	save_state_changed.emit()
+	status_changed.emit()
+	tabs_changed.emit()
+	if _commands_since_autosave >= 20:
+		autosave()
 
 
 func clear_difficulties() -> void:
@@ -728,12 +772,10 @@ func _load_settings() -> void:
 			hud_scale = hud_scale if hud_scale in [80, 100, 120] else 100
 			var combo_mode := String(data.get("hud_combo_mode", hud_combo_mode))
 			hud_combo_mode = combo_mode if combo_mode in ["center", "corner", "off"] else "center"
-			var progress_style := String(data.get("hud_progress_style", hud_progress_style))
-			hud_progress_style = progress_style if progress_style in ["ring", "off"] else "ring"
 			var judge_pos := String(data.get("hud_judge_position", hud_judge_position))
 			hud_judge_position = judge_pos if judge_pos in ["note", "ring_in", "ring_out", "center", "off"] else "ring_out"
 			var judge_filter := String(data.get("hud_judge_filter", hud_judge_filter))
-			hud_judge_filter = judge_filter if judge_filter in ["all", "below_perfect", "below_great", "below_good", "miss_only"] else "all"
+			hud_judge_filter = judge_filter if judge_filter in ["all", "below_critical", "below_perfect", "below_great", "below_good", "miss_only"] else "all"
 			hud_opacity = int(data.get("hud_opacity", hud_opacity))
 			hud_opacity = hud_opacity if hud_opacity in [100, 85, 70] else 100
 			hud_show_title = bool(data.get("hud_show_title", hud_show_title))
@@ -741,6 +783,8 @@ func _load_settings() -> void:
 			hud_show_percent = bool(data.get("hud_show_percent", hud_show_percent))
 			hud_show_time = bool(data.get("hud_show_time", hud_show_time))
 			hud_show_watermark = bool(data.get("hud_show_watermark", hud_show_watermark))
+			var acc_mode := String(data.get("accuracy_mode", accuracy_mode))
+			accuracy_mode = acc_mode if acc_mode in ["static", "add", "down"] else "static"
 			mouse_keys = bool(data.get("mouse_keys", mouse_keys))
 			show_storyboard = bool(data.get("show_storyboard", show_storyboard))
 			show_storyboard_background = bool(data.get("show_storyboard_background", show_storyboard_background))
@@ -768,6 +812,7 @@ func _load_settings() -> void:
 			audio_latency_ms = clampf(float(data.get("audio_latency_ms", audio_latency_ms)), 0.0, 250.0)
 			music_volume = clampf(float(data.get("music_volume", music_volume)), 0.0, 100.0)
 			sfx_volume = clampf(float(data.get("sfx_volume", sfx_volume)), 0.0, 100.0)
+			audio_duck = bool(data.get("audio_duck", audio_duck))
 			dynamic_offset = bool(data.get("dynamic_offset", dynamic_offset))
 			reduce_motion = bool(data.get("reduce_motion", reduce_motion))
 			# 视图状态：方向 / 纵向拉伸 / HUD 开关以前只活在内存里，重启就回默认。
@@ -810,7 +855,6 @@ func hud_options() -> Dictionary:
 	return {
 		"scale": hud_scale,
 		"combo_mode": hud_combo_mode,
-		"progress_style": hud_progress_style,
 		"judge_position": hud_judge_position,
 		"judge_filter": hud_judge_filter,
 		"opacity": hud_opacity,
@@ -960,14 +1004,43 @@ static func write_buffer_override(path: String, ms: int, backend: String = "") -
 	return config.save(path) == OK
 
 
-func set_audio_buffer(ms: int) -> void:
-	audio_buffer_ms = clampi(ms, 1, 40)
+## 引擎把 output_latency(ms) 量化成 2 的幂的采样数当 device period，平局取大。
+## 旧配置只存毫秒，也要用这个函数换算成用户能看到的采样数。
+static func period_frames(ms: int, rate: int) -> int:
+	var target := maxf(1.0, float(ms) * float(maxi(rate, 1)) / 1000.0)
+	var lower := 1
+	while lower * 2 <= target:
+		lower *= 2
+	var upper := lower * 2
+	return upper if target - float(lower) >= float(upper) - target else lower
+
+
+## 采样数 → 引擎要的 output_latency 毫秒；引擎下限 1ms，仓库上限 40ms。
+static func buffer_ms_for_frames(frames: int, rate: int) -> int:
+	return clampi(int(round(float(frames) * 1000.0 / float(maxi(rate, 1)))), 1, 40)
+
+
+## playback buffer 是 period 的固定倍数（引擎硬编码）：PulseAudio 4、ALSA 2、其余 1。
+static func buffer_queue_multiplier(driver: String) -> int:
+	match driver:
+		"PulseAudio":
+			return 4
+		"ALSA":
+			return 2
+	return 1
+
+
+## 设置里按采样数选；写盘仍是毫秒，重启生效。
+func set_audio_buffer_frames(frames: int) -> void:
+	var rate := maxi(AudioServer.get_mix_rate(), 8000)
+	audio_buffer_ms = buffer_ms_for_frames(frames, rate)
 	save_settings()
 	if not write_buffer_override(audio_override_path(), audio_buffer_ms, audio_backend):
 		notice.emit("写入 override.cfg 失败，音频缓冲没改", "error")
 		return
-	var running := int(ProjectSettings.get_setting("audio/driver/output_latency", 15))
-	notice.emit("音频缓冲 %dms（重启后生效，当前 %dms）" % [audio_buffer_ms, running], "info")
+	var effective := period_frames(audio_buffer_ms, rate)
+	var running := period_frames(int(ProjectSettings.get_setting("audio/driver/output_latency", 15)), rate)
+	notice.emit("音频缓冲 %d 帧（%dms，重启后生效；当前 %d 帧）" % [effective, audio_buffer_ms, running], "info")
 
 
 ## Linux 换后端：PulseAudio（PipeWire 兼容层）或 ALSA 直连；写入 override.cfg 后重启。
@@ -985,10 +1058,66 @@ static func pick_audio_device(saved: String, devices: PackedStringArray) -> Stri
 	return saved if saved != "" and devices.has(saved) else "Default"
 
 
+## 设备轮询的纯判定："" = 跟随系统默认/未知，present = 保存的设备还在，missing = 已断开。
+static func audio_device_state(saved: String, devices: PackedStringArray) -> String:
+	if saved.is_empty() or saved == "Default" or devices.is_empty():
+		return ""
+	return "present" if devices.has(saved) else "missing"
+
+
+func _start_audio_device_poll() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	_audio_device_list = AudioServer.get_output_device_list()
+	_audio_poll = Timer.new()
+	_audio_poll.wait_time = 1.5
+	_audio_poll.autostart = true
+	_audio_poll.timeout.connect(_poll_audio_device)
+	add_child(_audio_poll)
+
+
+func _poll_audio_device() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	# 跟随系统默认时不需要枚举；驱动自己会跟随默认端点。
+	if audio_device.is_empty() or audio_device == "Default":
+		return
+	var devices := AudioServer.get_output_device_list()
+	if devices.is_empty():
+		return
+	_audio_device_list = devices
+	match audio_device_state(audio_device, devices):
+		"present":
+			var actual := AudioServer.get_output_device()
+			if _audio_device_lost:
+				# 恢复：就算后端已经自己切回来了，也要让 AudioClock 重新采样延迟。
+				_audio_device_lost = false
+				if actual != audio_device:
+					AudioServer.set_output_device(audio_device)
+				audio_device_changed.emit(audio_device)
+				notice.emit("音频设备已恢复：%s" % audio_device, "info")
+			elif actual != audio_device and _audio_device_attempt != audio_device:
+				_audio_device_attempt = audio_device
+				AudioServer.set_output_device(audio_device)
+				if AudioServer.get_output_device() == audio_device:
+					audio_device_changed.emit(audio_device)
+		"missing":
+			if not _audio_device_lost:
+				_audio_device_lost = true
+				_audio_device_attempt = ""
+				if AudioServer.get_output_device() != "Default":
+					AudioServer.set_output_device("Default")
+				audio_device_changed.emit("Default")
+				notice.emit("音频设备 %s 已断开，已切换到系统默认输出。" % audio_device, "warning")
+
+
 func apply_audio_device(name: String) -> void:
 	audio_device = name
+	_audio_device_lost = false
+	_audio_device_attempt = ""
 	save_settings()
 	AudioServer.set_output_device(pick_audio_device(name, AudioServer.get_output_device_list()))
+	audio_device_changed.emit(AudioServer.get_output_device())
 	notice.emit("音频输出：%s" % AudioServer.get_output_device(), "info")
 
 
@@ -998,18 +1127,25 @@ func _apply_saved_audio_device() -> void:
 	AudioServer.set_output_device(pick_audio_device(audio_device, AudioServer.get_output_device_list()))
 
 
-## 时钟用的输出延迟。手动值优先；驱动报 0（ALSA）时用请求缓冲兜底，
-## 否则时钟完全不扣延迟，音符会比声音早到。
-static func latency_sec(driver_sec: float, override_ms: float, buffer_ms: int) -> float:
+## 时钟用的输出延迟。手动值优先；只有驱动完全没报（ALSA 报 0）时才波浪底。
+## 非 0 的驱动值一律信：Windows/WASAPI 报的是可信的几十 ms，PulseAudio 在
+## PipeWire 上会报 ~0.01ms（虽小但比按队列推算的 10.67ms 更接近真实）。
+## 2026-12-09：曾按「低于队列 3/4 就用 period × 队列倍数」，结果 PipeWire 上
+## 整体偏早 ~10ms（last_bias -18.9），已改成只在零报告时兜底。
+static func latency_sec(driver_sec: float, override_ms: float, fallback_sec: float) -> float:
 	if override_ms > 0.0:
 		return clampf(override_ms / 1000.0, 0.0, 0.25)
 	if driver_sec > 0.0:
 		return clampf(driver_sec, 0.0, 0.25)
-	return clampf(float(buffer_ms) / 1000.0, 0.0, 0.25)
+	return clampf(fallback_sec, 0.0, 0.25)
 
 
 func effective_latency_sec() -> float:
-	return latency_sec(AudioServer.get_output_latency(), audio_latency_ms, audio_buffer_ms)
+	var rate := maxf(1.0, AudioServer.get_mix_rate())
+	# period 有 128 帧下限；ALSA 队列 2 份，Windows/其它 1 份。
+	var frames := float(maxi(period_frames(audio_buffer_ms, int(rate)), 128))
+	var fallback := frames * float(buffer_queue_multiplier(AudioServer.get_driver_name())) / rate
+	return latency_sec(AudioServer.get_output_latency(), audio_latency_ms, fallback)
 
 
 ## 滑条这类高频改动不要每帧写盘：攒 0.4 秒写一次，退出时补写。
@@ -1024,12 +1160,12 @@ func queue_save_settings() -> void:
 
 
 func save_settings() -> void:
-	var data := {"settings_version": 1, "path_wait_indicator": path_wait_indicator, "note_skin": note_skin, "show_perfect_fx": show_perfect_fx, "show_timing_detail": show_timing_detail, "show_track_particles": show_track_particles, "mute_hit_sfx": mute_hit_sfx, "hit_sfx_custom_head": hit_sfx_custom_head, "path_sfx_custom": path_sfx_custom, "ffmpeg": ffmpeg_path, "frame_cap": frame_cap, "video_encoder": video_encoder, "audio_buffer_ms": audio_buffer_ms, "audio_device": audio_device, "audio_backend": audio_backend, "playtest_offset_ms": playtest_offset_ms, "audio_latency_ms": audio_latency_ms, "music_volume": music_volume, "sfx_volume": sfx_volume, "dynamic_offset": dynamic_offset, "reduce_motion": reduce_motion, "playtest_auto": playtest_auto, "playtest_mirror": playtest_mirror, "playback_scroll": playback_scroll, "background_brightness": background_brightness, "mouse_tilt": mouse_tilt, "startup_tabs": startup_tabs, "osu_favorites": osu_favorites, "last_bias_ms": last_bias_ms, "cursor_scale": cursor_scale, "flow_scale": flow_scale, "aa_2d_level": aa_2d_level, "msaa_3d_level": msaa_3d_level, "ring_pad_rect": ring_pad_rect, "angle_divisions": angle_divisions, "note_detail_fine": note_detail_fine, "note_glow": note_glow, "track_glow": track_glow, "path_style": path_style, "bpm_lock_ms": bpm_lock_ms, "cursor_trail": cursor_trail, "fx_budget": fx_budget, "ring_3d_scale": ring_3d_scale, "bar_lines": bar_lines, "quality_preset": quality_preset, "auto_quality_preset": auto_quality_preset, "auto_quality_measured": auto_quality_measured, "renderer_mode": renderer_mode,
-		"hud_scale": hud_scale, "hud_combo_mode": hud_combo_mode, "hud_progress_style": hud_progress_style,
+	var data := {"settings_version": 1, "path_wait_indicator": path_wait_indicator, "note_skin": note_skin, "show_perfect_fx": show_perfect_fx, "show_timing_detail": show_timing_detail, "show_track_particles": show_track_particles, "mute_hit_sfx": mute_hit_sfx, "hit_sfx_custom_head": hit_sfx_custom_head, "path_sfx_custom": path_sfx_custom, "ffmpeg": ffmpeg_path, "frame_cap": frame_cap, "video_encoder": video_encoder, "audio_buffer_ms": audio_buffer_ms, "audio_device": audio_device, "audio_backend": audio_backend, "playtest_offset_ms": playtest_offset_ms, "audio_latency_ms": audio_latency_ms, "music_volume": music_volume, "sfx_volume": sfx_volume, "audio_duck": audio_duck, "dynamic_offset": dynamic_offset, "reduce_motion": reduce_motion, "playtest_auto": playtest_auto, "playtest_mirror": playtest_mirror, "playback_scroll": playback_scroll, "background_brightness": background_brightness, "mouse_tilt": mouse_tilt, "startup_tabs": startup_tabs, "osu_favorites": osu_favorites, "last_bias_ms": last_bias_ms, "cursor_scale": cursor_scale, "flow_scale": flow_scale, "aa_2d_level": aa_2d_level, "msaa_3d_level": msaa_3d_level, "ring_pad_rect": ring_pad_rect, "angle_divisions": angle_divisions, "note_detail_fine": note_detail_fine, "note_glow": note_glow, "track_glow": track_glow, "path_style": path_style, "bpm_lock_ms": bpm_lock_ms, "cursor_trail": cursor_trail, "fx_budget": fx_budget, "ring_3d_scale": ring_3d_scale, "bar_lines": bar_lines, "quality_preset": quality_preset, "auto_quality_preset": auto_quality_preset, "auto_quality_measured": auto_quality_measured, "renderer_mode": renderer_mode,
+		"hud_scale": hud_scale, "hud_combo_mode": hud_combo_mode,
 		"hud_judge_position": hud_judge_position, "hud_judge_filter": hud_judge_filter, "hud_opacity": hud_opacity,
 		"hud_show_title": hud_show_title, "hud_show_difficulty": hud_show_difficulty,
 		"hud_show_percent": hud_show_percent, "hud_show_time": hud_show_time,
-		"hud_show_watermark": hud_show_watermark,
+		"hud_show_watermark": hud_show_watermark, "accuracy_mode": accuracy_mode,
 		"mouse_keys": mouse_keys, "use_3d_ring": use_3d_ring,
 		"flow_down": time_flows_down, "vertical_stretch": vertical_stretch, "hud_visible": hud_visible,
 		"show_storyboard": show_storyboard, "show_storyboard_background": show_storyboard_background,
@@ -1107,6 +1243,7 @@ func _store_custom_sfx(source: String, prefix: String = "") -> String:
 
 func set_chart(new_chart: Chart, path: String = "", mark_dirty: bool = false) -> void:
 	_live_change_pending = false
+	note_drag_active = false
 	# 打开别的谱面（不是难度组内部切换）时，旧的难度组作废。
 	if not _switching_difficulty:
 		set_path = ""
@@ -1123,8 +1260,11 @@ func set_chart(new_chart: Chart, path: String = "", mark_dirty: bool = false) ->
 	playhead_beat = 0.0
 	undo.clear()
 	selected_notes.clear()
+	# 打开/切换难度时旧结果不属于新谱面，先清空，等后台校验回来再填检查页。
+	_validated_chart = null
+	_validated_version = -1
+	_validation_result = []
 	selected_region_id = -1
-	selected_event_id = ""
 	selected_shape_id = chart.default_shape_id if chart != null else "S0"
 	selected_segment_index = -1
 	selected_view_index = -1
@@ -1196,7 +1336,23 @@ func restore_snapshot(data: Dictionary) -> void:
 	if restored == null:
 		notice.emit("撤销失败：%s" % ChartIO.last_error, "error")
 		return
+	var previous := chart
+	restored.project_dir = previous.project_dir if previous != null else ""
+	restored.project_main_path = previous.project_main_path if previous != null else ""
 	chart = restored
+	# 难度套组与当前标签都持有旧 Chart 引用：不同步替换的话保存/切难度会写回撤销前的内容。
+	for entry in difficulties:
+		if entry.get("chart") == previous:
+			entry["chart"] = restored
+	if active_tab >= 0 and active_tab < tabs.size():
+		var tab: DocTab = tabs[active_tab]
+		if tab.chart == previous:
+			tab.chart = restored
+		for entry in tab.difficulties:
+			if entry.get("chart") == previous:
+				entry["chart"] = restored
+		tab.undo = undo
+	invalidate_snapshot_cache()
 	_prune_selection()
 	chart_changed.emit()
 	selection_changed.emit()
@@ -1322,13 +1478,22 @@ func _after_change(ring_only: bool = false) -> void:
 		autosave()
 
 
-func touch_chart() -> void:
+func touch_chart(moved: Array = []) -> void:
 	## Emit live updates during a drag; the undo entry is recorded on finish_edit().
 	# Mouse input may arrive several times per rendered frame. Full validation
 	# belongs to the committed edit, not to every intermediate mouse position.
 	_live_change_pending = true
+	if moved.is_empty():
+		live_change_full = true
+	else:
+		for note in moved:
+			if note is Note and not live_moved_notes.has(note):
+				live_moved_notes.append(note)
 	if chart != null:
-		chart.mark_dirty()
+		if moved.is_empty():
+			chart.mark_dirty()
+		else:
+			chart.mark_note_live(moved)
 
 
 ## 拖形状/镜头帧：只标形状脏，音符排序/路径缓存保持有效。
@@ -1348,6 +1513,8 @@ func _flush_live_change() -> void:
 		ring_live_changed.emit()
 	else:
 		chart_live_changed.emit()
+	live_moved_notes.clear()
+	live_change_full = false
 	status_changed.emit()
 
 
@@ -1356,9 +1523,16 @@ func _flush_live_change() -> void:
 var mouse_poll_hz: int = 0
 var _poll_events: int = 0
 var _poll_since_usec: int = 0
+## 最近一次输入的时刻：自动保存的快照拷贝避开连续操作。
+var _last_activity_ms: int = 0
+const IDLE_BEFORE_AUTOSAVE_MS := 500
+## 快照拷贝每帧的预算。1 万音符完整快照约 70ms、仅校验约 49ms；
+## 按 250µs 切片后单帧额外开销约 0.25ms，落在噪声里。
+const CHART_COPY_SLICE_USEC := 250
 
 
 func _input(event: InputEvent) -> void:
+	_last_activity_ms = Time.get_ticks_msec()
 	if event is InputEventMouseMotion:
 		var now := Time.get_ticks_usec()
 		if _poll_since_usec == 0:
@@ -1381,20 +1555,26 @@ func _process(delta: float) -> void:
 	var validate: bool = _validation_pending and _validation_timer <= 0.0
 	var save: bool = _autosave_pending and dirty
 	if validate or save:
+		# 自动保存可以等用户停手：1 万音符的快照要分几十帧拷，别插在连续操作里。
+		# 校验不推迟——试玩按钮最多等 8 秒就退回同步校验。
+		if not validate and Time.get_ticks_msec() - _last_activity_ms < IDLE_BEFORE_AUTOSAVE_MS:
+			return
 		_begin_chart_work(validate, save)
 
 
 func _begin_chart_work(validate: bool, save: bool) -> void:
 	var source: Chart = chart
 	var version: int = source.version
+	var saving: bool = save and dirty
 	_chart_copying = true
-	var detached: Chart = await _copy_chart_for_worker(source, version)
+	# 仅校验时只需拷贝 Validator 会读的字段；同时要自动保存时才拷贝完整音符。
+	var detached: Chart = await _copy_chart_for_worker(source, version, not saving)
 	_chart_copying = false
 	if detached == null:
 		return
 	var target: String = ""
-	if save and dirty:
-		target = "user://autosave_import.json" if child_window else "user://autosave.json"
+	if saving:
+		target = autosave_path()
 		_autosave_pending = false
 	if validate:
 		_validation_pending = false
@@ -1413,32 +1593,49 @@ func _begin_chart_work(validate: bool, save: bool) -> void:
 		if validate:
 			# Thread creation can fail under system pressure. Keep validation
 			# available for the explicit playtest request.
-			_accept_chart_validation(source, version, Validator.validate(detached))
+			_accept_chart_validation(source, version, Validator.validate(detached, true))
 
 
-func _copy_chart_for_worker(source: Chart, version: int) -> Chart:
+func _copy_chart_for_worker(source: Chart, version: int, validation_only: bool = false) -> Chart:
 	# Copy raw fields so validation sees the exact draft, including invalid values
 	# and legacy data that would be normalized by a file round-trip.
-	var fields: Dictionary = inst_to_dict(source)
-	for key: Variant in fields.keys():
-		if String(key).begins_with("_"):
-			fields.erase(key)
-	var copy: Chart = dict_to_inst(fields)
+	var copy := Chart.new()
+	copy.format_version = source.format_version
+	copy.audio_path = source.audio_path
+	copy.video_path = source.video_path
+	copy.video_offset_ms = source.video_offset_ms
+	copy.video_fps = source.video_fps
+	copy.video_opacity = source.video_opacity
+	copy.offset_ms = source.offset_ms
+	copy.difficulty = source.difficulty
 	copy.metadata = source.metadata.duplicate(true)
-	copy.editor = source.editor.duplicate(true)
-	copy.palette = source.palette.duplicate(true)
-	copy.shape_keys = source.shape_keys.duplicate(true)
-	copy.load_warnings = source.load_warnings.duplicate()
 	copy.timing = TimingMap.new()
 	copy.timing.offset_ms = source.timing.offset_ms
-	copy.timing.points.clear()
+	copy.default_shape_id = source.default_shape_id
 	copy.shapes = {}
-	copy.notes = []
 	copy.events = []
+	copy.shape_keys = source.shape_keys.duplicate(true)
+	copy.load_warnings = source.load_warnings.duplicate()
 	copy.view_states = []
 	copy.regions = []
+	copy.notes = []
+	copy.project_dir = source.project_dir
+	copy.project_main_path = source.project_main_path
+	copy.version = source.version
+	copy.note_version = source.note_version
+	copy.ring_version = source.ring_version
+	copy.commands = source.commands
+	copy.editor = source.editor.duplicate(true)
+	copy.palette = source.palette.duplicate(true)
+	copy.groups = source.groups
+	copy.current_group = source.current_group
+	copy.group_bpm_points = source.group_bpm_points
+	copy.timing.points.clear()
 	for point in source.timing.points:
 		copy.timing.points.append(TimingPoint.new(point.beat, point.bpm, point.beats_per_bar))
+	copy.timing.signatures.clear()
+	for signature in source.timing.signatures:
+		copy.timing.signatures.append(TimeSignature.new(signature.beat, signature.numerator, signature.denominator))
 	for key: Variant in source.shapes:
 		var shape: BoundaryShape = source.shapes[key] as BoundaryShape
 		if shape == null:
@@ -1456,18 +1653,83 @@ func _copy_chart_for_worker(source: Chart, version: int) -> Chart:
 		copy.view_states.append(dict_to_inst(inst_to_dict(state)))
 	for region in source.regions:
 		copy.regions.append(dict_to_inst(inst_to_dict(region)))
+	var source_notes: Array[Note] = source.notes
+	copy.notes.resize(source_notes.size())
+	var in_tree: bool = is_inside_tree()
 	var slice_start: int = Time.get_ticks_usec()
-	for note in source.notes:
-		var data: Dictionary = inst_to_dict(note)
-		data[&"path_gaps"] = note.path_gaps.duplicate(true)
-		data[&"trace_pts"] = note.trace_pts.duplicate(true)
-		data[&"visual_pts"] = note.visual_pts.duplicate(true)
-		copy.notes.append(dict_to_inst(data))
-		if is_inside_tree() and Time.get_ticks_usec() - slice_start >= 1800:
+	for index in source_notes.size():
+		copy.notes[index] = _copy_note_for_worker(source_notes[index], validation_only)
+		if in_tree and Time.get_ticks_usec() - slice_start >= CHART_COPY_SLICE_USEC:
 			await get_tree().process_frame
 			if chart != source or source.version != version:
 				return null
 			slice_start = Time.get_ticks_usec()
+	return copy
+
+
+func _copy_note_for_worker(source: Note, validation_only: bool = false) -> Note:
+	# Validator.validate() 及其 Chart/JudgeMath 辅助函数会读取的字段；
+	# 保持清单精确，未列出的字段在副本里保持默认值。
+	var copy := Note.new()
+	copy.id = source.id
+	copy.type = source.type
+	copy.beat = source.beat
+	copy.angle = source.angle
+	copy.width = source.width
+	copy.sized = source.sized
+	copy.size_ratio = source.size_ratio
+	copy.end_beat = source.end_beat
+	copy.tail_angle = source.tail_angle
+	copy.tail_width = source.tail_width
+	copy.tolerance = source.tolerance
+	copy.samples_per_beat = source.samples_per_beat
+	copy.radius = source.radius
+	copy.space = source.space
+	if not source.trace_pts.is_empty():
+		copy.trace_pts = source.trace_pts.duplicate(true)
+	copy.enabled = source.enabled
+	copy.group_id = source.group_id
+	copy.pair_id = source.pair_id
+	if validation_only:
+		return copy
+	copy.wait_beat = source.wait_beat
+	copy.hold = source.hold
+	copy.path_speed = source.path_speed
+	copy.path_style = source.path_style
+	if not source.path_gaps.is_empty():
+		copy.path_gaps = source.path_gaps.duplicate(true)
+	if not source.visual_pts.is_empty():
+		copy.visual_pts = source.visual_pts.duplicate(true)
+	copy.path_centrifuge = source.path_centrifuge
+	copy.path_axis = source.path_axis
+	copy.path_controls_set = source.path_controls_set
+	copy.path_head_local = source.path_head_local
+	copy.path_part = source.path_part
+	copy.path_prev_id = source.path_prev_id
+	copy.path_next_id = source.path_next_id
+	copy.path_chain = source.path_chain
+	copy.path_legacy = source.path_legacy
+	copy.anchor_pair = source.anchor_pair
+	copy.color = source.color
+	copy.local_id = source.local_id
+	copy.has_custom_color = source.has_custom_color
+	copy.custom_color = source.custom_color
+	copy.has_trail_color = source.has_trail_color
+	copy.trail_color = source.trail_color
+	copy.show_trail = source.show_trail
+	copy.path_custom_shape = source.path_custom_shape
+	copy.lock = source.lock
+	copy.seek_orien = source.seek_orien
+	copy.seek_pending = source.seek_pending
+	copy.bell_radius = source.bell_radius
+	copy.hs = source.hs
+	copy.sv = source.sv
+	copy.head_speed = source.head_speed
+	copy.spawn = source.spawn
+	copy.bounce = source.bounce
+	copy.bounce_dir = source.bounce_dir
+	copy.touch_start = source.touch_start
+	copy.touch_end = source.touch_end
 	return copy
 
 
@@ -1477,7 +1739,7 @@ static func _run_chart_work(input: Array[Chart], validate: bool, target: String)
 	if not target.is_empty():
 		result["save"] = ChartIO.write_chart_text(target, ChartIO.to_json(detached))
 	if validate:
-		result["validation"] = Validator.validate(detached)
+		result["validation"] = Validator.validate(detached, true)
 	return result
 
 
@@ -1522,6 +1784,8 @@ func undo_chart() -> void:
 	var current := snapshot()
 	restore_snapshot(undo.undo(current))
 	dirty = true
+	save_state_changed.emit()
+	status_changed.emit()
 
 
 func redo_chart() -> void:
@@ -1530,6 +1794,8 @@ func redo_chart() -> void:
 	var current := snapshot()
 	restore_snapshot(undo.redo(current))
 	dirty = true
+	save_state_changed.emit()
+	status_changed.emit()
 
 
 func save_chart() -> bool:
@@ -1539,11 +1805,39 @@ func save_chart() -> bool:
 	if target.is_empty():
 		notice.emit("请先另存为（Ctrl+Shift+S）", "warning")
 		return false
-	# 旧的单文件 / .set.json 只读；规范入口是工程文件夹里的 set.json。
+	# 旧的单文件 / 用户 .set.json 只读；转谱阶段生成的 user://sets/*.set.json 要能原位更新。
+	if target.to_lower().ends_with(".set.json") and target.begins_with("user://sets/") \
+			and not ChartIO.is_project_path(target):
+		return _write_staged_import_set(target)
 	if FileAccess.file_exists(target) and not ChartIO.is_project_path(target):
 		notice.emit("这个文件是旧格式，请用「另存为」转成 .tmc 工程文件夹。", "warning")
 		return false
 	return _write_project(ChartIO.project_dir_for(target))
+
+
+## 转谱窗口的临时套组：是导入素材转码/裁剪后要写回的源文件，不复制工程素材。
+func _write_staged_import_set(path: String) -> bool:
+	if chart == null:
+		return false
+	chart.offset_ms = chart.timing.offset_ms
+	var entries: Array = difficulties
+	if entries.is_empty():
+		entries = [{"name": String(chart.metadata.get("version", chart.difficulty)), "stars": -1.0, "chart": chart}]
+	var first: Chart = (entries[0] as Dictionary).get("chart", chart)
+	var title := String(first.metadata.get("title", "")) if first != null else ""
+	var err := ChartIO.save_set(path, entries, title, import_source)
+	if err != OK:
+		notice.emit("保存失败：%s" % ChartIO.last_error, "error")
+		return false
+	set_path = path
+	chart_path = path
+	source_path = path
+	dirty = false
+	_commands_since_autosave = 0
+	save_state_changed.emit()
+	status_changed.emit()
+	notice.emit("已保存 %s" % path.get_file(), "info")
+	return true
 
 
 ## 所有保存都走这里：把当前难度组写进工程文件夹（set.json + audio/ + cover/）。
@@ -1617,7 +1911,11 @@ func load_chart(path: String) -> bool:
 
 ## .tmc / .lbp 包：单个 zip（谱面 JSON + 音频/曲绘/视频/故事板）；导出自难度组时带回整组。
 func _open_package(path: String) -> bool:
-	var pack := LBPIO.read_package(path)
+	return apply_package(path, LBPIO.read_package(path))
+
+
+## 应用已经解析好的包结果；素材已由调用方在主线程解包。
+func apply_package(path: String, pack: Dictionary) -> bool:
 	if pack.is_empty():
 		notice.emit("打开失败：%s" % LBPIO.last_error, "error")
 		return false
@@ -1628,6 +1926,7 @@ func _open_package(path: String) -> bool:
 	# 谱面包是只读来源：保存走「另存为」。
 	chart_path = ""
 	set_path = ""
+	dirty = false
 	if not switch_difficulty(int(pack.get("index", 0))):
 		notice.emit("打开失败：谱面包里没有可用难度", "error")
 		return false
@@ -1800,14 +2099,7 @@ func restore_active_tab() -> void:
 
 
 func _is_set_file(path: String) -> bool:
-	if not FileAccess.file_exists(path):
-		return false
-	var file := FileAccess.open(path, FileAccess.READ)
-	if file == null:
-		return false
-	var head := file.get_as_text()
-	file.close()
-	return head.contains("\"tamaki3-set\"")
+	return ChartIO.is_set_file(path)
 
 
 func new_chart(meta: Dictionary) -> void:
@@ -1870,11 +2162,16 @@ func autosave() -> void:
 		_autosave_pending = true
 
 
+func autosave_path() -> String:
+	return "user://autosave_import.json" if child_window else "user://autosave.json"
+
+
 func load_autosave() -> bool:
-	if not FileAccess.file_exists("user://autosave.json"):
+	var path := autosave_path()
+	if not FileAccess.file_exists(path):
 		notice.emit("没有自动保存文件", "warning")
 		return false
-	var loaded := ChartIO.load_chart("user://autosave.json")
+	var loaded := ChartIO.load_chart(path)
 	if loaded == null:
 		notice.emit("自动保存损坏：%s" % ChartIO.last_error, "error")
 		return false
@@ -2012,7 +2309,6 @@ func select_note(note_id: int, additive: bool = false) -> void:
 	if not additive:
 		selected_notes.clear()
 		selected_region_id = -1
-		selected_event_id = ""
 		selected_view_index = -1
 	if note_id >= 0 and not selected_notes.has(note_id):
 		selected_notes.append(note_id)
@@ -2024,7 +2320,6 @@ func toggle_note_selection(note_id: int) -> void:
 	if note_id < 0:
 		return
 	selected_region_id = -1
-	selected_event_id = ""
 	selected_view_index = -1
 	if selected_notes.has(note_id):
 		selected_notes.erase(note_id)
@@ -2056,8 +2351,6 @@ func rotate_selected_notes(degrees: float) -> void:
 		note.tail_angle = fposmod(note.tail_angle + degrees, 360.0)
 		for point in note.visual_pts:
 			point["da"] = float(point.get("da", 0.0)) + degrees
-		if note.type == "bell":
-			note.center_u = fposmod(note.center_u + degrees / 360.0, 1.0)
 		if note.type == "path":
 			var rad := deg_to_rad(degrees)
 			for point in note.trace_pts:
@@ -2074,7 +2367,9 @@ func copy_selected_notes() -> void:
 	var notes := selection_with_partners()
 	if notes.is_empty():
 		return
-	var base_beat := notes[0].beat
+	var base_beat := INF
+	for note in notes:
+		base_beat = minf(base_beat, note.beat)
 	for note in notes:
 		var data := note.to_dict()
 		data["beat"] = note.beat - base_beat
@@ -2104,7 +2399,6 @@ func paste_notes() -> void:
 func select_notes(ids: Array[int]) -> void:
 	selected_notes = ids.duplicate()
 	selected_region_id = -1
-	selected_event_id = ""
 	selected_view_index = -1
 	selection_changed.emit()
 	status_changed.emit()
@@ -2113,16 +2407,6 @@ func select_notes(ids: Array[int]) -> void:
 func select_region(region_id: int) -> void:
 	selected_notes.clear()
 	selected_region_id = region_id
-	selected_event_id = ""
-	selected_view_index = -1
-	selection_changed.emit()
-	status_changed.emit()
-
-
-func select_event(event_id: String) -> void:
-	selected_notes.clear()
-	selected_region_id = -1
-	selected_event_id = event_id
 	selected_view_index = -1
 	selection_changed.emit()
 	status_changed.emit()
@@ -2153,7 +2437,6 @@ func select_view(index: int) -> void:
 func clear_selection() -> void:
 	selected_notes.clear()
 	selected_region_id = -1
-	selected_event_id = ""
 	selected_view_index = -1
 	selected_view_id = 0
 	selection_changed.emit()
@@ -2162,10 +2445,14 @@ func clear_selection() -> void:
 
 func get_selected_notes() -> Array[Note]:
 	var result: Array[Note] = []
-	if chart == null:
+	# 这个函数被 Preview3D 和画布每帧调用：空选直接返回，否则走 Chart 的
+	# id→音符缓存（O(选中数)），不能遍历全谱。
+	if chart == null or selected_notes.is_empty():
 		return result
-	for note in chart.notes:
-		if selected_notes.has(note.id):
+	var by_id := chart.notes_by_id()
+	for id in selected_notes:
+		var note: Note = by_id.get(id)
+		if note != null:
 			result.append(note)
 	return result
 
@@ -2238,14 +2525,6 @@ func _prune_selection() -> void:
 				break
 		if not found:
 			selected_region_id = -1
-	if not selected_event_id.is_empty():
-		var found := false
-		for event in chart.events:
-			if event.id == selected_event_id:
-				found = true
-				break
-		if not found:
-			selected_event_id = ""
 	if chart.get_shape(selected_shape_id) == null:
 		selected_shape_id = chart.default_shape_id
 	if selected_view_id > 0:

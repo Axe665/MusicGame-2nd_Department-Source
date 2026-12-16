@@ -12,6 +12,15 @@ const LAYERS := ["Video", "Background", "Fail", "Pass", "Foreground", "Overlay"]
 const FIELD_WIDTH := 640.0
 const FIELD_HEIGHT := 480.0
 const FIELD_WIDTH_WIDE := 854.0
+## osu! 宽屏场以 320,240 为中心，左右各多 107；640 场从 0 开始。
+const FIELD_ORIGIN_WIDE := -107.0
+
+
+## 故事板设计坐标里的安全框；编辑器和试玩/导出共用这一份。
+static func field_rect(wide: bool) -> Rect2:
+	if wide:
+		return Rect2(FIELD_ORIGIN_WIDE, 0.0, FIELD_WIDTH_WIDE, FIELD_HEIGHT)
+	return Rect2(0.0, 0.0, FIELD_WIDTH, FIELD_HEIGHT)
 const MAX_SEGMENTS_PER_KIND := 2048
 ## 热路径的命令种类下标：和 timeline 的字符串键一一对应。
 const MOVE := 0
@@ -51,6 +60,8 @@ class Command:
 	var kind_name := ""
 	var start: float = 0.0
 	var end: float = 0.0
+	## 原文件省略结束时间（如 `P,0,481,,A`）：开关命令持续到 sprite 结束/下一条同类命令。
+	var open_end := false
 	var easing: int = 0
 	var from: Array = []
 	var to: Array = []
@@ -317,7 +328,7 @@ class Sprite:
 				break
 		if active == null:
 			return false
-		return ms <= active.end
+		return active.open_end or ms <= active.end
 
 	## 双分量命令插值（M / V）。
 	func sample_vec2(kind: String, ms: float, fallback: Vector2) -> Vector2:
@@ -418,7 +429,7 @@ class Sprite:
 		var command := command_at_id(id, ms)
 		if command == null:
 			return false
-		return ms >= command.start and ms <= command.end
+		return ms >= command.start and (command.open_end or ms <= command.end)
 
 
 	## 热路径：算出 ms 时刻的状态，原地写进 target。
@@ -466,18 +477,18 @@ class Sprite:
 		var additive := false
 		command = _ones[ADDITIVE]
 		if command != null:
-			additive = ms >= command.start and ms <= command.end
+			additive = ms >= command.start and (command.open_end or ms <= command.end)
 		elif _has_additive:
 			additive = sample_flag_id(ADDITIVE, ms)
 		command = _ones[FLIP_H]
 		if command != null:
-			if ms >= command.start and ms <= command.end:
+			if ms >= command.start and (command.open_end or ms <= command.end):
 				scale.x = -scale.x
 		elif _has_flip_h and sample_flag_id(FLIP_H, ms):
 			scale.x = -scale.x
 		command = _ones[FLIP_V]
 		if command != null:
-			if ms >= command.start and ms <= command.end:
+			if ms >= command.start and (command.open_end or ms <= command.end):
 				scale.y = -scale.y
 		elif _has_flip_v and sample_flag_id(FLIP_V, ms):
 			scale.y = -scale.y
@@ -733,6 +744,18 @@ var _flat_ms := -INF
 var _flat_frame := Frame.new()
 var _flat_states: Array = []
 var _flat_sprites: Array = []
+## 编辑代次：每次 invalidate/invalidate_values 加一，画布据此判断采样/几何缓存是否失效。
+var generation := 0
+## 原生求值器：可用时每帧只算一次 C++，GDScript 只把结果写回 State。
+## 测试或扩展缺失时设为 false，退回下面的 GDScript 采样。
+var use_native := true
+var _sampler: Object = null
+var _sampler_ready := false
+## 每建一次原生求值器加一；画布用它在重建后重传贴图。
+var sampler_serial := 0
+## 每个 sprite 的贴图编号；同一条 path 共用一个编号，贴图按编号打包传给原生层。
+var _texture_paths := PackedStringArray()
+var _texture_index := PackedInt32Array()
 
 
 func build_index() -> void:
@@ -758,12 +781,170 @@ func build_index() -> void:
 ## 索引统计（调试/测试用）。
 ## 编辑后调用：索引与采样缓存都要重算（否则改完还画旧状态）。
 func invalidate() -> void:
+	generation += 1
 	_index_ready = false
 	_buckets.clear()
 	_persistent.clear()
 	_cache_ms = -INF
 	_cache_result = []
 	_flat_ms = -INF
+	_flat_states.clear()
+	_flat_sprites.clear()
+	_flat_frame.count = 0
+	_sampler = null
+	_sampler_ready = false
+	_texture_paths = PackedStringArray()
+	_texture_index = PackedInt32Array()
+
+
+## 只改了命令数值（拖动位置等，时间跨度/对象列表没变）：
+## 保留分桶索引和贴图槽，只清采样缓存并临时禁用原生求值器，
+## 编辑拖动时不会每帧重建 3936 个 sprite 的原生采样器。
+## 显式 warm_native() 或 invalidate() 才会重建。
+func invalidate_values() -> void:
+	generation += 1
+	_cache_ms = -INF
+	_cache_result = []
+	_flat_ms = -INF
+	_flat_states.clear()
+	_flat_sprites.clear()
+	_flat_frame.count = 0
+	_sampler = null
+	_sampler_ready = true
+
+
+## 原生求值器当前是否就绪（不触发 60ms 级别的懒建）。
+func native_ready() -> bool:
+	return use_native and _sampler_ready and _sampler != null
+
+
+## 同 path 的 sprite 共用一个贴图槽。路径顺序就是返回数组的顺序。
+func _ensure_texture_index() -> void:
+	if _texture_index.size() == sprites.size():
+		return
+	var seen: Dictionary = {}
+	_texture_paths = PackedStringArray()
+	_texture_index = PackedInt32Array()
+	_texture_index.resize(sprites.size())
+	for i in sprites.size():
+		var path: String = (sprites[i] as Sprite).path
+		var slot := int(seen.get(path, -1))
+		if slot < 0:
+			slot = _texture_paths.size()
+			seen[path] = slot
+			_texture_paths.append(path)
+		_texture_index[i] = slot
+
+
+## 去重后的 storyboard 素材路径；预览按这个顺序解析并传贴图。
+func texture_paths() -> PackedStringArray:
+	_ensure_texture_index()
+	return _texture_paths
+
+
+## 当前库是否支持直接提交一层故事板（比 GDScript 逐 sprite draw_* 快）。
+func has_native_draw() -> bool:
+	if not _ensure_sampler():
+		return false
+	return _sampler.has_method("draw_layer")
+
+
+## 当前库是否支持原生 MultiMesh 缓冲填充（图集 UV 进 CUSTOM_DATA）。
+func has_native_multimesh() -> bool:
+	if not _ensure_sampler():
+		return false
+	return _sampler.has_method("fill_multimesh") and _sampler.has_method("set_atlas_uv")
+
+
+## 已建好的原生求值器（没有则 null），供 MultiMesh 路径直接调用避免每帧包一层。
+func native_sampler() -> Object:
+	if not _ensure_sampler():
+		return null
+	return _sampler
+
+
+## 当前库是否支持一次调用填完所有 MultiMesh pass。
+func has_native_multimesh_batch() -> bool:
+	if not _ensure_sampler():
+		return false
+	return _sampler.has_method("fill_multimeshes") and _sampler.has_method("set_multimesh_passes")
+
+
+## 每个 pass 的静态 sprite 下标顺序和 additive 标记，只在换谱/重建索引时传一次。
+func configure_multimesh_passes(indices_list: Array, additive_flags: PackedByteArray) -> bool:
+	if not has_native_multimesh_batch():
+		return false
+	return bool(_sampler.set_multimesh_passes(indices_list, additive_flags))
+
+
+## 一次填完所有 pass 并直接写回 MultiMesh：返回 [count..., fill_us, apply_us]。
+func fill_multimeshes(meshes: Array, ms: float, field_scale: float, field_offset: Vector2,
+		view_size: Vector2, skip_background: bool) -> PackedInt32Array:
+	if not _ensure_sampler() or _sampler == null:
+		return PackedInt32Array()
+	return _sampler.fill_multimeshes(meshes, ms, field_scale, field_offset,
+		view_size, skip_background)
+
+
+## 图集 UV 只在图集重建时传一次：每槽 4 个 float (u0, v0, du, dv)。
+func set_atlas_uv(uv_rects: PackedFloat32Array, version: int) -> bool:
+	if not _ensure_sampler() or not _sampler.has_method("set_atlas_uv"):
+		return false
+	return bool(_sampler.call("set_atlas_uv", uv_rects, version))
+
+
+## 原生填 MultiMesh 缓冲：返回 {count, needed, overflow, buffer}；失败 count = -1。
+func fill_multimesh(indices: PackedInt32Array, ms: float, field_scale: float,
+		field_offset: Vector2, additive_only: bool, view_size: Vector2, capacity: int,
+		skip_background: bool) -> Dictionary:
+	if not has_native_multimesh():
+		return {"count": -1}
+	return _sampler.call("fill_multimesh", indices, ms, field_scale, field_offset,
+		additive_only, view_size, capacity, skip_background)
+
+
+## 贴图只在缓存代次变化时交给原生层一次；之后 draw_layer 不再逐 sprite 查 Resource。
+func set_textures(textures: Array, sizes: PackedVector2Array, boost: PackedFloat64Array,
+		version: int) -> bool:
+	if not _ensure_sampler() or not _sampler.has_method("set_textures"):
+		return false
+	_sampler.call("set_textures", textures, sizes, boost, version)
+	return true
+
+
+## 原生层直接画一层；成功返回绘制数量，失败返回 -1（调用方走 GDScript 回退）。
+func draw_layer(canvas_rid: RID, indices: PackedInt32Array, ms: float,
+		field_scale: float, field_offset: Vector2, additive_only: bool,
+		view_size: Vector2) -> int:
+	if not has_native_draw():
+		return -1
+	return int(_sampler.call("draw_layer", canvas_rid, indices, ms, field_scale, field_offset,
+		additive_only, view_size))
+
+
+## 换谱/准备阶段预热原生求值器：大谱面 setup 要几十毫秒，别留到第一帧游玩。
+func warm_native() -> void:
+	if _sampler_ready and _sampler == null:
+		_sampler_ready = false
+	_ensure_sampler()
+
+
+## 懒建原生求值器：解析完成后第一次采样时 setup 一次，之后每帧 sample。
+func _ensure_sampler() -> bool:
+	if _sampler_ready:
+		return _sampler != null
+	_sampler_ready = true
+	if not use_native:
+		return false
+	var sampler := NativeDraw.storyboard_sampler()
+	if sampler == null:
+		return false
+	_ensure_texture_index()
+	if not bool(sampler.setup(sprites, _texture_index)):
+		return false
+	_sampler = sampler
+	sampler_serial += 1
+	return true
 
 
 func index_stats() -> Dictionary:
@@ -809,8 +990,11 @@ static func load_file(path: String) -> Storyboard:
 static func parse(text: String, source_name_in: String = "") -> Storyboard:
 	var sb := Storyboard.new()
 	sb.source_name = source_name_in
+	if text.begins_with(String.chr(0xFEFF)):
+		text = text.substr(1)
 	var clean := text.replace("\r\n", "\n").replace("\r", "\n")
 	var lines := clean.split("\n")
+	var variables := _collect_variables(lines)
 	var current: Sprite = null
 	var loop: Dictionary = {}
 	var trigger: Dictionary = {}
@@ -840,12 +1024,21 @@ static func parse(text: String, source_name_in: String = "") -> Storyboard:
 				depth += 1
 			else:
 				break
-		var parts := raw.split(",")
+		var parsed_line := _substitute_variables(raw, variables)
+		var parts := _split_csv(parsed_line)
 		if depth == 0:
 			loop = {}
 			trigger = {}
 			current = null
 			var type := String(parts[0]).strip_edges()
+			# osu! 事件别名：4=Sprite, 6=Animation, 1=Video, 0=Background, 2=Break, 3=Colour, 5=Sample。
+			match type:
+				"4":
+					type = "Sprite"
+				"6":
+					type = "Animation"
+				"1":
+					type = "Video"
 			if type == "Sprite" and parts.size() >= 6:
 				current = Sprite.new()
 				current.layer = _clean_layer(parts[1])
@@ -863,7 +1056,7 @@ static func parse(text: String, source_name_in: String = "") -> Storyboard:
 				current.path = _clean_path(parts[3])
 				current.pos = Vector2(_float(parts[4]), _float(parts[5]))
 				current.frames = maxi(1, int(_float_at(parts, 6, 1.0)))
-				current.frame_delay = _float_at(parts, 7, 0.0)
+				current.frame_delay = maxf(1.0, _float_at(parts, 7, 100.0))
 				current.loop_type = int(_float_at(parts, 8, 0.0))
 				current.order = sb.sprites.size()
 				sb.sprites.append(current)
@@ -914,6 +1107,62 @@ static func parse(text: String, source_name_in: String = "") -> Storyboard:
 	return sb
 
 
+## RhyDive/稳定版都接受带引号的逗号路径；简单的 CSV 拆分会把它截断。
+static func _split_csv(line: String) -> PackedStringArray:
+	var out := PackedStringArray()
+	var current := ""
+	var quoted := false
+	for i in line.length():
+		var ch := line[i]
+		if ch == "\"":
+			quoted = not quoted
+			current += ch
+		elif ch == "," and not quoted:
+			out.append(current)
+			current = ""
+		else:
+			current += ch
+	out.append(current)
+	return out
+
+
+## [Variables] 里的 `$name = value`，按变量名长度降序替换（避免 $a 吃掉 $ab）。
+static func _collect_variables(lines: PackedStringArray) -> Array:
+	var found: Dictionary = {}
+	var in_variables := false
+	for line in lines:
+		var raw := line.strip_edges()
+		if raw.is_empty() or raw.begins_with("//"):
+			continue
+		if raw.begins_with("[") and raw.ends_with("]"):
+			in_variables = raw.substr(1, raw.length() - 2).to_lower() == "variables"
+			continue
+		if not in_variables:
+			continue
+		var eq := raw.find("=")
+		if eq <= 0:
+			continue
+		var key := raw.substr(0, eq).strip_edges()
+		if not key.begins_with("$") or key.length() < 2:
+			continue
+		found[key] = raw.substr(eq + 1).strip_edges()
+	if found.is_empty():
+		return []
+	var pairs: Array = []
+	for key: String in found.keys():
+		pairs.append([key, found[key]])
+	pairs.sort_custom(func(a: Array, b: Array) -> bool: return String(a[0]).length() > String(b[0]).length())
+	return pairs
+
+
+static func _substitute_variables(line: String, variables: Array) -> String:
+	if variables.is_empty() or not line.contains("$"):
+		return line
+	for pair in variables:
+		line = line.replace(String(pair[0]), String(pair[1]))
+	return line
+
+
 ## 把每个 L 块展开成绝对时间的命令。
 static func _expand_loops(sprite: Sprite) -> void:
 	for loop in sprite.loops:
@@ -940,6 +1189,51 @@ static func _expand_loops(sprite: Sprite) -> void:
 				sprite.add_render_only(copy)
 
 
+## 编辑改完 L 块的原始命令后重建展开副本（保留非块内命令）。
+static func rebuild_loop_commands(sprite: Sprite) -> void:
+	var kept: Array = []
+	for entry in sprite.commands:
+		var c := entry as Command
+		if not c.in_block:
+			kept.append(c)
+	sprite.commands = kept
+	_expand_loops(sprite)
+
+
+## 删除一条命令时同步移掉 blocks/loops 里的引用，否则保存会把删掉的命令写回去。
+static func remove_command(sprite: Sprite, command: Command) -> void:
+	sprite.commands.erase(command)
+	var kept_blocks: Array = []
+	var loop_changed := false
+	for block in sprite.blocks:
+		var entry := block as Dictionary
+		match String(entry.get("kind", "")):
+			"cmd":
+				if entry.get("command") != command:
+					kept_blocks.append(entry)
+			"loop":
+				var commands: Array = (entry["loop"] as Dictionary)["commands"]
+				if commands.has(command):
+					commands.erase(command)
+					loop_changed = true
+				kept_blocks.append(entry)
+			"trigger":
+				var commands: Array = (entry["trigger"] as Dictionary)["commands"]
+				if commands.has(command):
+					commands.erase(command)
+				kept_blocks.append(entry)
+			_:
+				kept_blocks.append(entry)
+	sprite.blocks = kept_blocks
+	for loop in sprite.loops:
+		var commands: Array = (loop as Dictionary)["commands"]
+		if commands.has(command):
+			commands.erase(command)
+			loop_changed = true
+	if loop_changed:
+		rebuild_loop_commands(sprite)
+
+
 static func _parse_command(parts: PackedStringArray) -> Command:
 	if parts.size() < 4:
 		return null
@@ -953,6 +1247,8 @@ static func _parse_command(parts: PackedStringArray) -> Command:
 	var command := Command.new()
 	command.start = start
 	command.end = end
+	if kind_text == "P" and end_text.is_empty():
+		command.open_end = true
 	command.easing = easing
 	match kind_text:
 		"F":
@@ -1041,7 +1337,13 @@ static func _clean_path(value: String) -> String:
 
 static func _clean_layer(value: String) -> String:
 	var layer := value.strip_edges()
-	return layer if layer in LAYERS else "Background"
+	if layer in LAYERS:
+		return layer
+	var lower := layer.to_lower()
+	for known in LAYERS:
+		if String(known).to_lower() == lower:
+			return String(known)
+	return "Background"
 
 
 static func _clean_origin(value: String) -> int:
@@ -1150,7 +1452,8 @@ static func _command_text(command: Command) -> String:
 			flag = "V"
 		_:
 			return ""
-	var head := "%s,%d,%s,%s" % [letter, command.easing, _fmt(command.start), _fmt(command.end)]
+	var end_text := "" if command.open_end else _fmt(command.end)
+	var head := "%s,%d,%s,%s" % [letter, command.easing, _fmt(command.start), end_text]
 	if not flag.is_empty():
 		# osu 的写法是 P,<easing>,<start>,<end>,<A|H|V>；参数在最后一位，
 		# 之前把 A 拼进包头会让重解析读到 parts[4]="1000" 而整条命令消失。
@@ -1232,12 +1535,46 @@ func add_command(sprite: Sprite, kind: String, easing: int, start: float, end: f
 
 ## 热路径采样：按图层顺序排好，返回可复用的 State 对象列表。
 ## 返回的 Frame 会被复用，调用方要当场用完；预览/试玩走这条，编辑器画布走 sample()。
-func sample_flat(ms: float) -> Frame:
+func sample_flat(ms: float, use_sampler: bool = true) -> Frame:
 	if ms == _flat_ms:
 		return _flat_frame
+	_flat_ms = ms
+	if use_sampler and _ensure_sampler():
+		var native: Dictionary = _sampler.sample(ms)
+		if not native.is_empty():
+			var count := int(native.get("count", 0))
+			var indices: PackedInt32Array = native.get("indices", PackedInt32Array())
+			var positions: PackedVector2Array = native.get("pos", PackedVector2Array())
+			var scales: PackedVector2Array = native.get("scale", PackedVector2Array())
+			var rotations: PackedFloat64Array = native.get("rotation", PackedFloat64Array())
+			var alphas: PackedFloat64Array = native.get("alpha", PackedFloat64Array())
+			var colours: PackedColorArray = native.get("colour", PackedColorArray())
+			var frames: PackedInt32Array = native.get("frame", PackedInt32Array())
+			var additive: PackedByteArray = native.get("additive", PackedByteArray())
+			if indices.size() >= count and positions.size() >= count \
+					and scales.size() >= count and rotations.size() >= count \
+					and alphas.size() >= count and colours.size() >= count \
+					and frames.size() >= count and additive.size() >= count:
+				_flat_states.clear()
+				_flat_sprites.clear()
+				for i in count:
+					var sprite := sprites[indices[i]] as Sprite
+					var state := sprite._state
+					state.pos = positions[i]
+					state.scale = scales[i]
+					state.rotation = rotations[i]
+					state.alpha = alphas[i]
+					state.colour = colours[i]
+					state.frame = frames[i]
+					state.additive = additive[i] != 0
+					_flat_states.append(state)
+					_flat_sprites.append(sprite)
+				_flat_frame.states = _flat_states
+				_flat_frame.sprites = _flat_sprites
+				_flat_frame.count = count
+				return _flat_frame
 	if not _index_ready:
 		build_index()
-	_flat_ms = ms
 	var bucket: Array = _buckets.get(int(floor(ms / BUCKET_MS)), [])
 	_flat_states.clear()
 	_flat_sprites.clear()
@@ -1270,7 +1607,8 @@ func sample_flat(ms: float) -> Frame:
 func sample(ms: float) -> Array[Dictionary]:
 	if ms == _cache_ms:
 		return _cache_result
-	var frame := sample_flat(ms)
+	# 原生求值器已就绪时直接用；编辑后失效则走 GDScript 回退，避免主线程重建。
+	var frame := sample_flat(ms, native_ready())
 	_cache_ms = ms
 	var result: Array[Dictionary] = []
 	for k in frame.count:
@@ -1375,17 +1713,17 @@ static func object_state(sprite: Sprite, ms: float, alpha: float) -> Dictionary:
 	var additive := false
 	one = sprite._single.get("additive", null)
 	if one != null:
-		additive = ms >= one.start and ms <= one.end
+		additive = ms >= one.start and (one.open_end or ms <= one.end)
 	elif sprite._has_additive:
 		additive = sprite.sample_flag("additive", ms)
 	one = sprite._single.get("flip_h", null)
 	if one != null:
-		if ms >= one.start and ms <= one.end: scale.x = -scale.x
+		if ms >= one.start and (one.open_end or ms <= one.end): scale.x = -scale.x
 	elif sprite._has_flip_h and sprite.sample_flag("flip_h", ms):
 		scale.x = -scale.x
 	one = sprite._single.get("flip_v", null)
 	if one != null:
-		if ms >= one.start and ms <= one.end: scale.y = -scale.y
+		if ms >= one.start and (one.open_end or ms <= one.end): scale.y = -scale.y
 	elif sprite._has_flip_v and sprite.sample_flag("flip_v", ms):
 		scale.y = -scale.y
 	var frame := 0

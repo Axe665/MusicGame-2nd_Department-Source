@@ -1,66 +1,53 @@
 class_name PathProgress
 extends RefCounted
 
-## Ordered path groups + tolerance scan, adapted from AstroDX's slide scan.
-## Groups come from the path geometry (arc length + corners), not from maimai's
-## physical sensor layout, so any plane curve or deformed ring works.
+## Checkpoint model, following osu! slider ticks instead of maimai's ordered
+## zones: the path is sampled into a polyline and the interior gates are
+## checkpoints. The cursor only has to be near a checkpoint at some point;
+## order and the space between checkpoints do not matter. The tail is a separate
+## timing judgement, and the erase visual still follows the cursor.
 const SAMPLE_SPACING := 0.06
 const GATE_SPACING := 0.85
 const CONTACT_RADIUS := 0.25
 const CORNER_RADIUS := 0.34
-## How many groups a single movement may skip. AstroDX uses one by default.
-const SKIP_TOLERANCE := 1
-## Short slides (three groups or fewer) must be traced through every group.
-const NO_SKIP_GROUP_LIMIT := 3
-const REJOIN_DISTANCE := 0.45
-const REJOIN_GRACE_MS := 180.0
 
-var points := PackedVector2Array()
-var parameters := PackedFloat32Array()
-var distances := PackedFloat32Array()
-var mandatory := PackedByteArray()
-var gates := PackedInt32Array()
-var gate_radii := PackedFloat32Array()
-var cleared := PackedByteArray()
-var covered := PackedByteArray()
-var length := 0.0
-var contact_radius := CONTACT_RADIUS
-var group_count := 0
-var tolerance := 0
-var next_gate := 0
-var next_index := 0
-var required_index := 0
-## 擦除目标（0..1，单调不回退）：由鼠标在轨迹上的连续投影更新。
-var fraction := 0.0
-## 画面上实际用的擦除位置：以 100ms 左右的 ease-out 追向 fraction，
-## 让削除边缘连续移动，而不是按判定组/输入采样一帧跳一大段。
-var visual_fraction := 0.0
-var _visual_ms := -INF
-## 头部命中时的鼠标位置：光标还停在这附近时不擦，等真正移动再开始。
-var erase_anchor := Vector2.INF
-var coverage := 0.0
-var progress := 0.0
 ## 擦除投影只向前看这么多（按轨迹参数）。短于整条轨迹的回环不会在头部
-## 命中时把尾段误当成“最近的投影”；更大的跳跃交给判定组清掉时的回退。
+## 命中时把尾段误当成“最近的投影”。
 const ERASE_LOOKAHEAD := 0.35
+## 擦除回退到整条剩余轨迹时，只接受明显沿前进方向的投影；反向/垂直交叉不擦。
+const ERASE_FORWARD_DOT := 0.3
 ## 视觉擦除 / 星头跟手的时间常数：约 40ms 贴住手的位置（1 - e^(-40/14) ≈ 95%）。
 ## 星头就是擦除前沿，所以这个值直接决定手和星头之间的滞后。
 const ERASE_TIME_CONSTANT_MS := 14.0
 ## 擦除边的最大速度（轨迹长度/秒）。只用来兜住鼠标瞬移/坏采样，
 ## 正常滑动（几倍轨迹/秒以内）不会被它拖住。
 const ERASE_MAX_RATE := 10.0
+
+var points := PackedVector2Array()
+var parameters := PackedFloat32Array()
+var distances := PackedFloat32Array()
+var gates := PackedInt32Array()
+var gate_radii := PackedFloat32Array()
+var length := 0.0
+var contact_radius := CONTACT_RADIUS
+## 中段检查点（gates 去掉头尾）的命中表；与顺序无关，命中一次即算。
+var _checkpoint_hits := PackedByteArray()
+var _hit_count := 0
+## 擦除目标（0..1，单调不回退）：由鼠标在轨迹上的连续投影更新。
+var fraction := 0.0
+## 画面上实际用的擦除位置：以 100ms 左右的 ease-out 追向 fraction，
+## 让削除边缘连续移动，而不是按输入采样一帧跳一大段。
+var visual_fraction := 0.0
+var _visual_ms := -INF
+## 头部命中时的鼠标位置：光标还停在这附近时不擦，等真正移动再开始。
+var erase_anchor := Vector2.INF
 var previous := Vector2.INF
 var previous_ms := -INF
-var _furthest := 0.0
-var _covered_length := 0.0
-var _covered_to := 0.0
-var _away_since := -INF
 var _screen_points := PackedVector2Array()
 var _from := Vector2.INF
 var _to := Vector2.INF
 var _from_ms := 0.0
 var _to_ms := 0.0
-var _pending_tail_exit := -INF
 
 
 static func for_note(note: Note) -> PathProgress:
@@ -89,26 +76,15 @@ func configure(source: PackedVector2Array, source_parameters := PackedFloat32Arr
 	points.clear()
 	parameters.clear()
 	distances.clear()
-	mandatory.clear()
 	gates.clear()
 	gate_radii.clear()
-	cleared.clear()
-	covered.clear()
+	_checkpoint_hits.clear()
+	_hit_count = 0
 	length = 0.0
-	group_count = 0
-	tolerance = 0
-	next_gate = 0
-	next_index = 0
-	required_index = 0
 	fraction = 0.0
 	visual_fraction = 0.0
 	_visual_ms = -INF
 	erase_anchor = Vector2.INF
-	coverage = 0.0
-	progress = 0.0
-	_furthest = 0.0
-	_covered_length = 0.0
-	_covered_to = 0.0
 	reset_motion()
 	if source.size() < 2:
 		return
@@ -126,7 +102,8 @@ func configure(source: PackedVector2Array, source_parameters := PackedFloat32Arr
 	for i in range(1, source.size() - 1):
 		var a := source[i] - source[i - 1]
 		var b := source[i + 1] - source[i]
-		if a.length_squared() > 0.000001 and b.length_squared() > 0.000001 and a.normalized().dot(b.normalized()) < 0.8:
+		if a.length_squared() > 0.000001 and b.length_squared() > 0.000001 \
+				and a.normalized().dot(b.normalized()) < 0.8:
 			corners.append(float(cumulative[i]))
 	var gate_targets: Array[float] = [0.0, length]
 	var gate_step := minf(GATE_SPACING, length / 3.0)
@@ -141,7 +118,7 @@ func configure(source: PackedVector2Array, source_parameters := PackedFloat32Arr
 		d += gate_step
 	gate_targets.append_array(corners)
 	gate_targets.sort()
-	var targets: Array[float] = [0.0, length * 0.80, length]
+	var targets: Array[float] = []
 	targets.append_array(gate_targets)
 	var spacing := maxf(length / 1024.0, minf(SAMPLE_SPACING, length / 24.0))
 	d = spacing
@@ -156,15 +133,16 @@ func configure(source: PackedVector2Array, source_parameters := PackedFloat32Arr
 		while edge < source.size() - 2 and float(cumulative[edge + 1]) <= target:
 			edge += 1
 		var span := float(cumulative[edge + 1] - cumulative[edge])
-		var t := 0.0 if span <= 0.000001 else clampf((target - float(cumulative[edge])) / span, 0.0, 1.0)
+		var t := 0.0 if span <= 0.000001 \
+			else clampf((target - float(cumulative[edge])) / span, 0.0, 1.0)
 		points.append(source[edge].lerp(source[edge + 1], t))
 		distances.append(target)
-		parameters.append(lerpf(source_parameters[edge], source_parameters[edge + 1], t) if source_parameters.size() == source.size() else target / length)
+		parameters.append(lerpf(source_parameters[edge], source_parameters[edge + 1], t)
+			if source_parameters.size() == source.size() else target / length)
 		var is_gate := false
 		for gate in gate_targets:
 			if absf(gate - target) < 0.00001:
 				is_gate = true
-		mandatory.append(1 if is_gate else 0)
 		if is_gate:
 			gates.append(points.size() - 1)
 			var radius := contact_radius
@@ -172,36 +150,19 @@ func configure(source: PackedVector2Array, source_parameters := PackedFloat32Arr
 				if absf(corner - target) < 0.00001:
 					radius = maxf(radius, minf(CORNER_RADIUS, length * 0.24))
 			gate_radii.append(radius)
-		if target < length * 0.80 - 0.00001:
-			required_index = points.size()
-	covered.resize(maxi(0, points.size() - 1))
-	covered.fill(0)
-	cleared.resize(maxi(0, gates.size() - 1))
-	cleared.fill(0)
-	group_count = cleared.size()
-	tolerance = SKIP_TOLERANCE if group_count > NO_SKIP_GROUP_LIMIT else 0
+	# 头（第一个 gate）和尾（最后一个 gate）单独判；中间的才是检查点。
+	_checkpoint_hits.resize(maxi(0, gates.size() - 2))
+	_checkpoint_hits.fill(0)
 
 
-## The slide head counts as the first judgement group (maimai's A-zone exemption).
-## It is marked cleared but not covered: the player still has to trace the body.
+## 头部命中只设置擦除锚点：轨迹要等鼠标真正划过才开始消失。
 func confirm_head(anchor: Vector2 = Vector2.INF) -> void:
-	if group_count > 0 and cleared[0] == 0:
-		cleared[0] = 1
-		next_gate = 1
-		next_index = mini(points.size(), int(gates[1])) if gates.size() > 1 else points.size()
-		# 头部命中只清判定组，不动擦除位置：轨迹要等鼠标真正划过才开始消失。
-		erase_anchor = anchor
+	erase_anchor = anchor
 
 
 func reset_motion() -> void:
 	previous = Vector2.INF
 	previous_ms = -INF
-	_pending_tail_exit = -INF
-	_away_since = -INF
-
-
-func body_ready() -> bool:
-	return group_count > 0 and next_gate >= group_count
 
 
 ## The tail was actually reached/judged; only then may the visual erase the
@@ -210,8 +171,6 @@ func mark_complete() -> void:
 	fraction = 1.0
 	visual_fraction = 1.0
 	erase_anchor = Vector2.INF
-	progress = 1.0
-	coverage = 1.0
 
 
 ## Path parameter where the guide star first enters the tail circle. This is
@@ -231,12 +190,23 @@ func tail_entry_parameter(projected: PackedVector2Array, radius: float) -> float
 	return clampf(parameters[clampi(entry, 0, parameters.size() - 1)], 0.0, 1.0)
 
 
-## Completion is judged by tail timing only; body groups never cap the tier.
-func remaining_groups() -> int:
-	return maxi(0, group_count - next_gate)
+func checkpoint_count() -> int:
+	return _checkpoint_hits.size()
 
 
-func feed(point: Vector2, ms: float, projected: PackedVector2Array, radius: float, start_ms: float, _coordinate_scale := 0.0) -> void:
+func checkpoint_hits() -> int:
+	return _hit_count
+
+
+## 检查点完成率。没有中段检查点的短滑条直接算 1.0（尾判独立）。
+func completion_ratio() -> float:
+	if _checkpoint_hits.is_empty():
+		return 1.0
+	return float(_hit_count) / float(_checkpoint_hits.size())
+
+
+func feed(point: Vector2, ms: float, projected: PackedVector2Array, radius: float,
+		start_ms: float, _coordinate_scale := 0.0) -> void:
 	if not point.is_finite() or projected.size() != points.size() or ms < previous_ms:
 		reset_motion()
 		return
@@ -254,14 +224,31 @@ func feed(point: Vector2, ms: float, projected: PackedVector2Array, radius: floa
 	_from_ms = from_ms
 	_to_ms = ms
 	_screen_points = projected
-	# Split long mouse jumps so a fast sweep still visits every group it crosses.
-	var steps := clampi(ceili(from.distance_to(point) / maxf(0.00001, radius * 0.45)), 1, 128)
-	var step_vector := (point - from) / float(steps)
-	for step in steps + 1:
-		var t := float(step) / float(steps)
-		_scan_groups(from.lerp(point, t), projected, radius, step_vector)
+	_check_checkpoints(from, point, projected, radius)
 	# 连续投影只认“鼠标在判定走廊里”的位置：不在轨迹附近就停在原地。
 	_update_erase_target(point, projected, radius)
+
+
+## 中段检查点只看“这一段鼠标轨迹有没有进过它的半径”，与顺序、星星位置、
+## 停留时间都无关；一次快速扫过也能穿过多个点。
+func _check_checkpoints(from: Vector2, to: Vector2, projected: PackedVector2Array,
+		radius: float) -> void:
+	if _checkpoint_hits.is_empty():
+		return
+	for slot in _checkpoint_hits.size():
+		if _checkpoint_hits[slot] != 0:
+			continue
+		var gate_index := slot + 1
+		var gate_point := projected[clampi(int(gates[gate_index]), 0, projected.size() - 1)]
+		if not gate_point.is_finite():
+			continue
+		var use_radius := radius
+		if contact_radius > 0.000001 and gate_index < gate_radii.size():
+			use_radius = radius * (float(gate_radii[gate_index]) / contact_radius)
+		var closest := Geometry2D.get_closest_point_to_segment(gate_point, from, to)
+		if gate_point.distance_to(closest) <= use_radius:
+			_checkpoint_hits[slot] = 1
+			_hit_count += 1
 
 
 ## 把光标在轨迹上的最近点写成擦除目标。正常情况只看擦除边前方
@@ -282,26 +269,37 @@ func _update_erase_target(point: Vector2, projected: PackedVector2Array, radius:
 		if float(parameters[i + 1]) > fraction + 0.000001:
 			start = i
 			break
+	var movement := _to - _from
+	var moving := movement.length() > radius * 0.15
+	var forward := movement.normalized() if moving else Vector2.ZERO
 	# 只认离手最近的投影，不再取判定半径内最远的点：星头贴在手下面。
 	var best := fraction
 	var near := _nearest_parameter(point, projected, maxi(0, start - 1), limit)
-	if float(near.y) <= radius:
-		best = float(near.x)
-	else:
+	if float(near["distance"]) <= radius:
+		var tangent: Vector2 = near["tangent"]
+		var backwards := moving and tangent != Vector2.ZERO and forward.dot(tangent) < -ERASE_FORWARD_DOT
+		if not backwards:
+			best = float(near["parameter"])
+	elif moving:
 		# 切角/快速滑动：手已经落在更后面的一段上，前方这一小段完全不在手
-		# 附近。这时才退回到整条剩余轨迹上找最近点，星头才能跟上手。
+		# 附近。这时才退回到剩余轨迹找最近点，但只接受明显正向的投影；
+		# 反向叠层/垂直交叉不会再把前缀擦光。
 		var far := _nearest_parameter(point, projected, maxi(0, start - 1), 1.0)
-		if float(far.y) <= radius:
-			best = float(far.x)
+		if float(far["distance"]) <= radius:
+			var tangent: Vector2 = far["tangent"]
+			if tangent != Vector2.ZERO and forward.dot(tangent) > ERASE_FORWARD_DOT:
+				best = float(far["parameter"])
 	if best > fraction + 0.000001:
 		fraction = clampf(best, 0.0, 1.0)
 
 
 ## 从 from_index 起、参数不超过 limit 的轨迹段里找离 point 最近的点。
-## 返回 (parameter, distance)；distance 可能超过判定半径，由调用方筛选。
-func _nearest_parameter(point: Vector2, projected: PackedVector2Array, from_index: int, limit: float) -> Vector2:
+## 返回 {parameter, distance, tangent}；distance 可能超过判定半径，由调用方筛选。
+func _nearest_parameter(point: Vector2, projected: PackedVector2Array, from_index: int,
+		limit: float) -> Dictionary:
 	var best_parameter := INF
 	var best_distance := INF
+	var best_tangent := Vector2.ZERO
 	for i in range(from_index, projected.size() - 1):
 		if float(parameters[i]) > limit + 0.000001:
 			break
@@ -318,7 +316,8 @@ func _nearest_parameter(point: Vector2, projected: PackedVector2Array, from_inde
 			else clampf((closest - a).dot(ab) / ab.length_squared(), 0.0, 1.0)
 		best_parameter = lerpf(float(parameters[i]), float(parameters[i + 1]), t)
 		best_distance = distance
-	return Vector2(best_parameter, best_distance)
+		best_tangent = ab.normalized() if ab.length_squared() > 0.000001 else Vector2.ZERO
+	return {"parameter": best_parameter, "distance": best_distance, "tangent": best_tangent}
 
 
 ## 100ms 左右的 ease-out：视觉擦除位置追向 fraction，单帧不会跳一整段。
@@ -348,126 +347,23 @@ func advance_visual(ms: float) -> void:
 		visual_fraction = fraction
 
 
-func _scan_groups(point: Vector2, projected: PackedVector2Array, radius: float, movement: Vector2) -> void:
-	var scan := next_gate
-	var budget := tolerance
-	var moving := movement.length() > radius * 0.15
-	while scan < group_count:
-		var closest := _group_closest(scan, point, projected)
-		var tangent: Vector2 = closest.get("tangent", Vector2.ZERO)
-		var group_start := int(gates[scan])
-		var group_end := int(gates[scan + 1]) if scan + 1 < gates.size() else points.size() - 1
-		var group_length := float(distances[group_end] - distances[group_start])
-		var backwards := moving and tangent != Vector2.ZERO and group_length > contact_radius \
-			and movement.normalized().dot(tangent) < -0.3
-		if closest.distance <= radius and not backwards:
-			_clear_through(scan, closest, movement)
-			return
-		budget -= 1
-		if budget < 0:
-			return
-		scan += 1
-
-
-func _group_closest(index: int, point: Vector2, projected: PackedVector2Array) -> Dictionary:
-	var start := int(gates[index])
-	var finish := int(gates[index + 1]) if index + 1 < gates.size() else points.size() - 1
-	var result := {"distance": INF, "local": Vector2.ZERO, "parameter": 0.0}
-	if finish <= start:
-		if _valid(projected, start):
-			return {"distance": point.distance_to(projected[start]), "local": points[start], "parameter": parameters[start]}
-		return result
-	for i in range(start, finish):
-		if not _valid(projected, i) or not _valid(projected, i + 1):
-			continue
-		var closest := Geometry2D.get_closest_point_to_segment(point, projected[i], projected[i + 1])
-		var distance := point.distance_to(closest)
-		if distance >= float(result["distance"]):
-			continue
-		var a := projected[i]
-		var b := projected[i + 1]
-		var ab := b - a
-		var t := 0.0 if ab.length_squared() <= 0.000001 else clampf((closest - a).dot(ab) / ab.length_squared(), 0.0, 1.0)
-		result["distance"] = distance
-		result["local"] = points[i].lerp(points[i + 1], t)
-		result["parameter"] = lerpf(parameters[i], parameters[i + 1], t)
-		result["path_distance"] = lerpf(float(distances[i]), float(distances[i + 1]), t)
-		result["edge"] = i
-		result["tangent"] = ab.normalized() if ab.length_squared() > 0.000001 else Vector2.ZERO
-	return result
-
-
-static func _valid(points_array: PackedVector2Array, index: int) -> bool:
-	return index >= 0 and index < points_array.size() and points_array[index].is_finite()
-
-
-## Clear every group up to `index`. Groups are contiguous; skipped intermediate
-## groups count as cleared but their corridor stays visually pending unless the
-## movement actually touched them.
-func _clear_through(index: int, closest: Dictionary, _movement: Vector2) -> void:
-	# Only the group the cursor actually touched gets corridor coverage.
-	var hit_distance := float(closest.get("path_distance", 0.0))
-	var skipped := index > next_gate
-	var cover_from := _covered_to if not skipped else float(distances[clampi(int(gates[index]), 0, distances.size() - 1)])
-	if cleared[index] == 0:
-		cleared[index] = 1
-	# Continuous progress fills everything between the last covered point and the
-	# hit; a skipped group never fills the gap it jumped over.
-	if hit_distance > cover_from:
-		for edge in range(covered.size()):
-			if float(distances[edge + 1]) <= cover_from + 0.000001:
-				continue
-			if float(distances[edge]) >= hit_distance - 0.000001:
-				break
-			if covered[edge] == 0:
-				covered[edge] = 1
-				_covered_length += float(distances[edge + 1] - distances[edge])
-		_covered_to = maxf(_covered_to, hit_distance)
-	for group in range(next_gate, index):
-		cleared[group] = 1
-	next_gate = index + 1
-	next_index = points.size() if next_gate >= group_count else int(gates[next_gate])
-	var fallback_index := clampi(index, 0, maxi(0, distances.size() - 1))
-	var reached := float(closest.get("path_distance", distances[fallback_index]))
-	_furthest = maxf(_furthest, reached)
-	if next_gate >= group_count:
-		_furthest = length
-		_covered_to = length
-		progress = 1.0
-		coverage = 1.0
-		# fraction deliberately stays at the last touched point; the visual
-		# tail is only erased by mark_complete() after the tail is judged.
-	else:
-		progress = clampf(_furthest / length, 0.0, 1.0)
-		coverage = minf(1.0, _covered_length / length)
-
-
-## Coverage unlocks nothing; completion is the last group's contact. Holding an
-## early arrival until the perfect window avoids a forced early GOOD.
-func finish_contact(window_from: float, window_to: float, tail_radius: float, target_ms := INF, perfect_ms := 80.0) -> float:
-	if not body_ready():
+## 尾区接触的判定：返回光标进尾区的时刻（限制在窗口内）。
+## 早于参考时刻进区并停留到参考时刻 → 返回参考时刻（早到等窗）；
+## 早进早退（没等到参考）不算完成，可以之后再进；晚到返回实际进区时刻。
+func finish_contact(window_from: float, window_to: float, tail_radius: float,
+		target_ms := INF, _perfect_ms := 0.0) -> float:
+	if _screen_points.is_empty():
 		return INF
-	var begin := INF
-	var end := -INF
 	var interval := circle_interval(_from, _to, _screen_points[-1], tail_radius)
-	var t := maxf(interval.x, 0.0)
-	if is_finite(t) and t <= interval.y:
-		begin = maxf(window_from, lerpf(_from_ms, _to_ms, t))
-		end = minf(window_to, lerpf(_from_ms, _to_ms, interval.y))
-	if begin <= end:
-		if not is_finite(target_ms):
-			return begin
-		_pending_tail_exit = end
-		var score_from := target_ms - perfect_ms
-		if begin <= score_from and end >= score_from:
-			return score_from
-		if begin > score_from:
-			return begin
-		if _to.distance_to(_screen_points[-1]) <= tail_radius and _to_ms < score_from:
-			return INF
-	if is_finite(_pending_tail_exit) and _pending_tail_exit >= window_from:
-		return _pending_tail_exit
-	return INF
+	if interval.x > interval.y:
+		return INF
+	var begin := maxf(window_from, lerpf(_from_ms, _to_ms, interval.x))
+	var end := minf(window_to, lerpf(_from_ms, _to_ms, interval.y))
+	if begin > end:
+		return INF
+	if is_finite(target_ms) and begin < target_ms:
+		return target_ms if end >= target_ms else INF
+	return begin
 
 
 static func circle_interval(from: Vector2, to: Vector2, center: Vector2, radius: float) -> Vector2:

@@ -2,8 +2,6 @@ class_name Validator
 extends RefCounted
 
 const EPS := 0.001
-
-
 ## full=false 时跳过两段 O(n²)/重采样的检查（事件两两重叠、9 拍 × 96 点可玩性），
 ## 编辑过程中每改一格都跑得起；闲时或保存前再跑 full=true 补齐。
 static func validate(chart: Chart, full: bool = true) -> Array[Dictionary]:
@@ -28,8 +26,10 @@ static func warnings(issues: Array) -> Array[Dictionary]:
 	return issues.filter(func(item: Dictionary) -> bool: return item.get("level", "") == "warning")
 
 
-static func _add(issues: Array[Dictionary], level: String, message: String, target: String = "") -> void:
-	issues.append({"level": level, "message": message, "target": target})
+static func _add(issues: Array[Dictionary], level: String, message: String, target: String = "", extra: Dictionary = {}) -> void:
+	var item := {"level": level, "message": message, "target": target}
+	item.merge(extra, true)
+	issues.append(item)
 
 
 static func _check_timing(chart: Chart, issues: Array[Dictionary]) -> void:
@@ -46,6 +46,17 @@ static func _check_timing(chart: Chart, issues: Array[Dictionary]) -> void:
 			_add(issues, "error", "BPM %.1f 越界（1–4000）" % point.bpm, "timing")
 		if point.beats_per_bar < 1 or point.beats_per_bar > 16:
 			_add(issues, "error", "拍号分子 %d 越界（1–16）" % point.beats_per_bar, "timing")
+	var previous_signature := -INF
+	for signature in chart.timing.signatures:
+		if signature.beat < -0.0001:
+			_add(issues, "error", "拍号关键帧不能在第 0 拍之前", "timing")
+		if signature.beat <= previous_signature + 0.0001:
+			_add(issues, "error", "拍号关键帧的拍必须递增", "timing")
+		previous_signature = signature.beat
+		if signature.numerator < 1 or signature.numerator > TimeSignature.MAX_NUMERATOR:
+			_add(issues, "error", "拍号分子 %d 越界（1–%d）" % [signature.numerator, TimeSignature.MAX_NUMERATOR], "timing")
+		if not signature.denominator in TimeSignature.VALID_DENOMINATORS:
+			_add(issues, "error", "拍号分母 %d 不受支持（1/2/4/8/16/32/64）" % signature.denominator, "timing")
 
 
 static func _check_shapes(chart: Chart, issues: Array[Dictionary]) -> void:
@@ -182,14 +193,14 @@ static func _check_notes(chart: Chart, issues: Array[Dictionary]) -> void:
 			"bell":
 				if note.radius <= 0.0:
 					_add(issues, "error", "Bell %d 的半径必须为正" % note.id, "note:%d" % note.id)
-				if note.center_u < 0.0 or note.center_u >= 1.0:
-					_add(issues, "error", "Bell %d 的中心 u 越界" % note.id, "note:%d" % note.id)
+				if note.angle < 0.0 or note.angle >= 360.0:
+					_add(issues, "error", "Bell %d 的角度越界" % note.id, "note:%d" % note.id)
 			"anchor":
 				# 双押配置：单颗 Anchor 不再成立，必须同拍反向成对。
 				if _anchor_partner(chart, note) == null:
 					_add(issues, "error", "Anchor %d 必须与同拍反向的另一颗配对" % note.id, "note:%d" % note.id)
 		if (note.space != "plane" or note.type == "path") and default_shape != null:
-			var u := note.center_u if note.type == "bell" else fposmod(note.angle, 360.0) / 360.0
+			var u := fposmod(note.angle, 360.0) / 360.0
 			if not gap_by_u.has(u):
 				gap_by_u[u] = bool(default_shape.point_at(u).get("gap", false))
 			if bool(gap_by_u[u]):
