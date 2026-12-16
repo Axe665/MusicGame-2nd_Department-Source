@@ -394,6 +394,7 @@ func _initialize() -> void:
 		"test_difficulty_presets",
 		"test_replay_focus_keeps_playing",
 		"test_background_cache",
+		"test_storyboard_keeps_background_image",
 		"test_maimai_hold_clamp",
 		"test_import_window_set",
 		"test_bpm_change_approach",
@@ -10806,6 +10807,26 @@ func test_background_cache() -> bool:
 	ok(preview._background_image.texture != null, "a valid background image loads")
 	ok(preview._background_image.visible, "a valid background image is visible")
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(valid_path))
+	preview.free()
+	return true
+
+
+func test_storyboard_keeps_background_image() -> bool:
+	var preview := Preview3D.new()
+	preview._background_image = TextureRect.new()
+	preview.add_child(preview._background_image)
+	preview._background_image.texture = GradientTexture2D.new()
+	preview._background_image.visible = false
+	preview._storyboard = Storyboard.create_blank()
+	preview._storyboard_replaces_background = true
+	preview.show_storyboard = true
+	preview.show_storyboard_background = true
+	preview._refresh_background_layering()
+	ok(preview._background_image.visible,
+		"storyboard background replacement keeps the chart background visible")
+	preview._storyboard = null
+	preview._refresh_background_layering()
+	ok(preview._background_image.visible, "chart background still visible without storyboard")
 	preview.free()
 	return true
 

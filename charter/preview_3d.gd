@@ -2574,9 +2574,8 @@ func _refresh_background_layering() -> void:
 	# 和 lazer 的 Storyboard.ReplacesBackground 一致：storyboard 的 Background 层里有谱面背景图时，
 	# 静态背景层要关掉——否则故事板想做的「黑屏 / 淡入」永远被一张不漏的底图垫住。
 	if _background_image != null:
-		if sb_active and _storyboard_replaces_background and show_storyboard_background:
-			_background_image.visible = false
-			return
+		# 谱面背景图始终垫在故事板下面（stable 行为）：即使 storyboard 的 Background
+		# 层引用了同一张图也不能隐藏，否则那张图淡入前或被设为透明时整屏会黑。
 		_background_image.visible = background_image_visible(_background_image.texture != null,
 			_has_video())
 
