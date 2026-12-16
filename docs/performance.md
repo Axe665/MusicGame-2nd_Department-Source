@@ -882,4 +882,6 @@ Estella 同为 Godot 4.7.2 + 同一套 EIRTeam.FFmpeg，视频退出显式 `Stop
   - 1600×900：4.8 原生 p50 **0.384** / p95 0.448（说明 2560×1440 余下差距主要是 GPU 填充/呈现，不是主线程几何计算）。
   - 质量档位：2D MSAA 4×/2×/关在 1440p 下 frame p50 0.519/0.524/0.524，无收益，不做画质取舍。
 - **Wayland 实测**：用 Docker 内 weston 10（x11 backend 嵌套真实 Wayland 合成器）+ Godot 4.8 Vulkan Mobile/RADV 验证 `--display-driver wayland`：窗口创建/截图正常，无 Vulkan surface 错误；合成加色/亮度对照 legacy vs 原生 MM 最大 1/255（64 像素），test.tmc 实谱最大 7/255（286 像素，0.02%），图集与原生 MultiMesh 路径在 Wayland 正常。仅容器无声卡走 dummy 音频、weston 缺 XDG decoration/FIFO 有警告。
-- **验收状态**：主套件 **4367 passed**、Path 200、alpha 268、SFX 224、replay 28 PASS；Linux/Windows debug+release 四份原生库已重编。收紧 B 仍差约 0.02ms p50 且 raw p95 受主机抖动影响，剩余空间主要在 GPU 填充/呈现；opt-in 默认开启、图集首次 56ms 构建卡顿、4.8 主仓升级、Windows/macOS 实机运行尚未完成。
+- **背景图始终显示修复**：开启故事板时不再因 `ReplacesBackground` 隐藏谱面背景图（stable 行为），修复故事板背景透明/淡入前整屏黑；副作用是故事板模式下多画一张全屏背景图，1440p GPU 填充增加约 0.1ms。
+- **图集默认开启 + 异步构建**：`use_native_multimesh_storyboard` 默认 true；图集移到 `WorkerThreadPool` 从磁盘解码合成，主线程仅上传纹理（约 9ms）；构建期间旧原生 canvas 继续绘制。实测 4.8/2560×1440 test.tmc 480f：frame p50 **0.615–0.616** / p95 0.947–0.975（背景图可见后 GPU 填充增加；背景隐藏时此前为 0.517–0.532）；work p50 0.293–0.308 / p95 0.361–0.431；1600×900 p50 **0.399** / p95 0.527；关故事板地板 p50 ~0.457。
+- **验收状态**：主套件 **4369 passed**、Path 200、alpha 268、SFX 224、replay 28 PASS；Linux/Windows debug+release 四份原生库已重编。收紧 B 在 1440p/背景可见下未达标，瓶颈转到 GPU 填充/呈现；4.8 主仓升级、Windows/macOS 实机运行尚未完成。

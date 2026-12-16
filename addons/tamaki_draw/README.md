@@ -181,15 +181,16 @@ docker run --rm -v "$PWD/addons/tamaki_draw":/work -v /path/to/godot-cpp:/work/g
     scons platform=windows target=template_release arch=x86_64 use_mingw=yes -j8'
 ```
 
-### 多贴图图集 MultiMesh 故事板（opt-in）
+### 多贴图图集 MultiMesh 故事板
 
-`Preview3D.use_native_multimesh_storyboard = true` 时，整份故事板的贴图在第一次加载完
-全部素材后合成一张 1024/2048/4096 的 RGBA8 图集（每块外圈 2px 复制边，等价 clamp；
-采用货架打包），C++ `fill_multimesh` 按图层顺序直接填写每个绘制 pass 的 16-float
-MultiMesh 缓冲（变换 + 颜色 + 图集 UV custom data），每个 pass 一个 `MultiMeshInstance2D`
-挂在原有裁剪层下，保留绘制顺序、加色层、透明度/白点规则、剔除和 500ms 分桶。图集
-只在贴图代次变化时重建；超过 4096 装不下或扩展不支持时自动回退原有 canvas 路径。
-默认关闭，逐帧像素与旧路径一致（差异集中在图集双线性边缘的个位数像素）。
+`Preview3D.use_native_multimesh_storyboard` 默认开启：整份故事板的贴图在后台
+`WorkerThreadPool` 从磁盘解码并合成一张 1024/2048/4096 的 RGBA8 图集（每块外圈 2px 复制边，
+等价 clamp；货架打包），主线程只做图集纹理上传；C++ `set_multimesh_passes`/`fill_multimeshes`
+按图层顺序一次求值并直接写 5 个绘制 pass 的 16-float MultiMesh 缓冲（变换 + 颜色 + 图集 UV
+custom data），每个 pass 一个 `MultiMeshInstance2D` 挂在原有裁剪层下，保留绘制顺序、加色层、
+透明度/白点规则、剔除和 500ms 分桶。图集只随故事板素材构建一次（不随贴图 LRU 代次重建）；
+后台构建期间继续走旧原生 canvas 渲染，超过 4096 装不下或扩展不支持时自动回退原有 canvas 路径。
+逐帧像素与旧路径一致（差异集中在图集双线性边缘的个位数像素）。
 
 ## 已知边界
 

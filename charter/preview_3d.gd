@@ -272,9 +272,8 @@ var _sb_additive_layer_items: Dictionary = {}
 ## 原生直绘：每层只传索引，求值/剔除/变换/贴图都在 C++。测试可关掉走回退。
 var _use_native_storyboard_draw := true
 var _sb_native_draw := false
-## Opt-in: native MultiMesh storyboard path (one atlas, one MultiMesh per
-## layer pass). Kept off by default until pixel/performance parity is signed off.
-var use_native_multimesh_storyboard := false
+## 原生图集 MultiMesh 故事板：后台构建图集，默认走原生批量绘制；失败自动回退。
+var use_native_multimesh_storyboard := true
 const MM_ATLAS_MAX := 4096
 const MM_ATLAS_PAD := 2
 const MM_SHADER_BODY := """shader_type canvas_item;
@@ -301,9 +300,16 @@ var _mm_sampler: Object = null
 var _mm_batch_supported := false
 var _mm_atlas_texture: ImageTexture = null
 var _mm_white_texture: ImageTexture = null
-var _mm_atlas_generation := -1
 var _mm_atlas_uv := PackedFloat32Array()
-var _mm_atlas_failed_generation := -1
+var _mm_atlas_task := -1
+var _mm_atlas_build_id := 0
+var _mm_atlas_ready := false
+var _mm_atlas_failed := false
+var _mm_atlas_failure_logged := false
+## 后台图集构建结果：由 WorkerThreadPool 线程写入，主线程轮询取走。
+static var _mm_atlas_done: Dictionary = {}
+static var _mm_atlas_mutex := Mutex.new()
+static var _mm_atlas_next_id := 1
 var _mm_active := false
 var _mm_last_ms := NAN
 var _mm_last_gen := -1
@@ -5452,10 +5458,12 @@ func _mm_reset() -> void:
 		if node != null:
 			node.visible = false
 			(node.material as ShaderMaterial).set_shader_parameter("atlas_tex", null)
+	_mm_cancel_atlas_build()
 	_mm_atlas_texture = null
-	_mm_atlas_generation = -1
 	_mm_atlas_uv = PackedFloat32Array()
-	_mm_atlas_failed_generation = -1
+	_mm_atlas_ready = false
+	_mm_atlas_failed = false
+	_mm_atlas_failure_logged = false
 	_mm_last_ms = NAN
 	_mm_last_gen = -1
 	_mm_last_view = Vector2.ZERO
@@ -5484,7 +5492,7 @@ func _mm_deactivate(restore_legacy: bool) -> void:
 
 
 ## 货架打包：按高度降序，每个图块外圈留 MM_ATLAS_PAD 像素复制边。
-func _mm_shelf_pack(items: Array, side: int) -> Array:
+static func _mm_shelf_pack(items: Array, side: int) -> Array:
 	var placements: Array = []
 	var x := 0
 	var y := 0
@@ -5509,98 +5517,155 @@ func _mm_shelf_pack(items: Array, side: int) -> Array:
 	return placements
 
 
-## 返回 1 = 成功，0 = 还有素材没进缓存（稍后重试），-1 = 图集装不下/失败。
-func _mm_build_atlas(gen: int) -> int:
-	var count := _sb_native_paths.size()
-	if count <= 0:
+## 后台线程：直接从磁盘解码整份故事板素材并合成图集，避免主线程同步 50ms+ 卡顿。
+## 结果放进 static _mm_atlas_done[build_id]，主线程只做最后的 4096² 纹理上传。
+static func _mm_build_atlas_worker(paths: PackedStringArray, build_id: int) -> void:
+	var result := {"ok": false}
+	var count := paths.size()
+	if count > 0:
+		var items: Array = []
+		var images: Dictionary = {}
+		for i in count:
+			var full := String(paths[i])
+			var img: Image = null
+			if not full.is_empty() and FileAccess.file_exists(full):
+				img = Image.load_from_file(ProjectSettings.globalize_path(full))
+			if img == null or img.is_empty():
+				continue
+			var longest := maxi(img.get_width(), img.get_height())
+			if longest > STORYBOARD_TEX_MAX:
+				var ratio := float(STORYBOARD_TEX_MAX) / float(longest)
+				img.resize(maxi(1, roundi(float(img.get_width()) * ratio)),
+					maxi(1, roundi(float(img.get_height()) * ratio)), Image.INTERPOLATE_BILINEAR)
+			if img.is_compressed():
+				img.decompress()
+			if img.get_format() != Image.FORMAT_RGBA8:
+				img.convert(Image.FORMAT_RGBA8)
+			var w := img.get_width()
+			var h := img.get_height()
+			if w <= 0 or h <= 0:
+				continue
+			items.append({"slot": i, "w": w, "h": h})
+			images[i] = img
+		if not items.is_empty():
+			items.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+				if int(a["h"]) != int(b["h"]):
+					return int(a["h"]) > int(b["h"])
+				return int(a["w"]) > int(b["w"]))
+			var side := 0
+			var placements: Array = []
+			for candidate in [1024, 2048, MM_ATLAS_MAX]:
+				placements = _mm_shelf_pack(items, candidate)
+				if not placements.is_empty():
+					side = candidate
+					break
+			if side > 0:
+				var atlas := Image.create_empty(side, side, false, Image.FORMAT_RGBA8)
+				if atlas != null and not atlas.is_empty():
+					atlas.fill(Color(0, 0, 0, 0))
+					var pad := MM_ATLAS_PAD
+					var uv := PackedFloat32Array()
+					uv.resize(count * 4)
+					for p in placements:
+						var slot: int = int(p[0])
+						var ax: int = int(p[1])
+						var ay: int = int(p[2])
+						var w: int = int(p[3])
+						var h: int = int(p[4])
+						var img: Image = images[slot]
+						var cx := ax + pad
+						var cy := ay + pad
+						atlas.blit_rect(img, Rect2i(0, 0, w, h), Vector2i(cx, cy))
+						for k in pad:
+							var top_y := cy - 1 - k
+							var bot_y := cy + h + k
+							var left_x := cx - 1 - k
+							var right_x := cx + w + k
+							atlas.blit_rect(img, Rect2i(0, 0, w, 1), Vector2i(cx, top_y))
+							atlas.blit_rect(img, Rect2i(0, h - 1, w, 1), Vector2i(cx, bot_y))
+							atlas.blit_rect(img, Rect2i(0, 0, 1, h), Vector2i(left_x, cy))
+							atlas.blit_rect(img, Rect2i(w - 1, 0, 1, h), Vector2i(right_x, cy))
+							atlas.blit_rect(img, Rect2i(0, 0, 1, 1), Vector2i(left_x, top_y))
+							atlas.blit_rect(img, Rect2i(w - 1, 0, 1, 1), Vector2i(right_x, top_y))
+							atlas.blit_rect(img, Rect2i(0, h - 1, 1, 1), Vector2i(left_x, bot_y))
+							atlas.blit_rect(img, Rect2i(w - 1, h - 1, 1, 1), Vector2i(right_x, bot_y))
+						var inv := 1.0 / float(side)
+						uv[slot * 4] = float(cx) * inv
+						uv[slot * 4 + 1] = float(cy) * inv
+						uv[slot * 4 + 2] = float(w) * inv
+						uv[slot * 4 + 3] = float(h) * inv
+					result = {"ok": true, "image": atlas, "uv": uv, "side": side}
+	_mm_atlas_mutex.lock()
+	_mm_atlas_done[build_id] = result
+	_mm_atlas_mutex.unlock()
+
+
+func _mm_cancel_atlas_build() -> void:
+	if _mm_atlas_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_mm_atlas_task)
+		_mm_atlas_task = -1
+	if _mm_atlas_build_id != 0:
+		Preview3D._mm_atlas_mutex.lock()
+		Preview3D._mm_atlas_done.erase(_mm_atlas_build_id)
+		Preview3D._mm_atlas_mutex.unlock()
+		_mm_atlas_build_id = 0
+
+
+func _mm_start_atlas_build() -> void:
+	_mm_cancel_atlas_build()
+	_mm_atlas_ready = false
+	_mm_atlas_failed = false
+	_mm_atlas_failure_logged = false
+	_mm_atlas_texture = null
+	_mm_atlas_uv = PackedFloat32Array()
+	if _sb_native_paths.is_empty():
+		_mm_atlas_failed = true
+		return
+	var id := Preview3D._mm_atlas_next_id
+	Preview3D._mm_atlas_next_id = id + 1
+	_mm_atlas_build_id = id
+	var paths := _sb_native_paths.duplicate()
+	_mm_atlas_task = WorkerThreadPool.add_task(
+		_mm_build_atlas_worker.bind(paths, id), false, "storyboard atlas build")
+
+
+## 返回 1=图集就绪，0=后台仍在构建，-1=失败。
+func _mm_poll_atlas_build() -> int:
+	if _mm_atlas_ready:
+		return 1
+	if _mm_atlas_failed:
 		return -1
-	for i in count:
-		if not Preview3D._tex_cache.has(_sb_native_paths[i]):
-			return 0
-	var items: Array = []
-	var images: Dictionary = {}
-	for i in count:
-		var texture: Texture2D = null
-		if i < _sb_native_textures.size():
-			texture = _sb_native_textures[i] as Texture2D
-		if texture == null:
-			continue
-		var img := texture.get_image()
-		if img == null or img.is_empty():
-			continue
-		if img.is_compressed():
-			img.decompress()
-		if img.get_format() != Image.FORMAT_RGBA8:
-			img = img.duplicate()
-			img.convert(Image.FORMAT_RGBA8)
-		var w := img.get_width()
-		var h := img.get_height()
-		if w <= 0 or h <= 0:
-			continue
-		items.append({"slot": i, "w": w, "h": h})
-		images[i] = img
-	if items.is_empty():
+	if _mm_atlas_task < 0:
+		return 0
+	if not WorkerThreadPool.is_task_completed(_mm_atlas_task):
+		return 0
+	WorkerThreadPool.wait_for_task_completion(_mm_atlas_task)
+	_mm_atlas_task = -1
+	var id := _mm_atlas_build_id
+	_mm_atlas_build_id = 0
+	var result: Dictionary = {}
+	Preview3D._mm_atlas_mutex.lock()
+	result = Preview3D._mm_atlas_done.get(id, {})
+	Preview3D._mm_atlas_done.erase(id)
+	Preview3D._mm_atlas_mutex.unlock()
+	var image: Image = result.get("image", null) as Image
+	var uv: PackedFloat32Array = result.get("uv", PackedFloat32Array())
+	if not bool(result.get("ok", false)) or image == null or image.is_empty() or uv.is_empty() \
+			or _storyboard == null or not _storyboard.set_atlas_uv(uv, id):
+		_mm_atlas_failed = true
 		return -1
-	items.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
-		if int(a["h"]) != int(b["h"]):
-			return int(a["h"]) > int(b["h"])
-		return int(a["w"]) > int(b["w"]))
-	var side := 0
-	var placements: Array = []
-	for candidate in [1024, 2048, MM_ATLAS_MAX]:
-		placements = _mm_shelf_pack(items, candidate)
-		if not placements.is_empty():
-			side = candidate
-			break
-	if side == 0:
+	var texture := ImageTexture.create_from_image(image)
+	if texture == null:
+		_mm_atlas_failed = true
 		return -1
-	var atlas := Image.create_empty(side, side, false, Image.FORMAT_RGBA8)
-	if atlas == null or atlas.is_empty():
-		return -1
-	atlas.fill(Color(0, 0, 0, 0))
-	var pad := MM_ATLAS_PAD
-	var uv := PackedFloat32Array()
-	uv.resize(count * 4)
-	for p in placements:
-		var slot: int = int(p[0])
-		var ax: int = int(p[1])
-		var ay: int = int(p[2])
-		var w: int = int(p[3])
-		var h: int = int(p[4])
-		var img: Image = images[slot]
-		var cx := ax + pad
-		var cy := ay + pad
-		atlas.blit_rect(img, Rect2i(0, 0, w, h), Vector2i(cx, cy))
-		for k in pad:
-			var top_y := cy - 1 - k
-			var bot_y := cy + h + k
-			var left_x := cx - 1 - k
-			var right_x := cx + w + k
-			atlas.blit_rect(img, Rect2i(0, 0, w, 1), Vector2i(cx, top_y))
-			atlas.blit_rect(img, Rect2i(0, h - 1, w, 1), Vector2i(cx, bot_y))
-			atlas.blit_rect(img, Rect2i(0, 0, 1, h), Vector2i(left_x, cy))
-			atlas.blit_rect(img, Rect2i(w - 1, 0, 1, h), Vector2i(right_x, cy))
-			atlas.blit_rect(img, Rect2i(0, 0, 1, 1), Vector2i(left_x, top_y))
-			atlas.blit_rect(img, Rect2i(w - 1, 0, 1, 1), Vector2i(right_x, top_y))
-			atlas.blit_rect(img, Rect2i(0, h - 1, 1, 1), Vector2i(left_x, bot_y))
-			atlas.blit_rect(img, Rect2i(w - 1, h - 1, 1, 1), Vector2i(right_x, bot_y))
-		var inv := 1.0 / float(side)
-		uv[slot * 4] = float(cx) * inv
-		uv[slot * 4 + 1] = float(cy) * inv
-		uv[slot * 4 + 2] = float(w) * inv
-		uv[slot * 4 + 3] = float(h) * inv
-	images.clear()
-	var texture := ImageTexture.create_from_image(atlas)
 	_mm_atlas_texture = texture
 	_mm_atlas_uv = uv
-	_mm_atlas_generation = gen
-	if not _storyboard.set_atlas_uv(uv, gen):
-		_mm_atlas_texture = null
-		_mm_atlas_generation = -1
-		return -1
+	_mm_atlas_ready = true
+	_mm_last_ms = NAN
 	for key in _mm_nodes:
 		var node := _mm_nodes[key] as MultiMeshInstance2D
-		(node.material as ShaderMaterial).set_shader_parameter("atlas_tex", texture)
+		if node != null:
+			(node.material as ShaderMaterial).set_shader_parameter("atlas_tex", texture)
 	return 1
 
 
@@ -5624,16 +5689,19 @@ func _update_storyboard_mm(chart: Chart, beat: float, sb_ms: float = NAN) -> voi
 	if _sb_native_tex_generation != _tex_generation:
 		_refresh_storyboard_native_textures()
 	var gen := _sb_native_tex_generation
-	if _mm_atlas_generation != gen:
-		if _mm_atlas_failed_generation == gen:
+	if not _mm_atlas_ready:
+		if not _mm_atlas_failed and _mm_atlas_task < 0:
+			_mm_start_atlas_build()
+		# 后台仍在构建时继续走旧的原生 canvas 绘制，不阻塞主线程。
+		var atlas_state := _mm_poll_atlas_build()
+		if atlas_state < 0:
+			if not _mm_atlas_failure_logged:
+				_mm_atlas_failure_logged = true
+				print("[storyboard] MultiMesh atlas failed; falling back to legacy canvas")
 			if _mm_active:
 				_mm_deactivate(true)
 			return
-		var built := _mm_build_atlas(gen)
-		if built <= 0:
-			if built < 0:
-				_mm_atlas_failed_generation = gen
-				print("[storyboard] MultiMesh atlas failed; falling back to legacy canvas")
+		if atlas_state == 0:
 			if _mm_active:
 				_mm_deactivate(true)
 			return
