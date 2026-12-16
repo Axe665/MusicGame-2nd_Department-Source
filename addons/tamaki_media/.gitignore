@@ -1,0 +1,4 @@
+godot-cpp
+godot-cpp/
+*.os
+.sconsign.dblite

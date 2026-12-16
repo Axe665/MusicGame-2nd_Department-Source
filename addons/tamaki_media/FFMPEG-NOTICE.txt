@@ -1,0 +1,13 @@
+addons/tamaki_media/bin/{linux64,win64} contains a minimal FFmpeg 6.1 build
+(LGPL v2.1 or later) with only the video decoders/demuxers used by the
+tamaki_media helper enabled, plus VAAPI (Linux) / D3D11VA (Windows) hwaccels.
+
+It is separate from the EIRTeam FFmpeg runtime in addons/ffmpeg because that
+runtime was configured with --disable-hwaccels and therefore cannot use
+VAAPI/D3D11VA hardware decoding.
+
+Source: https://ffmpeg.org/releases/ffmpeg-6.1.tar.xz
+License: see COPYING.LGPLv2.1 in this directory.
+The libraries are dynamically linked and replaceable; the helper locates them
+next to its executable via RPATH ($ORIGIN) on Linux and normal DLL search on
+Windows.

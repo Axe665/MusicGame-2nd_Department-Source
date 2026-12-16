@@ -308,6 +308,15 @@ var _storyboard_fg: Control = null
 var _storyboard_top: Control = null
 ## 背景调暗层：盖住背景和 storyboard，但压在 3D 判定环下面（osu 的 Background dim）。
 var _video: VideoStreamPlayer
+## Stage 1 native media helper output (addons/tamaki_media). Drawn in the same
+## slot as _video; exactly one of the two is visible.
+var _video_helper: TextureRect = null
+var _media: Object = null
+var _media_active: bool = false
+var _media_failed_path: String = ""
+var _media_texture: ImageTexture = null
+var _media_paused: bool = true
+var _media_rate: float = 1.0
 var _viewport_container: SubViewportContainer
 var _subviewport: SubViewport
 var _world: Node3D
@@ -1004,6 +1013,8 @@ func set_suspended(suspended: bool) -> void:
 		_stop_video(true)
 		if _video != null:
 			_video.visible = false
+		if _video_helper != null:
+			_video_helper.visible = false
 		_drop_storyboard_native_texture_refs()
 	if _subviewport == null:
 		return
@@ -1119,6 +1130,15 @@ func _build_layers() -> void:
 	_video.volume_db = -80.0
 	add_child(_video)
 	_video.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+
+	_video_helper = TextureRect.new()
+	_video_helper.name = "VideoHelper"
+	_video_helper.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_video_helper.visible = false
+	_video_helper.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_video_helper.stretch_mode = TextureRect.STRETCH_SCALE
+	add_child(_video_helper)
+	_video_helper.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
 	_viewport_container = SubViewportContainer.new()
 	_viewport_container.name = "ViewportContainer"
@@ -1414,7 +1434,7 @@ func _process(_delta: float) -> void:
 	var chart := get_chart()
 	if chart == null:
 		if not _last_video_path.is_empty() or _video_loading or _video_load_failed \
-				or (_video != null and (_video.stream != null or _video.visible)):
+				or _media_active or _media != null or _video_visible() or _has_video():
 			_stop_video(true)
 			_refresh_background_layering()
 		_trim_storyboard_textures(Time.get_ticks_msec())
@@ -2082,7 +2102,7 @@ func _update_background(chart: Chart) -> void:
 		if image != null and image.get_width() > 0 and image.get_height() > 0:
 			texture = ImageTexture.create_from_image(image)
 	_background_image.texture = texture
-	_background_image.visible = background_image_visible(texture != null, _video != null and _video.stream != null)
+	_background_image.visible = background_image_visible(texture != null, _has_video())
 	_background_image.modulate = Color(1, 1, 1, background_alpha(background_brightness))
 
 
@@ -2122,14 +2142,29 @@ func set_video_paused(value: bool) -> void:
 	video_paused = value
 	if _video != null:
 		_video.paused = value
+	if _media_active and _media != null:
+		_media_paused = value
+		_media.call("pause" if value else "play")
+
+
+## 旧 VideoStreamPlayer 路径或新 helper 路径目前是否有视频内容。
+func _has_video() -> bool:
+	return (_video != null and _video.stream != null) or _media_active
+
+
+func _video_visible() -> bool:
+	return (_video != null and _video.visible) or (_video_helper != null and _video_helper.visible)
 
 
 ## VideoStreamPlayer 4.7 没有 stretch_mode；按视频纹理尺寸给一个 cover 矩形，
 ## 和曲绘的 STRETCH_KEEP_ASPECT_COVERED 一致，避免 4:3/21:9 把 BGA 拉扁。
 func _update_video_aspect() -> void:
-	if _video == null:
+	var control: Control = _video_helper if _media_active and _video_helper != null else _video
+	if control == null:
 		return
 	if _video_tex_size.x <= 0.0 or _video_tex_size.y <= 0.0:
+		if _media_active or _video == null:
+			return
 		var texture := _video.get_video_texture()
 		if texture == null:
 			return
@@ -2144,11 +2179,11 @@ func _update_video_aspect() -> void:
 		return
 	_video_layout_size = size
 	_video_layout_tex_size = _video_tex_size
-	_video.set_anchors_and_offsets_preset(Control.PRESET_TOP_LEFT)
+	control.set_anchors_and_offsets_preset(Control.PRESET_TOP_LEFT)
 	var scale := maxf(size.x / _video_tex_size.x, size.y / _video_tex_size.y)
 	var draw_size := _video_tex_size * scale
-	_video.position = (size - draw_size) * 0.5
-	_video.size = draw_size
+	control.position = (size - draw_size) * 0.5
+	control.size = draw_size
 
 
 func _resolve_video_path(chart: Chart) -> String:
@@ -2174,16 +2209,27 @@ func _stop_video(clear_path: bool) -> void:
 		_video.stream = null
 		_video.visible = false
 		_video.paused = false
+	if _media != null:
+		_media.call("stop")
+		_media = null
+	_media_active = false
+	_media_paused = true
+	_media_rate = 1.0
+	_media_texture = null
+	if _video_helper != null:
+		_video_helper.texture = null
+		_video_helper.visible = false
 	if clear_path:
 		_last_video_path = ""
 		_video_load_failed = false
+		_media_failed_path = ""
 
 
 func _update_video(chart: Chart, beat: float) -> void:
 	var resolved := _resolve_video_path(chart)
 	if resolved.is_empty():
 		if not _last_video_path.is_empty() or _video_loading or _video_load_failed \
-				or (_video != null and (_video.stream != null or _video.visible)):
+				or _media_active or _media != null or _video_visible() or _has_video():
 			_stop_video(true)
 			_refresh_background_layering()
 		return
@@ -2193,11 +2239,16 @@ func _update_video(chart: Chart, beat: float) -> void:
 		_video_load_failed = false
 		_video_loading = true
 		_start_video_load(resolved, _video_job_token)
-	elif _video != null and _video.stream == null and not _video_loading and not _video_load_failed:
+	elif _video != null and _video.stream == null and not _media_active \
+			and not _video_loading and not _video_load_failed:
 		_stop_video(false)
 		_video_loading = true
 		_start_video_load(resolved, _video_job_token)
+	_poll_video_helper()
 	_refresh_background_layering()
+	if _media_active:
+		_update_video_helper_playback(chart, beat)
+		return
 	if _video == null or _video.stream == null:
 		return
 	_video.modulate = Color(1, 1, 1, video_alpha(chart.video_opacity, background_brightness))
@@ -2228,6 +2279,73 @@ func _update_video(chart: Chart, beat: float) -> void:
 		_video_last_seek_ms = Time.get_ticks_msec()
 
 
+## Feeds frames from the tamaki_media helper ring into _video_helper. On helper
+## failure it marks the path so the next load falls back to gdffmpeg/transcode.
+func _poll_video_helper() -> void:
+	if not _media_active or _media == null:
+		return
+	var alive: bool = _media.call("is_alive")
+	if not alive or bool(_media.call("has_error")):
+		var failed_path := _last_video_path
+		_stop_video(false)
+		_media_failed_path = failed_path
+		_video_load_failed = false
+		_video_loading = true
+		if not failed_path.is_empty() and not _suspended:
+			_start_video_load(failed_path, _video_job_token)
+		return
+	var img: Image = _media.call("poll_frame")
+	if img != null and img.get_width() > 0 and img.get_height() > 0:
+		if _video_helper == null:
+			return
+		var frame_size := Vector2(float(img.get_width()), float(img.get_height()))
+		if _media_texture == null or _media_texture.get_size() != frame_size:
+			_media_texture = ImageTexture.create_from_image(img)
+			_video_helper.texture = _media_texture
+			_video_tex_size = frame_size
+			_video_layout_size = Vector2.ZERO
+			_video_layout_tex_size = Vector2.ZERO
+		else:
+			_media_texture.update(img)
+		_video_helper.visible = true
+
+
+func _update_video_helper_playback(chart: Chart, beat: float) -> void:
+	if _media == null or _video_helper == null:
+		return
+	_video_helper.modulate = Color(1, 1, 1, video_alpha(chart.video_opacity, background_brightness))
+	_update_video_aspect()
+	var want_rate := maxf(0.1, playback_rate)
+	if not is_equal_approx(_media_rate, want_rate):
+		_media_rate = want_rate
+		_media.call("set_rate", want_rate)
+	if video_paused:
+		if not _media_paused:
+			_media_paused = true
+			_media.call("pause")
+		return
+	var ms := chart.timing.beat_to_chart_ms(beat) - chart.offset_ms + chart.video_offset_ms
+	var seconds := maxf(0.0, ms / 1000.0)
+	var pos := float(int(_media.call("get_position_ms"))) / 1000.0
+	if not playing:
+		if not _media_paused:
+			_media_paused = true
+			_media.call("pause")
+			pos = float(int(_media.call("get_position_ms"))) / 1000.0
+		if absf(pos - seconds) > 0.05:
+			_media.call("seek_ms", int(round(seconds * 1000.0)))
+			_video_last_seek_ms = Time.get_ticks_msec()
+	elif _media_paused:
+		_media_paused = false
+		_media.call("play")
+		_media.call("seek_ms", int(round(seconds * 1000.0)))
+		_video_last_seek_ms = Time.get_ticks_msec()
+	elif absf(pos - seconds) > 0.20 \
+			and Time.get_ticks_msec() - _video_last_seek_ms >= VIDEO_SEEK_COOLDOWN_MS:
+		_media.call("seek_ms", int(round(seconds * 1000.0)))
+		_video_last_seek_ms = Time.get_ticks_msec()
+
+
 ## 有 BGA 时不叠加谱面背景图：两张背景一起画既脏又浪费。
 func _refresh_background_layering() -> void:
 	# 有 storyboard 时舞台底层（渐变星空）也要关：osu 里故事板背后就是纯黑，
@@ -2244,12 +2362,14 @@ func _refresh_background_layering() -> void:
 			_background_image.visible = false
 			return
 		_background_image.visible = background_image_visible(_background_image.texture != null,
-			_video != null and _video.stream != null)
+			_has_video())
 
 
 ## 优先直接解码（gdffmpeg）：mp4 / webm 等不再转码；解码库缺失才退回转码缓存。
 func _start_video_load(resolved: String, token: int) -> void:
 	if token != _video_job_token or _suspended:
+		return
+	if resolved != _media_failed_path and _attach_video_helper(resolved, token):
 		return
 	var direct := ChartIO.video_stream_from_path(resolved)
 	if direct != null:
@@ -2277,6 +2397,51 @@ func _start_video_load(resolved: String, token: int) -> void:
 		notice.emit("视频不可用：%s" % MediaIO.last_error, "warning")
 		return
 	_attach_video(ChartIO.video_stream_from_path(result), token)
+
+
+## 第一阶段原生媒体 helper；打开失败/扩展缺失时返回 false 走原 gdffmpeg 路径。
+func _attach_video_helper(resolved: String, token: int) -> bool:
+	if not MediaIO.media_helper_available():
+		return false
+	var media: Object = ClassDB.instantiate("TamakiMedia")
+	if media == null:
+		return false
+	var helper_path := resolved
+	if helper_path.begins_with("user://") or helper_path.begins_with("res://"):
+		helper_path = ProjectSettings.globalize_path(helper_path)
+	var ok: bool = media.call("open", helper_path, false)
+	if not ok:
+		var err := String(media.call("get_error"))
+		media.call("stop")
+		_media_failed_path = resolved
+		if not err.is_empty():
+			print_verbose("tamaki_media fallback %s: %s" % [resolved.get_file(), err])
+		return false
+	if token != _video_job_token or _suspended:
+		media.call("stop")
+		return true
+	_media = media
+	_media_active = true
+	_media_failed_path = ""
+	_media_texture = null
+	_media_paused = true
+	_media_rate = maxf(0.1, playback_rate)
+	media.call("set_rate", _media_rate)
+	media.call("pause")
+	_video_loading = false
+	_video_tex_size = Vector2(float(int(media.call("get_width"))), float(int(media.call("get_height"))))
+	_video_layout_size = Vector2.ZERO
+	_video_layout_tex_size = Vector2.ZERO
+	if _video != null:
+		_video.stop()
+		_video.stream = null
+		_video.visible = false
+		_video.paused = false
+	if _video_helper != null:
+		_video_helper.texture = null
+		_video_helper.visible = true
+	_refresh_background_layering()
+	return true
 
 
 ## Godot 4.7 的 VideoStreamPlayer 会监听纹理 changed；FFmpeg 插件的 Texture2DRD
@@ -2308,6 +2473,10 @@ func _attach_video(stream: VideoStream, token: int = -1) -> void:
 	_video_tex_size = Vector2.ZERO
 	_video_layout_size = Vector2.ZERO
 	_video_layout_tex_size = Vector2.ZERO
+	if _video_helper != null:
+		_video_helper.visible = false
+		_video_helper.texture = null
+	_media_texture = null
 	_video.stream = stream
 	_detach_video_texture_signal()
 	_video.visible = true
@@ -3965,7 +4134,9 @@ func hitch_snapshot() -> Dictionary:
 	for i in _perf_sections.size():
 		sections.append(float(_perf_sections[i]) / float(frames) / 1000.0)
 	var video_pos := -1.0
-	if _video != null and _video.stream != null:
+	if _media_active and _media != null:
+		video_pos = float(int(_media.call("get_position_ms"))) / 1000.0
+	elif _video != null and _video.stream != null:
 		video_pos = _video.stream_position
 	var vp := get_viewport() if is_inside_tree() else null
 	var calls := 0
@@ -3981,7 +4152,7 @@ func hitch_snapshot() -> Dictionary:
 		"pipeline": _compile_snapshot(),
 		"tex_cache": _tex_cache.size(),
 		"tex_pending": _tex_pending.size(),
-		"video_visible": _video != null and _video.visible,
+		"video_visible": _video_visible(),
 		"video_pos": video_pos,
 		"storyboard": _storyboard != null,
 		"sparks": _track_sparks.size(),
@@ -9508,7 +9679,7 @@ func _draw_editor_hud(canvas: Control, chart: Chart, t: float) -> void:
 	var start := -PI * 0.5 - PI / 6.0
 	var end := -PI * 0.5 + PI / 6.0
 	var third := (end - start) / 3.0
-	if _video != null and _video.visible:
+	if _video_visible():
 		canvas.draw_rect(Rect2(cx - radius - 24, cy - radius - 18, radius * 2.0 + 48, radius * 1.25 + 54), Color(0, 0, 0, 0.26))
 	canvas.draw_arc(Vector2(cx, cy), radius, start, end, 48, Color(0, 0, 0, 0.55), 30.0, false)
 	for i in 3:

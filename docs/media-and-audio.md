@@ -23,9 +23,29 @@
 - 改谱面编辑/撤销/切谱时，解析后的视频路径没变就不重建流；进入故事板编辑器、试玩、退出预览时显式 stop + 释放流；视频纹理尺寸缓存，不再每帧查 `get_video_texture()`。
 - Godot 4.7 的 `VideoStreamPlayer` 会因 `Texture2DRD` 在渲染线程换 RID 而调用 `queue_redraw()/update_minimum_size()` 并报调用线程错误；Preview3D 在主线程断开内部 `texture.changed` 回调，自己每帧提交一次重绘，视频内容仍按同一 RID 原地更新。
 
-**直接解码**
+**原生媒体 helper（阶段 1，默认路径）**
 
-`addons/ffmpeg` 里带有 [EIRTeam.FFmpeg](https://github.com/EIRTeam/EIRTeam.FFmpeg)（MIT 许可，GDExtension + libav）。仓库里已经提交了 Windows 和 Linux x86_64 的库以及 FFmpeg 运行时，克隆下来就能用。
+`addons/tamaki_media` 提供独立进程 `tamaki_media` 和 GDExtension `TamakiMedia`：helper 用自带的
+最小 FFmpeg 6.1 运行时解码（Linux 优先 VAAPI，Windows 优先 D3D11VA；初始化、首帧或像素格式
+失败自动回退软件 libav 并写日志），把 RGBA8 帧写进 4 槽共享内存环，control 走 stdin/stdout
+（open/play/pause/seek/rate/loop/quit，记录 `generation/seq/PTS`）。Preview3D 默认用 helper 输出
+到 `TextureRect`（保留 `video_path/video_offset_ms/video_opacity`、背景明暗、cover、暂停、
+倍率、漂移 seek 冷却、隐藏释放与编辑不重建路径等全部语义），helper 不可用/启动失败/运行期
+错误时自动回退下面的 gdffmpeg 直接解码 → 转码缓存/后台转码路径。
+
+- 为什么自带 FFmpeg 运行时：`addons/ffmpeg` 里的 EIRTeam 构建带 `--disable-hwaccels`，不能
+  创建 VAAPI/D3D11VA 解码器；`addons/tamaki_media/bin/{linux64,win64}` 放了一套只启用视频
+  demuxer/decoder + hwaccel 的 LGPL FFmpeg 6.1 动态库（说明与许可见 `addons/tamaki_media/FFMPEG-NOTICE.txt`）。
+- 像素：helper 的 YUV→RGBA 逐位复刻旧 gdffmpeg 的 `YUVGPUConverter` shader，固定帧对照
+  max/不同像素均为 0。
+- 开关：`-- --no-media-helper` 或 `TAMAKI_MEDIA_DISABLE=1` 禁用 helper 走旧路径调试；
+  `TAMAKI_MEDIA_SOFTWARE=1` 强制 helper 软件解码；`TAMAKI_MEDIA_HELPER` 可指定 helper 路径。
+  协议、构建命令和限制（Windows 仅交叉编译、阶段 1 仍经 CPU/共享内存上传等）见
+  [`addons/tamaki_media/README.md`](../addons/tamaki_media/README.md)。
+
+**直接解码（helper 回退路径）**
+
+`addons/ffmpeg` 里带有 [EIRTeam.FFmpeg](https://github.com/EIRTeam/EIRTeam.FFmpeg)（MIT 许可，GDExtension + libav）。仓库里已经提交了 Windows 和 Linux x86_64 的库以及 FFmpeg 运行时，克隆下来就能用；它现在主要作为 helper 不可用或回退时的保底解码路径。
 
 - 二进制已升级到上游 master `c13d11db`（2026-11-20），包含 `1ae9054` 的 GPU 转换器渲染线程生命周期修复：上游旧的 `autobuild-2026-10-07` 在 `thread_model=2` 下每次重建视频流都会泄漏显存并报 `texture_clear/free_rid ... render thread`；现在 `YUVGPUConverter` 的 RD 创建/释放都留在渲染线程，重建/关闭不再泄漏。Linux 与 Windows 的 debug/release 四个库均已重编（Windows 为 MinGW 交叉编译，未做实机运行）。
 - `.ogv` 仍然使用引擎自带的 Theora 解码。

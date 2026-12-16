@@ -29,6 +29,24 @@ static var last_error: String = ""
 const CACHE_VERSION := 2
 ## 正在转码的目标路径 → true；同一个文件不做第二份 ffmpeg。
 static var _jobs: Dictionary = {}
+static var _media_helper_checked := false
+static var _media_helper_available := false
+
+
+## Stage 1 native video helper (addons/tamaki_media). Disabled by
+## --no-media-helper or TAMAKI_MEDIA_DISABLE=1 for fallback testing.
+static func media_helper_available() -> bool:
+	if _media_helper_checked:
+		return _media_helper_available
+	_media_helper_checked = true
+	var disabled := OS.get_environment("TAMAKI_MEDIA_DISABLE") == "1"
+	if not disabled:
+		for arg in OS.get_cmdline_user_args():
+			if String(arg) == "--no-media-helper":
+				disabled = true
+				break
+	_media_helper_available = not disabled and ClassDB.class_exists("TamakiMedia")
+	return _media_helper_available
 
 
 static func set_ffmpeg_exe(path: String) -> void:
