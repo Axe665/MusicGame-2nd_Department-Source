@@ -204,6 +204,10 @@ var mouse_screen: Vector2 = Vector2.ZERO
 var mouse_inside: bool = false
 ## AUTO 自动演示时的合成光标：有限值就盖掉真实鼠标，INF 表示用真鼠标。
 var auto_cursor: Vector2 = Vector2.INF
+## 最近一次鼠标事件/查询的本地坐标：避免每帧走 X11 同步查询（实测 ~35µs/帧）。
+var _local_mouse: Vector2 = Vector2.ZERO
+var _local_mouse_valid: bool = false
+var _auto_cursor_active: bool = false
 
 var _bg: TextureRect
 var _background_image: TextureRect
@@ -308,6 +312,9 @@ var _mm_last_scale := NAN
 var _mm_last_offset := Vector2.INF
 var _mm_last_skip_bg := false
 var _mm_last_field_w := -1.0
+var _mm_layout_view := Vector2.ZERO
+var _mm_layout_scale := NAN
+var _mm_layout_offset := Vector2.INF
 ## 调试/基准统计（us）：
 var mm_update_us: int = 0
 var mm_fill_us: int = 0
@@ -319,6 +326,10 @@ var _sb_native_textures: Array = []
 var _sb_native_sizes := PackedVector2Array()
 var _sb_native_boost := PackedFloat64Array()
 var _sb_native_tex_generation := -1
+## 原生图集预取扫描的输入签名：缓存/待解码队列没变就不重复遍历 134 条路径。
+var _sb_native_prefetch_gen := -1
+var _sb_native_prefetch_pending := -1
+var _sb_native_prefetch_count := -1
 var _sb_keepalive_paths := PackedStringArray()
 var _sb_keepalive_live_ms: float = -INF
 var _sb_keepalive_show_bg: bool = true
@@ -1135,6 +1146,9 @@ func _update_storyboard_clip_rects() -> void:
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_RESIZED and is_node_ready():
 		_update_storyboard_clip_rects()
+	elif what == NOTIFICATION_WM_WINDOW_FOCUS_IN and is_node_ready():
+		_local_mouse = get_local_mouse_position()
+		_local_mouse_valid = true
 
 
 func _build_layers() -> void:
@@ -1490,7 +1504,16 @@ func _process(_delta: float) -> void:
 		_mesh_dirty = true
 		_last_fit_key = ""
 		_last_mesh_key = ""
-	var local_mouse := auto_cursor if auto_cursor.is_finite() else get_local_mouse_position()
+	var auto_on := auto_cursor.is_finite()
+	if auto_on != _auto_cursor_active:
+		_auto_cursor_active = auto_on
+		if not auto_on:
+			_local_mouse = get_local_mouse_position()
+			_local_mouse_valid = true
+	if not _local_mouse_valid:
+		_local_mouse = get_local_mouse_position()
+		_local_mouse_valid = true
+	var local_mouse := auto_cursor if auto_on else _local_mouse
 	_update_mouse_tilt(_delta, local_mouse)
 	_update_hud_bake()
 	var track_lights_live := false
@@ -1644,15 +1667,16 @@ func _process(_delta: float) -> void:
 	elif fx_live:
 		_invalidate_layers(["fx", "path"] if _path_pops_alive() else ["fx"])
 		_perf_frames += 1
+	var sb_ms := NAN
 	if show_storyboard and _storyboard != null and (time_changed or _sb_queued_ms < -1.0e8):
 		# 故事板有自己的 2D 坐标，环的形变/镜头变化不会影响它。
-		var sb_ms := chart.timing.beat_to_chart_ms(t) - chart.offset_ms
+		sb_ms = chart.timing.beat_to_chart_ms(t) - chart.offset_ms
 		_sb_sample_interval = _storyboard_sample_interval()
 		if absf(sb_ms - _sb_queued_ms) >= maxf(0.0001, _sb_sample_interval):
 			_sb_queued_ms = sb_ms
 			if not _mm_active:
 				_queue_storyboard_redraw()
-	_update_storyboard_mm(chart, t)
+	_update_storyboard_mm(chart, t, sb_ms)
 	if mouse_moved or time_changed or view_changed or trail_changed or not _cursor_trail.is_empty():
 		_cursor_layer.queue_redraw()
 	var render_playfield: bool = use_3d_ring and show_playfield
@@ -2695,6 +2719,8 @@ func _on_tool_changed(_tool: String) -> void:
 
 func _on_resized() -> void:
 	_last_fit_key = ""
+	_local_mouse = get_local_mouse_position()
+	_local_mouse_valid = true
 	_avg_radius_key = ""
 	_video_layout_size = Vector2.ZERO
 	_video_layout_tex_size = Vector2.ZERO
@@ -2711,6 +2737,8 @@ func _on_resized() -> void:
 
 func _on_mouse_entered() -> void:
 	mouse_inside = true
+	_local_mouse = get_local_mouse_position()
+	_local_mouse_valid = true
 	if not playtest_mode:
 		Input.set_mouse_mode(Input.MOUSE_MODE_HIDDEN)
 	_update_cursor()
@@ -2725,6 +2753,9 @@ func _on_mouse_exited() -> void:
 
 
 func _gui_input(event: InputEvent) -> void:
+	if event is InputEventMouse:
+		_local_mouse = event.position
+		_local_mouse_valid = true
 	if ring_edit_mode and event is InputEventMouseButton and event.pressed:
 		if event.button_index == MOUSE_BUTTON_WHEEL_UP:
 			ring_zoom.emit(0.02)
@@ -4259,9 +4290,13 @@ static func bar_line_beats(timing: TimingMap, beat: float, pre: float) -> Array[
 	var result: Array[float] = []
 	if pre <= 0.0:
 		return result
-	for entry in timing.beat_lines(beat, beat + pre):
-		if bool(entry["bar_line"]):
-			result.append(float(entry["beat"]))
+	# 打包版逐拍数组：不建中间 Dictionary（每帧 query 实测 ~15µs → ~3µs）。
+	var packed := timing.beat_lines_packed(beat, beat + pre)
+	var beats: PackedFloat64Array = packed[0]
+	var flags: PackedByteArray = packed[4]
+	for i in beats.size():
+		if flags[i] != 0:
+			result.append(beats[i])
 	return result
 
 
@@ -4588,6 +4623,9 @@ func _drop_storyboard_native_texture_refs() -> void:
 func _clear_storyboard_native_textures() -> void:
 	_drop_storyboard_native_texture_refs()
 	_mm_reset()
+	_sb_native_prefetch_gen = -1
+	_sb_native_prefetch_pending = -1
+	_sb_native_prefetch_count = -1
 	_sb_native_paths = PackedStringArray()
 	_sb_sprite_slots = PackedInt32Array()
 	_mm_indices.clear()
@@ -4779,7 +4817,8 @@ func _update_storyboard_textures(chart: Chart, beat: float, opening_end_ms: floa
 		return true
 	_finish_storyboard_parses()
 	_ensure_storyboard(chart)
-	_take_parsed_board()
+	if not _sb_waiting_dir.is_empty():
+		_take_parsed_board()
 	if _storyboard == null:
 		_trim_storyboard_textures(now)
 		return _sb_waiting_dir.is_empty()
@@ -4805,7 +4844,10 @@ func _update_storyboard_textures(chart: Chart, beat: float, opening_end_ms: floa
 					keep_storyboard_texture(_storyboard_asset_path(state.path), now)
 		for full in _sb_priority:
 			keep_storyboard_texture(full, now)
-	if use_native_multimesh_storyboard:
+	if use_native_multimesh_storyboard \
+			and (_tex_generation != _sb_native_prefetch_gen \
+				or _tex_pending.size() != _sb_native_prefetch_pending \
+				or _sb_native_paths.size() != _sb_native_prefetch_count):
 		# 图集需要整份故事板的全部素材；提前把没请求过的槽排进解码队列。
 		for full in _sb_native_paths:
 			if Preview3D._tex_cache.has(full) or Preview3D._tex_pending.has(full):
@@ -4813,6 +4855,9 @@ func _update_storyboard_textures(chart: Chart, beat: float, opening_end_ms: floa
 			if Preview3D._tex_pending.size() >= STORYBOARD_DECODE_CONCURRENCY:
 				break
 			request_storyboard_texture(full)
+		_sb_native_prefetch_gen = _tex_generation
+		_sb_native_prefetch_pending = _tex_pending.size()
+		_sb_native_prefetch_count = _sb_native_paths.size()
 	pump_storyboard_textures()
 	if _sb_texture_generation != _tex_generation:
 		_sb_texture_generation = _tex_generation
@@ -4936,6 +4981,8 @@ static func _parse_board(dir: String) -> void:
 
 
 static func _finish_storyboard_parses() -> void:
+	if _parse_pending.is_empty():
+		return
 	for dir: String in _parse_pending.keys():
 		var job: Dictionary = _parse_pending[dir]
 		var task: int = job["task"]
@@ -5058,6 +5105,8 @@ static func request_storyboard_texture(full: String) -> void:
 static func pump_storyboard_textures() -> void:
 	var now: int = Time.get_ticks_msec()
 	_trim_storyboard_textures(now)
+	if _tex_pending.is_empty():
+		return
 	var frame: int = Engine.get_process_frames()
 	if _tex_upload_frame == frame:
 		return
@@ -5362,7 +5411,7 @@ func _mm_build_atlas(gen: int) -> int:
 	return 1
 
 
-func _update_storyboard_mm(chart: Chart, beat: float) -> void:
+func _update_storyboard_mm(chart: Chart, beat: float, sb_ms: float = NAN) -> void:
 	if not use_native_multimesh_storyboard:
 		if _mm_active:
 			_mm_deactivate(true)
@@ -5398,12 +5447,17 @@ func _update_storyboard_mm(chart: Chart, beat: float) -> void:
 	var view_size := _storyboard_bg_clip.size if _storyboard_bg_clip != null else size
 	if view_size.x <= 0.0 or view_size.y <= 0.0:
 		return
-	var layout := _storyboard_layout(view_size)
-	var field_scale: float = float(layout["scale"])
-	var offset: Vector2 = layout["offset"]
-	var ms: float = chart.timing.beat_to_chart_ms(beat) - chart.offset_ms
+	# 布局只跟视口尺寸走：缓存住，避免每帧建 Dictionary。
+	if view_size != _mm_layout_view:
+		_mm_layout_view = view_size
+		_mm_layout_scale = view_size.y / Storyboard.FIELD_HEIGHT
+		var field_center := Vector2(Storyboard.FIELD_WIDTH, Storyboard.FIELD_HEIGHT) * 0.5
+		_mm_layout_offset = view_size * 0.5 - field_center * _mm_layout_scale
+	var field_scale: float = _mm_layout_scale
+	var offset: Vector2 = _mm_layout_offset
+	var ms: float = sb_ms if not is_nan(sb_ms) else chart.timing.beat_to_chart_ms(beat) - chart.offset_ms
 	var skip_bg: bool = not show_storyboard_background
-	var field_w := _storyboard_field_width()
+	var field_w: float = Storyboard.FIELD_WIDTH_WIDE if (bool(chart.metadata.get("widescreen", false)) or _sb_wide_detected) else Storyboard.FIELD_WIDTH
 	if _mm_active and ms == _mm_last_ms and gen == _mm_last_gen \
 			and view_size == _mm_last_view and field_scale == _mm_last_scale \
 			and offset == _mm_last_offset and skip_bg == _mm_last_skip_bg \
