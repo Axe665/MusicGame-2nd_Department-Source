@@ -174,6 +174,11 @@ private:
 	std::vector<State> state_cache;
 	std::vector<uint8_t> state_cache_visible;
 	std::vector<uint32_t> state_cache_stamp;
+	// 旋转角到 sin/cos 的逐 sprite 缓存：静止状态跨帧直接复用，避免每帧重算三角函数。
+	std::vector<double> rot_cache_deg;
+	std::vector<real_t> rot_cache_cos;
+	std::vector<real_t> rot_cache_sin;
+	std::vector<uint8_t> rot_cache_valid;
 	uint32_t state_cache_now = 1;
 	double state_cache_ms = -1.0e300;
 	// 跨帧静态缓存：某段时间内所有命令都在端点、状态不变时直接复用，不重跑 fill_state。

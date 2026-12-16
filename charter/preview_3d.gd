@@ -4695,17 +4695,19 @@ func _flush_caps() -> void:
 		return
 	var count := _cap_pos.size()
 	if _cap_capacity < count:
-		_cap_capacity = maxi(512, maxi(count, _cap_capacity * 2))
+		_cap_capacity = maxi(64, maxi(count, _cap_capacity * 2))
 		_cap_shell_multi.instance_count = _cap_capacity
 		_cap_core_multi.instance_count = _cap_capacity
-	for i in count:
-		var diameter := _cap_rad[i] * 2.0
-		var xf := Transform2D(0.0, Vector2(diameter, diameter), 0.0, _cap_pos[i])
-		_cap_shell_multi.set_instance_transform_2d(i, xf)
-		_cap_shell_multi.set_instance_color(i, Color(1, 1, 1, _cap_alpha[i]))
-		_cap_core_multi.set_instance_transform_2d(i, xf)
-		var c := _cap_col[i]
-		_cap_core_multi.set_instance_color(i, Color(c.r, c.g, c.b, _cap_alpha[i]))
+	if not NativeDraw.fill_caps(_cap_shell_multi, _cap_core_multi, _cap_pos, _cap_rad,
+			_cap_col, _cap_alpha):
+		for i in count:
+			var diameter := _cap_rad[i] * 2.0
+			var xf := Transform2D(0.0, Vector2(diameter, diameter), 0.0, _cap_pos[i])
+			_cap_shell_multi.set_instance_transform_2d(i, xf)
+			_cap_shell_multi.set_instance_color(i, Color(1, 1, 1, _cap_alpha[i]))
+			_cap_core_multi.set_instance_transform_2d(i, xf)
+			var c := _cap_col[i]
+			_cap_core_multi.set_instance_color(i, Color(c.r, c.g, c.b, _cap_alpha[i]))
 	_cap_shell_multi.visible_instance_count = count
 	_cap_core_multi.visible_instance_count = count
 	_cap_pos.resize(0)
@@ -8552,8 +8554,11 @@ func _draw_notes_native(canvas: DrawSink, chart: Chart, t: float,
 	var cap_rad: PackedFloat64Array = result["cap_rad"]
 	var cap_col: PackedColorArray = result["cap_col"]
 	var cap_alpha: PackedFloat64Array = result["cap_alpha"]
-	for i in cap_pos.size():
-		_queue_cap(cap_pos[i], cap_rad[i], cap_col[i], cap_alpha[i])
+	_cap_pos.append_array(cap_pos)
+	_cap_col.append_array(cap_col)
+	for i in cap_rad.size():
+		_cap_rad.append(cap_rad[i])
+		_cap_alpha.append(cap_alpha[i])
 	# 扫键串的铃判定圈仍在这里补画（原生层没有判定状态）。
 	for note in sweep_bells:
 		var alpha := chart.group_alpha(note.group_id) / 255.0

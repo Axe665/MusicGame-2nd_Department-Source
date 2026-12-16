@@ -118,6 +118,10 @@ void TamakiStoryboardSampler::clear() {
 	state_cache.clear();
 	state_cache_visible.clear();
 	state_cache_stamp.clear();
+	rot_cache_deg.clear();
+	rot_cache_cos.clear();
+	rot_cache_sin.clear();
+	rot_cache_valid.clear();
 	state_cache_now = 1;
 	state_cache_ms = -1.0e300;
 	static_state.clear();
@@ -227,6 +231,10 @@ bool TamakiStoryboardSampler::setup(const Array &p_sprites,
 	state_cache.resize(sprites.size());
 	state_cache_visible.assign(sprites.size(), 0);
 	state_cache_stamp.assign(sprites.size(), 0);
+	rot_cache_deg.assign(sprites.size(), 0.0);
+	rot_cache_cos.assign(sprites.size(), (real_t)1.0);
+	rot_cache_sin.assign(sprites.size(), (real_t)0.0);
+	rot_cache_valid.assign(sprites.size(), 0);
 	static_state.resize(sprites.size());
 	static_from_ms.assign(sprites.size(), 0.0);
 	static_until_ms.assign(sprites.size(), -1.0e300);
@@ -667,7 +675,11 @@ bool TamakiStoryboardSampler::sprite_intersects(Vector2 p_view, Vector2 p_pos, V
 			local.x * sine + local.y * cosine);
 	const Vector2 extent = p_size * p_scale;
 	const real_t radius = std::sqrt(extent.x * extent.x + extent.y * extent.y) * 0.5f + 4.0f;
-	return Rect2(Vector2(), p_view).grow(radius).has_point(center);
+	const real_t min_x = -radius;
+	const real_t min_y = -radius;
+	const real_t max_x = min_x + (p_view.x + radius * 2.0f);
+	const real_t max_y = min_y + (p_view.y + radius * 2.0f);
+	return !(center.x < min_x || center.y < min_y || center.x >= max_x || center.y >= max_y);
 }
 
 bool TamakiStoryboardSampler::set_textures(const Array &p_textures,
@@ -1034,11 +1046,9 @@ bool TamakiStoryboardSampler::fill_pass(const int *p_indices, int p_index_count,
 			state_ptr = &state_cache[index];
 		} else if (static_valid[index] != 0 && p_ms >= static_from_ms[index]
 				&& p_ms < static_until_ms[index]) {
-			state_cache[index] = static_state[index];
-			state_cache_visible[index] = 1;
-			state_cache_stamp[index] = state_cache_now;
+			// 静态状态本来就常驻，不再每帧拷进状态缓存；同一帧的其它 pass 会再走这个分支。
 			visible = true;
-			state_ptr = &state_cache[index];
+			state_ptr = &static_state[index];
 		} else if (p_use_plan && plan_valid[index] != 0 && p_ms >= plans[index].from_ms
 				&& p_ms < plans[index].until_ms) {
 			State sampled = eval_plan(index, p_ms, visible);
@@ -1129,9 +1139,31 @@ bool TamakiStoryboardSampler::fill_pass(const int *p_indices, int p_index_count,
 		}
 		const Vector2 pos = p_field_offset + state.pos * p_field_scale;
 		const Vector2 sprite_scale = state.scale * p_field_scale * texture_boost[tex_index];
-		const double rotation = state.rotation * Math_PI / 180.0;
 		const Vector2 anchor = anchor_for((int)sprite_origin[index], size);
-		if (!sprite_intersects(p_view_size, pos, size, anchor, sprite_scale, rotation)) {
+		real_t cr;
+		real_t sr;
+		if (rot_cache_valid[index] != 0 && rot_cache_deg[index] == state.rotation) {
+			cr = rot_cache_cos[index];
+			sr = rot_cache_sin[index];
+		} else {
+			const double rotation = state.rotation * Math_PI / 180.0;
+			cr = (real_t)std::cos(rotation);
+			sr = (real_t)std::sin(rotation);
+			rot_cache_deg[index] = state.rotation;
+			rot_cache_cos[index] = cr;
+			rot_cache_sin[index] = sr;
+			rot_cache_valid[index] = 1;
+		}
+		const Vector2 local_center = (size * 0.5f - anchor) * sprite_scale;
+		const Vector2 center = pos + Vector2(local_center.x * cr - local_center.y * sr,
+				local_center.x * sr + local_center.y * cr);
+		const Vector2 extent = size * sprite_scale;
+		const real_t radius = std::sqrt(extent.x * extent.x + extent.y * extent.y) * 0.5f + 4.0f;
+		const real_t min_x = -radius;
+		const real_t min_y = -radius;
+		const real_t max_x = min_x + (p_view_size.x + radius * 2.0f);
+		const real_t max_y = min_y + (p_view_size.y + radius * 2.0f);
+		if (center.x < min_x || center.y < min_y || center.x >= max_x || center.y >= max_y) {
 			continue;
 		}
 		const Color colour = item_colour(state.colour, state.alpha, state.additive,
@@ -1141,11 +1173,6 @@ bool TamakiStoryboardSampler::fill_pass(const int *p_indices, int p_index_count,
 			overflow = true;
 			continue;
 		}
-		const real_t cr = (real_t)std::cos(rotation);
-		const real_t sr = (real_t)std::sin(rotation);
-		const Vector2 local_center = (size * 0.5f - anchor) * sprite_scale;
-		const Vector2 center = pos + Vector2(local_center.x * cr - local_center.y * sr,
-				local_center.x * sr + local_center.y * cr);
 		const real_t rx = size.x * sprite_scale.x;
 		const real_t ry = size.y * sprite_scale.y;
 		const int base = count * stride;
