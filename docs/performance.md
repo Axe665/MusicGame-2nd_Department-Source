@@ -870,3 +870,16 @@ Estella 同为 Godot 4.7.2 + 同一套 EIRTeam.FFmpeg，视频退出显式 `Stop
   因此要过 p50≤0.50/p95≤0.80 必须同时改渲染实现（绕开 CanvasItem 录制/主循环）并降低 GPU
   像素工作量（内部分辨率/AA/画质策略）；这是 RFC §5 风险门要求用户确认的画质取舍，当前不静默
   改变画面。方向和证据已备齐，阶段 1 的其余部分（tamaki_media 硬解 helper）继续推进。
+
+## 2026-12-16 后续：开源替代调研、原生 MultiMesh 故事板与 Wayland 实测
+
+- **开源调研**：没有可直接替换的节奏游戏 C++ 渲染库；Godot 无跨进程外部纹理/交换链导入，标准 Wayland 无跨客户端子窗口嵌入。实测 Godot 4.8 原生升级、`MultiMeshInstance2D` 图集和 Skia（`SkiaGameRendering.Godot` 进程内 `Texture2DRD`，512 textured quads 约 0.58ms CPU/帧，25MB，需 C#/Mono 工具链）后，主路线定为 Godot 原生 MultiMesh（全平台/进程内，不涉及 Wayland 嵌入），Skia 保留为备选。
+- **原生 MultiMesh 故事板**（`use_native_multimesh_storyboard`，默认仍关闭）：C++ 直接批量填 5 个 pass 的 MultiMesh 缓冲并复用时间桶/静态状态/旋转三角缓存；修复加色 shader `render_mode` 必须在 `shader_type` 之后（之前静默回退成白色半透明方块）。合成加色+亮度 0.5 对照 0 像素差；test.tmc 仅图集边缘差异（约 0.02–0.04% 像素，max ≤14，和旧图集路径相当）。
+- **预览热路径**：鼠标位置事件缓存（去掉每帧 X11 同步查询约 35µs）、故事板布局/变换/`_mesh_key`/预读/组透明度缓存、134 路径预取签名门控、按需刷新 track/fx/bars/空层、音符/小节线数组复用、原生 `note_layer`/`fill_caps` 复用缓冲与内联计算。
+- **结果**（RX 7600M XT/RADV，test.tmc index6，2560×1440，msaa_2d=2，480 帧）：
+  - 4.8：frame p50 **0.517–0.532**、p95 0.806–0.89（主机 frame 间隔抖动大）；proc p50 0.094–0.104、draw p50 0.191–0.225、**work p50 0.285–0.331 / p95 0.347–0.426**；关故事板地板 p50 ~0.46–0.47。
+  - 4.7.2：frame p50 **0.523–0.536**、p95 0.82–0.93；work p50 0.299–0.343 / p95 0.356–0.437。
+  - 1600×900：4.8 原生 p50 **0.384** / p95 0.448（说明 2560×1440 余下差距主要是 GPU 填充/呈现，不是主线程几何计算）。
+  - 质量档位：2D MSAA 4×/2×/关在 1440p 下 frame p50 0.519/0.524/0.524，无收益，不做画质取舍。
+- **Wayland 实测**：用 Docker 内 weston 10（x11 backend 嵌套真实 Wayland 合成器）+ Godot 4.8 Vulkan Mobile/RADV 验证 `--display-driver wayland`：窗口创建/截图正常，无 Vulkan surface 错误；合成加色/亮度对照 legacy vs 原生 MM 最大 1/255（64 像素），test.tmc 实谱最大 7/255（286 像素，0.02%），图集与原生 MultiMesh 路径在 Wayland 正常。仅容器无声卡走 dummy 音频、weston 缺 XDG decoration/FIFO 有警告。
+- **验收状态**：主套件 **4367 passed**、Path 200、alpha 268、SFX 224、replay 28 PASS；Linux/Windows debug+release 四份原生库已重编。收紧 B 仍差约 0.02ms p50 且 raw p95 受主机抖动影响，剩余空间主要在 GPU 填充/呈现；opt-in 默认开启、图集首次 56ms 构建卡顿、4.8 主仓升级、Windows/macOS 实机运行尚未完成。
