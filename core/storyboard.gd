@@ -847,6 +847,30 @@ func has_native_draw() -> bool:
 	return _sampler.has_method("draw_layer")
 
 
+## 当前库是否支持原生 MultiMesh 缓冲填充（图集 UV 进 CUSTOM_DATA）。
+func has_native_multimesh() -> bool:
+	if not _ensure_sampler():
+		return false
+	return _sampler.has_method("fill_multimesh") and _sampler.has_method("set_atlas_uv")
+
+
+## 图集 UV 只在图集重建时传一次：每槽 4 个 float (u0, v0, du, dv)。
+func set_atlas_uv(uv_rects: PackedFloat32Array, version: int) -> bool:
+	if not _ensure_sampler() or not _sampler.has_method("set_atlas_uv"):
+		return false
+	return bool(_sampler.call("set_atlas_uv", uv_rects, version))
+
+
+## 原生填 MultiMesh 缓冲：返回 {count, needed, overflow, buffer}；失败 count = -1。
+func fill_multimesh(indices: PackedInt32Array, ms: float, field_scale: float,
+		field_offset: Vector2, additive_only: bool, view_size: Vector2, capacity: int,
+		skip_background: bool) -> Dictionary:
+	if not has_native_multimesh():
+		return {"count": -1}
+	return _sampler.call("fill_multimesh", indices, ms, field_scale, field_offset,
+		additive_only, view_size, capacity, skip_background)
+
+
 ## 贴图只在缓存代次变化时交给原生层一次；之后 draw_layer 不再逐 sprite 查 Resource。
 func set_textures(textures: Array, sizes: PackedVector2Array, boost: PackedFloat64Array,
 		version: int) -> bool:

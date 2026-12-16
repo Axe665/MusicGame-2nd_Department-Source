@@ -24,6 +24,7 @@ Godot 4.7 GDExtension：把编辑器/试玩每帧重建的绘制几何和故事�
 | `sparks(ring, gaps, angles, radii, sizes, ages, lives, colors, octagon, ring_xform, camera_xform, projection, viewport)` | `{points, colors, indices}` | `Preview3D._draw_track_sparks` |
 | `TamakiStoryboardSampler.setup(sprites, texture_index)` / `.sample(ms)` | `{count, indices, pos, scale, rotation, alpha, colour, frame, additive}` | `Storyboard.sample_flat()` 的逐帧状态求值 |
 | `.set_textures(textures, sizes, boost, version)` / `.draw_layer(canvas, indices, ms, ...)` | 直接向 CanvasItem 提交一层故事板 | `Preview3D._draw_storyboard_layers` 的原生直绘 |
+| `.set_atlas_uv(uv_rects, version)` / `.fill_multimesh(indices, ms, field_scale, field_offset, additive_only, view_size, capacity, skip_background)` | `{count, needed, overflow, buffer}`：`TRANSFORM_2D + COLOR + CUSTOM_DATA`（图集 UV `u0,v0,du,dv`）16 float/实例直写 MultiMesh 缓冲 | `Preview3D` 的 opt-in 多贴图图集 MultiMesh 故事板路径（`use_native_multimesh_storyboard`） |
 | `local_points(ring, gaps, locals, ring_xform, camera_xform, projection, viewport)` | `PackedVector2Array` 屏幕点（Path 本地极坐标 → 设计 → 相机） | `Preview3D._path_local_design` + `project_design` 逐点 |
 | `arc_runs(ring, gaps, start_deg, span_deg, steps, scale, pull, split, ring_xform, camera_xform, projection, viewport)` | `Array[PackedVector2Array]`，按缺口切段（`split=false` 时跳过缺口保持一段） | `Preview3D._arc_point_scaled` 循环 + 屏幕中心 lerp |
 | `arc_runs_layer(ring, gaps, starts, spans, steps, scales, pulls, split, ...)` | `{points, offsets, runs}`：整层一次采样，offsets 是每段起止，runs 把段映射回元素 | Tap/Hold 层一次取完所有弧 |
@@ -178,6 +179,16 @@ docker run --rm -v "$PWD/addons/tamaki_draw":/work -v /path/to/godot-cpp:/work/g
     scons platform=windows target=template_release arch=x86_64 use_mingw=yes -j8'
 ```
 
+### 多贴图图集 MultiMesh 故事板（opt-in）
+
+`Preview3D.use_native_multimesh_storyboard = true` 时，整份故事板的贴图在第一次加载完
+全部素材后合成一张 1024/2048/4096 的 RGBA8 图集（每块外圈 2px 复制边，等价 clamp；
+采用货架打包），C++ `fill_multimesh` 按图层顺序直接填写每个绘制 pass 的 16-float
+MultiMesh 缓冲（变换 + 颜色 + 图集 UV custom data），每个 pass 一个 `MultiMeshInstance2D`
+挂在原有裁剪层下，保留绘制顺序、加色层、透明度/白点规则、剔除和 500ms 分桶。图集
+只在贴图代次变化时重建；超过 4096 装不下或扩展不支持时自动回退原有 canvas 路径。
+默认关闭，逐帧像素与旧路径一致（差异集中在图集双线性边缘的个位数像素）。
+
 ## 已知边界
 
 - 所有新函数都只消费 `BoundaryFrame.sample_ring()` 烘好的 360 点环表：边界形状 / 形变 /
@@ -190,5 +201,8 @@ docker run --rm -v "$PWD/addons/tamaki_draw":/work -v /path/to/godot-cpp:/work/g
   带旋转的贴图）之前必须先 `flush()`，否则顺序会变。
 - 合批图集按皮肤/缩放取整缓存；横截面宽度变化超出图集宽度时会退回逐条绘制
   （例如 Seek 条的厚度动画）。
+- MultiMesh 故事板图集上限 4096×4096（全部贴图需装进同一张图集，按去重后的素材
+  槽位总像素估算）；超限/缺素材时退回原生 canvas 路径，不做分页或流式图集。
+  图集重建为整张重打包（首次加载会卡顿一次），尚未做增量更新。
 - 这些函数按主线程设计，没有锁，也不要从工作线程调用。
 - 每次 Godot 升级 minor 版本都要重新编译扩展；Linux 二进制要求 glibc ≥ 2.34。

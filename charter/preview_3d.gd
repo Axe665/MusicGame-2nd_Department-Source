@@ -268,6 +268,47 @@ var _sb_additive_layer_items: Dictionary = {}
 ## 原生直绘：每层只传索引，求值/剔除/变换/贴图都在 C++。测试可关掉走回退。
 var _use_native_storyboard_draw := true
 var _sb_native_draw := false
+## Opt-in: native MultiMesh storyboard path (one atlas, one MultiMesh per
+## layer pass). Kept off by default until pixel/performance parity is signed off.
+var use_native_multimesh_storyboard := false
+const MM_ATLAS_MAX := 4096
+const MM_ATLAS_PAD := 2
+const MM_SHADER_BODY := """shader_type canvas_item;
+uniform sampler2D atlas_tex : filter_linear, repeat_disable;
+varying vec4 sb_uv;
+void vertex() {
+	sb_uv = INSTANCE_CUSTOM;
+}
+void fragment() {
+	// QuadMesh 的 UV.y 朝上，canvas 纹理 v=0 在上；翻转 v 才和 draw_texture 一致。
+	vec2 uv = sb_uv.xy + vec2(UV.x, 1.0 - UV.y) * sb_uv.zw;
+	vec4 t = texture(atlas_tex, uv);
+	COLOR = vec4(COLOR.rgb * t.rgb, COLOR.a * t.a);
+}
+"""
+const MM_PASS_KEYS := ["bg", "add_bg", "fg", "top", "add_fg"]
+var _mm_nodes: Dictionary = {}
+var _mm_meshes: Dictionary = {}
+var _mm_capacities: Dictionary = {}
+var _mm_indices: Dictionary = {}
+var _mm_atlas_texture: ImageTexture = null
+var _mm_white_texture: ImageTexture = null
+var _mm_atlas_generation := -1
+var _mm_atlas_uv := PackedFloat32Array()
+var _mm_atlas_failed_generation := -1
+var _mm_active := false
+var _mm_last_ms := NAN
+var _mm_last_gen := -1
+var _mm_last_view := Vector2.ZERO
+var _mm_last_scale := NAN
+var _mm_last_offset := Vector2.INF
+var _mm_last_skip_bg := false
+var _mm_last_field_w := -1.0
+## 调试/基准统计（us）：
+var mm_update_us: int = 0
+var mm_fill_us: int = 0
+var mm_apply_us: int = 0
+var mm_legacy_draw: bool = false
 var _sb_native_paths := PackedStringArray()
 var _sb_sprite_slots := PackedInt32Array()
 var _sb_native_textures: Array = []
@@ -1605,7 +1646,9 @@ func _process(_delta: float) -> void:
 		_sb_sample_interval = _storyboard_sample_interval()
 		if absf(sb_ms - _sb_queued_ms) >= maxf(0.0001, _sb_sample_interval):
 			_sb_queued_ms = sb_ms
-			_queue_storyboard_redraw()
+			if not _mm_active:
+				_queue_storyboard_redraw()
+	_update_storyboard_mm(chart, t)
 	if mouse_moved or time_changed or view_changed or trail_changed or not _cursor_trail.is_empty():
 		_cursor_layer.queue_redraw()
 	var render_playfield: bool = use_3d_ring and show_playfield
@@ -2135,6 +2178,10 @@ func set_background_brightness(value: float) -> void:
 	for layer in [_storyboard_bg, _storyboard_add_bg, _storyboard_fg, _storyboard_top, _storyboard_add_fg]:
 		if layer != null:
 			(layer as CanvasItem).self_modulate = tint
+	# self_modulate 不会传给子节点：MultiMesh 子节点单独吃同一个系数。
+	for node in _mm_nodes.values():
+		if node != null:
+			(node as CanvasItem).self_modulate = tint
 
 
 ## 暂停时连 BGA 一起停；恢复后 _update_video 会把播放位置重新对齐。
@@ -4536,8 +4583,10 @@ func _drop_storyboard_native_texture_refs() -> void:
 ## Drops texture refs and the cached per-storyboard path/slot index.
 func _clear_storyboard_native_textures() -> void:
 	_drop_storyboard_native_texture_refs()
+	_mm_reset()
 	_sb_native_paths = PackedStringArray()
 	_sb_sprite_slots = PackedInt32Array()
+	_mm_indices.clear()
 	_sb_keepalive_paths = PackedStringArray()
 	_sb_keepalive_live_ms = -INF
 
@@ -4567,7 +4616,33 @@ func _build_storyboard_native_draw() -> void:
 		(buckets[layer_name] as Array).append(i)
 	for layer_name in buckets:
 		_sb_layer_indices[layer_name] = PackedInt32Array(buckets[layer_name])
+	_mm_build_pass_indices()
 	_sb_native_draw = _use_native_storyboard_draw and _storyboard.has_native_draw()
+
+
+## 每个 MultiMesh pass 的 sprite 顺序：必须和 legacy 的图层循环顺序一致。
+func _mm_build_pass_indices() -> void:
+	_mm_indices.clear()
+	var defs := [
+		["bg", ["Video", "Background", "Fail", "Pass"]],
+		["add_bg", ["Video", "Background", "Fail", "Pass"]],
+		["fg", ["Foreground"]],
+		["top", ["Overlay"]],
+		["add_fg", ["Foreground", "Overlay"]],
+	]
+	for entry in defs:
+		var merged := PackedInt32Array()
+		var only_additive: bool = String(entry[0]).begins_with("add_")
+		for layer_name in entry[1]:
+			var layer_indices: PackedInt32Array = _sb_layer_indices.get(layer_name, PackedInt32Array())
+			if not only_additive:
+				merged.append_array(layer_indices)
+				continue
+			for idx in layer_indices:
+				var sprite := _storyboard.sprites[idx] as Storyboard.Sprite
+				if sprite.timeline.has("additive"):
+					merged.append(idx)
+		_mm_indices[entry[0]] = merged
 
 
 ## 贴图缓存有变化时重排一次；数量是去重后的素材数，不是 sprite 数。
@@ -4716,6 +4791,14 @@ func _update_storyboard_textures(chart: Chart, beat: float, opening_end_ms: floa
 					keep_storyboard_texture(_storyboard_asset_path(state.path), now)
 		for full in _sb_priority:
 			keep_storyboard_texture(full, now)
+	if use_native_multimesh_storyboard:
+		# 图集需要整份故事板的全部素材；提前把没请求过的槽排进解码队列。
+		for full in _sb_native_paths:
+			if Preview3D._tex_cache.has(full) or Preview3D._tex_pending.has(full):
+				continue
+			if Preview3D._tex_pending.size() >= STORYBOARD_DECODE_CONCURRENCY:
+				break
+			request_storyboard_texture(full)
 	pump_storyboard_textures()
 	if _sb_texture_generation != _tex_generation:
 		_sb_texture_generation = _tex_generation
@@ -5035,6 +5118,335 @@ func _storyboard_layout(view_size: Vector2) -> Dictionary:
 	return {"scale": scale, "offset": offset}
 
 
+## ── 原生 MultiMesh 故事板（opt-in） ──────────────────────────────
+## 贴图先合成一张带复制边的图集，C++ 直接按精灵顺序填写
+## (TRANSFORM_2D + COLOR + CUSTOM_DATA 图集 UV) 缓冲；每个绘制 pass 一个
+## MultiMeshInstance2D，挂在对应故事板绘制节点下，裁剪和层序由原节点保证。
+func _mm_setup_nodes() -> void:
+	if not _mm_nodes.is_empty() or _storyboard_bg == null:
+		return
+	var hosts := {
+		"bg": _storyboard_bg, "add_bg": _storyboard_add_bg,
+		"fg": _storyboard_fg, "top": _storyboard_top, "add_fg": _storyboard_add_fg,
+	}
+	var tint := Color(background_brightness, background_brightness, background_brightness, 1.0)
+	if _mm_white_texture == null:
+		# 4x4：1x1 的 CanvasItem texture 在这条路径下会被跳过不画（实测 4.7.2）。
+		var white := Image.create_empty(4, 4, false, Image.FORMAT_RGBA8)
+		white.fill(Color.WHITE)
+		_mm_white_texture = ImageTexture.create_from_image(white)
+	for key in MM_PASS_KEYS:
+		var host: Control = hosts.get(key)
+		if host == null:
+			continue
+		var additive: bool = key.begins_with("add_")
+		var shader := Shader.new()
+		shader.code = ("render_mode blend_add;\n" if additive else "") + MM_SHADER_BODY
+		var material := ShaderMaterial.new()
+		material.shader = shader
+		var quad := QuadMesh.new()
+		quad.size = Vector2(1.0, 1.0)
+		var mm := MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_2D
+		mm.use_colors = true
+		mm.use_custom_data = true
+		mm.mesh = quad
+		mm.instance_count = 0
+		mm.visible_instance_count = 0
+		var node := MultiMeshInstance2D.new()
+		node.name = "StoryboardMultiMesh_" + key
+		node.multimesh = mm
+		node.material = material
+		# 给 CanvasItem 一张 4x4 白图：shader 自己采样图集 uniform，built-in TEXTURE 保持中性。
+		node.texture = _mm_white_texture
+		node.self_modulate = tint
+		# 先隐藏再在首次填缓冲后显示：instance_count 从 0 变非 0 时 4.7.2 不会
+		# 自动把 CanvasItem 挂进渲染列表，可见性切一次才会真正开始画。
+		node.visible = false
+		host.add_child(node)
+		_mm_nodes[key] = node
+		_mm_meshes[key] = mm
+		_mm_capacities[key] = 0
+
+
+func _mm_reset() -> void:
+	var was_active := _mm_active
+	_mm_active = false
+	for key in _mm_meshes:
+		var mm := _mm_meshes[key] as MultiMesh
+		if mm != null:
+			mm.visible_instance_count = 0
+	for key in _mm_nodes:
+		var node := _mm_nodes[key] as MultiMeshInstance2D
+		if node != null:
+			node.visible = false
+			(node.material as ShaderMaterial).set_shader_parameter("atlas_tex", null)
+	_mm_atlas_texture = null
+	_mm_atlas_generation = -1
+	_mm_atlas_uv = PackedFloat32Array()
+	_mm_atlas_failed_generation = -1
+	_mm_last_ms = NAN
+	_mm_last_gen = -1
+	_mm_last_view = Vector2.ZERO
+	_mm_last_scale = NAN
+	_mm_last_offset = Vector2.INF
+	_mm_last_skip_bg = false
+	_mm_last_field_w = -1.0
+	if was_active and is_inside_tree():
+		_queue_storyboard_redraw()
+
+
+func _mm_deactivate(restore_legacy: bool) -> void:
+	var was_active := _mm_active
+	_mm_active = false
+	for key in _mm_meshes:
+		var mm := _mm_meshes[key] as MultiMesh
+		if mm != null and mm.visible_instance_count != 0:
+			mm.visible_instance_count = 0
+	for key in _mm_nodes:
+		var node := _mm_nodes[key] as MultiMeshInstance2D
+		if node != null:
+			node.visible = false
+	_mm_last_ms = NAN
+	if restore_legacy and was_active and is_inside_tree():
+		_queue_storyboard_redraw()
+
+
+## 货架打包：按高度降序，每个图块外圈留 MM_ATLAS_PAD 像素复制边。
+func _mm_shelf_pack(items: Array, side: int) -> Array:
+	var placements: Array = []
+	var x := 0
+	var y := 0
+	var row_h := 0
+	var pad := MM_ATLAS_PAD
+	for item in items:
+		var w: int = int(item["w"])
+		var h: int = int(item["h"])
+		var rw := w + pad * 2
+		var rh := h + pad * 2
+		if rw > side:
+			return []
+		if x + rw > side:
+			x = 0
+			y += row_h
+			row_h = 0
+		if y + rh > side:
+			return []
+		placements.append([int(item["slot"]), x, y, w, h])
+		x += rw
+		row_h = maxi(row_h, rh)
+	return placements
+
+
+## 返回 1 = 成功，0 = 还有素材没进缓存（稍后重试），-1 = 图集装不下/失败。
+func _mm_build_atlas(gen: int) -> int:
+	var count := _sb_native_paths.size()
+	if count <= 0:
+		return -1
+	for i in count:
+		if not Preview3D._tex_cache.has(_sb_native_paths[i]):
+			return 0
+	var items: Array = []
+	var images: Dictionary = {}
+	for i in count:
+		var texture: Texture2D = null
+		if i < _sb_native_textures.size():
+			texture = _sb_native_textures[i] as Texture2D
+		if texture == null:
+			continue
+		var img := texture.get_image()
+		if img == null or img.is_empty():
+			continue
+		if img.is_compressed():
+			img.decompress()
+		if img.get_format() != Image.FORMAT_RGBA8:
+			img = img.duplicate()
+			img.convert(Image.FORMAT_RGBA8)
+		var w := img.get_width()
+		var h := img.get_height()
+		if w <= 0 or h <= 0:
+			continue
+		items.append({"slot": i, "w": w, "h": h})
+		images[i] = img
+	if items.is_empty():
+		return -1
+	items.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		if int(a["h"]) != int(b["h"]):
+			return int(a["h"]) > int(b["h"])
+		return int(a["w"]) > int(b["w"]))
+	var side := 0
+	var placements: Array = []
+	for candidate in [1024, 2048, MM_ATLAS_MAX]:
+		placements = _mm_shelf_pack(items, candidate)
+		if not placements.is_empty():
+			side = candidate
+			break
+	if side == 0:
+		return -1
+	var atlas := Image.create_empty(side, side, false, Image.FORMAT_RGBA8)
+	if atlas == null or atlas.is_empty():
+		return -1
+	atlas.fill(Color(0, 0, 0, 0))
+	var pad := MM_ATLAS_PAD
+	var uv := PackedFloat32Array()
+	uv.resize(count * 4)
+	for p in placements:
+		var slot: int = int(p[0])
+		var ax: int = int(p[1])
+		var ay: int = int(p[2])
+		var w: int = int(p[3])
+		var h: int = int(p[4])
+		var img: Image = images[slot]
+		var cx := ax + pad
+		var cy := ay + pad
+		atlas.blit_rect(img, Rect2i(0, 0, w, h), Vector2i(cx, cy))
+		for k in pad:
+			var top_y := cy - 1 - k
+			var bot_y := cy + h + k
+			var left_x := cx - 1 - k
+			var right_x := cx + w + k
+			atlas.blit_rect(img, Rect2i(0, 0, w, 1), Vector2i(cx, top_y))
+			atlas.blit_rect(img, Rect2i(0, h - 1, w, 1), Vector2i(cx, bot_y))
+			atlas.blit_rect(img, Rect2i(0, 0, 1, h), Vector2i(left_x, cy))
+			atlas.blit_rect(img, Rect2i(w - 1, 0, 1, h), Vector2i(right_x, cy))
+			atlas.blit_rect(img, Rect2i(0, 0, 1, 1), Vector2i(left_x, top_y))
+			atlas.blit_rect(img, Rect2i(w - 1, 0, 1, 1), Vector2i(right_x, top_y))
+			atlas.blit_rect(img, Rect2i(0, h - 1, 1, 1), Vector2i(left_x, bot_y))
+			atlas.blit_rect(img, Rect2i(w - 1, h - 1, 1, 1), Vector2i(right_x, bot_y))
+		var inv := 1.0 / float(side)
+		uv[slot * 4] = float(cx) * inv
+		uv[slot * 4 + 1] = float(cy) * inv
+		uv[slot * 4 + 2] = float(w) * inv
+		uv[slot * 4 + 3] = float(h) * inv
+	images.clear()
+	var texture := ImageTexture.create_from_image(atlas)
+	_mm_atlas_texture = texture
+	_mm_atlas_uv = uv
+	_mm_atlas_generation = gen
+	if not _storyboard.set_atlas_uv(uv, gen):
+		_mm_atlas_texture = null
+		_mm_atlas_generation = -1
+		return -1
+	for key in _mm_nodes:
+		var node := _mm_nodes[key] as MultiMeshInstance2D
+		(node.material as ShaderMaterial).set_shader_parameter("atlas_tex", texture)
+	return 1
+
+
+func _update_storyboard_mm(chart: Chart, beat: float) -> void:
+	if not use_native_multimesh_storyboard:
+		if _mm_active:
+			_mm_deactivate(true)
+		return
+	if not show_storyboard or _storyboard == null or chart == null:
+		if _mm_active:
+			_mm_deactivate(false)
+		return
+	if _mm_nodes.is_empty():
+		_mm_setup_nodes()
+		if _mm_nodes.is_empty():
+			return
+	if not _storyboard.has_native_multimesh():
+		if _mm_active:
+			_mm_deactivate(true)
+		return
+	if _sb_native_tex_generation != _tex_generation:
+		_refresh_storyboard_native_textures()
+	var gen := _sb_native_tex_generation
+	if _mm_atlas_generation != gen:
+		if _mm_atlas_failed_generation == gen:
+			if _mm_active:
+				_mm_deactivate(true)
+			return
+		var built := _mm_build_atlas(gen)
+		if built <= 0:
+			if built < 0:
+				_mm_atlas_failed_generation = gen
+				print("[storyboard] MultiMesh atlas failed; falling back to legacy canvas")
+			if _mm_active:
+				_mm_deactivate(true)
+			return
+	var view_size := _storyboard_bg_clip.size if _storyboard_bg_clip != null else size
+	if view_size.x <= 0.0 or view_size.y <= 0.0:
+		return
+	var layout := _storyboard_layout(view_size)
+	var field_scale: float = float(layout["scale"])
+	var offset: Vector2 = layout["offset"]
+	var ms: float = chart.timing.beat_to_chart_ms(beat) - chart.offset_ms
+	var skip_bg: bool = not show_storyboard_background
+	var field_w := _storyboard_field_width()
+	if _mm_active and ms == _mm_last_ms and gen == _mm_last_gen \
+			and view_size == _mm_last_view and field_scale == _mm_last_scale \
+			and offset == _mm_last_offset and skip_bg == _mm_last_skip_bg \
+			and field_w == _mm_last_field_w:
+		return
+	var t0 := Time.get_ticks_usec()
+	if not _mm_active:
+		_mm_active = true
+		# 清掉旧 canvas 命令；之后这个 CanvasItem 的 _draw 什么也不画。
+		_queue_storyboard_redraw()
+	for key in MM_PASS_KEYS:
+		var node: MultiMeshInstance2D = _mm_nodes.get(key) as MultiMeshInstance2D
+		var mm: MultiMesh = _mm_meshes.get(key) as MultiMesh
+		if node == null or mm == null:
+			continue
+		var indices: PackedInt32Array = _mm_indices.get(key, PackedInt32Array())
+		if indices.is_empty():
+			if mm.visible_instance_count != 0:
+				mm.visible_instance_count = 0
+			continue
+		var additive: bool = key.begins_with("add_")
+		var cap: int = int(_mm_capacities.get(key, 0))
+		if cap <= 0:
+			cap = mini(indices.size(), 512)
+			if cap <= 0:
+				cap = 1
+		var done := false
+		for _attempt in 2:
+			if mm.instance_count != cap:
+				mm.visible_instance_count = 0
+				mm.instance_count = cap
+				_mm_capacities[key] = cap
+			var t_fill := Time.get_ticks_usec()
+			var res: Dictionary = _storyboard.fill_multimesh(indices, ms, field_scale, offset,
+				additive, view_size, cap, skip_bg)
+			mm_fill_us += Time.get_ticks_usec() - t_fill
+			var count := int(res.get("count", -1))
+			if count < 0:
+				res.clear()
+				_mm_deactivate(true)
+				return
+			if bool(res.get("overflow", false)):
+				var needed := int(res.get("needed", cap * 2))
+				cap = maxi(needed, cap * 2)
+				if cap > indices.size():
+					cap = maxi(indices.size(), 1)
+				res.clear()
+				continue
+			if count > 0:
+				var t_apply := Time.get_ticks_usec()
+				mm.buffer = res.get("buffer", PackedFloat32Array())
+				mm.visible_instance_count = count
+				mm_apply_us += Time.get_ticks_usec() - t_apply
+				if not node.visible:
+					node.visible = true
+			elif mm.visible_instance_count != 0:
+				mm.visible_instance_count = 0
+			res.clear()
+			done = true
+			break
+		if not done:
+			mm.visible_instance_count = 0
+	_mm_last_ms = ms
+	_mm_last_gen = gen
+	_mm_last_view = view_size
+	_mm_last_scale = field_scale
+	_mm_last_offset = offset
+	_mm_last_skip_bg = skip_bg
+	_mm_last_field_w = field_w
+	mm_update_us += Time.get_ticks_usec() - t0
+
+
 ## osu 的宽屏故事板是 854x480，普通的是 640x480；用错会让整张图右移 107 单位。
 func _storyboard_field_width() -> float:
 	var chart := get_chart()
@@ -5112,6 +5524,9 @@ func draw_storyboard_additive_front(canvas: Control) -> void:
 ## osu! storyboard 图层：按图层名过滤后绘制。
 func _draw_storyboard_layers(canvas: Control, chart: Chart, t: float, layers: Array, additive_only: bool = false) -> void:
 	if not show_storyboard:
+		return
+	if _mm_active:
+		# MultiMesh 路径：真正的绘制在子 MultiMeshInstance2D，CanvasItem 只清空旧命令。
 		return
 	_ensure_storyboard(chart)
 	if _storyboard == null:

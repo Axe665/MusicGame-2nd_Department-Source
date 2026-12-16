@@ -252,6 +252,7 @@ func _initialize() -> void:
 		"test_storyboard_fast_state_matches_object_state",
 		"test_storyboard_native_sample_matches",
 		"test_storyboard_native_draw_layer",
+		"test_storyboard_native_multimesh_fill",
 		"test_storyboard_native_time_buckets",
 		"test_storyboard_rhydive_parse_compat",
 		"test_storyboard_texture_slots",
@@ -6636,6 +6637,82 @@ Sprite,Background,Centre,"a.png",300,300
 		Vector2.ZERO, true, Vector2(640, 480))
 	eq(additive, 0, "an additive layer skips non-additive sprites")
 	control.queue_free()
+	return true
+
+
+## 原生 MultiMesh 填充：变换/颜色/图集 UV/加色/repeat 跳过/容量溢出/未配置回退。
+func test_storyboard_native_multimesh_fill() -> bool:
+	var board := Storyboard.parse(
+		"""[Events]
+Sprite,Background,Centre,"a.png",100,100
+ F,0,0,1000,1,1
+Sprite,Background,Centre,"a.png",200,200
+ F,0,0,1000,0,0
+Sprite,Foreground,TopLeft,"b.png",0,0
+ F,0,0,1000,1,1
+ S,0,0,1000,2,2
+Sprite,Overlay,Centre,"a.png",300,300
+ F,0,0,1000,1,1
+ P,0,0,1000,A
+""")
+	board.build_index()
+	ok(board.has_native_multimesh(), "native storyboard multimesh fill is available")
+	var image_a := Image.create_empty(2, 2, false, Image.FORMAT_RGBA8)
+	image_a.fill(Color.WHITE)
+	var image_b := Image.create_empty(4, 8, false, Image.FORMAT_RGBA8)
+	image_b.fill(Color.WHITE)
+	var tex_a := ImageTexture.create_from_image(image_a)
+	var tex_b := ImageTexture.create_from_image(image_b)
+	ok(board.set_textures([tex_a, tex_b], PackedVector2Array([Vector2(2, 2), Vector2(4, 8)]),
+		PackedFloat64Array([1.0, 1.0]), 1), "textures uploaded for multimesh")
+	var uv: PackedFloat32Array = PackedFloat32Array([
+		0.25, 0.25, 0.1, 0.2,
+		0.5, 0.05, 0.3, 0.4,
+	])
+	ok(board.set_atlas_uv(uv, 1), "atlas UV rects are uploaded")
+	var indices := PackedInt32Array([0, 1, 2, 3])
+	var view := Vector2(640, 480)
+	var normal := board.fill_multimesh(indices, 500.0, 1.0, Vector2(10, 20), false, view, 8, false)
+	eq(int(normal.get("count", -1)), 2, "normal fill skips faded/additive sprites")
+	var buf: PackedFloat32Array = normal.get("buffer", PackedFloat32Array())
+	eq(buf.size(), 8 * 16, "buffer is capacity * 16 floats")
+	# sprite 0: 2x2 at (100,100), Centre origin, offset (10,20) → center (110,120).
+	near(buf[0], 2.0, 0.001, "sprite x axis x")
+	near(buf[1], 0.0, 0.001, "sprite y axis x")
+	near(buf[3], 110.0, 0.001, "sprite center x")
+	near(buf[4], 0.0, 0.001, "sprite x axis y")
+	near(buf[5], 2.0, 0.001, "sprite y axis y")
+	near(buf[7], 120.0, 0.001, "sprite center y")
+	near(buf[8], 1.0, 0.001, "sprite colour r")
+	near(buf[11], 1.0, 0.001, "sprite colour a")
+	near(buf[12], 0.25, 0.001, "sprite atlas u0")
+	near(buf[13], 0.25, 0.001, "sprite atlas v0")
+	near(buf[14], 0.1, 0.001, "sprite atlas du")
+	near(buf[15], 0.2, 0.001, "sprite atlas dv")
+	# sprite 2: Foreground TopLeft 4x8 scaled 2x → center (2*2, 4*2) + (10,20).
+	var b2 := 16
+	near(buf[b2 + 3], 14.0, 0.001, "top-left anchored sprite center x")
+	near(buf[b2 + 7], 28.0, 0.001, "top-left anchored sprite center y")
+	near(buf[b2 + 0], 8.0, 0.001, "top-left sprite x axis")
+	near(buf[b2 + 5], 16.0, 0.001, "top-left sprite y axis")
+	near(buf[b2 + 12], 0.5, 0.001, "second texture atlas u0")
+	near(buf[b2 + 13], 0.05, 0.001, "second texture atlas v0")
+	near(buf[b2 + 14], 0.3, 0.001, "second texture atlas du")
+	near(buf[b2 + 15], 0.4, 0.001, "second texture atlas dv")
+	var no_bg := board.fill_multimesh(indices, 500.0, 1.0, Vector2(10, 20), false, view, 8, true)
+	eq(int(no_bg.get("count", -1)), 1, "skip_background drops Background/Video sprites")
+	var add := board.fill_multimesh(indices, 500.0, 1.0, Vector2(10, 20), true, view, 8, false)
+	eq(int(add.get("count", -1)), 1, "additive pass only takes additive sprites")
+	var abuf: PackedFloat32Array = add.get("buffer", PackedFloat32Array())
+	near(abuf[8], 1.0, 0.001, "additive keeps base colour r")
+	near(abuf[11], 0.35, 0.001, "additive alpha is scaled by 0.35")
+	var overflow := board.fill_multimesh(indices, 500.0, 1.0, Vector2(10, 20), false, view, 1, false)
+	eq(bool(overflow.get("overflow", false)), true, "capacity overflow is reported")
+	eq(int(overflow.get("needed", 0)), 2, "overflow reports the full visible count")
+	eq(overflow.get("buffer", PackedFloat32Array()).size(), 16, "overflow buffer stays at capacity")
+	board.set_atlas_uv(PackedFloat32Array(), 2)
+	var missing := board.fill_multimesh(indices, 500.0, 1.0, Vector2.ZERO, false, view, 8, false)
+	eq(int(missing.get("count", 0)), -1, "missing atlas falls back with count -1")
 	return true
 
 

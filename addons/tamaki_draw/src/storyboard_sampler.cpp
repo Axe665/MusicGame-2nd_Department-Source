@@ -11,6 +11,7 @@
 #include <godot_cpp/variant/rect2.hpp>
 #include <godot_cpp/variant/transform2d.hpp>
 
+#include <algorithm>
 #include <cmath>
 
 using namespace godot;
@@ -78,6 +79,11 @@ void TamakiStoryboardSampler::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("draw_layer", "canvas", "indices", "ms", "field_scale",
 			"field_offset", "additive_only", "view_size"),
 			&TamakiStoryboardSampler::draw_layer);
+	ClassDB::bind_method(D_METHOD("set_atlas_uv", "uv_rects", "version"),
+			&TamakiStoryboardSampler::set_atlas_uv);
+	ClassDB::bind_method(D_METHOD("fill_multimesh", "indices", "ms", "field_scale",
+			"field_offset", "additive_only", "view_size", "capacity", "skip_background"),
+			&TamakiStoryboardSampler::fill_multimesh, DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("sprite_count"), &TamakiStoryboardSampler::sprite_count);
 	ClassDB::bind_method(D_METHOD("clear"), &TamakiStoryboardSampler::clear);
 }
@@ -89,7 +95,20 @@ void TamakiStoryboardSampler::clear() {
 	persistent_indices.clear();
 	active_indices.clear();
 	active_mark.clear();
+	active_bucket = -2147483647;
 	active_cache_ms = -1.0e300;
+	sprite_background.clear();
+	sprite_can_additive.clear();
+	sprite_origin.clear();
+	sprite_texture_index.clear();
+	atlas_uvs = PackedFloat32Array();
+	atlas_version = -1;
+	atlas_ready = false;
+	state_cache.clear();
+	state_cache_visible.clear();
+	state_cache_stamp.clear();
+	state_cache_now = 1;
+	state_cache_ms = -1.0e300;
 	configured = false;
 }
 
@@ -110,6 +129,8 @@ bool TamakiStoryboardSampler::setup(const Array &p_sprites,
 		Sprite sprite;
 		sprite.base = obj->get("pos");
 		sprite.origin = obj->get("origin");
+		const String layer = obj->get("layer");
+		sprite.background_layer = layer == "Background" || layer == "Video";
 		sprite.texture_index = has_texture_index ? p_texture_index[i] : -1;
 		Array command_list = obj->get("commands");
 		sprite.has_commands = !command_list.is_empty();
@@ -155,6 +176,19 @@ bool TamakiStoryboardSampler::setup(const Array &p_sprites,
 		sprite.can_be_additive = sprite.count[ADDITIVE] > 0;
 		sprites.push_back(std::move(sprite));
 	}
+	sprite_background.resize(sprites.size());
+	sprite_can_additive.resize(sprites.size());
+	sprite_origin.resize(sprites.size());
+	sprite_texture_index.resize(sprites.size());
+	for (int i = 0; i < (int)sprites.size(); i++) {
+		sprite_background[i] = sprites[i].background_layer ? 1 : 0;
+		sprite_can_additive[i] = sprites[i].can_be_additive ? 1 : 0;
+		sprite_origin[i] = (uint8_t)sprites[i].origin;
+		sprite_texture_index[i] = sprites[i].texture_index;
+	}
+	state_cache.resize(sprites.size());
+	state_cache_visible.assign(sprites.size(), 0);
+	state_cache_stamp.assign(sprites.size(), 0);
 
 	// 终态/初态在 setup 里各算一次：播放时绝大多数对象都停在这两端。
 	for (Sprite &sprite : sprites) {
@@ -197,13 +231,19 @@ bool TamakiStoryboardSampler::setup(const Array &p_sprites,
 }
 
 void TamakiStoryboardSampler::rebuild_active(double p_ms) {
+	const int bucket_id = (int)std::floor(p_ms / 500.0);
+	if (bucket_id == active_bucket) {
+		active_cache_ms = p_ms;
+		return;
+	}
+	active_bucket = bucket_id;
 	for (const int index : active_indices) {
 		if (index >= 0 && index < (int)active_mark.size()) {
 			active_mark[index] = 0;
 		}
 	}
 	active_indices.clear();
-	const auto found = buckets.find((int)std::floor(p_ms / 500.0));
+	const auto found = buckets.find(bucket_id);
 	const std::vector<int> *bucket = found != buckets.end() ? &found->second : nullptr;
 	size_t i = 0;
 	size_t j = 0;
@@ -489,6 +529,141 @@ bool TamakiStoryboardSampler::set_textures(const Array &p_textures,
 		texture_boost.push_back(i < p_boost.size() ? (real_t)p_boost[i] : (real_t)1.0);
 	}
 	return true;
+}
+
+bool TamakiStoryboardSampler::set_atlas_uv(const PackedFloat32Array &p_uv_rects, int p_version) {
+	if (p_version == atlas_version) {
+		return atlas_ready;
+	}
+	atlas_version = p_version;
+	atlas_uvs = p_uv_rects;
+	atlas_ready = atlas_uvs.size() >= 4 && (atlas_uvs.size() % 4) == 0;
+	return atlas_ready;
+}
+
+Dictionary TamakiStoryboardSampler::fill_multimesh(const PackedInt32Array &p_indices,
+		double p_ms, real_t p_field_scale, Vector2 p_field_offset, bool p_additive_only,
+		Vector2 p_view_size, int p_capacity, bool p_skip_background) {
+	Dictionary out;
+	out["count"] = -1;
+	out["needed"] = 0;
+	out["overflow"] = false;
+	if (!configured || !atlas_ready || p_capacity <= 0) {
+		return out;
+	}
+	const int stride = 16;
+	mm_buffer.resize(p_capacity * stride);
+	float *dst = mm_buffer.ptrw();
+	if (p_ms != active_cache_ms) {
+		rebuild_active(p_ms);
+	}
+	if (p_ms != state_cache_ms) {
+		state_cache_ms = p_ms;
+		state_cache_now++;
+		if (state_cache_now == 0) {
+			std::fill(state_cache_stamp.begin(), state_cache_stamp.end(), 0);
+			state_cache_now = 1;
+		}
+	}
+	int count = 0;
+	int needed = 0;
+	bool overflow = false;
+	const int uv_limit = atlas_uvs.size();
+	for (int k = 0; k < p_indices.size(); k++) {
+		const int index = p_indices[k];
+		if (index < 0 || index >= (int)sprites.size()) {
+			continue;
+		}
+		if (active_mark[index] == 0) {
+			continue;
+		}
+		if (p_skip_background && sprite_background[index] != 0) {
+			continue;
+		}
+		if (p_additive_only && sprite_can_additive[index] == 0) {
+			continue;
+		}
+		bool visible = false;
+		const State *state_ptr = nullptr;
+		if (state_cache_stamp[index] == state_cache_now) {
+			visible = state_cache_visible[index] != 0;
+			state_ptr = &state_cache[index];
+		} else {
+			State sampled = sample_state(sprites[index], p_ms, visible);
+			state_cache[index] = sampled;
+			state_cache_visible[index] = visible ? 1 : 0;
+			state_cache_stamp[index] = state_cache_now;
+			state_ptr = &state_cache[index];
+		}
+		const State &state = *state_ptr;
+		if (!visible || state.additive != p_additive_only) {
+			continue;
+		}
+		const int tex_index = sprite_texture_index[index];
+		if (tex_index < 0 || tex_index >= (int)texture_rids.size()) {
+			continue;
+		}
+		if (!texture_rids[tex_index].is_valid()) {
+			continue;
+		}
+		const int uv_base = tex_index * 4;
+		if (uv_base < 0 || uv_base + 3 >= uv_limit) {
+			continue;
+		}
+		const real_t uv_w = atlas_uvs[uv_base + 2];
+		const real_t uv_h = atlas_uvs[uv_base + 3];
+		if (uv_w <= 0.0f || uv_h <= 0.0f) {
+			continue;
+		}
+		const Vector2 size = texture_sizes[tex_index];
+		if (size.x <= 0.0f || size.y <= 0.0f) {
+			continue;
+		}
+		const Vector2 pos = p_field_offset + state.pos * p_field_scale;
+		const Vector2 sprite_scale = state.scale * p_field_scale * texture_boost[tex_index];
+		const double rotation = state.rotation * Math_PI / 180.0;
+		const Vector2 anchor = anchor_for((int)sprite_origin[index], size);
+		if (!sprite_intersects(p_view_size, pos, size, anchor, sprite_scale, rotation)) {
+			continue;
+		}
+		const Color colour = item_colour(state.colour, state.alpha, state.additive,
+				size, sprite_scale, p_view_size);
+		needed++;
+		if (count >= p_capacity) {
+			overflow = true;
+			continue;
+		}
+		const real_t cr = (real_t)std::cos(rotation);
+		const real_t sr = (real_t)std::sin(rotation);
+		const Vector2 local_center = (size * 0.5f - anchor) * sprite_scale;
+		const Vector2 center = pos + Vector2(local_center.x * cr - local_center.y * sr,
+				local_center.x * sr + local_center.y * cr);
+		const real_t rx = size.x * sprite_scale.x;
+		const real_t ry = size.y * sprite_scale.y;
+		const int base = count * stride;
+		dst[base + 0] = cr * rx;
+		dst[base + 1] = -sr * ry;
+		dst[base + 2] = 0.0f;
+		dst[base + 3] = center.x;
+		dst[base + 4] = sr * rx;
+		dst[base + 5] = cr * ry;
+		dst[base + 6] = 0.0f;
+		dst[base + 7] = center.y;
+		dst[base + 8] = colour.r;
+		dst[base + 9] = colour.g;
+		dst[base + 10] = colour.b;
+		dst[base + 11] = colour.a;
+		dst[base + 12] = atlas_uvs[uv_base + 0];
+		dst[base + 13] = atlas_uvs[uv_base + 1];
+		dst[base + 14] = uv_w;
+		dst[base + 15] = uv_h;
+		count++;
+	}
+	out["count"] = count;
+	out["needed"] = needed;
+	out["overflow"] = overflow;
+	out["buffer"] = mm_buffer;
+	return out;
 }
 
 int TamakiStoryboardSampler::draw_layer(const RID &p_canvas, const PackedInt32Array &p_indices,
