@@ -854,6 +854,36 @@ func has_native_multimesh() -> bool:
 	return _sampler.has_method("fill_multimesh") and _sampler.has_method("set_atlas_uv")
 
 
+## 已建好的原生求值器（没有则 null），供 MultiMesh 路径直接调用避免每帧包一层。
+func native_sampler() -> Object:
+	if not _ensure_sampler():
+		return null
+	return _sampler
+
+
+## 当前库是否支持一次调用填完所有 MultiMesh pass。
+func has_native_multimesh_batch() -> bool:
+	if not _ensure_sampler():
+		return false
+	return _sampler.has_method("fill_multimeshes") and _sampler.has_method("set_multimesh_passes")
+
+
+## 每个 pass 的静态 sprite 下标顺序和 additive 标记，只在换谱/重建索引时传一次。
+func configure_multimesh_passes(indices_list: Array, additive_flags: PackedByteArray) -> bool:
+	if not has_native_multimesh_batch():
+		return false
+	return bool(_sampler.set_multimesh_passes(indices_list, additive_flags))
+
+
+## 一次填完所有 pass 并直接写回 MultiMesh：返回 [count..., fill_us, apply_us]。
+func fill_multimeshes(meshes: Array, ms: float, field_scale: float, field_offset: Vector2,
+		view_size: Vector2, skip_background: bool) -> PackedInt32Array:
+	if not _ensure_sampler() or _sampler == null:
+		return PackedInt32Array()
+	return _sampler.fill_multimeshes(meshes, ms, field_scale, field_offset,
+		view_size, skip_background)
+
+
 ## 图集 UV 只在图集重建时传一次：每槽 4 个 float (u0, v0, du, dv)。
 func set_atlas_uv(uv_rects: PackedFloat32Array, version: int) -> bool:
 	if not _ensure_sampler() or not _sampler.has_method("set_atlas_uv"):

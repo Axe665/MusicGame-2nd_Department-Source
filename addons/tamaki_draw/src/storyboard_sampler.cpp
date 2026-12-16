@@ -12,6 +12,7 @@
 #include <godot_cpp/variant/transform2d.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 
 using namespace godot;
@@ -84,13 +85,23 @@ void TamakiStoryboardSampler::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("fill_multimesh", "indices", "ms", "field_scale",
 			"field_offset", "additive_only", "view_size", "capacity", "skip_background"),
 			&TamakiStoryboardSampler::fill_multimesh, DEFVAL(false));
+	ClassDB::bind_method(D_METHOD("set_multimesh_passes", "indices_list", "additive_flags"),
+			&TamakiStoryboardSampler::set_multimesh_passes);
+	ClassDB::bind_method(D_METHOD("fill_multimeshes", "meshes", "ms", "field_scale",
+			"field_offset", "view_size", "skip_background"),
+			&TamakiStoryboardSampler::fill_multimeshes);
 	ClassDB::bind_method(D_METHOD("sprite_count"), &TamakiStoryboardSampler::sprite_count);
 	ClassDB::bind_method(D_METHOD("clear"), &TamakiStoryboardSampler::clear);
 }
 
 void TamakiStoryboardSampler::clear() {
 	commands.clear();
+	command_values.clear();
 	sprites.clear();
+	initial_states.clear();
+	final_states.clear();
+	initial_visible_flags.clear();
+	final_visible_flags.clear();
 	buckets.clear();
 	persistent_indices.clear();
 	active_indices.clear();
@@ -109,6 +120,18 @@ void TamakiStoryboardSampler::clear() {
 	state_cache_stamp.clear();
 	state_cache_now = 1;
 	state_cache_ms = -1.0e300;
+	static_state.clear();
+	static_from_ms.clear();
+	static_until_ms.clear();
+	static_valid.clear();
+	plans.clear();
+	plan_valid.clear();
+	plan_supported.clear();
+	pass_order.clear();
+	pass_additive.clear();
+	active_pass.clear();
+	pass_buffers.clear();
+	pass_meshes.clear();
 	configured = false;
 }
 
@@ -121,6 +144,10 @@ bool TamakiStoryboardSampler::setup(const Array &p_sprites,
 	clear();
 	sprites.reserve(p_sprites.size());
 	const bool has_texture_index = p_texture_index.size() >= p_sprites.size();
+	std::vector<double> sprites_first_alpha;
+	std::vector<double> sprites_last_alpha;
+	sprites_first_alpha.reserve(p_sprites.size());
+	sprites_last_alpha.reserve(p_sprites.size());
 	for (int i = 0; i < p_sprites.size(); i++) {
 		Object *obj = p_sprites[i];
 		if (obj == nullptr) {
@@ -138,8 +165,10 @@ bool TamakiStoryboardSampler::setup(const Array &p_sprites,
 		sprite.end_time = obj->get("end_time");
 		sprite.first_ms = obj->get("first_ms");
 		sprite.last_ms = obj->get("last_ms");
-		sprite.first_alpha = obj->get("first_alpha");
-		sprite.last_alpha = obj->get("last_alpha");
+		const double first_alpha = obj->get("first_alpha");
+		const double last_alpha = obj->get("last_alpha");
+		sprites_first_alpha.push_back(first_alpha);
+		sprites_last_alpha.push_back(last_alpha);
 		sprite.frames = obj->get("frames");
 		sprite.frame_delay = obj->get("frame_delay");
 		sprite.loop_type = obj->get("loop_type");
@@ -162,18 +191,27 @@ bool TamakiStoryboardSampler::setup(const Array &p_sprites,
 				command.easing = cmd->get("easing");
 				Array from = cmd->get("from");
 				Array to = cmd->get("to");
-				command.from.reserve(from.size());
+				command.from_offset = (int)command_values.size();
+				command.from_len = (int)from.size();
 				for (int k = 0; k < from.size(); k++) {
-					command.from.push_back(from[k]);
+					command_values.push_back(from[k]);
 				}
-				command.to.reserve(to.size());
+				command.to_offset = (int)command_values.size();
+				command.to_len = (int)to.size();
 				for (int k = 0; k < to.size(); k++) {
-					command.to.push_back(to[k]);
+					command_values.push_back(to[k]);
 				}
-				commands.push_back(std::move(command));
+				commands.push_back(command);
 			}
 		}
 		sprite.can_be_additive = sprite.count[ADDITIVE] > 0;
+		uint16_t mask = 0;
+		for (int kind = 0; kind < 11; kind++) {
+			if (sprite.count[kind] > 0) {
+				mask |= (uint16_t)(1u << kind);
+			}
+		}
+		sprite.kind_mask = mask;
 		sprites.push_back(std::move(sprite));
 	}
 	sprite_background.resize(sprites.size());
@@ -189,19 +227,34 @@ bool TamakiStoryboardSampler::setup(const Array &p_sprites,
 	state_cache.resize(sprites.size());
 	state_cache_visible.assign(sprites.size(), 0);
 	state_cache_stamp.assign(sprites.size(), 0);
+	static_state.resize(sprites.size());
+	static_from_ms.assign(sprites.size(), 0.0);
+	static_until_ms.assign(sprites.size(), -1.0e300);
+	static_valid.assign(sprites.size(), 0);
+	plans.resize(sprites.size());
+	plan_valid.assign(sprites.size(), 0);
+	plan_supported.assign(sprites.size(), 1);
+	initial_states.resize(sprites.size());
+	final_states.resize(sprites.size());
+	initial_visible_flags.assign(sprites.size(), 0);
+	final_visible_flags.assign(sprites.size(), 0);
 
 	// 终态/初态在 setup 里各算一次：播放时绝大多数对象都停在这两端。
-	for (Sprite &sprite : sprites) {
+	for (int index = 0; index < (int)sprites.size(); index++) {
+		Sprite &sprite = sprites[index];
 		if (!sprite.has_commands) {
 			continue;
 		}
+		// 初/终 alpha 只在 setup 用一次，挂在各 sprite 的 atomic/临时表里没必要。
+		const double init_alpha = sprites_first_alpha[index];
+		const double end_alpha = sprites_last_alpha[index];
 		for (int kind = 0; kind < 11; kind++) {
 			sprite.cursor[kind] = -1;
 		}
-		fill_state(sprite, sprite.first_ms, sprite.first_alpha, sprite.initial_state);
-		sprite.initial_visible = sprite.first_alpha > 0.004;
-		fill_state(sprite, sprite.last_ms + 0.0001, sprite.last_alpha, sprite.final_state);
-		sprite.final_visible = sprite.last_alpha > 0.004;
+		fill_state(sprite, sprite.first_ms, init_alpha, initial_states[index]);
+		initial_visible_flags[index] = init_alpha > 0.004 ? 1 : 0;
+		fill_state(sprite, sprite.last_ms + 0.0001, end_alpha, final_states[index]);
+		final_visible_flags[index] = end_alpha > 0.004 ? 1 : 0;
 		for (int kind = 0; kind < 11; kind++) {
 			sprite.cursor[kind] = -1;
 		}
@@ -258,6 +311,16 @@ void TamakiStoryboardSampler::rebuild_active(double p_ms) {
 		active_indices.push_back(index);
 		if (index >= 0 && index < (int)active_mark.size()) {
 			active_mark[index] = 1;
+		}
+	}
+	active_pass.resize(pass_order.size());
+	for (size_t p = 0; p < pass_order.size(); p++) {
+		std::vector<int> &dst = active_pass[p];
+		dst.clear();
+		for (const int index : pass_order[p]) {
+			if (active_mark[index] != 0) {
+				dst.push_back(index);
+			}
 		}
 	}
 	active_cache_ms = p_ms;
@@ -319,12 +382,19 @@ const TamakiStoryboardSampler::Command *TamakiStoryboardSampler::command_at(
 }
 
 double TamakiStoryboardSampler::sample_float(const Command &p_command, double p_ms,
-		double p_fallback) {
-	if (p_command.from.empty()) {
+		double p_fallback) const {
+	if (p_command.from_len <= 0) {
 		return p_fallback;
 	}
-	const double a = p_command.from[0];
-	const double b = p_command.to.empty() ? a : p_command.to[0];
+	const double *values = command_values.data();
+	const double a = values[p_command.from_offset];
+	const double b = p_command.to_len <= 0 ? a : values[p_command.to_offset];
+	if (p_command.end - p_command.start <= 0.0001 || p_ms >= p_command.end) {
+		return b;
+	}
+	if (p_command.easing == 0 && p_ms <= p_command.start) {
+		return a;
+	}
 	const double progress = progress_of(p_command, p_ms);
 	if (progress >= 1.0) {
 		return b;
@@ -334,18 +404,25 @@ double TamakiStoryboardSampler::sample_float(const Command &p_command, double p_
 }
 
 Vector2 TamakiStoryboardSampler::sample_vec2(const Command &p_command, double p_ms,
-		Vector2 p_fallback) {
-	if (p_command.from.empty()) {
+		Vector2 p_fallback) const {
+	if (p_command.from_len <= 0) {
 		return p_fallback;
 	}
-	const double ax = p_command.from[0];
-	const double ay = p_command.from.size() > 1 ? p_command.from[1] : ax;
+	const double *values = command_values.data();
+	const double ax = values[p_command.from_offset];
+	const double ay = p_command.from_len > 1 ? values[p_command.from_offset + 1] : ax;
 	const Vector2 a((real_t)ax, (real_t)ay);
 	Vector2 b = a;
-	if (!p_command.to.empty()) {
-		const double bx = p_command.to[0];
-		const double by = p_command.to.size() > 1 ? p_command.to[1] : bx;
+	if (p_command.to_len > 0) {
+		const double bx = values[p_command.to_offset];
+		const double by = p_command.to_len > 1 ? values[p_command.to_offset + 1] : bx;
 		b = Vector2((real_t)bx, (real_t)by);
+	}
+	if (p_command.end - p_command.start <= 0.0001 || p_ms >= p_command.end) {
+		return b;
+	}
+	if (p_command.easing == 0 && p_ms <= p_command.start) {
+		return a;
 	}
 	const double progress = progress_of(p_command, p_ms);
 	if (progress >= 1.0) {
@@ -355,14 +432,23 @@ Vector2 TamakiStoryboardSampler::sample_vec2(const Command &p_command, double p_
 	return a.lerp(b, (real_t)weight);
 }
 
-Color TamakiStoryboardSampler::sample_colour(const Command &p_command, double p_ms) {
-	if (p_command.from.size() < 3) {
+Color TamakiStoryboardSampler::sample_colour(const Command &p_command, double p_ms) const {
+	if (p_command.from_len < 3) {
 		return Color(1, 1, 1);
 	}
-	const Color a((float)p_command.from[0], (float)p_command.from[1], (float)p_command.from[2]);
+	const double *values = command_values.data();
+	const Color a((float)values[p_command.from_offset], (float)values[p_command.from_offset + 1],
+			(float)values[p_command.from_offset + 2]);
 	Color b = a;
-	if (p_command.to.size() >= 3) {
-		b = Color((float)p_command.to[0], (float)p_command.to[1], (float)p_command.to[2]);
+	if (p_command.to_len >= 3) {
+		b = Color((float)values[p_command.to_offset], (float)values[p_command.to_offset + 1],
+				(float)values[p_command.to_offset + 2]);
+	}
+	if (p_command.end - p_command.start <= 0.0001 || p_ms >= p_command.end) {
+		return b;
+	}
+	if (p_command.easing == 0 && p_ms <= p_command.start) {
+		return a;
 	}
 	const double progress = progress_of(p_command, p_ms);
 	if (progress >= 1.0) {
@@ -373,52 +459,95 @@ Color TamakiStoryboardSampler::sample_colour(const Command &p_command, double p_
 }
 
 void TamakiStoryboardSampler::fill_state(
-		Sprite &p_sprite, double p_ms, double p_alpha, State &r_out) const {
+		Sprite &p_sprite, double p_ms, double p_alpha, State &r_out,
+		double *r_next_ms) const {
+	double next_ms = r_next_ms != nullptr ? *r_next_ms : 1.0e300;
+	const Command *base_commands = commands.data();
+	auto note_command = [&](const Command *p_command, int p_kind, bool p_boolean) {
+		if (r_next_ms == nullptr || p_command == nullptr) {
+			return;
+		}
+		if (p_ms < p_command->start) {
+			if (p_command->start < next_ms) next_ms = p_command->start;
+			return;
+		}
+		if (p_boolean) {
+			if (p_ms <= p_command->end) {
+				if (p_command->end < next_ms) next_ms = p_command->end;
+				return;
+			}
+		} else if (p_command->end - p_command->start > 0.0001 && p_ms < p_command->end) {
+			if (p_ms < next_ms) next_ms = p_ms;
+			return;
+		}
+		const Command *list = base_commands + p_sprite.offset[p_kind];
+		const int idx = (int)(p_command - list);
+		if (idx + 1 < p_sprite.count[p_kind] && list[idx + 1].start < next_ms) {
+			next_ms = list[idx + 1].start;
+		}
+	};
 	Vector2 pos = p_sprite.base;
-	const Command *command = command_at(p_sprite, MOVE, p_ms);
+	const Command *command = (p_sprite.kind_mask & (1u << MOVE)) ? command_at(p_sprite, MOVE, p_ms) : nullptr;
 	if (command != nullptr) {
+		note_command(command, MOVE, false);
 		pos = sample_vec2(*command, p_ms, pos);
 	}
-	command = command_at(p_sprite, X, p_ms);
+	command = (p_sprite.kind_mask & (1u << X)) ? command_at(p_sprite, X, p_ms) : nullptr;
 	if (command != nullptr) {
+		note_command(command, X, false);
 		pos.x = (real_t)sample_float(*command, p_ms, pos.x);
 	}
-	command = command_at(p_sprite, Y, p_ms);
+	command = (p_sprite.kind_mask & (1u << Y)) ? command_at(p_sprite, Y, p_ms) : nullptr;
 	if (command != nullptr) {
+		note_command(command, Y, false);
 		pos.y = (real_t)sample_float(*command, p_ms, pos.y);
 	}
 	Vector2 scale((real_t)1, (real_t)1);
-	command = command_at(p_sprite, SCALE, p_ms);
+	command = (p_sprite.kind_mask & (1u << SCALE)) ? command_at(p_sprite, SCALE, p_ms) : nullptr;
 	if (command != nullptr) {
+		note_command(command, SCALE, false);
 		const real_t uniform = (real_t)sample_float(*command, p_ms, 1.0);
 		scale = Vector2(uniform, uniform);
 	}
-	command = command_at(p_sprite, VECTOR, p_ms);
+	command = (p_sprite.kind_mask & (1u << VECTOR)) ? command_at(p_sprite, VECTOR, p_ms) : nullptr;
 	if (command != nullptr) {
+		note_command(command, VECTOR, false);
 		scale = sample_vec2(*command, p_ms, scale);
 	}
 	double rotation = 0.0;
-	command = command_at(p_sprite, ROTATION, p_ms);
+	command = (p_sprite.kind_mask & (1u << ROTATION)) ? command_at(p_sprite, ROTATION, p_ms) : nullptr;
 	if (command != nullptr) {
+		note_command(command, ROTATION, false);
 		rotation = sample_float(*command, p_ms, 0.0);
 	}
 	Color colour(1, 1, 1);
-	command = command_at(p_sprite, COLOUR, p_ms);
+	command = (p_sprite.kind_mask & (1u << COLOUR)) ? command_at(p_sprite, COLOUR, p_ms) : nullptr;
 	if (command != nullptr) {
+		note_command(command, COLOUR, false);
 		colour = sample_colour(*command, p_ms);
 	}
 	bool additive = false;
-	command = command_at(p_sprite, ADDITIVE, p_ms);
+	command = (p_sprite.kind_mask & (1u << ADDITIVE)) ? command_at(p_sprite, ADDITIVE, p_ms) : nullptr;
 	if (command != nullptr) {
+		note_command(command, ADDITIVE, true);
 		additive = p_ms >= command->start && p_ms <= command->end;
 	}
-	command = command_at(p_sprite, FLIP_H, p_ms);
-	if (command != nullptr && p_ms >= command->start && p_ms <= command->end) {
-		scale.x = -scale.x;
+	command = (p_sprite.kind_mask & (1u << FLIP_H)) ? command_at(p_sprite, FLIP_H, p_ms) : nullptr;
+	if (command != nullptr) {
+		note_command(command, FLIP_H, true);
+		if (p_ms >= command->start && p_ms <= command->end) {
+			scale.x = -scale.x;
+		}
 	}
-	command = command_at(p_sprite, FLIP_V, p_ms);
-	if (command != nullptr && p_ms >= command->start && p_ms <= command->end) {
-		scale.y = -scale.y;
+	command = (p_sprite.kind_mask & (1u << FLIP_V)) ? command_at(p_sprite, FLIP_V, p_ms) : nullptr;
+	if (command != nullptr) {
+		note_command(command, FLIP_V, true);
+		if (p_ms >= command->start && p_ms <= command->end) {
+			scale.y = -scale.y;
+		}
+	}
+	if (r_next_ms != nullptr && p_sprite.frames > 1 && p_sprite.frame_delay > 0.0) {
+		next_ms = p_ms;
 	}
 	int index = 0;
 	if (p_sprite.frames > 1 && p_sprite.frame_delay > 0.0) {
@@ -437,32 +566,54 @@ void TamakiStoryboardSampler::fill_state(
 	r_out.colour = colour;
 	r_out.additive = additive;
 	r_out.frame = index;
+	if (r_next_ms != nullptr) {
+		*r_next_ms = next_ms;
+	}
 }
 
 TamakiStoryboardSampler::State TamakiStoryboardSampler::sample_state(
-		Sprite &p_sprite, double p_ms, bool &r_visible) const {
+		Sprite &p_sprite, int p_index, double p_ms, bool &r_visible, double *r_next_ms) const {
 	State state;
 	if (!p_sprite.has_commands || p_ms < p_sprite.start_time || p_ms > p_sprite.end_time) {
 		r_visible = false;
 		return state;
 	}
 	if (p_ms >= p_sprite.last_ms) {
-		r_visible = p_sprite.final_visible;
-		return p_sprite.final_state;
+		r_visible = final_visible_flags[p_index] != 0;
+		return final_states[p_index];
 	}
 	if (p_ms <= p_sprite.first_ms) {
-		r_visible = p_sprite.initial_visible;
-		return p_sprite.initial_state;
+		r_visible = initial_visible_flags[p_index] != 0;
+		return initial_states[p_index];
 	}
 	double alpha = 1.0;
+	double next_ms = 1.0e300;
 	if (p_sprite.has_alpha) {
-		alpha = sample_float(*command_at(p_sprite, ALPHA, p_ms), p_ms, 1.0);
+		const Command *alpha_command = command_at(p_sprite, ALPHA, p_ms);
+		alpha = sample_float(*alpha_command, p_ms, 1.0);
+		if (r_next_ms != nullptr && alpha_command != nullptr) {
+			if (p_ms < alpha_command->start) {
+				next_ms = alpha_command->start;
+			} else if (alpha_command->end - alpha_command->start > 0.0001
+					&& p_ms < alpha_command->end) {
+				next_ms = p_ms;
+			} else {
+				const Command *list = commands.data() + p_sprite.offset[ALPHA];
+				const int idx = (int)(alpha_command - list);
+				if (idx + 1 < p_sprite.count[ALPHA] && list[idx + 1].start < next_ms) {
+					next_ms = list[idx + 1].start;
+				}
+			}
+		}
 		if (alpha <= 0.004) {
 			r_visible = false;
 			return state;
 		}
 	}
-	fill_state(p_sprite, p_ms, alpha, state);
+	fill_state(p_sprite, p_ms, alpha, state, r_next_ms != nullptr ? &next_ms : nullptr);
+	if (r_next_ms != nullptr) {
+		*r_next_ms = next_ms;
+	}
 	r_visible = true;
 	return state;
 }
@@ -507,8 +658,15 @@ Color TamakiStoryboardSampler::item_colour(const Color &p_base, double p_alpha, 
 
 bool TamakiStoryboardSampler::sprite_intersects(Vector2 p_view, Vector2 p_pos, Vector2 p_size,
 		Vector2 p_anchor, Vector2 p_scale, double p_rotation) {
-	const Vector2 center = p_pos + ((p_size * 0.5f - p_anchor) * p_scale).rotated((real_t)p_rotation);
-	const real_t radius = (p_size * p_scale).length() * 0.5f + 4.0f;
+	// 和 Vector2::rotated / length 同一套 float 运算，内联避免每次跨库调用。
+	const Vector2 local = (p_size * 0.5f - p_anchor) * p_scale;
+	const real_t angle = (real_t)p_rotation;
+	const real_t sine = std::sin(angle);
+	const real_t cosine = std::cos(angle);
+	const Vector2 center = p_pos + Vector2(local.x * cosine - local.y * sine,
+			local.x * sine + local.y * cosine);
+	const Vector2 extent = p_size * p_scale;
+	const real_t radius = std::sqrt(extent.x * extent.x + extent.y * extent.y) * 0.5f + 4.0f;
 	return Rect2(Vector2(), p_view).grow(radius).has_point(center);
 }
 
@@ -541,37 +699,323 @@ bool TamakiStoryboardSampler::set_atlas_uv(const PackedFloat32Array &p_uv_rects,
 	return atlas_ready;
 }
 
-Dictionary TamakiStoryboardSampler::fill_multimesh(const PackedInt32Array &p_indices,
-		double p_ms, real_t p_field_scale, Vector2 p_field_offset, bool p_additive_only,
-		Vector2 p_view_size, int p_capacity, bool p_skip_background) {
-	Dictionary out;
-	out["count"] = -1;
-	out["needed"] = 0;
-	out["overflow"] = false;
-	if (!configured || !atlas_ready || p_capacity <= 0) {
-		return out;
+double TamakiStoryboardSampler::eval_scalar(const EvalPlan::Scalar &p_s, double p_ms) {
+	if (p_s.end - p_s.start <= 0.0001 || p_ms >= p_s.end) {
+		return p_s.b;
 	}
-	const int stride = 16;
-	mm_buffer.resize(p_capacity * stride);
-	float *dst = mm_buffer.ptrw();
-	if (p_ms != active_cache_ms) {
-		rebuild_active(p_ms);
+	if (p_s.easing == 0 && p_ms <= p_s.start) {
+		return p_s.a;
 	}
-	if (p_ms != state_cache_ms) {
-		state_cache_ms = p_ms;
-		state_cache_now++;
-		if (state_cache_now == 0) {
-			std::fill(state_cache_stamp.begin(), state_cache_stamp.end(), 0);
-			state_cache_now = 1;
+	double value = (p_ms - p_s.start) / (p_s.end - p_s.start);
+	if (value < 0.0) {
+		value = 0.0;
+	} else if (value > 1.0) {
+		value = 1.0;
+	}
+	if (value >= 1.0) {
+		return p_s.b;
+	}
+	const double weight = p_s.easing == 0 ? value : apply_easing(p_s.easing, value);
+	return p_s.a + (p_s.b - p_s.a) * weight;
+}
+
+bool TamakiStoryboardSampler::build_plan(int p_index, double p_ms, double &r_until_ms) {
+	Sprite &sprite = sprites[p_index];
+	EvalPlan &plan = plans[p_index];
+	plan.from_ms = p_ms;
+	plan.active_mask = 0;
+	plan.kind_mask = sprite.kind_mask;
+	plan.has_alpha = sprite.has_alpha;
+	plan.base = sprite.base;
+	for (int si = 0; si < 5; si++) {
+		plan.scalar[si].valid = 0;
+	}
+	double next_ms = 1.0e300;
+	const Command *cmd_by_kind[11] = { nullptr };
+	auto next_start_of = [&](const Command *p_cmd, int p_kind) -> double {
+		if (p_cmd == nullptr) {
+			return 1.0e300;
+		}
+		const Command *list = commands.data() + sprite.offset[p_kind];
+		const int cmd_index = (int)(p_cmd - list);
+		if (cmd_index + 1 < sprite.count[p_kind]) {
+			return list[cmd_index + 1].start;
+		}
+		return 1.0e300;
+	};
+	const uint16_t mask = sprite.kind_mask;
+	for (int kind = 0; kind < 11; kind++) {
+		if (kind == ALPHA || !(mask & (1u << kind))) {
+			continue;
+		}
+		const Command *cmd = command_at(sprite, kind, p_ms);
+		cmd_by_kind[kind] = cmd;
+		if (cmd == nullptr) {
+			continue;
+		}
+		const bool boolean = kind == ADDITIVE || kind == FLIP_H || kind == FLIP_V;
+		double boundary = 1.0e300;
+		if (boolean) {
+			if (p_ms < cmd->start) {
+				boundary = cmd->start;
+			} else if (p_ms <= cmd->end) {
+				boundary = std::nextafter(cmd->end, 1.0e300);
+				const double next_start = next_start_of(cmd, kind);
+				if (next_start < boundary) {
+					boundary = next_start;
+				}
+			} else {
+				boundary = next_start_of(cmd, kind);
+			}
+		} else {
+			const bool active = cmd->end - cmd->start > 0.0001 && p_ms >= cmd->start
+					&& p_ms < cmd->end;
+			if (active) {
+				plan.active_mask |= (uint16_t)(1u << kind);
+				plan.active_cmd[kind] = (int)(cmd - commands.data());
+				const int slot = scalar_slot_for(kind);
+				if (slot >= 0 && cmd->from_len >= 1) {
+					const double *vals = command_values.data();
+					EvalPlan::Scalar &sc = plan.scalar[slot];
+					sc.start = cmd->start;
+					sc.end = cmd->end;
+					sc.a = vals[cmd->from_offset];
+					sc.b = cmd->to_len > 0 ? vals[cmd->to_offset] : sc.a;
+					sc.easing = cmd->easing;
+					sc.valid = 1;
+				}
+				boundary = cmd->end;
+				const double next_start = next_start_of(cmd, kind);
+				if (next_start < boundary) {
+					boundary = next_start;
+				}
+			} else if (p_ms < cmd->start) {
+				boundary = cmd->start;
+			} else {
+				boundary = next_start_of(cmd, kind);
+			}
+		}
+		if (boundary < next_ms) {
+			next_ms = boundary;
 		}
 	}
-	int count = 0;
-	int needed = 0;
-	bool overflow = false;
-	const int uv_limit = atlas_uvs.size();
-	for (int k = 0; k < p_indices.size(); k++) {
+	if (sprite.has_alpha) {
+		const Command *acmd = (mask & (1u << ALPHA)) ? command_at(sprite, ALPHA, p_ms) : nullptr;
+		cmd_by_kind[ALPHA] = acmd;
+		if (acmd != nullptr) {
+			const bool active = acmd->end - acmd->start > 0.0001 && p_ms >= acmd->start
+					&& p_ms < acmd->end;
+			double boundary;
+			if (active) {
+				plan.active_mask |= (uint16_t)(1u << ALPHA);
+				plan.active_cmd[ALPHA] = (int)(acmd - commands.data());
+				if (acmd->from_len >= 1) {
+					const double *vals = command_values.data();
+					EvalPlan::Scalar &sc = plan.scalar[4];
+					sc.start = acmd->start;
+					sc.end = acmd->end;
+					sc.a = vals[acmd->from_offset];
+					sc.b = acmd->to_len > 0 ? vals[acmd->to_offset] : sc.a;
+					sc.easing = acmd->easing;
+					sc.valid = 1;
+				}
+				boundary = acmd->end;
+				const double next_start = next_start_of(acmd, ALPHA);
+				if (next_start < boundary) {
+					boundary = next_start;
+				}
+			} else if (p_ms < acmd->start) {
+				boundary = acmd->start;
+			} else {
+				boundary = next_start_of(acmd, ALPHA);
+			}
+			if (boundary < next_ms) {
+				next_ms = boundary;
+			}
+		}
+	}
+	if (next_ms <= p_ms) {
+		return false;
+	}
+	// 端点/布尔类把当前值缓存进 plan；active 的每帧只重算插值命令。
+	for (int kind = 0; kind < 11; kind++) {
+		if (kind == ALPHA || (plan.active_mask & (1u << kind))) {
+			continue;
+		}
+		const Command *cmd = cmd_by_kind[kind];
+		if (cmd == nullptr) {
+			continue;
+		}
+		// X/Y/VECTOR 的 fallback 依赖同一属性前一 kind 的（可能是 active 的）结果，不能独立缓存。
+		if ((kind == X || kind == Y || kind == VECTOR) && cmd->from_len <= 0) {
+			return false;
+		}
+		switch (kind) {
+			case MOVE:
+				plan.move_val = sample_vec2(*cmd, p_ms, sprite.base);
+				break;
+			case X:
+				plan.x_val = sample_float(*cmd, p_ms, sprite.base.x);
+				break;
+			case Y:
+				plan.y_val = sample_float(*cmd, p_ms, sprite.base.y);
+				break;
+			case SCALE:
+				plan.scale_val = sample_float(*cmd, p_ms, 1.0);
+				break;
+			case VECTOR:
+				plan.vector_val = sample_vec2(*cmd, p_ms, Vector2(1, 1));
+				break;
+			case ROTATION:
+				plan.rotation_val = sample_float(*cmd, p_ms, 0.0);
+				break;
+			case COLOUR:
+				plan.colour_val = sample_colour(*cmd, p_ms);
+				break;
+			case ADDITIVE:
+				plan.additive_val = p_ms >= cmd->start && p_ms <= cmd->end;
+				break;
+			case FLIP_H:
+				plan.flip_h_val = p_ms >= cmd->start && p_ms <= cmd->end;
+				break;
+			case FLIP_V:
+				plan.flip_v_val = p_ms >= cmd->start && p_ms <= cmd->end;
+				break;
+			default:
+				break;
+		}
+	}
+	if (sprite.has_alpha && !(plan.active_mask & (1u << ALPHA))) {
+		const Command *acmd = cmd_by_kind[ALPHA];
+		plan.alpha_val = acmd != nullptr ? sample_float(*acmd, p_ms, 1.0) : 1.0;
+	}
+	r_until_ms = next_ms;
+	return true;
+}
+
+TamakiStoryboardSampler::State TamakiStoryboardSampler::eval_plan(int p_index, double p_ms,
+		bool &r_visible) const {
+	const EvalPlan &plan = plans[p_index];
+	State state;
+	double alpha = 1.0;
+	if (plan.has_alpha) {
+		if (plan.active_mask & (1u << ALPHA)) {
+			const EvalPlan::Scalar &sc = plan.scalar[4];
+			alpha = sc.valid ? eval_scalar(sc, p_ms)
+					: sample_float(commands[plan.active_cmd[ALPHA]], p_ms, 1.0);
+		} else {
+			alpha = plan.alpha_val;
+		}
+		if (alpha <= 0.004) {
+			r_visible = false;
+			return state;
+		}
+	}
+	const uint16_t mask = plan.kind_mask;
+	const uint16_t active = plan.active_mask;
+	Vector2 pos = plan.base;
+	if (mask & (1u << MOVE)) {
+		if (active & (1u << MOVE)) {
+			pos = sample_vec2(commands[plan.active_cmd[MOVE]], p_ms, pos);
+		} else {
+			pos = plan.move_val;
+		}
+	}
+	if (mask & (1u << X)) {
+		if (active & (1u << X)) {
+			const EvalPlan::Scalar &sc = plan.scalar[0];
+			pos.x = (real_t)(sc.valid ? eval_scalar(sc, p_ms)
+					: sample_float(commands[plan.active_cmd[X]], p_ms, pos.x));
+		} else {
+			pos.x = (real_t)plan.x_val;
+		}
+	}
+	if (mask & (1u << Y)) {
+		if (active & (1u << Y)) {
+			const EvalPlan::Scalar &sc = plan.scalar[1];
+			pos.y = (real_t)(sc.valid ? eval_scalar(sc, p_ms)
+					: sample_float(commands[plan.active_cmd[Y]], p_ms, pos.y));
+		} else {
+			pos.y = (real_t)plan.y_val;
+		}
+	}
+	Vector2 scale((real_t)1, (real_t)1);
+	if (mask & (1u << SCALE)) {
+		if (active & (1u << SCALE)) {
+			const EvalPlan::Scalar &sc = plan.scalar[2];
+			const double value = sc.valid ? eval_scalar(sc, p_ms)
+					: sample_float(commands[plan.active_cmd[SCALE]], p_ms, 1.0);
+			const real_t uniform = (real_t)value;
+			scale = Vector2(uniform, uniform);
+		} else {
+			scale = Vector2((real_t)plan.scale_val, (real_t)plan.scale_val);
+		}
+	}
+	if (mask & (1u << VECTOR)) {
+		if (active & (1u << VECTOR)) {
+			scale = sample_vec2(commands[plan.active_cmd[VECTOR]], p_ms, scale);
+		} else {
+			scale = plan.vector_val;
+		}
+	}
+	double rotation = 0.0;
+	if (mask & (1u << ROTATION)) {
+		if (active & (1u << ROTATION)) {
+			const EvalPlan::Scalar &sc = plan.scalar[3];
+			rotation = sc.valid ? eval_scalar(sc, p_ms)
+					: sample_float(commands[plan.active_cmd[ROTATION]], p_ms, 0.0);
+		} else {
+			rotation = plan.rotation_val;
+		}
+	}
+	Color colour(1, 1, 1);
+	if (mask & (1u << COLOUR)) {
+		if (active & (1u << COLOUR)) {
+			colour = sample_colour(commands[plan.active_cmd[COLOUR]], p_ms);
+		} else {
+			colour = plan.colour_val;
+		}
+	}
+	const bool additive = (mask & (1u << ADDITIVE)) && plan.additive_val;
+	if ((mask & (1u << FLIP_H)) && plan.flip_h_val) {
+		scale.x = -scale.x;
+	}
+	if ((mask & (1u << FLIP_V)) && plan.flip_v_val) {
+		scale.y = -scale.y;
+	}
+	state.pos = pos;
+	state.scale = scale;
+	state.rotation = rotation;
+	state.alpha = alpha;
+	state.colour = colour;
+	state.additive = additive;
+	state.frame = 0;
+	r_visible = true;
+	return state;
+}
+
+bool TamakiStoryboardSampler::fill_pass(const int *p_indices, int p_index_count, double p_ms,
+		real_t p_field_scale, Vector2 p_field_offset, bool p_additive_only,
+		Vector2 p_view_size, bool p_skip_background, int p_capacity, float *r_dst,
+		int &r_count, int &r_needed, bool &r_overflow, const float *p_uvs, int p_uv_limit,
+		bool p_use_plan) {
+	const int stride = 16;
+	const int sprite_count = (int)sprites.size();
+	int count = r_count;
+	int needed = r_needed;
+	bool overflow = r_overflow;
+	for (int k = 0; k < p_index_count; k++) {
+		if (k + 6 < p_index_count) {
+			const int next_index = p_indices[k + 6];
+			if (next_index >= 0 && next_index < (int)sprites.size()) {
+				const char *hot = (const char *)&sprites[next_index];
+				__builtin_prefetch(hot, 0, 1);
+				__builtin_prefetch(hot + 64, 0, 1);
+				__builtin_prefetch(hot + 128, 0, 1);
+			}
+		}
 		const int index = p_indices[k];
-		if (index < 0 || index >= (int)sprites.size()) {
+		if (index < 0 || index >= sprite_count) {
 			continue;
 		}
 		if (active_mark[index] == 0) {
@@ -588,8 +1032,72 @@ Dictionary TamakiStoryboardSampler::fill_multimesh(const PackedInt32Array &p_ind
 		if (state_cache_stamp[index] == state_cache_now) {
 			visible = state_cache_visible[index] != 0;
 			state_ptr = &state_cache[index];
+		} else if (static_valid[index] != 0 && p_ms >= static_from_ms[index]
+				&& p_ms < static_until_ms[index]) {
+			state_cache[index] = static_state[index];
+			state_cache_visible[index] = 1;
+			state_cache_stamp[index] = state_cache_now;
+			visible = true;
+			state_ptr = &state_cache[index];
+		} else if (p_use_plan && plan_valid[index] != 0 && p_ms >= plans[index].from_ms
+				&& p_ms < plans[index].until_ms) {
+			State sampled = eval_plan(index, p_ms, visible);
+			state_cache[index] = sampled;
+			state_cache_visible[index] = visible ? 1 : 0;
+			state_cache_stamp[index] = state_cache_now;
+			state_ptr = &state_cache[index];
+		} else if (p_use_plan && plan_supported[index] != 0) {
+			Sprite &sprite = sprites[index];
+			if (!sprite.has_commands || p_ms < sprite.start_time || p_ms > sprite.end_time) {
+				visible = false;
+				state_cache[index] = State();
+			} else if (p_ms >= sprite.last_ms) {
+				visible = final_visible_flags[index] != 0;
+				state_cache[index] = final_states[index];
+			} else if (p_ms <= sprite.first_ms) {
+				visible = initial_visible_flags[index] != 0;
+				state_cache[index] = initial_states[index];
+			} else {
+				double until_ms = 0.0;
+				if (build_plan(index, p_ms, until_ms)) {
+					plans[index].from_ms = p_ms;
+					plans[index].until_ms = until_ms;
+					if (plans[index].active_mask == 0) {
+						double next_ms = until_ms;
+						State sampled = sample_state(sprites[index], index, p_ms, visible, &next_ms);
+						state_cache[index] = sampled;
+						if (visible && until_ms > p_ms) {
+							static_state[index] = sampled;
+							static_from_ms[index] = p_ms;
+							static_until_ms[index] = until_ms;
+							static_valid[index] = 1;
+							plan_valid[index] = 0;
+						} else {
+							plan_valid[index] = 1;
+						}
+					} else {
+						plan_valid[index] = 1;
+						State sampled = eval_plan(index, p_ms, visible);
+						state_cache[index] = sampled;
+					}
+				} else {
+					plan_supported[index] = 0;
+					plan_valid[index] = 0;
+					state_cache[index] = sample_state(sprites[index], index, p_ms, visible);
+				}
+			}
+			state_cache_visible[index] = visible ? 1 : 0;
+			state_cache_stamp[index] = state_cache_now;
+			state_ptr = &state_cache[index];
 		} else {
-			State sampled = sample_state(sprites[index], p_ms, visible);
+			double next_ms = -1.0e300;
+			State sampled = sample_state(sprites[index], index, p_ms, visible, &next_ms);
+			if (visible && next_ms > p_ms) {
+				static_state[index] = sampled;
+				static_from_ms[index] = p_ms;
+				static_until_ms[index] = next_ms;
+				static_valid[index] = 1;
+			}
 			state_cache[index] = sampled;
 			state_cache_visible[index] = visible ? 1 : 0;
 			state_cache_stamp[index] = state_cache_now;
@@ -607,11 +1115,11 @@ Dictionary TamakiStoryboardSampler::fill_multimesh(const PackedInt32Array &p_ind
 			continue;
 		}
 		const int uv_base = tex_index * 4;
-		if (uv_base < 0 || uv_base + 3 >= uv_limit) {
+		if (uv_base < 0 || uv_base + 3 >= p_uv_limit) {
 			continue;
 		}
-		const real_t uv_w = atlas_uvs[uv_base + 2];
-		const real_t uv_h = atlas_uvs[uv_base + 3];
+		const real_t uv_w = p_uvs[uv_base + 2];
+		const real_t uv_h = p_uvs[uv_base + 3];
 		if (uv_w <= 0.0f || uv_h <= 0.0f) {
 			continue;
 		}
@@ -641,28 +1149,221 @@ Dictionary TamakiStoryboardSampler::fill_multimesh(const PackedInt32Array &p_ind
 		const real_t rx = size.x * sprite_scale.x;
 		const real_t ry = size.y * sprite_scale.y;
 		const int base = count * stride;
-		dst[base + 0] = cr * rx;
-		dst[base + 1] = -sr * ry;
-		dst[base + 2] = 0.0f;
-		dst[base + 3] = center.x;
-		dst[base + 4] = sr * rx;
-		dst[base + 5] = cr * ry;
-		dst[base + 6] = 0.0f;
-		dst[base + 7] = center.y;
-		dst[base + 8] = colour.r;
-		dst[base + 9] = colour.g;
-		dst[base + 10] = colour.b;
-		dst[base + 11] = colour.a;
-		dst[base + 12] = atlas_uvs[uv_base + 0];
-		dst[base + 13] = atlas_uvs[uv_base + 1];
-		dst[base + 14] = uv_w;
-		dst[base + 15] = uv_h;
+		r_dst[base + 0] = cr * rx;
+		r_dst[base + 1] = -sr * ry;
+		r_dst[base + 2] = 0.0f;
+		r_dst[base + 3] = center.x;
+		r_dst[base + 4] = sr * rx;
+		r_dst[base + 5] = cr * ry;
+		r_dst[base + 6] = 0.0f;
+		r_dst[base + 7] = center.y;
+		r_dst[base + 8] = colour.r;
+		r_dst[base + 9] = colour.g;
+		r_dst[base + 10] = colour.b;
+		r_dst[base + 11] = colour.a;
+		r_dst[base + 12] = p_uvs[uv_base + 0];
+		r_dst[base + 13] = p_uvs[uv_base + 1];
+		r_dst[base + 14] = uv_w;
+		r_dst[base + 15] = uv_h;
 		count++;
 	}
+	r_count = count;
+	r_needed = needed;
+	r_overflow = overflow;
+	return overflow;
+}
+
+Dictionary TamakiStoryboardSampler::fill_multimesh(const PackedInt32Array &p_indices,
+		double p_ms, real_t p_field_scale, Vector2 p_field_offset, bool p_additive_only,
+		Vector2 p_view_size, int p_capacity, bool p_skip_background) {
+	Dictionary out;
+	out["count"] = -1;
+	out["needed"] = 0;
+	out["overflow"] = false;
+	if (!configured || !atlas_ready || p_capacity <= 0) {
+		return out;
+	}
+	const int stride = 16;
+	const int buffer_size = p_capacity * stride;
+	if (mm_buffer.size() != buffer_size) {
+		mm_buffer.resize(buffer_size);
+	}
+	float *dst = mm_buffer.ptrw();
+	if (p_ms != active_cache_ms) {
+		rebuild_active(p_ms);
+	}
+	if (p_ms != state_cache_ms) {
+		state_cache_ms = p_ms;
+		state_cache_now++;
+		if (state_cache_now == 0) {
+			std::fill(state_cache_stamp.begin(), state_cache_stamp.end(), 0);
+			state_cache_now = 1;
+		}
+	}
+	const float *uv_ptr = atlas_uvs.ptr();
+	const int uv_limit = (int)atlas_uvs.size();
+	int count = 0;
+	int needed = 0;
+	bool overflow = false;
+	fill_pass(p_indices.ptr(), (int)p_indices.size(), p_ms, p_field_scale, p_field_offset,
+			p_additive_only, p_view_size, p_skip_background, p_capacity, dst,
+			count, needed, overflow, uv_ptr, uv_limit);
 	out["count"] = count;
 	out["needed"] = needed;
 	out["overflow"] = overflow;
 	out["buffer"] = mm_buffer;
+	return out;
+}
+
+bool TamakiStoryboardSampler::set_multimesh_passes(const Array &p_indices_list,
+		const PackedByteArray &p_additive_flags) {
+	if (p_indices_list.is_empty()) {
+		return false;
+	}
+	const int pass_count = (int)p_indices_list.size();
+	const int flag_count = (int)p_additive_flags.size();
+	pass_order.clear();
+	pass_additive.clear();
+	pass_order.resize(pass_count);
+	pass_additive.resize(pass_count);
+	pass_buffers.clear();
+	pass_buffers.resize(pass_count);
+	pass_meshes.resize(pass_count);
+	for (int p = 0; p < pass_count; p++) {
+		PackedInt32Array indices = p_indices_list[p];
+		const int n = (int)indices.size();
+		const int *src = indices.ptr();
+		std::vector<int> &dst = pass_order[p];
+		dst.resize(n);
+		for (int k = 0; k < n; k++) {
+			dst[k] = src[k];
+		}
+		pass_additive[p] = p < flag_count && p_additive_flags[p] != 0 ? 1 : 0;
+	}
+	active_pass.resize(pass_count);
+	for (auto &list : active_pass) {
+		list.clear();
+	}
+	active_bucket = -2147483647;
+	active_cache_ms = -1.0e300;
+	return true;
+}
+
+PackedInt32Array TamakiStoryboardSampler::fill_multimeshes(const Array &p_meshes, double p_ms,
+		real_t p_field_scale, Vector2 p_field_offset, Vector2 p_view_size,
+		bool p_skip_background) {
+	PackedInt32Array out;
+	const int pass_count = (int)pass_order.size();
+	if (!configured || !atlas_ready || pass_count <= 0 || p_meshes.size() != pass_count) {
+		return out;
+	}
+	for (int p = 0; p < pass_count; p++) {
+		Object *obj = p_meshes[p];
+		pass_meshes[p] = obj != nullptr ? Object::cast_to<MultiMesh>(obj) : nullptr;
+	}
+	using clock = std::chrono::steady_clock;
+	double fill_ns = 0.0;
+	double apply_ns = 0.0;
+	const int stride = 16;
+	if (p_ms != active_cache_ms) {
+		rebuild_active(p_ms);
+	}
+	if (p_ms != state_cache_ms) {
+		state_cache_ms = p_ms;
+		state_cache_now++;
+		if (state_cache_now == 0) {
+			std::fill(state_cache_stamp.begin(), state_cache_stamp.end(), 0);
+			state_cache_now = 1;
+		}
+	}
+	const float *uv_ptr = atlas_uvs.ptr();
+	const int uv_limit = (int)atlas_uvs.size();
+	out.resize(pass_count + 2);
+	int32_t *out_ptr = out.ptrw();
+	for (int p = 0; p < pass_count; p++) {
+		const int32_t pass_size = (int32_t)pass_order[p].size();
+		MultiMesh *mm = pass_meshes[p];
+		if (pass_size <= 0 || mm == nullptr) {
+			if (mm != nullptr) {
+				auto t0 = clock::now();
+				if (mm->get_visible_instance_count() != 0) {
+					mm->set_visible_instance_count(0);
+				}
+				apply_ns += std::chrono::duration<double, std::nano>(clock::now() - t0).count();
+			}
+			out_ptr[p] = 0;
+			continue;
+		}
+		int cap = 0;
+		{
+			auto t0 = clock::now();
+			cap = mm->get_instance_count();
+			if (cap <= 0) {
+				cap = pass_size < 512 ? pass_size : 512;
+				if (cap <= 0) {
+					cap = 1;
+				}
+			}
+			apply_ns += std::chrono::duration<double, std::nano>(clock::now() - t0).count();
+		}
+		int count = 0;
+		int needed = 0;
+		bool overflow = false;
+		for (int attempt = 0; attempt < 2; attempt++) {
+			{
+				auto t0 = clock::now();
+				const int current_cap = mm->get_instance_count();
+				if (current_cap != cap) {
+					mm->set_visible_instance_count(0);
+					mm->set_instance_count(cap);
+				}
+				apply_ns += std::chrono::duration<double, std::nano>(clock::now() - t0).count();
+			}
+			PackedFloat32Array &buffer = pass_buffers[p];
+			if (buffer.size() != cap * stride) {
+				buffer.resize(cap * stride);
+			}
+			float *dst = buffer.ptrw();
+			count = 0;
+			needed = 0;
+			overflow = false;
+			auto t0 = clock::now();
+			const std::vector<int> &indices = active_pass[p];
+			fill_pass(indices.empty() ? nullptr : indices.data(), (int)indices.size(), p_ms,
+					p_field_scale, p_field_offset, pass_additive[p] != 0, p_view_size,
+					p_skip_background, cap, dst, count, needed, overflow, uv_ptr, uv_limit, true);
+			fill_ns += std::chrono::duration<double, std::nano>(clock::now() - t0).count();
+			if (!overflow) {
+				break;
+			}
+			// 与旧 GDScript 的重试规则一致：装满后扩到 max(needed, cap*2)，不超过该 pass 索引数。
+			int next_cap = needed > cap * 2 ? needed : cap * 2;
+			if (next_cap > pass_size) {
+				next_cap = pass_size > 0 ? pass_size : 1;
+			}
+			if (next_cap <= cap) {
+				break;
+			}
+			cap = next_cap;
+		}
+		if (overflow) {
+			count = 0;
+		}
+		out_ptr[p] = count;
+		{
+			auto t0 = clock::now();
+			if (count > 0) {
+				PackedFloat32Array &buffer = pass_buffers[p];
+				mm->set_buffer(buffer);
+				mm->set_visible_instance_count(count);
+			} else if (mm->get_visible_instance_count() != 0) {
+				mm->set_visible_instance_count(0);
+			}
+			apply_ns += std::chrono::duration<double, std::nano>(clock::now() - t0).count();
+		}
+	}
+	out_ptr[pass_count] = (int32_t)(fill_ns / 1000.0);
+	out_ptr[pass_count + 1] = (int32_t)(apply_ns / 1000.0);
 	return out;
 }
 
@@ -695,7 +1396,7 @@ int TamakiStoryboardSampler::draw_layer(const RID &p_canvas, const PackedInt32Ar
 			continue;
 		}
 		bool visible = false;
-		const State state = sample_state(sprite, p_ms, visible);
+		const State state = sample_state(sprite, index, p_ms, visible);
 		if (!visible || state.additive != p_additive_only) {
 			continue;
 		}
@@ -745,7 +1446,7 @@ Dictionary TamakiStoryboardSampler::sample(double p_ms) {
 	}
 	for (const int i : active_indices) {
 		bool visible = false;
-		const State state = sample_state(sprites[i], p_ms, visible);
+		const State state = sample_state(sprites[i], i, p_ms, visible);
 		if (!visible) {
 			continue;
 		}

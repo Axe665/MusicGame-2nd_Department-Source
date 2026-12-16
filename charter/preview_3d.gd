@@ -291,6 +291,10 @@ var _mm_nodes: Dictionary = {}
 var _mm_meshes: Dictionary = {}
 var _mm_capacities: Dictionary = {}
 var _mm_indices: Dictionary = {}
+var _mm_mesh_list: Array = []
+var _mm_node_list: Array = []
+var _mm_sampler: Object = null
+var _mm_batch_supported := false
 var _mm_atlas_texture: ImageTexture = null
 var _mm_white_texture: ImageTexture = null
 var _mm_atlas_generation := -1
@@ -4643,6 +4647,16 @@ func _mm_build_pass_indices() -> void:
 				if sprite.timeline.has("additive"):
 					merged.append(idx)
 		_mm_indices[entry[0]] = merged
+	_mm_batch_supported = false
+	_mm_sampler = null
+	if _storyboard != null and _storyboard.has_native_multimesh_batch():
+		var pass_lists: Array = []
+		for key in MM_PASS_KEYS:
+			pass_lists.append(_mm_indices.get(key, PackedInt32Array()))
+		_mm_batch_supported = _storyboard.configure_multimesh_passes(
+			pass_lists, PackedByteArray([0, 1, 0, 0, 1]))
+		if _mm_batch_supported:
+			_mm_sampler = _storyboard.native_sampler()
 
 
 ## 贴图缓存有变化时重排一次；数量是去重后的素材数，不是 sprite 数。
@@ -5118,6 +5132,12 @@ func _storyboard_layout(view_size: Vector2) -> Dictionary:
 	return {"scale": scale, "offset": offset}
 
 
+## 加色 shader 必须先 shader_type 再 render_mode，否则 Godot 静默失效回退白图。
+static func _mm_shader_code(additive: bool) -> String:
+	return MM_SHADER_BODY.replace("shader_type canvas_item;",
+		"shader_type canvas_item;\nrender_mode blend_add;") if additive else MM_SHADER_BODY
+
+
 ## ── 原生 MultiMesh 故事板（opt-in） ──────────────────────────────
 ## 贴图先合成一张带复制边的图集，C++ 直接按精灵顺序填写
 ## (TRANSFORM_2D + COLOR + CUSTOM_DATA 图集 UV) 缓冲；每个绘制 pass 一个
@@ -5141,7 +5161,7 @@ func _mm_setup_nodes() -> void:
 			continue
 		var additive: bool = key.begins_with("add_")
 		var shader := Shader.new()
-		shader.code = ("render_mode blend_add;\n" if additive else "") + MM_SHADER_BODY
+		shader.code = _mm_shader_code(additive)
 		var material := ShaderMaterial.new()
 		material.shader = shader
 		var quad := QuadMesh.new()
@@ -5167,11 +5187,20 @@ func _mm_setup_nodes() -> void:
 		_mm_nodes[key] = node
 		_mm_meshes[key] = mm
 		_mm_capacities[key] = 0
+	_mm_mesh_list.clear()
+	_mm_node_list.clear()
+	for key in MM_PASS_KEYS:
+		var list_mm := _mm_meshes.get(key) as MultiMesh
+		if list_mm != null:
+			_mm_mesh_list.append(list_mm)
+		_mm_node_list.append(_mm_nodes.get(key))
 
 
 func _mm_reset() -> void:
 	var was_active := _mm_active
 	_mm_active = false
+	_mm_batch_supported = false
+	_mm_sampler = null
 	for key in _mm_meshes:
 		var mm := _mm_meshes[key] as MultiMesh
 		if mm != null:
@@ -5385,58 +5414,72 @@ func _update_storyboard_mm(chart: Chart, beat: float) -> void:
 		_mm_active = true
 		# 清掉旧 canvas 命令；之后这个 CanvasItem 的 _draw 什么也不画。
 		_queue_storyboard_redraw()
-	for key in MM_PASS_KEYS:
-		var node: MultiMeshInstance2D = _mm_nodes.get(key) as MultiMeshInstance2D
-		var mm: MultiMesh = _mm_meshes.get(key) as MultiMesh
-		if node == null or mm == null:
-			continue
-		var indices: PackedInt32Array = _mm_indices.get(key, PackedInt32Array())
-		if indices.is_empty():
-			if mm.visible_instance_count != 0:
-				mm.visible_instance_count = 0
-			continue
-		var additive: bool = key.begins_with("add_")
-		var cap: int = int(_mm_capacities.get(key, 0))
-		if cap <= 0:
-			cap = mini(indices.size(), 512)
-			if cap <= 0:
-				cap = 1
-		var done := false
-		for _attempt in 2:
-			if mm.instance_count != cap:
-				mm.visible_instance_count = 0
-				mm.instance_count = cap
-				_mm_capacities[key] = cap
-			var t_fill := Time.get_ticks_usec()
-			var res: Dictionary = _storyboard.fill_multimesh(indices, ms, field_scale, offset,
-				additive, view_size, cap, skip_bg)
-			mm_fill_us += Time.get_ticks_usec() - t_fill
-			var count := int(res.get("count", -1))
-			if count < 0:
-				res.clear()
-				_mm_deactivate(true)
-				return
-			if bool(res.get("overflow", false)):
-				var needed := int(res.get("needed", cap * 2))
-				cap = maxi(needed, cap * 2)
-				if cap > indices.size():
-					cap = maxi(indices.size(), 1)
-				res.clear()
-				continue
-			if count > 0:
-				var t_apply := Time.get_ticks_usec()
-				mm.buffer = res.get("buffer", PackedFloat32Array())
-				mm.visible_instance_count = count
-				mm_apply_us += Time.get_ticks_usec() - t_apply
-				if not node.visible:
+	if _mm_batch_supported:
+		var res: PackedInt32Array = _mm_sampler.fill_multimeshes(_mm_mesh_list, ms,
+			field_scale, offset, view_size, skip_bg)
+		if res.is_empty():
+			_mm_deactivate(true)
+			return
+		mm_fill_us += int(res[res.size() - 2])
+		mm_apply_us += int(res[res.size() - 1])
+		for i in MM_PASS_KEYS.size():
+			if int(res[i]) > 0:
+				var node: MultiMeshInstance2D = _mm_node_list[i] as MultiMeshInstance2D
+				if node != null and not node.visible:
 					node.visible = true
-			elif mm.visible_instance_count != 0:
+	else:
+		for key in MM_PASS_KEYS:
+			var node: MultiMeshInstance2D = _mm_nodes.get(key) as MultiMeshInstance2D
+			var mm: MultiMesh = _mm_meshes.get(key) as MultiMesh
+			if node == null or mm == null:
+				continue
+			var indices: PackedInt32Array = _mm_indices.get(key, PackedInt32Array())
+			if indices.is_empty():
+				if mm.visible_instance_count != 0:
+					mm.visible_instance_count = 0
+				continue
+			var additive: bool = key.begins_with("add_")
+			var cap: int = int(_mm_capacities.get(key, 0))
+			if cap <= 0:
+				cap = mini(indices.size(), 512)
+				if cap <= 0:
+					cap = 1
+			var done := false
+			for _attempt in 2:
+				if mm.instance_count != cap:
+					mm.visible_instance_count = 0
+					mm.instance_count = cap
+					_mm_capacities[key] = cap
+				var t_fill := Time.get_ticks_usec()
+				var fill_res: Dictionary = _storyboard.fill_multimesh(indices, ms, field_scale, offset,
+					additive, view_size, cap, skip_bg)
+				mm_fill_us += Time.get_ticks_usec() - t_fill
+				var count := int(fill_res.get("count", -1))
+				if count < 0:
+					fill_res.clear()
+					_mm_deactivate(true)
+					return
+				if bool(fill_res.get("overflow", false)):
+					var needed := int(fill_res.get("needed", cap * 2))
+					cap = maxi(needed, cap * 2)
+					if cap > indices.size():
+						cap = maxi(indices.size(), 1)
+					fill_res.clear()
+					continue
+				if count > 0:
+					var t_apply := Time.get_ticks_usec()
+					mm.buffer = fill_res.get("buffer", PackedFloat32Array())
+					mm.visible_instance_count = count
+					mm_apply_us += Time.get_ticks_usec() - t_apply
+					if not node.visible:
+						node.visible = true
+				elif mm.visible_instance_count != 0:
+					mm.visible_instance_count = 0
+				fill_res.clear()
+				done = true
+				break
+			if not done:
 				mm.visible_instance_count = 0
-			res.clear()
-			done = true
-			break
-		if not done:
-			mm.visible_instance_count = 0
 	_mm_last_ms = ms
 	_mm_last_gen = gen
 	_mm_last_view = view_size

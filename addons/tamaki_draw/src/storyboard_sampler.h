@@ -1,6 +1,7 @@
 #ifndef TAMAKI_STORYBOARD_SAMPLER_H
 #define TAMAKI_STORYBOARD_SAMPLER_H
 
+#include <godot_cpp/classes/multi_mesh.hpp>
 #include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/color.hpp>
@@ -14,6 +15,7 @@
 #include <godot_cpp/variant/rid.hpp>
 #include <godot_cpp/variant/vector2.hpp>
 
+#include <cmath>
 #include <map>
 #include <vector>
 
@@ -29,8 +31,10 @@ public:
 		double start = 0.0;
 		double end = 0.0;
 		int easing = 0;
-		std::vector<double> from;
-		std::vector<double> to;
+		int from_offset = 0;
+		int from_len = 0;
+		int to_offset = 0;
+		int to_len = 0;
 	};
 
 	struct State {
@@ -45,33 +49,35 @@ public:
 
 private:
 	struct Sprite {
+		// 热字段集中在前：采样只碰这些，初/终态移到并排数组里。
 		Vector2 base;
-		int origin = 0;
-		int texture_index = -1;
-		bool has_commands = false;
-		bool has_alpha = false;
-		bool background_layer = false;
 		double start_time = 0.0;
 		double end_time = -1.0;
 		double first_ms = 0.0;
 		double last_ms = 0.0;
-		double first_alpha = 1.0;
-		double last_alpha = 1.0;
-		int frames = 0;
 		double frame_delay = 0.0;
+		int origin = 0;
+		int texture_index = -1;
+		int frames = 0;
 		int loop_type = 0;
+		bool has_commands = false;
+		bool has_alpha = false;
+		bool background_layer = false;
 		bool can_be_additive = false;
+		uint16_t kind_mask = 0;
 		int offset[11] = { 0 };
 		int count[11] = { 0 };
 		int cursor[11] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
-		State final_state;
-		bool final_visible = false;
-		State initial_state;
-		bool initial_visible = false;
 	};
 
 	std::vector<Command> commands;
+	// 所有命令的 from/to 数值平铺在一块：避免每条命令两个小 vector 的指针跳转与碎片。
+	std::vector<double> command_values;
 	std::vector<Sprite> sprites;
+	std::vector<State> initial_states;
+	std::vector<State> final_states;
+	std::vector<uint8_t> initial_visible_flags;
+	std::vector<uint8_t> final_visible_flags;
 	// 500ms 时间桶 + 长驻列表（对照 osu! storyboard / RhyDive 的 500ms bucket）：
 	// 3936 个 sprite 里每个时刻只活跃几百个，draw/sample 不再逐帧求值全部对象。
 	std::map<int, std::vector<int>> buckets;
@@ -106,19 +112,84 @@ private:
 	int atlas_version = -1;
 	bool atlas_ready = false;
 	PackedFloat32Array mm_buffer;
+	// 批量 MultiMesh 路径：每个 pass 的静态索引顺序（与调用方 _mm_indices 完全一致）和
+	// 是否只收 additive，加上按活跃桶缓存的活跃索引列表与复用缓冲。
+	std::vector<std::vector<int>> pass_order;
+	std::vector<uint8_t> pass_additive;
+	std::vector<std::vector<int>> active_pass;
+	std::vector<PackedFloat32Array> pass_buffers;
+	std::vector<MultiMesh *> pass_meshes;
+	struct EvalPlan {
+		struct Scalar {
+			double start = 0.0;
+			double end = 0.0;
+			double a = 0.0;
+			double b = 0.0;
+			int easing = 0;
+			uint8_t valid = 0;
+		};
+		// 常用标量插值（X/Y/SCALE/ROTATION/ALPHA）内联在 plan 里，避免每帧再跳 commands/command_values。
+		Scalar scalar[5];
+		double from_ms = 0.0;
+		double until_ms = -1.0e300;
+		Vector2 base;
+		Vector2 move_val;
+		Vector2 vector_val = Vector2(1, 1);
+		double x_val = 0.0;
+		double y_val = 0.0;
+		double scale_val = 1.0;
+		double rotation_val = 0.0;
+		double alpha_val = 1.0;
+		Color colour_val = Color(1, 1, 1);
+		int active_cmd[11] = { 0 };
+		uint16_t kind_mask = 0;
+		uint16_t active_mask = 0;
+		bool has_alpha = false;
+		bool additive_val = false;
+		bool flip_h_val = false;
+		bool flip_v_val = false;
+	};
+	static int scalar_slot_for(int p_kind) {
+		switch (p_kind) {
+			case 1: return 0; // X
+			case 2: return 1; // Y
+			case 3: return 2; // SCALE
+			case 5: return 3; // ROTATION
+			case 7: return 4; // ALPHA
+			default: return -1;
+		}
+	}
+	static double eval_scalar(const EvalPlan::Scalar &p_s, double p_ms);
+	std::vector<EvalPlan> plans;
+	std::vector<uint8_t> plan_valid;
+	std::vector<uint8_t> plan_supported;
+	bool build_plan(int p_index, double p_ms, double &r_until_ms);
+	State eval_plan(int p_index, double p_ms, bool &r_visible) const;
+	bool fill_pass(const int *p_indices, int p_index_count, double p_ms,
+			real_t p_field_scale, Vector2 p_field_offset, bool p_additive_only,
+			Vector2 p_view_size, bool p_skip_background, int p_capacity, float *r_dst,
+			int &r_count, int &r_needed, bool &r_overflow, const float *p_uvs,
+			int p_uv_limit, bool p_use_plan = false);
 	// 同一帧 normal / additive / 前景几个 pass 共用一次求值结果。
 	std::vector<State> state_cache;
 	std::vector<uint8_t> state_cache_visible;
 	std::vector<uint32_t> state_cache_stamp;
 	uint32_t state_cache_now = 1;
 	double state_cache_ms = -1.0e300;
+	// 跨帧静态缓存：某段时间内所有命令都在端点、状态不变时直接复用，不重跑 fill_state。
+	std::vector<State> static_state;
+	std::vector<double> static_from_ms;
+	std::vector<double> static_until_ms;
+	std::vector<uint8_t> static_valid;
 
 	const Command *command_at(Sprite &p_sprite, int p_kind, double p_ms) const;
-	State sample_state(Sprite &p_sprite, double p_ms, bool &r_visible) const;
-	void fill_state(Sprite &p_sprite, double p_ms, double p_alpha, State &r_out) const;
-	static double sample_float(const Command &p_command, double p_ms, double p_fallback);
-	static Vector2 sample_vec2(const Command &p_command, double p_ms, Vector2 p_fallback);
-	static Color sample_colour(const Command &p_command, double p_ms);
+	State sample_state(Sprite &p_sprite, int p_index, double p_ms, bool &r_visible,
+			double *r_next_ms = nullptr) const;
+	void fill_state(Sprite &p_sprite, double p_ms, double p_alpha, State &r_out,
+			double *r_next_ms = nullptr) const;
+	double sample_float(const Command &p_command, double p_ms, double p_fallback) const;
+	Vector2 sample_vec2(const Command &p_command, double p_ms, Vector2 p_fallback) const;
+	Color sample_colour(const Command &p_command, double p_ms) const;
 	static double apply_easing(int p_id, double p_t);
 	static Vector2 anchor_for(int p_origin, Vector2 p_size);
 	static Color item_colour(const Color &p_base, double p_alpha, bool p_additive,
@@ -145,6 +216,12 @@ public:
 	Dictionary fill_multimesh(const PackedInt32Array &p_indices, double p_ms,
 			real_t p_field_scale, Vector2 p_field_offset, bool p_additive_only,
 			Vector2 p_view_size, int p_capacity, bool p_skip_background);
+	// 一次调用填完所有 pass 并直接设置 MultiMesh：返回 [count..., fill_us, apply_us]，
+	// 失败（未配置/图集就绪前/pass 数不匹配）返回空数组。
+	bool set_multimesh_passes(const Array &p_indices_list, const PackedByteArray &p_additive_flags);
+	PackedInt32Array fill_multimeshes(const Array &p_meshes, double p_ms,
+			real_t p_field_scale, Vector2 p_field_offset, Vector2 p_view_size,
+			bool p_skip_background);
 	int sprite_count() const;
 	void clear();
 

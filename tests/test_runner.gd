@@ -253,6 +253,7 @@ func _initialize() -> void:
 		"test_storyboard_native_sample_matches",
 		"test_storyboard_native_draw_layer",
 		"test_storyboard_native_multimesh_fill",
+		"test_storyboard_native_multimesh_shader_order",
 		"test_storyboard_native_time_buckets",
 		"test_storyboard_rhydive_parse_compat",
 		"test_storyboard_texture_slots",
@@ -6710,9 +6711,56 @@ Sprite,Overlay,Centre,"a.png",300,300
 	eq(bool(overflow.get("overflow", false)), true, "capacity overflow is reported")
 	eq(int(overflow.get("needed", 0)), 2, "overflow reports the full visible count")
 	eq(overflow.get("buffer", PackedFloat32Array()).size(), 16, "overflow buffer stays at capacity")
+	if board.has_native_multimesh_batch():
+		ok(board.configure_multimesh_passes(
+			[PackedInt32Array([0, 1, 2]), PackedInt32Array([3])], PackedByteArray([0, 1])),
+			"batch pass configuration is accepted")
+		var quad := QuadMesh.new()
+		quad.size = Vector2(1, 1)
+		var mm_bg := MultiMesh.new()
+		mm_bg.transform_format = MultiMesh.TRANSFORM_2D
+		mm_bg.use_colors = true
+		mm_bg.use_custom_data = true
+		mm_bg.mesh = quad
+		mm_bg.instance_count = 1
+		var mm_add := MultiMesh.new()
+		mm_add.transform_format = MultiMesh.TRANSFORM_2D
+		mm_add.use_colors = true
+		mm_add.use_custom_data = true
+		mm_add.mesh = quad
+		var batch := board.fill_multimeshes([mm_bg, mm_add], 500.0, 1.0,
+			Vector2(10, 20), view, false)
+		eq(batch.size(), 4, "batch fill returns counts plus timings")
+		eq(batch[0], 2, "batch normal pass matches single-pass count")
+		eq(batch[1], 1, "batch additive pass matches single-pass count")
+		eq(mm_bg.instance_count, 2, "batch fill grows capacity to fit")
+		eq(mm_bg.visible_instance_count, 2, "batch fill sets visible count")
+		eq(mm_add.visible_instance_count, 1, "batch additive sets visible count")
+		var bbuf: PackedFloat32Array = mm_bg.buffer
+		var same := true
+		for i in 2 * 16:
+			if bbuf[i] != buf[i]:
+				same = false
+				break
+		ok(same, "batch normal buffer matches single-pass buffer")
+		var badd: PackedFloat32Array = mm_add.buffer
+		near(badd[11], 0.35, 0.001, "batch additive alpha matches single-pass buffer")
+		ok(board.fill_multimeshes([mm_bg], 500.0, 1.0, Vector2(10, 20), view, false).is_empty(),
+			"batch fill fails when pass mesh count mismatches")
 	board.set_atlas_uv(PackedFloat32Array(), 2)
 	var missing := board.fill_multimesh(indices, 500.0, 1.0, Vector2.ZERO, false, view, 8, false)
 	eq(int(missing.get("count", 0)), -1, "missing atlas falls back with count -1")
+	return true
+
+
+## 加色 shader 必须先 shader_type 再 render_mode，否则 Godot 静默失效回退白图。
+func test_storyboard_native_multimesh_shader_order() -> bool:
+	var bg_code: String = Preview3D._mm_shader_code(false)
+	var add_code: String = Preview3D._mm_shader_code(true)
+	ok(bg_code.begins_with("shader_type canvas_item;"), "normal pass starts with shader_type")
+	ok(add_code.begins_with("shader_type canvas_item;\nrender_mode blend_add;"),
+		"additive pass puts render_mode after shader_type")
+	ok(add_code.contains("uniform sampler2D atlas_tex"), "additive shader samples the atlas")
 	return true
 
 
