@@ -169,7 +169,7 @@ godot --headless --path . res://tests/perf_harness.tscn -- \
 - `browser`：在线谱面浏览器列表，只用 `charts/adx_*.json` 在本地建页；封面/难度懒加载在采样前清空，不联网。headless 下 `AcceptDialog` 子窗口不排版，所以把内容根挂到普通 `Control` 上再量。osu! 的 HTTP 搜索路径不在覆盖内。
 - `calibration`：校准弹窗的「看脉冲」模式，`_process` 每帧缩放圆环，走无播放器时的墙钟分支，不需要声卡。
 
-这些场景照常打印 `work_*` 等字段；其中既有的 `storyboard`/`storyboard_editor` 已在当前基线并参与回退判定，新增的 `storyboard_editor_drag`/`storyboard_editor_select` 尚未写入基线，需在 CI runner 上用 `--write-baseline` 重记后才会进入回退判定。
+这些场景照常打印 `work_*` 等字段；`storyboard`、`storyboard_editor`、`storyboard_editor_drag`、`storyboard_editor_select` 均已写入当前基线并参与回退判定。
 
 每个场景还会输出 `PERF <scenario>.pipeline_compilations=canvas,mesh,surface,draw,specialization` 以及 `vram_mb`、`tex_mb`，是该场景 warmup 前到采样后的增量；headless 没有光栅化，这五个数都是 0，但照常输出。同样的 `--notes/--keys/--frames` 重跑，`sections` 与这组增量应当一致（帧时间 p50/p95 允许抖动）。
 每个场景还打印采样窗口最后一帧的 `draw_calls`、`primitives`（`Performance.RENDER_*`）与 `rs_draw_calls`、`rs_primitives`（`RenderingServer.RENDERING_INFO_*` 的同一量，两边并排方便核对）、`video_mem_mb`；headless 下这些都读作 0，要判断绘制压力必须在有渲染器时跑。
