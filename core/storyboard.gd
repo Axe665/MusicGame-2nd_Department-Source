@@ -889,6 +889,14 @@ func has_native_draw() -> bool:
 	return _sampler.has_method("draw_layer")
 
 
+## 当前原生库是否支持按图层号取活跃对象（新版 GDExtension；旧库走全量 indices 回退）。
+func has_native_layer_api() -> bool:
+	if _sampler == null:
+		return false
+	return _sampler.has_method("draw_layer_id") and _sampler.has_method("pick_layer_id") \
+		and _sampler.has_method("counts_visible")
+
+
 ## 当前库是否支持原生 MultiMesh 缓冲填充（图集 UV 进 CUSTOM_DATA）。
 func has_native_multimesh() -> bool:
 	if not _ensure_sampler():
@@ -960,6 +968,34 @@ func draw_layer(canvas_rid: RID, indices: PackedInt32Array, ms: float,
 		return -1
 	return int(_sampler.call("draw_layer", canvas_rid, indices, ms, field_scale, field_offset,
 		additive_only, view_size))
+
+
+## 原生层只遍历该图层的活跃对象直接绘制；旧库返回 -1，由调用方走 draw_layer/GDScript 回退。
+func draw_layer_id(canvas_rid: RID, layer: int, ms: float, field_scale: float,
+		field_offset: Vector2, additive_only: bool, view_size: Vector2) -> int:
+	if not has_native_layer_api():
+		return -1
+	return int(_sampler.call("draw_layer_id", canvas_rid, layer, ms, field_scale, field_offset,
+		additive_only, view_size))
+
+
+## 按图层号在原生活跃列表里拾取；旧库返回 -1。
+func pick_layer_id(layer: int, point: Vector2, ms: float, field_scale: float,
+		field_offset: Vector2, view_size: Vector2) -> int:
+	if not _ensure_sampler() or not has_native_layer_api():
+		return -1
+	return int(_sampler.call("pick_layer_id", point, layer, ms, field_scale, field_offset,
+		view_size))
+
+
+## 原生读数：隐藏位掩码按 Storyboard.LAYERS 顺序；返回 (visible, total)，不可用返回 (-1, -1)。
+func counts_native(ms: float, hidden_mask: int) -> Vector2i:
+	if not _ensure_sampler() or not has_native_layer_api():
+		return Vector2i(-1, -1)
+	var counts: PackedInt32Array = _sampler.call("counts_visible", ms, hidden_mask)
+	if counts.size() < 2:
+		return Vector2i(-1, -1)
+	return Vector2i(counts[0], counts[1])
 
 
 ## 原生层是否支持把单个 sprite 的数值修改原地同步（不重建求值器）。

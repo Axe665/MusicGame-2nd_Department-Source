@@ -61,6 +61,7 @@ private:
 		int origin = 0;
 		int texture_index = -1;
 		int order = 0;
+		int layer_id = 1;
 		int frames = 0;
 		int loop_type = 0;
 		bool has_commands = false;
@@ -86,6 +87,7 @@ private:
 	std::map<int, std::vector<int>> buckets;
 	std::vector<int> persistent_indices;
 	std::vector<int> active_indices;
+	std::vector<std::vector<int>> active_layers;
 	std::vector<uint8_t> active_mark;
 	int active_bucket = -2147483647;
 	double active_cache_ms = -1.0e300;
@@ -191,6 +193,11 @@ private:
 	std::vector<uint8_t> static_valid;
 
 	const Command *command_at(Sprite &p_sprite, int p_kind, double p_ms) const;
+	int pick_indices(const int *p_indices, int p_count, Vector2 p_point, double p_ms,
+			real_t p_field_scale, Vector2 p_field_offset);
+	int draw_indices(const int *p_indices, int p_count, const RID &p_canvas, double p_ms,
+			real_t p_field_scale, Vector2 p_field_offset, bool p_additive_only,
+			Vector2 p_view_size);
 	State sample_state(Sprite &p_sprite, int p_index, double p_ms, bool &r_visible,
 			double *r_next_ms = nullptr) const;
 	void fill_state(Sprite &p_sprite, double p_ms, double p_alpha, State &r_out,
@@ -219,6 +226,9 @@ public:
 	// 在一层 sprite 下标里按屏幕坐标拾取最上层对象（order 大者优先），未命中返回 -1。
 	int pick(Vector2 p_point, const PackedInt32Array &p_indices, double p_ms,
 			real_t p_field_scale, Vector2 p_field_offset, Vector2 p_view_size);
+	// 按 Storyboard.LAYERS 顺序的图层号，只遍历该层当前时间桶的活跃对象。
+	int pick_layer_id(Vector2 p_point, int p_layer, double p_ms,
+			real_t p_field_scale, Vector2 p_field_offset, Vector2 p_view_size);
 	// 贴图数组和尺寸只在纹理代次变化时刷新，draw_layer 不再逐 sprite 查 Resource。
 	bool set_textures(const Array &p_textures, const PackedVector2Array &p_sizes,
 			const PackedFloat64Array &p_boost, int p_version);
@@ -226,6 +236,11 @@ public:
 	int draw_layer(const RID &p_canvas, const PackedInt32Array &p_indices, double p_ms,
 			real_t p_field_scale, Vector2 p_field_offset, bool p_additive_only,
 			Vector2 p_view_size);
+	int draw_layer_id(const RID &p_canvas, int p_layer, double p_ms,
+			real_t p_field_scale, Vector2 p_field_offset, bool p_additive_only,
+			Vector2 p_view_size);
+	// 读数用：当前时刻可见对象总数与隐藏层过滤后的可见数量 [visible, total]。
+	PackedInt32Array counts_visible(double p_ms, int p_hidden_mask);
 	// 直接填写 MultiMesh (TRANSFORM_2D + COLOR + CUSTOM_DATA 图集 UV) 缓冲：
 	// 返回 {count, needed, overflow, buffer}；未配置图集时 count = -1。
 	bool set_atlas_uv(const PackedFloat32Array &p_uv_rects, int p_version);

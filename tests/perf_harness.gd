@@ -682,6 +682,8 @@ func _with_storyboard_editor(mode: String) -> void:
 			editor._end_drag_snapshot()
 		"select":
 			var board: Storyboard = editor._board
+			if board.use_native and not board.has_native_pick():
+				print("PERF_WARN storyboard_editor_select.fallback=stale GDExtension lacks native pick")
 			var layout: Dictionary = editor._canvas._layout()
 			var scale: float = layout["scale"]
 			var offset: Vector2 = layout["offset"]

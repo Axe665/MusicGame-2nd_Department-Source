@@ -44,6 +44,17 @@ const double BACK_CONST = 1.70158;
 const double BACK_CONST2 = 1.70158 * 1.525;
 const double BOUNCE_CONST = 1.0 / 2.75;
 const double EXPO_OFFSET = 0.0009765625;
+const int LAYER_COUNT = 6;
+
+int layer_id_for(const String &p_layer) {
+	if (p_layer == "Video") return 0;
+	if (p_layer == "Background") return 1;
+	if (p_layer == "Fail") return 2;
+	if (p_layer == "Pass") return 3;
+	if (p_layer == "Foreground") return 4;
+	if (p_layer == "Overlay") return 5;
+	return 1;
+}
 
 double offset_half() {
 	return std::pow(2.0, -10.0) * std::sin((0.5 - ELASTIC_CONST2) * ELASTIC_CONST);
@@ -81,11 +92,18 @@ void TamakiStoryboardSampler::_bind_methods() {
 			&TamakiStoryboardSampler::sample_sprite);
 	ClassDB::bind_method(D_METHOD("pick", "point", "indices", "ms", "field_scale",
 			"field_offset", "view_size"), &TamakiStoryboardSampler::pick);
+	ClassDB::bind_method(D_METHOD("pick_layer_id", "point", "layer", "ms", "field_scale",
+			"field_offset", "view_size"), &TamakiStoryboardSampler::pick_layer_id);
 	ClassDB::bind_method(D_METHOD("set_textures", "textures", "sizes", "boost", "version"),
 			&TamakiStoryboardSampler::set_textures);
 	ClassDB::bind_method(D_METHOD("draw_layer", "canvas", "indices", "ms", "field_scale",
 			"field_offset", "additive_only", "view_size"),
 			&TamakiStoryboardSampler::draw_layer);
+	ClassDB::bind_method(D_METHOD("draw_layer_id", "canvas", "layer", "ms", "field_scale",
+			"field_offset", "additive_only", "view_size"),
+			&TamakiStoryboardSampler::draw_layer_id);
+	ClassDB::bind_method(D_METHOD("counts_visible", "ms", "hidden_mask"),
+			&TamakiStoryboardSampler::counts_visible);
 	ClassDB::bind_method(D_METHOD("set_atlas_uv", "uv_rects", "version"),
 			&TamakiStoryboardSampler::set_atlas_uv);
 	ClassDB::bind_method(D_METHOD("fill_multimesh", "indices", "ms", "field_scale",
@@ -111,6 +129,7 @@ void TamakiStoryboardSampler::clear() {
 	buckets.clear();
 	persistent_indices.clear();
 	active_indices.clear();
+	active_layers.clear();
 	active_mark.clear();
 	active_bucket = -2147483647;
 	active_cache_ms = -1.0e300;
@@ -168,6 +187,7 @@ bool TamakiStoryboardSampler::setup(const Array &p_sprites,
 		sprite.origin = obj->get("origin");
 		sprite.order = obj->get("order");
 		const String layer = obj->get("layer");
+		sprite.layer_id = layer_id_for(layer);
 		sprite.background_layer = layer == "Background" || layer == "Video";
 		sprite.texture_index = has_texture_index ? p_texture_index[i] : -1;
 		Array command_list = obj->get("commands");
@@ -306,6 +326,7 @@ bool TamakiStoryboardSampler::update_sprite(int p_index, Object *p_sprite,
 	}
 	Sprite &sprite = sprites[p_index];
 	const String layer = p_sprite->get("layer");
+	const int layer_id = layer_id_for(layer);
 	const bool background_layer = layer == "Background" || layer == "Video";
 	Array command_list = p_sprite->get("commands");
 	const bool has_commands = !command_list.is_empty();
@@ -322,7 +343,8 @@ bool TamakiStoryboardSampler::update_sprite(int p_index, Object *p_sprite,
 			|| end_time != sprite.end_time || first_ms != sprite.first_ms
 			|| last_ms != sprite.last_ms || frames != sprite.frames
 			|| frame_delay != sprite.frame_delay || loop_type != sprite.loop_type
-			|| background_layer != sprite.background_layer || has_alpha != sprite.has_alpha) {
+			|| background_layer != sprite.background_layer || layer_id != sprite.layer_id
+			|| has_alpha != sprite.has_alpha) {
 		return false;
 	}
 	// 先完整校验命令结构，任何变化都退回 setup() 整体重建。
@@ -353,6 +375,7 @@ bool TamakiStoryboardSampler::update_sprite(int p_index, Object *p_sprite,
 	sprite.origin = p_sprite->get("origin");
 	sprite.order = p_sprite->get("order");
 	sprite.background_layer = background_layer;
+	sprite.layer_id = layer_id;
 	sprite.texture_index = p_texture_index;
 	sprite.can_be_additive = sprite.count[ADDITIVE] > 0;
 	for (int kind = 0; kind < 11; kind++) {
@@ -430,17 +453,11 @@ Dictionary TamakiStoryboardSampler::sample_sprite(int p_index, double p_ms) {
 	return out;
 }
 
-int TamakiStoryboardSampler::pick(Vector2 p_point, const PackedInt32Array &p_indices,
-		double p_ms, real_t p_field_scale, Vector2 p_field_offset, Vector2 p_view_size) {
-	if (!configured || sprites.empty() || texture_sizes.empty()) {
-		return -1;
-	}
-	if (p_ms != active_cache_ms) {
-		rebuild_active(p_ms);
-	}
+int TamakiStoryboardSampler::pick_indices(const int *p_indices, int p_count, Vector2 p_point,
+		double p_ms, real_t p_field_scale, Vector2 p_field_offset) {
 	int best = -1;
 	int best_order = -2147483647;
-	for (int k = 0; k < p_indices.size(); k++) {
+	for (int k = 0; k < p_count; k++) {
 		const int index = p_indices[k];
 		if (index < 0 || index >= (int)sprites.size()) {
 			continue;
@@ -484,6 +501,35 @@ int TamakiStoryboardSampler::pick(Vector2 p_point, const PackedInt32Array &p_ind
 	return best;
 }
 
+int TamakiStoryboardSampler::pick(Vector2 p_point, const PackedInt32Array &p_indices,
+		double p_ms, real_t p_field_scale, Vector2 p_field_offset, Vector2 p_view_size) {
+	if (!configured || sprites.empty() || texture_sizes.empty()) {
+		return -1;
+	}
+	if (p_ms != active_cache_ms) {
+		rebuild_active(p_ms);
+	}
+	return pick_indices(p_indices.ptr(), p_indices.size(), p_point, p_ms, p_field_scale,
+			p_field_offset);
+}
+
+int TamakiStoryboardSampler::pick_layer_id(Vector2 p_point, int p_layer, double p_ms,
+		real_t p_field_scale, Vector2 p_field_offset, Vector2 p_view_size) {
+	if (!configured || sprites.empty() || texture_sizes.empty()
+			|| p_layer < 0 || p_layer >= LAYER_COUNT) {
+		return -1;
+	}
+	if (p_ms != active_cache_ms) {
+		rebuild_active(p_ms);
+	}
+	const std::vector<int> &indices = active_layers[p_layer];
+	if (indices.empty()) {
+		return -1;
+	}
+	return pick_indices(indices.data(), (int)indices.size(), p_point, p_ms, p_field_scale,
+			p_field_offset);
+}
+
 void TamakiStoryboardSampler::rebuild_active(double p_ms) {
 	const int bucket_id = (int)std::floor(p_ms / 500.0);
 	if (bucket_id == active_bucket) {
@@ -522,6 +568,16 @@ void TamakiStoryboardSampler::rebuild_active(double p_ms) {
 			if (active_mark[index] != 0) {
 				dst.push_back(index);
 			}
+		}
+	}
+	active_layers.resize(LAYER_COUNT);
+	for (std::vector<int> &layer : active_layers) {
+		layer.clear();
+	}
+	for (const int index : active_indices) {
+		const int layer = sprites[index].layer_id;
+		if (layer >= 0 && layer < LAYER_COUNT) {
+			active_layers[layer].push_back(index);
 		}
 	}
 	active_cache_ms = p_ms;
@@ -1588,9 +1644,9 @@ PackedInt32Array TamakiStoryboardSampler::fill_multimeshes(const Array &p_meshes
 	return out;
 }
 
-int TamakiStoryboardSampler::draw_layer(const RID &p_canvas, const PackedInt32Array &p_indices,
-		double p_ms, real_t p_field_scale, Vector2 p_field_offset, bool p_additive_only,
-		Vector2 p_view_size) {
+int TamakiStoryboardSampler::draw_indices(const int *p_indices, int p_count,
+		const RID &p_canvas, double p_ms, real_t p_field_scale, Vector2 p_field_offset,
+		bool p_additive_only, Vector2 p_view_size) {
 	if (!configured || !p_canvas.is_valid()) {
 		return 0;
 	}
@@ -1602,7 +1658,7 @@ int TamakiStoryboardSampler::draw_layer(const RID &p_canvas, const PackedInt32Ar
 		rebuild_active(p_ms);
 	}
 	int drawn = 0;
-	for (int k = 0; k < p_indices.size(); k++) {
+	for (int k = 0; k < p_count; k++) {
 		const int index = p_indices[k];
 		if (index < 0 || index >= (int)sprites.size()) {
 			continue;
@@ -1646,6 +1702,64 @@ int TamakiStoryboardSampler::draw_layer(const RID &p_canvas, const PackedInt32Ar
 	}
 	rs->canvas_item_add_set_transform(p_canvas, Transform2D());
 	return drawn;
+}
+
+int TamakiStoryboardSampler::draw_layer(const RID &p_canvas, const PackedInt32Array &p_indices,
+		double p_ms, real_t p_field_scale, Vector2 p_field_offset, bool p_additive_only,
+		Vector2 p_view_size) {
+	return draw_indices(p_indices.ptr(), p_indices.size(), p_canvas, p_ms, p_field_scale,
+			p_field_offset, p_additive_only, p_view_size);
+}
+
+int TamakiStoryboardSampler::draw_layer_id(const RID &p_canvas, int p_layer, double p_ms,
+		real_t p_field_scale, Vector2 p_field_offset, bool p_additive_only,
+		Vector2 p_view_size) {
+	if (p_layer < 0 || p_layer >= LAYER_COUNT) {
+		return -1;
+	}
+	if (!configured || !p_canvas.is_valid()) {
+		return 0;
+	}
+	if (p_ms != active_cache_ms) {
+		rebuild_active(p_ms);
+	}
+	const std::vector<int> &indices = active_layers[p_layer];
+	if (indices.empty()) {
+		RenderingServer *rs = RenderingServer::get_singleton();
+		if (rs != nullptr) {
+			rs->canvas_item_add_set_transform(p_canvas, Transform2D());
+		}
+		return 0;
+	}
+	return draw_indices(indices.data(), (int)indices.size(), p_canvas, p_ms, p_field_scale,
+			p_field_offset, p_additive_only, p_view_size);
+}
+
+PackedInt32Array TamakiStoryboardSampler::counts_visible(double p_ms, int p_hidden_mask) {
+	PackedInt32Array out;
+	if (!configured) {
+		return out;
+	}
+	if (p_ms != active_cache_ms) {
+		rebuild_active(p_ms);
+	}
+	int total = 0;
+	int visible = 0;
+	for (const int index : active_indices) {
+		bool state_visible = false;
+		sample_state(sprites[index], index, p_ms, state_visible);
+		if (!state_visible) {
+			continue;
+		}
+		total++;
+		const int layer = sprites[index].layer_id;
+		if (layer < 0 || layer >= LAYER_COUNT || (p_hidden_mask & (1 << layer)) == 0) {
+			visible++;
+		}
+	}
+	out.push_back(visible);
+	out.push_back(total);
+	return out;
 }
 
 Dictionary TamakiStoryboardSampler::sample(double p_ms) {

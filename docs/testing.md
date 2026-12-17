@@ -171,6 +171,8 @@ godot --headless --path . res://tests/perf_harness.tscn -- \
 
 这些场景照常打印 `work_*` 等字段；`storyboard`、`storyboard_editor`、`storyboard_editor_drag`、`storyboard_editor_select` 均已写入当前基线并参与回退判定。
 
+故事板阶段 2 新增的原生增量/按层接口目前只随 Windows 的预编译库发布；Linux 预编译库暂时还是旧版本，`storyboard_editor_drag`/`storyboard_editor_select` 在 Linux CI 上测到的是回退路径，基线数值也只能代表回退路径。`test_storyboard_incremental_sampler_and_pick` 会显式检查这些接口，旧库上会失败而不是静默通过；合并到 `main` 前必须重建 Linux 预编译库并重新记录基线（这项重建本阶段暂缓）。
+
 每个场景还会输出 `PERF <scenario>.pipeline_compilations=canvas,mesh,surface,draw,specialization` 以及 `vram_mb`、`tex_mb`，是该场景 warmup 前到采样后的增量；headless 没有光栅化，这五个数都是 0，但照常输出。同样的 `--notes/--keys/--frames` 重跑，`sections` 与这组增量应当一致（帧时间 p50/p95 允许抖动）。
 每个场景还打印采样窗口最后一帧的 `draw_calls`、`primitives`（`Performance.RENDER_*`）与 `rs_draw_calls`、`rs_primitives`（`RenderingServer.RENDERING_INFO_*` 的同一量，两边并排方便核对）、`video_mem_mb`；headless 下这些都读作 0，要判断绘制压力必须在有渲染器时跑。
 `--gpu` 配真机（不要加 `--headless`）额外打印 `gpu_busy_pct`，即 `/sys/class/drm/card1/device/gpu_busy_percent` 的 amdgpu 占用率；读不到（非 Linux、非 amdgpu）就是 `n/a`。

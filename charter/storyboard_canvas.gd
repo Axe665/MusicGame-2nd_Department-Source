@@ -424,6 +424,14 @@ func _ensure_sample(ms: float) -> void:
 func counts_at(ms: float) -> Vector2i:
 	if board == null:
 		return Vector2i.ZERO
+	if board.native_ready() and board.has_native_layer_api():
+		var hidden_mask := 0
+		for layer_index in Storyboard.LAYERS.size():
+			if hidden_layers.has(Storyboard.LAYERS[layer_index]):
+				hidden_mask |= 1 << layer_index
+		var native := board.counts_native(ms, hidden_mask)
+		if native.x >= 0:
+			return native
 	_ensure_sample(ms)
 	var total := _sample_states.size()
 	var visible := total
@@ -689,7 +697,9 @@ func _draw_native(ci: Control, additive_only: bool, scale: float, offset: Vector
 	if not canvas_rid.is_valid():
 		return false
 	var view := ci.size
-	for layer_name in Storyboard.LAYERS:
+	var layer_api := board.has_native_layer_api()
+	for layer_index in Storyboard.LAYERS.size():
+		var layer_name: String = Storyboard.LAYERS[layer_index]
 		if hidden_layers.has(layer_name):
 			continue
 		if additive_only and not _additive_layers.has(layer_name):
@@ -697,7 +707,10 @@ func _draw_native(ci: Control, additive_only: bool, scale: float, offset: Vector
 		var indices: PackedInt32Array = _layer_indices.get(layer_name, PackedInt32Array())
 		if indices.is_empty():
 			continue
-		if board.draw_layer(canvas_rid, indices, playhead_ms, scale, offset, additive_only, view) < 0:
+		if layer_api:
+			if board.draw_layer_id(canvas_rid, layer_index, playhead_ms, scale, offset, additive_only, view) < 0:
+				return false
+		elif board.draw_layer(canvas_rid, indices, playhead_ms, scale, offset, additive_only, view) < 0:
 			return false
 	return true
 
@@ -804,12 +817,18 @@ func _hit(point: Vector2) -> int:
 	var layout := _layout()
 	var scale: float = layout["scale"]
 	var offset: Vector2 = layout["offset"]
-	if _use_native_draw and board.native_ready() and board.has_native_pick() \
+	var layer_api := board.has_native_layer_api()
+	if _use_native_draw and board.native_ready() and (layer_api or board.has_native_pick()) \
 			and not _slot_full.is_empty():
 		_refresh_native_textures()
 		for layer_index in range(Storyboard.LAYERS.size() - 1, -1, -1):
 			var layer_name: String = Storyboard.LAYERS[layer_index]
 			if hidden_layers.has(layer_name) or locked_layers.has(layer_name):
+				continue
+			if layer_api:
+				var picked_layer := board.pick_layer_id(layer_index, point, playhead_ms, scale, offset, size)
+				if picked_layer >= 0:
+					return picked_layer
 				continue
 			var indices: PackedInt32Array = _layer_indices.get(layer_name, PackedInt32Array())
 			if indices.is_empty():
