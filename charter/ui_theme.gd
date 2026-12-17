@@ -248,9 +248,14 @@ static func defer_tree_text(root: Node) -> void:
 
 ## 同上，但不清空后立刻还原：返回一个“恢复文本”的回调，调用方自己挑时机
 ## （例如隐藏的全屏工作区：先让它在空文本下完成第一次排版，打开时再还原）。
-static func stash_tree_text(root: Node) -> Callable:
+static func take_tree_text(root: Node) -> Array:
 	var pending: Array = []
 	_collect_tree_text(root, pending)
+	return pending
+
+
+static func stash_tree_text(root: Node) -> Callable:
+	var pending := take_tree_text(root)
 	if pending.is_empty():
 		return Callable()
 	return func() -> void:
@@ -260,12 +265,12 @@ static func stash_tree_text(root: Node) -> Callable:
 
 
 static func _collect_tree_text(node: Node, pending: Array) -> void:
+	if node is Label or node is Button or node is RichTextLabel:
+		var text := String(node.get("text"))
+		if not text.is_empty():
+			node.set("text", "")
+			pending.append([node, text])
 	for child in node.get_children():
-		if child is Label or child is Button or child is RichTextLabel:
-			var text := String(child.get("text"))
-			if not text.is_empty():
-				child.set("text", "")
-				pending.append([child, text])
 		_collect_tree_text(child, pending)
 
 

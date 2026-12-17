@@ -75,6 +75,16 @@ static func bar_instances(boundary: PackedVector2Array, gaps: PackedByteArray,
 		ring_transform, camera_transform, projection, viewport_size)
 
 
+## 把本帧圆头参数写进两个 MultiMesh；扩展没有该方法时返回 false，调用方逐实例写。
+static func fill_caps(shell: MultiMesh, core: MultiMesh, pos: PackedVector2Array,
+		rad: PackedFloat32Array, col: PackedColorArray,
+		alpha: PackedFloat32Array) -> bool:
+	if not available() or not _backend.has_method("fill_caps"):
+		return false
+	_backend.fill_caps(shell, core, pos, rad, col, alpha)
+	return true
+
+
 ## Path 本地极坐标（半径 + 角度）整批查环表并投影；缺口返回 INF。
 static func local_points(ring: PackedVector2Array, gaps: PackedByteArray,
 		locals: PackedVector2Array, ring_transform: Transform3D, camera_transform: Transform3D,

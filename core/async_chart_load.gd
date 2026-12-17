@@ -40,6 +40,8 @@ var error: String = ""
 
 var _latest: Job = null
 var _jobs: Array = []
+## 被更新的 begin 顶掉的旧任务：不阻塞主线程，交给后续轮询/静态回收等它自己完成。
+static var _stale_jobs: Array = []
 
 
 ## 这个路径能不能后台解析；KIND_UNKNOWN 表示保持同步路径。
@@ -72,6 +74,7 @@ static func can_open(p: String) -> bool:
 
 
 func begin(p: String, k: int = KIND_UNKNOWN) -> bool:
+	reap_stale_jobs()
 	var job := Job.new()
 	job.path = p
 	job.kind = k if k != KIND_UNKNOWN else kind_for(p)
@@ -93,24 +96,30 @@ func begin(p: String, k: int = KIND_UNKNOWN) -> bool:
 func poll() -> int:
 	if _latest == null:
 		return 2
-	# 先收掉已完成的任务；旧任务只清理、不读取结果。
+	# 先收掉已完成的旧任务；没跑完的旧任务绝不 wait（大谱解析会冻住主线程）。
 	for i in range(_jobs.size() - 1, -1, -1):
 		var job: Job = _jobs[i]
 		if job.task < 0:
 			_jobs.remove_at(i)
-		elif WorkerThreadPool.is_task_completed(job.task):
-			WorkerThreadPool.wait_for_task_completion(job.task)
-			job.task = -1
-			if job != _latest:
-				_jobs.remove_at(i)
+			continue
+		if job == _latest or not WorkerThreadPool.is_task_completed(job.task):
+			continue
+		WorkerThreadPool.wait_for_task_completion(job.task)
+		job.task = -1
+		_jobs.remove_at(i)
 	if _latest.task >= 0:
-		return 0
-	# 最新任务完成：把还在跑的旧任务一起等完，避免没人 wait 的任务留到退出。
-	for job in _jobs:
-		if job.task >= 0:
-			WorkerThreadPool.wait_for_task_completion(job.task)
-			job.task = -1
-	_jobs.clear()
+		if not WorkerThreadPool.is_task_completed(_latest.task):
+			reap_stale_jobs()
+			return 0
+		WorkerThreadPool.wait_for_task_completion(_latest.task)
+		_latest.task = -1
+		_jobs.erase(_latest)
+		# 最新结果先交出去；还在跑的旧任务交给静态回收，完成后释放。
+		for job in _jobs:
+			if job.task >= 0:
+				_stale_jobs.append(job)
+		_jobs.clear()
+	reap_stale_jobs()
 	chart = _latest.chart
 	data = _latest.data
 	error = _latest.state.error
@@ -123,6 +132,18 @@ func poll() -> int:
 		if error.is_empty():
 			error = "打开失败：%s" % path
 	return 1 if ok else 2
+
+
+## 主线程每帧调用：只回收已经完成的旧任务，绝不阻塞等待还在跑的解析。
+static func reap_stale_jobs() -> void:
+	for i in range(_stale_jobs.size() - 1, -1, -1):
+		var job: Job = _stale_jobs[i]
+		if job.task < 0:
+			_stale_jobs.remove_at(i)
+		elif WorkerThreadPool.is_task_completed(job.task):
+			WorkerThreadPool.wait_for_task_completion(job.task)
+			job.task = -1
+			_stale_jobs.remove_at(i)
 
 
 ## 0..1，当前任务的音符构建进度；没有可报告的进度时返回 0。

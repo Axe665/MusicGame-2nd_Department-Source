@@ -6,6 +6,16 @@ const TOOL_ORDER := [
 ]
 
 const AsyncChartLoad = preload("res://core/async_chart_load.gd")
+const StoryboardEditorScript = preload("res://charter/storyboard_editor.gd")
+
+
+class StoryboardImportJob:
+	var task: int = -1
+	var token: int = 0
+	var chart: Chart = null
+	var source: String = ""
+	var target: String = ""
+	var result: Dictionary = {}
 
 var _app: Node = null
 var _preview: Preview3D
@@ -168,6 +178,17 @@ var _chart_browser
 var _sb_dialog: FileDialog = null
 ## 故事板编辑器（新建/编辑 .osb）。脚本只在第一次打开时 load，别在开机时编译。
 var _sb_editor: Control = null
+## 故事板编辑器全屏时预览被挂起：编辑事件只标脏，关闭时统一重建一次。
+var _sb_preview_suspended := false
+var _sb_preview_dirty := false
+var _sb_edit_applied_frame := -1
+## 导入 .osb 的解析/复制任务：token 让被顶掉的旧任务结果自动作废。
+var _sb_import_token := 0
+var _sb_import_jobs: Array = []
+## 试玩/回放全屏期间预览必须保持挂起，不能被窗口缩放/预览折叠误恢复。
+var _playtest_active := false
+## 上一次交给预览的谱面引用：chart_changed 只在换谱时清故事板，不因编辑误清。
+var _preview_chart_ref: Chart = null
 ## 独立的“在线 osu! 谱面”窗口（卡片式，只列 osu!std）。
 var _osu_browser
 ## 设置里「转码缓存」体积显示。
@@ -439,6 +460,12 @@ func _offer_renderer_restart(driver: String) -> void:
 
 ## 正常退出：清掉“正在运行”标记和崩溃计数。
 func _exit_tree() -> void:
+	for job in _sb_import_jobs:
+		var import_job := job as StoryboardImportJob
+		if import_job.task >= 0:
+			WorkerThreadPool.wait_for_task_completion(import_job.task)
+			import_job.task = -1
+	_sb_import_jobs.clear()
 	_write_gpu_state({"running": false, "started_at": 0, "short_runs": 0})
 
 
@@ -529,6 +556,20 @@ func _on_preview_menu(id: int) -> void:
 	_update_status()
 
 
+## 预览的唯一挂起入口：折叠、故事板全屏编辑、试玩/回放三者任一成立就停。
+## 以前各处直接 set_suspended(false)，窗口缩放会在试玩/故事板编辑器背后把预览重新打开。
+func _preview_should_suspend() -> bool:
+	if _sb_preview_suspended or _playtest_active:
+		return true
+	return _app != null and bool(_app.preview_collapsed)
+
+
+func _update_preview_suspended() -> void:
+	if _preview == null:
+		return
+	_preview.set_suspended(_preview_should_suspend())
+
+
 func _set_preview_collapsed(value: bool, manual: bool) -> void:
 	if _app == null or _preview_panel == null:
 		return
@@ -539,8 +580,9 @@ func _set_preview_collapsed(value: bool, manual: bool) -> void:
 	_preview_panel.visible = not value
 	_preview_grip.visible = not value
 	_preview_reopen.visible = value
-	if _preview != null:
-		_preview.set_suspended(value)
+	_update_preview_suspended()
+	if not value:
+		_flush_storyboard_preview()
 	if changed:
 		_app.save_settings()
 
@@ -2022,7 +2064,8 @@ func _sync_appearance() -> void:
 
 
 func _sync_from_app() -> void:
-	if _preview != null and _app != null and _preview.get_chart() != _app.chart:
+	if _preview != null and _app != null and _preview_chart_ref != _app.chart:
+		_preview_chart_ref = _app.chart
 		_preview.invalidate_storyboard()
 	if _app == null or _app.chart == null:
 		return
@@ -2126,11 +2169,15 @@ func _sync_tools() -> void:
 ## 打开别的谱面 / 切难度 / 切标签是换文档，不是编辑：先停播放，再让新的
 ## chart_changed 去重建音效表。旧的原生预排音由 _stop_play → stop_all 清掉。
 func _on_chart_replaced() -> void:
+	_sb_import_token += 1
 	_stop_play()
 
 
 func _on_chart_changed() -> void:
 	_last_activity_ms = Time.get_ticks_msec()
+	if _preview != null and _app != null and _preview_chart_ref != _app.chart:
+		_preview_chart_ref = _app.chart
+		_preview.invalidate_storyboard()
 	_ensure_audio()
 	# 小节线 N / 轨道吸附跟谱走：切标签页后顶栏要显示新谱的值。
 	if _app != null and _app.chart != null:
@@ -2499,10 +2546,15 @@ func _update_idle_cap() -> void:
 
 
 func _process(_delta: float) -> void:
+	AsyncChartLoad.reap_stale_jobs()
 	_poll_async_open()
+	_poll_storyboard_import()
 	_update_idle_cap()
 	if _app == null or _app.chart == null:
 		return
+	if _sb_preview_dirty and _preview != null and _preview.is_visible_in_tree() \
+			and not _preview_should_suspend():
+		_flush_storyboard_preview()
 	if _playing:
 		var now_usec := Time.get_ticks_usec()
 		var audio_playing := _audio != null and _audio.stream != null and _audio.playing
@@ -2857,13 +2909,14 @@ func _open_storyboard_editor() -> void:
 	if _app == null or _app.chart == null:
 		return
 	if _sb_editor == null:
-		_sb_editor = load("res://charter/storyboard_editor.gd").new()
+		_sb_editor = StoryboardEditorScript.new()
 		_sb_editor.saved.connect(_on_storyboard_saved)
 		_sb_editor.seek_requested.connect(_on_storyboard_seek)
 		_sb_editor.edited.connect(_on_storyboard_edited)
 		_sb_editor.play_requested.connect(_on_storyboard_play)
 		_sb_editor.pause_requested.connect(_on_storyboard_pause)
 		_sb_editor.mute_changed.connect(_set_sb_preview_silent)
+		_sb_editor.opening.connect(_on_storyboard_opened)
 		_sb_editor.opened.connect(_on_storyboard_opened)
 		_sb_editor.closed.connect(_on_storyboard_closed)
 		add_child(_sb_editor)
@@ -2875,22 +2928,26 @@ func _open_storyboard_editor() -> void:
 ## 全屏工作区：把主编辑区藏起来，并停掉 3D 预览的逐帧重绘/采样。
 ## 编辑器自己画故事板，隐藏的预览再跑一遍纯属白烧 CPU（实测占掉一截帧时间）。
 func _on_storyboard_opened() -> void:
+	_sb_preview_suspended = true
+	_sb_preview_dirty = false
 	if _main_row != null:
 		_main_row.visible = false
-	if _preview != null:
-		_preview.set_suspended(true)
+	_update_preview_suspended()
 
 
 func _on_storyboard_closed() -> void:
 	_stop_play()
-	if _preview != null:
+	_sb_preview_suspended = false
+	if _main_row != null:
+		_main_row.visible = true
+	if _sb_preview_dirty:
+		_flush_storyboard_preview()
+	elif _preview != null:
 		var board: Storyboard = _preview._storyboard
 		if board != null:
 			_preview._sb_wide_detected = Preview3D._detect_wide(board)
 		_preview.refresh_storyboard_layers()
-		_preview.set_suspended(false)
-	if _main_row != null:
-		_main_row.visible = true
+	_update_preview_suspended()
 	_sync_from_app()
 
 
@@ -2934,8 +2991,27 @@ func _on_storyboard_seek(ms: float) -> void:
 
 
 ## 编辑器里改了东西（还没存盘）：把编辑中的 board 直接塞给预览，边拖边看。
+## 故事板全屏打开时预览是隐藏挂起的，此时只标脏，关闭时统一重建一次；
+## 预览可见时按帧合并，避免每个鼠标事件都遍历全部 sprite/command。
 func _on_storyboard_edited() -> void:
-	if _sb_editor == null or _app == null or _app.chart == null:
+	if _sb_editor == null or _app == null or _app.chart == null or _preview == null:
+		return
+	if _preview_should_suspend() or (_preview.is_inside_tree() and not _preview.is_visible_in_tree()):
+		_sb_preview_dirty = true
+		return
+	if _preview.is_inside_tree():
+		var frame := Engine.get_process_frames()
+		if _sb_edit_applied_frame == frame:
+			_sb_preview_dirty = true
+			return
+		_sb_edit_applied_frame = frame
+	_sb_preview_dirty = false
+	_apply_storyboard_preview_edit()
+
+
+## 预览可见（或未挂起）时把当前编辑器 board 同步给预览并重建索引。
+func _apply_storyboard_preview_edit() -> void:
+	if _sb_editor == null or _app == null or _app.chart == null or _preview == null:
 		return
 	var board = _sb_editor._board
 	if board == null:
@@ -2943,9 +3019,33 @@ func _on_storyboard_edited() -> void:
 	var dir := String(_sb_editor._dir)
 	if dir.is_empty():
 		dir = String(_app.chart.metadata.get("storyboard", ""))
-	# 拖拽一次会发很多 edited：这里只挂引用并标记采样失效，
-	# 结构重建延迟到预览真正采样/绘制时按 structure_version 做一次。
-	_preview.attach_editor_storyboard(board, dir, _app.chart)
+	_preview._storyboard = board
+	_preview._storyboard_chart = _app.chart
+	_preview._storyboard_dir = dir
+	_preview._storyboard_replaces_background = board.replaces_background(
+		String(_app.chart.metadata.get("background", "")))
+	_preview._sb_waiting_dir = ""
+	_preview._sb_wide_detected = Preview3D._detect_wide(board)
+	_preview._sb_paths.clear()
+	_preview._sb_all_textures_cached = false
+	_preview._sb_priority_ms = INF
+	_preview._sb_sample_ms = -1.0e9
+	_preview._sb_queued_ms = -1.0e9
+	_preview._sb_render_items = []
+	_preview._sb_layer_items.clear()
+	_preview._sb_native_draw = false
+	_preview._sb_layer_indices.clear()
+	_preview._storyboard.warm_native()
+	_preview._build_storyboard_native_draw()
+	_preview._refresh_background_layering()
+	_preview.refresh_storyboard_layers()
+
+
+func _flush_storyboard_preview() -> void:
+	if not _sb_preview_dirty or _preview_should_suspend():
+		return
+	_sb_preview_dirty = false
+	_apply_storyboard_preview_edit()
 
 
 func _on_storyboard_saved(path: String) -> void:
@@ -2956,54 +3056,111 @@ func _on_storyboard_saved(path: String) -> void:
 	_app.finish_edit()
 	# 第二次保存到同一目录时，缓存里还是上一版解析结果，预览会停在旧画面。
 	Preview3D.invalidate_storyboard_source(path.get_base_dir())
-	_preview._storyboard = null
-	_preview._storyboard_chart = null
-	_preview._ensure_storyboard(_app.chart)
-	_preview._refresh_background_layering()
-	_preview._overlay.queue_redraw()
-	# 五个故事板层一起重画：只重画背景层会让前景/覆盖层停在上一版。
-	_preview.refresh_storyboard_layers()
+	if _preview != null:
+		_preview._storyboard = null
+		_preview._storyboard_chart = null
+		if _sb_preview_suspended or _preview_should_suspend():
+			# 编辑器全屏时预览挂着：省掉一遍后台解析和重画，关闭时直接把编辑中的 board 同步过去。
+			_sb_preview_dirty = true
+			_show_toast("故事板已保存：%s" % path.get_file(), "info")
+			return
+		_preview._ensure_storyboard(_app.chart)
+		_preview._refresh_background_layering()
+		if _preview._overlay != null:
+			_preview._overlay.queue_redraw()
+		# 五个故事板层一起重画：只重画背景层会让前景/覆盖层停在上一版。
+		_preview.refresh_storyboard_layers()
+	_sb_preview_dirty = false
 	_show_toast("故事板已保存：%s" % path.get_file(), "info")
 
 
 func _attach_storyboard(osb_path: String) -> void:
-	var text := FileAccess.get_file_as_string(osb_path)
-	if text.is_empty():
-		_show_toast("读不到 %s" % osb_path, "error")
+	if _app == null or _app.chart == null:
 		return
-	var board := Storyboard.parse(text, osb_path.get_file())
-	if board.sprites.is_empty():
-		_show_toast("这个 .osb 里没有 sprite", "error")
-		return
-	var dir := osb_path.get_base_dir()
 	var target := "user://storyboards/%s" % osb_path.md5_text().substr(0, 10)
-	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(target))
+	var job := StoryboardImportJob.new()
+	job.token = _sb_import_token + 1
+	_sb_import_token = job.token
+	job.chart = _app.chart
+	job.source = osb_path
+	job.target = target
+	if not is_inside_tree():
+		# 无树测试/工具同步调用：和以前一样当场返回结果。
+		_storyboard_import_worker(job)
+		_apply_storyboard_import(job)
+		return
+	job.task = WorkerThreadPool.add_task(_storyboard_import_worker.bind(job), false, "storyboard import")
+	_sb_import_jobs.append(job)
+	_show_toast("正在导入故事板：%s…" % osb_path.get_file(), "info")
+
+
+## 后台线程：读/解析 .osb + 把同目录（含一级子目录）图片拍平复制进目标目录。
+## Worker 里不碰节点/资源，只做文件 IO 和纯数据解析。
+static func _storyboard_import_worker(job: StoryboardImportJob) -> void:
+	var text := FileAccess.get_file_as_string(job.source)
+	if text.is_empty():
+		job.result = {"error": "读不到 %s" % job.source}
+		return
+	var board := Storyboard.parse(text, job.source.get_file())
+	if board.sprites.is_empty():
+		job.result = {"error": "这个 .osb 里没有 sprite"}
+		return
+	var dir := job.source.get_base_dir()
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(job.target))
 	# 素材：osb 同目录（含 sb/ 这类子目录）里的所有图片，按文件名拍平。
 	var copied := 0
 	for file_name in DirAccess.get_files_at(dir):
 		if not _is_storyboard_image(file_name):
 			continue
-		if _copy_file(dir + "/" + file_name, target + "/" + file_name):
+		if _copy_file(dir + "/" + file_name, job.target + "/" + file_name):
 			copied += 1
 	for sub_dir in DirAccess.get_directories_at(dir):
 		var sub_path := dir + "/" + sub_dir
 		for file_name in DirAccess.get_files_at(sub_path):
 			if not _is_storyboard_image(file_name):
 				continue
-			if _copy_file(sub_path + "/" + file_name, target + "/" + file_name):
+			if _copy_file(sub_path + "/" + file_name, job.target + "/" + file_name):
 				copied += 1
-	_copy_file(osb_path, target + "/storyboard.osb")
+	_copy_file(job.source, job.target + "/storyboard.osb")
+	job.result = {"sprites": board.sprites.size(), "copied": copied}
+
+
+func _poll_storyboard_import() -> void:
+	if _sb_import_jobs.is_empty():
+		return
+	for i in range(_sb_import_jobs.size() - 1, -1, -1):
+		var job := _sb_import_jobs[i] as StoryboardImportJob
+		if not WorkerThreadPool.is_task_completed(job.task):
+			continue
+		WorkerThreadPool.wait_for_task_completion(job.task)
+		job.task = -1
+		_sb_import_jobs.remove_at(i)
+		if job.token != _sb_import_token:
+			continue
+		_apply_storyboard_import(job)
+
+
+func _apply_storyboard_import(job: StoryboardImportJob) -> void:
+	var err := String(job.result.get("error", ""))
+	if not err.is_empty():
+		_show_toast(err, "error")
+		return
+	if _app == null or _app.chart == null or _app.chart != job.chart:
+		return
+	var target := job.target
 	Preview3D.invalidate_storyboard_source(target)
 	_app.begin_edit()
 	_app.chart.metadata["storyboard"] = target
 	_app.finish_edit()
-	_preview._storyboard_chart = null
-	_preview._ensure_storyboard(_app.chart)
-	_preview._refresh_background_layering()
-	_preview._overlay.queue_redraw()
-	if _preview._storyboard_bg != null:
-		_preview._storyboard_bg.queue_redraw()
-	_show_toast("故事板已导入：%d 个对象 / %d 张图" % [board.sprites.size(), copied], "info")
+	if _preview != null:
+		_preview._storyboard_chart = null
+		_preview._ensure_storyboard(_app.chart)
+		_preview._refresh_background_layering()
+		if _preview._overlay != null:
+			_preview._overlay.queue_redraw()
+		_preview.refresh_storyboard_layers()
+	_show_toast("故事板已导入：%d 个对象 / %d 张图" % [
+		int(job.result.get("sprites", 0)), int(job.result.get("copied", 0))], "info")
 
 
 static func _is_storyboard_image(file_name: String) -> bool:
@@ -4764,10 +4921,11 @@ func _start_playtest(from_start: bool) -> void:
 	_stop_play()
 	# The full-screen playtest covers the editor. Suspend its preview and input
 	# rather than continuing to render a second 3D scene underneath it.
+	_playtest_active = true
 	var editor_root := get_node("Root") as Control
 	editor_root.hide()
 	editor_root.process_mode = Node.PROCESS_MODE_DISABLED
-	_preview.set_suspended(true)
+	_update_preview_suspended()
 	if _app.quality_preset == "auto" and not _app.auto_quality_measured:
 		_app.auto_quality_preset = _app.recommend_quality_tier()
 		_app.apply_quality_preset("auto")
@@ -4795,13 +4953,15 @@ func _start_replay(data: Replay) -> void:
 	if data == null or _app == null or _app.chart == null:
 		return
 	if _playtest != null:
-		_end_playtest()
+		# 从结算页直接重开回放：只回收旧试玩，不闪回编辑器预览（避免两套视频管线短暂并存）。
+		_retire_playtest()
 	# 回放可能是在编辑器正在播放时导入的：不先停掉，编辑器音乐会一直垫在回放下面。
 	_stop_play()
+	_playtest_active = true
 	var editor_root := get_node("Root") as Control
 	editor_root.hide()
 	editor_root.process_mode = Node.PROCESS_MODE_DISABLED
-	_preview.set_suspended(true)
+	_update_preview_suspended()
 	if not data.chart_hash.is_empty() and data.chart_hash != Replay.hash_chart(_app.chart):
 		# 旧镜像回放的 hash 记的是镜像副本；能反推就按那个镜像播，别弹「被改过」。
 		var inferred := Replay.infer_mirror(data, _app.chart)
@@ -4824,14 +4984,26 @@ func _start_replay(data: Replay) -> void:
 	_playtest.replay_requested.connect(func(next: Replay) -> void: _start_replay.call_deferred(next))
 
 
+## 立刻让旧试玩的预览停下并释放视频资源，再排队释放节点。
+## 不能直接 free()：_end_playtest 往往由试玩自己的 exit_requested 回调进来。
+func _retire_playtest() -> void:
+	if _playtest == null:
+		return
+	var old_playtest = _playtest
+	_playtest = null
+	if old_playtest._preview != null:
+		old_playtest._preview.set_suspended(true)
+	old_playtest.set_process(false)
+	old_playtest.queue_free()
+
+
 func _end_playtest() -> void:
-	if _playtest != null:
-		_playtest.queue_free()
-		_playtest = null
+	_retire_playtest()
+	_playtest_active = false
 	var editor_root := get_node("Root") as Control
 	editor_root.process_mode = Node.PROCESS_MODE_INHERIT
 	editor_root.show()
-	_preview.set_suspended(false)
+	_update_preview_suspended()
 	Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 	_sync_from_app()
 

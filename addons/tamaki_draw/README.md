@@ -27,6 +27,9 @@ Godot 4.7 GDExtension：把编辑器/试玩每帧重建的绘制几何和故事�
 | `.counts(ms, hidden_mask)` / `.visible_texture_indices(ms, hidden_mask)` | 可见计数与去重贴图槽 | 编辑器读数与贴图保活 |
 | `.pick(point, ms, layer_mask)` / `.pick_rect(rect, ms, layer_mask)` | 原生命中/框选 | 编辑器画布拾取 |
 | `.set_textures(textures, sizes, boost, version)` / `.draw_layer(canvas, indices, ms, ...)` | 直接向 CanvasItem 提交一层故事板 | `Preview3D._draw_storyboard_layers` 的原生直绘 |
+| `.set_atlas_uv(uv_rects, version)` / `.fill_multimesh(indices, ms, field_scale, field_offset, additive_only, view_size, capacity, skip_background)` | `{count, needed, overflow, buffer}`：`TRANSFORM_2D + COLOR + CUSTOM_DATA`（图集 UV `u0,v0,du,dv`）16 float/实例直写 MultiMesh 缓冲 | `Preview3D` 的 opt-in 多贴图图集 MultiMesh 故事板路径（`use_native_multimesh_storyboard`） |
+| `.fill_caps(mesh_shell, mesh_core, pos, rad, col, alpha)` | 把本帧音符圆头两点一起写进两个 `TRANSFORM_2D + COLOR` MultiMesh 缓冲；扩展缺失时返回 false 回退逐实例写 | `Preview3D._flush_caps` |
+| `.set_multimesh_passes(indices_list, additive_flags)` / `.fill_multimeshes(meshes, ms, field_scale, field_offset, view_size, skip_background)` | 一次求值填完所有 pass 并直接写回 MultiMesh，返回 `[count..., fill_us, apply_us]`（失败返回空数组）；旧 `fill_multimesh` 仍保留 | `Preview3D._update_storyboard_mm` 的批量热路径 |
 | `local_points(ring, gaps, locals, ring_xform, camera_xform, projection, viewport)` | `PackedVector2Array` 屏幕点（Path 本地极坐标 → 设计 → 相机） | `Preview3D._path_local_design` + `project_design` 逐点 |
 | `arc_runs(ring, gaps, start_deg, span_deg, steps, scale, pull, split, ring_xform, camera_xform, projection, viewport)` | `Array[PackedVector2Array]`，按缺口切段（`split=false` 时跳过缺口保持一段） | `Preview3D._arc_point_scaled` 循环 + 屏幕中心 lerp |
 | `arc_runs_layer(ring, gaps, starts, spans, steps, scales, pulls, split, ...)` | `{points, offsets, runs}`：整层一次采样，offsets 是每段起止，runs 把段映射回元素 | Tap/Hold 层一次取完所有弧 |
@@ -181,6 +184,17 @@ docker run --rm -v "$PWD/addons/tamaki_draw":/work -v /path/to/godot-cpp:/work/g
     scons platform=windows target=template_release arch=x86_64 use_mingw=yes -j8'
 ```
 
+### 多贴图图集 MultiMesh 故事板
+
+`Preview3D.use_native_multimesh_storyboard` 默认开启：整份故事板的贴图在后台
+`WorkerThreadPool` 从磁盘解码并合成一张 1024/2048/4096 的 RGBA8 图集（每块外圈 2px 复制边，
+等价 clamp；货架打包），主线程只做图集纹理上传；C++ `set_multimesh_passes`/`fill_multimeshes`
+按图层顺序一次求值并直接写 5 个绘制 pass 的 16-float MultiMesh 缓冲（变换 + 颜色 + 图集 UV
+custom data），每个 pass 一个 `MultiMeshInstance2D` 挂在原有裁剪层下，保留绘制顺序、加色层、
+透明度/白点规则、剔除和 500ms 分桶。图集只随故事板素材构建一次（不随贴图 LRU 代次重建）；
+后台构建期间继续走旧原生 canvas 渲染，超过 4096 装不下或扩展不支持时自动回退原有 canvas 路径。
+逐帧像素与旧路径一致（差异集中在图集双线性边缘的个位数像素）。
+
 ## 已知边界
 
 - 所有新函数都只消费 `BoundaryFrame.sample_ring()` 烘好的 360 点环表：边界形状 / 形变 /
@@ -193,5 +207,8 @@ docker run --rm -v "$PWD/addons/tamaki_draw":/work -v /path/to/godot-cpp:/work/g
   带旋转的贴图）之前必须先 `flush()`，否则顺序会变。
 - 合批图集按皮肤/缩放取整缓存；横截面宽度变化超出图集宽度时会退回逐条绘制
   （例如 Seek 条的厚度动画）。
+- MultiMesh 故事板图集上限 4096×4096（全部贴图需装进同一张图集，按去重后的素材
+  槽位总像素估算）；超限/缺素材时退回原生 canvas 路径，不做分页或流式图集。
+  图集重建为整张重打包（首次加载会卡顿一次），尚未做增量更新。
 - 这些函数按主线程设计，没有锁，也不要从工作线程调用。
 - 每次 Godot 升级 minor 版本都要重新编译扩展；Linux 二进制要求 glibc ≥ 2.34。

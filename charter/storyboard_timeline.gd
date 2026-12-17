@@ -9,7 +9,7 @@ extends Control
 ## 3936 个 sprite 只画当前可见行（虚拟滚动），图层行聚合显示整层的覆盖范围。
 
 signal seek(ms: float)
-signal changed(index: int)
+signal changed()
 signal sprite_picked(index: int)
 signal command_picked(index: int, command: Storyboard.Command)
 signal layer_visibility_changed(layer: String, visible: bool)
@@ -68,10 +68,11 @@ var _scroll := 0.0
 var _rows: Array[Dictionary] = []
 var _layer_spans: Dictionary = {}
 var _layer_counts: Dictionary = {}
+## 展开图层里的 sprite 下标本行下标（-1 = 不在 _rows 里），避免选中时线性扫整张表。
+var _row_by_sprite := PackedInt32Array()
 var _drag_mode := 0  # 0=none 1=playhead 2=move 3=left 4=right 5=pan 6=hscroll
 var _drag_sprite: Storyboard.Sprite = null
 var _drag_command: Storyboard.Command = null
-var _drag_index := -1
 var _drag_start_ms := 0.0
 var _drag_origin_start := 0.0
 var _drag_origin_end := 0.0
@@ -95,10 +96,19 @@ func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_STOP
 	clip_contents = true
 	tooltip_text = "点标尺/空白跳转播放头；拖命令条改时间；双击命令条跳到起点；眼睛=显隐，锁=只读，箭头=展开图层"
-	_menu = MenuButton.new()
-	_menu.text = "⋯"
-	_menu.tooltip_text = "时间轴选项"
-	var popup := _menu.get_popup()
+	call_deferred("_build_menu")
+	_queue_timeline_redraw()
+
+
+## 进树后再建菜单：带着 "⋯" 文本和 8 个弹出项进树会同步排版卡 ~50ms。
+func _build_menu() -> void:
+	if _menu != null:
+		return
+	var menu := MenuButton.new()
+	menu.tooltip_text = "时间轴选项"
+	add_child(menu)
+	menu.text = "⋯"
+	var popup := menu.get_popup()
 	popup.add_item("适配全部", 1)
 	popup.add_item("跳到开头", 2)
 	popup.add_item("跳到结尾", 3)
@@ -109,9 +119,8 @@ func _ready() -> void:
 	popup.add_item("展开全部图层", 6)
 	popup.add_item("折叠全部图层", 7)
 	popup.id_pressed.connect(_on_menu)
-	add_child(_menu)
+	_menu = menu
 	_layout_menu()
-	_queue_timeline_redraw()
 
 
 func _notification(what: int) -> void:
@@ -224,6 +233,11 @@ func _recompute_span() -> void:
 	if board != null:
 		for sprite in board.sprites:
 			var s := sprite as Storyboard.Sprite
+			if s.commands.is_empty():
+				continue
+			if s.last_ms > -INF:
+				longest = maxf(longest, s.last_ms)
+				continue
 			for command in s.commands:
 				longest = maxf(longest, (command as Storyboard.Command).end)
 	if chart != null:
@@ -239,27 +253,38 @@ func _rebuild_rows() -> void:
 	_layer_spans.clear()
 	_layer_counts.clear()
 	if board == null:
+		_row_by_sprite = PackedInt32Array()
 		return
 	var buckets: Dictionary = {}
+	var layer_rows: Dictionary = {}
 	for i in board.sprites.size():
 		var sprite := board.sprites[i] as Storyboard.Sprite
 		var layer := sprite.layer if sprite.layer in LAYER_ORDER else "Background"
 		_layer_counts[layer] = int(_layer_counts.get(layer, 0)) + 1
+		if expanded.get(layer, false):
+			if not layer_rows.has(layer):
+				layer_rows[layer] = []
+			(layer_rows[layer] as Array).append(i)
 		if sprite.commands.is_empty():
 			continue
 		if not buckets.has(layer):
 			buckets[layer] = []
 		(buckets[layer] as Array).append(Vector2(sprite.start_time, sprite.end_time))
+	_row_by_sprite.resize(board.sprites.size())
+	_row_by_sprite.fill(-1)
 	for layer in LAYER_ORDER:
 		var spans: Array = buckets.get(layer, [])
 		_layer_spans[layer] = _merge_spans(spans)
 		_rows.append({"type": "layer", "layer": layer})
 		if not expanded.get(layer, false):
 			continue
-		for i in board.sprites.size():
-			var sprite := board.sprites[i] as Storyboard.Sprite
-			if sprite.layer == layer:
-				_rows.append({"type": "sprite", "layer": layer, "index": i})
+		for i in layer_rows.get(layer, []):
+			var index := int(i)
+			var sprite := board.sprites[index] as Storyboard.Sprite
+			if sprite.layer != layer:
+				continue
+			_row_by_sprite[index] = _rows.size()
+			_rows.append({"type": "sprite", "layer": layer, "index": index})
 	_recompute_span()
 
 
@@ -281,16 +306,16 @@ static func _merge_spans(spans: Array) -> Array:
 
 
 func _ensure_visible(index: int) -> void:
-	for row in _rows.size():
-		var item := _rows[row]
-		if String(item["type"]) != "sprite" or int(item["index"]) != index:
-			continue
-		var visible_rows := _visible_row_count()
-		if float(row) < _scroll:
-			_scroll = float(row)
-		elif float(row) >= _scroll + visible_rows:
-			_scroll = float(row) - visible_rows + 1.0
+	if index < 0 or index >= _row_by_sprite.size():
 		return
+	var row := _row_by_sprite[index]
+	if row < 0:
+		return
+	var visible_rows := _visible_row_count()
+	if float(row) < _scroll:
+		_scroll = float(row)
+	elif float(row) >= _scroll + visible_rows:
+		_scroll = float(row) - visible_rows + 1.0
 
 
 func _visible_row_count() -> float:
@@ -733,7 +758,6 @@ func _begin_drag(pos: Vector2, double_click: bool = false) -> void:
 		drag_started.emit()
 		_drag_sprite = sprite
 		_drag_command = c
-		_drag_index = index
 		_drag_origin_start = c.start
 		_drag_origin_end = c.end
 		_drag_start_ms = ms
@@ -768,7 +792,6 @@ func cancel_drag() -> bool:
 	_drag_mode = 0
 	_drag_command = null
 	_drag_sprite = null
-	_drag_index = -1
 	if redraw_static:
 		_queue_timeline_redraw()
 	else:
@@ -801,8 +824,6 @@ func _drag_to(pos: Vector2) -> void:
 	var delta := ms - _drag_start_ms
 	if _drag_mode >= 2 and _drag_mode <= 4:
 		drag_moved.emit()
-	var old_start := _drag_command.start
-	var old_end := _drag_command.end
 	match _drag_mode:
 		2:
 			var length := _drag_origin_end - _drag_origin_start
@@ -813,11 +834,9 @@ func _drag_to(pos: Vector2) -> void:
 			_drag_command.start = clampf(snap_ms(_drag_origin_start + delta), 0.0, _drag_command.end)
 		4:
 			_drag_command.end = maxf(_drag_command.start, snap_ms(_drag_origin_end + delta))
-	if _drag_command.start == old_start and _drag_command.end == old_end:
-		return
 	_drag_sprite.build()
 	_queue_timeline_redraw()
-	changed.emit(_drag_index)
+	changed.emit()
 
 
 ## 图层中文名（时间轴和画布共用）。

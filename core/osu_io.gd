@@ -967,7 +967,7 @@ static func _extract_assets(zip: ZIPReader, files: PackedStringArray, chart: Cha
 			break
 	for line in events:
 		var parts := line.split(",")
-		if parts.size() >= 3 and parts[0].strip_edges() == "Video":
+		if parts.size() >= 3 and parts[0].strip_edges() in ["Video", "1"]:
 			var video := parts[2].strip_edges().trim_prefix("\"").trim_suffix("\"")
 			var found := _find_file(files, video)
 			if not found.is_empty():

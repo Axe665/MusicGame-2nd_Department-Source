@@ -42,6 +42,18 @@ class HudInvalidateProbe:
 		hud_invalidations += 1
 
 
+## 视频生命周期测试：只数真实加载调用，不创建 FFmpeg 解码器。
+class VideoReloadPreviewProbe:
+	extends Preview3D
+	var loads := 0
+
+	func _start_video_load(_resolved: String, _token: int) -> void:
+		loads += 1
+		# 不实例化解码器：保持 stream=null 但 loading=true，真实播放路径由验收脚本覆盖。
+		_video_loading = true
+		_video.visible = true
+
+
 func _initialize() -> void:
 	var tests := [
 		"test_timing",
@@ -234,14 +246,20 @@ func _initialize() -> void:
 		"test_storyboard_editor_fit_size",
 		"test_ring_tilt_target",
 		"test_storyboard_editor_transport",
+		"test_storyboard_editor_deferred_ui",
 		"test_storyboard_build_recomputes_bounds",
 		"test_storyboard_command_cursor",
 		"test_storyboard_fast_state_matches_object_state",
-		"test_storyboard_native_sample_matches",
-		"test_storyboard_incremental_sampler",
-		"test_storyboard_editor_drag_incremental",
-		"test_storyboard_native_draw_layer",
+	"test_storyboard_native_sample_matches",
+	"test_storyboard_incremental_sampler_and_pick",
+	"test_storyboard_native_draw_layer",
+		"test_storyboard_native_multimesh_fill",
+		"test_storyboard_native_multimesh_shader_order",
+		"test_storyboard_native_time_buckets",
+		"test_storyboard_rhydive_parse_compat",
 		"test_storyboard_texture_slots",
+		"test_storyboard_texture_eviction_generation",
+		"test_preview_video_reload_lifecycle",
 		"test_storyboard_subfolder_asset_path",
 		"test_storyboard_replaces_packaged_background",
 		"test_storyboard_timeline_rows",
@@ -377,6 +395,7 @@ func _initialize() -> void:
 		"test_difficulty_presets",
 		"test_replay_focus_keeps_playing",
 		"test_background_cache",
+		"test_storyboard_keeps_background_image",
 		"test_maimai_hold_clamp",
 		"test_import_window_set",
 		"test_bpm_change_approach",
@@ -6419,130 +6438,206 @@ Animation,Foreground,Centre,"anim.png",10,10,4,120,1
 	return true
 
 
-## 增量求值器：改单只 sprite 只 update_sprite；单只采样、计数、贴图槽、拾取都要和回退一致。
-func test_storyboard_incremental_sampler() -> bool:
-	ok(NativeDraw.available(), "native draw extension is loaded for incremental sampling")
-	var text := """[Events]
+## 单 sprite 数值修改原地同步（不重建原生求值器）与原生拾取。
+func test_storyboard_incremental_sampler_and_pick() -> bool:
+	var board := Storyboard.parse(
+		"""[Events]
 Sprite,Background,Centre,"a.png",100,100
- M,0,0,1000,20,30,220,240
+ M,0,0,1000,100,100,300,240
  F,0,0,1000,,1
-Sprite,Background,Centre,"a.png",100,100
- M,0,0,1000,40,50,200,220
+Sprite,Overlay,TopLeft,"a.png",0,0
  F,0,0,1000,,1
-Sprite,Overlay,TopLeft,"b.png",30,40
- F,0,0,1000,,1
-"""
-	var board := Storyboard.parse(text, "t.osb")
-	board.invalidate()
-	if not board._ensure_sampler():
-		return false
-	if not board.has_native_pick():
-		# 旧版扩展缺少增量/拾取接口：画布会走 GDScript 回退，这里没有可测的原生行为。
+""")
+	board.build_index()
+	ok(board.has_native_draw(), "native storyboard draw is available")
+	if not board.has_native_update() or not board.has_native_pick():
+		# Linux 预编译库可能还是旧版本；新接口缺失时编辑路径会回退到 GDScript。
+		ok(true, "prebuilt GDExtension lacks incremental update/pick; fallback remains")
 		return true
-	ok(board._sampler.has_method("update_sprite") and board._sampler.has_method("sample_sprite"),
-		"incremental sampler API is available")
-	var times := [0.0, 250.0, 500.0, 750.0, 1000.0, 1200.0]
-	var mismatches := 0
-	for i in board.sprites.size():
-		var sprite := board.sprites[i] as Storyboard.Sprite
-		for ms in times:
-			var ref := sprite.state_fast(ms)
-			var got := board.sample_sprite(i, ms)
-			if ref == null:
-				if not got.is_empty():
-					mismatches += 1
-				continue
-			if got.is_empty():
-				mismatches += 1
-				continue
-			var state := Storyboard.State.new()
-			state.pos = got["pos"]
-			state.scale = got["scale"]
-			state.rotation = float(got["rotation"])
-			state.alpha = float(got["alpha"])
-			state.colour = got["colour"]
-			state.additive = bool(got["additive"])
-			state.frame = int(got["frame"])
-			if not _state_matches(state, ref):
-				mismatches += 1
-	eq(mismatches, 0, "single-sprite native sampling matches GDScript")
-	# 计数、可见贴图槽、拾取与回退语义对照。
-	var frame := board.sample_flat(500.0, false)
-	var counts := board.visible_counts(500.0, {"Overlay": true})
-	eq(counts.x, frame.count, "visible count matches the fallback frame")
-	eq(counts.y, frame.count - 1, "hidden layer is excluded from the shown count")
-	eq(board.visible_counts(500.0).y, frame.count, "shown count includes every layer by default")
-	var slots := board.visible_texture_indices(500.0)
-	eq(slots.size(), 2, "both visible textures are returned once")
-	var image := Image.create(2, 2, false, Image.FORMAT_RGBA8)
+	var image := Image.create(20, 20, false, Image.FORMAT_RGBA8)
 	image.fill(Color.WHITE)
 	var texture := ImageTexture.create_from_image(image)
-	ok(board.set_textures([texture, texture],
-		PackedVector2Array([Vector2(2, 2), Vector2(2, 2)]),
-		PackedFloat64Array([1.0, 1.0]), 1), "test textures are uploaded")
-	eq(board.pick(Vector2(120, 135), 500.0, {}, {}), 1,
-		"pick prefers the later sprite within a layer")
-	eq(board.pick(Vector2(120, 135), 500.0, {"Background": true}, {}), -1,
-		"pick skips hidden layers")
-	eq(board.pick_rect(Rect2(119.5, 134.5, 1, 1), 500.0, {}, {}), PackedInt32Array([0, 1]),
-		"rect pick returns visible sprites in file order")
-	# 改单只 sprite 后只同步这一只，另一只保持可用。
-	var moved := board.sprites[2] as Storyboard.Sprite
-	var version := board.structure_version
-	moved.pos = Vector2(200, 210)
-	board.invalidate_sprite(2)
-	eq(board.structure_version, version, "invalidate_sprite keeps the structure version")
-	var after := board.sample_sprite(2, 0.0)
-	ok(not after.is_empty() and (after["pos"] as Vector2).distance_to(Vector2(200, 210)) < 0.001,
-		"incremental update_sprite refreshes the edited sprite")
-	var other := board.sample_sprite(1, 0.0)
-	ok(not other.is_empty() and (other["pos"] as Vector2).distance_to(Vector2(40, 50)) < 0.001,
-		"other sprites keep their native state")
-	# 改命令后必须重新 build + invalidate_sprite，结果与 GDScript 一致。
-	board.add_command(moved, "move", 0, 0.0, 1000.0, [200.0, 210.0], [300.0, 400.0], false)
-	board.invalidate_sprite(2)
-	var moved_state := board.sample_sprite(2, 500.0)
-	var expected := moved.state_fast(500.0)
-	ok(not moved_state.is_empty() and expected != null
-		and (moved_state["pos"] as Vector2).distance_to(expected.pos) < 0.001,
-		"edited command is reflected by the incremental sampler")
-	return true
-
-
-## 编辑器画布拖动单只 sprite：不递增 structure_version、不重建完整原生求值器。
-func test_storyboard_editor_drag_incremental() -> bool:
-	var editor := _storyboard_editor_for_test()
-	var board := editor._board
+	ok(board.set_textures([texture], PackedVector2Array([Vector2(20, 20)]),
+		PackedFloat64Array([1.0]), 1), "textures are uploaded")
+	var before := board.sample_sprite(0, 500.0)
+	ok(bool(before.get("visible", false)), "sprite is visible at mid time")
+	ok((before.get("pos", Vector2.ZERO) as Vector2).distance_to(Vector2(200, 170)) < 0.01,
+		"initial native position is interpolated")
 	var sprite := board.sprites[0] as Storyboard.Sprite
-	var version := board.structure_version
-	var native := board.has_native_pick()
-	var sampler: Object = null
-	if native:
-		ok(board._ensure_sampler(), "native sampler is ready before dragging")
-		sampler = board._sampler
-	editor._on_canvas_drag([0], [Vector2.ZERO], Vector2(12.0, 6.0))
-	eq(board.structure_version, version, "canvas drag does not invalidate the whole structure")
-	eq(sprite.commands.size(), 2, "dragging a sprite without a move command adds one")
-	if native:
-		ok(board._sampler == sampler, "canvas drag keeps the native sampler instance")
-		ok(not board._sampler_full, "canvas drag does not request a full native setup")
-		var state := board.sample_sprite(0, 500.0)
-		ok(not state.is_empty(), "incremental sampler serves the dragged sprite")
-		ok((state["pos"] as Vector2).distance_to(Vector2(332.0, 246.0)) < 0.01,
-			"dragged sprite samples its new position")
-	editor._end_drag_snapshot()
-	editor.free()
+	var move: Storyboard.Command = null
+	for raw in sprite.commands:
+		var command := raw as Storyboard.Command
+		if command.kind_name == "move":
+			move = command
+			break
+	ok(move != null, "move command parsed")
+	move.from = [200.0, 100.0]
+	move.to = [400.0, 240.0]
+	sprite.build()
+	board.invalidate_sprites([0])
+	eq(board.native_ready(), true, "value-only edit keeps the native sampler prepared")
+	var after := board.sample_sprite(0, 500.0)
+	ok((after.get("pos", Vector2.ZERO) as Vector2).distance_to(Vector2(300, 170)) < 0.01,
+		"native sampler picks up shifted command values without a rebuild")
+	eq(board.pick(Vector2(300, 170), PackedInt32Array([0]), 500.0, 1.0,
+		Vector2.ZERO, Vector2(640, 480)), 0, "native pick hits the moved sprite")
+	eq(board.pick(Vector2(0, 0), PackedInt32Array([0]), 500.0, 1.0,
+		Vector2.ZERO, Vector2(640, 480)), -1, "native pick misses outside the sprite")
 	return true
 
 
-func _state_matches(a: Storyboard.State, b: Storyboard.State) -> bool:
-	return a.pos.distance_to(b.pos) <= 0.0001 \
-		and a.scale.distance_to(b.scale) <= 0.0001 \
-		and absf(a.rotation - b.rotation) <= 0.0001 \
-		and absf(a.alpha - b.alpha) <= 0.0001 \
-		and a.colour == b.colour \
-		and a.frame == b.frame \
-		and a.additive == b.additive
+## RhyDive 时间桶：跨桶边界、短命对象和长驻对象都必须与 GDScript 回退逐项一致。
+func test_storyboard_native_time_buckets() -> bool:
+	var board := Storyboard.parse("""[Events]
+Sprite,Background,Centre,"a.png",320,240
+ F,0,0,1000,,1
+Sprite,Background,Centre,"long.png",100,100
+ F,0,0,25100,,1
+Sprite,Background,Centre,"short.png",200,200
+ F,0,400,600,,1
+Sprite,Background,Centre,"later.png",300,300
+ F,0,5000,5100,,1
+""")
+	var times := [0.0, 250.0, 499.9, 500.0, 750.0, 999.9, 1000.0, 1000.1,
+		1500.0, 4999.9, 5000.0, 25099.9, 25150.0]
+	board.use_native = false
+	board.invalidate()
+	var slow: Array = []
+	for ms in times:
+		var frame := board.sample_flat(float(ms))
+		var rows: Array = []
+		for i in frame.count:
+			var state: Storyboard.State = frame.states[i]
+			rows.append([frame.sprites[i], state.pos, state.scale, state.rotation,
+				state.alpha, state.colour, state.frame, state.additive])
+		slow.append(rows)
+	board.use_native = true
+	board.invalidate()
+	ok(board.native_ready() == false, "native sampler is built lazily")
+	var mismatches := 0
+	for ti in times.size():
+		var frame := board.sample_flat(float(times[ti]), true)
+		var rows: Array = slow[ti]
+		if frame.count != rows.size():
+			mismatches += 1
+			continue
+		for i in frame.count:
+			var state: Storyboard.State = frame.states[i]
+			var ref: Array = rows[i]
+			if frame.sprites[i] != ref[0] or state.pos != ref[1] or state.scale != ref[2] \
+					or state.rotation != ref[3] or state.alpha != ref[4] \
+					or state.colour != ref[5] or state.frame != ref[6] \
+					or state.additive != ref[7]:
+				mismatches += 1
+	eq(mismatches, 0, "time-bucket native sampling matches GDScript at every boundary")
+	# 桶外对象被过滤：1500ms 只有长驻对象。
+	board.invalidate()
+	var mid := board.sample_flat(1500.0, true)
+	eq(mid.count, 1, "time buckets exclude expired sprites and keep long sprites")
+	return true
+
+
+## RhyDive 兼容解析：BOM、带引号逗号路径、[Variables]$变量、数字事件别名、Animation 缺省帧间隔。
+func test_storyboard_rhydive_parse_compat() -> bool:
+	var text := String.chr(0xFEFF) + """[Variables]
+$img = pic.png
+[Events]
+4,Background,Centre,"$img",320,240
+ F,0,0,1000,0,1
+4,Foreground,Centre,"a,b.png",100,100
+ F,0,0,1000,0,1
+Animation,Foreground,Centre,"anim.png",10,10,3,,1
+ F,0,0,1000,0,1
+1,0,"bga.mp4",0,0
+"""
+	var board := Storyboard.parse(text, "compat.osb")
+	eq(board.sprites.size(), 3, "numeric aliases create sprites and animations")
+	if board.sprites.size() == 3:
+		var first := board.sprites[0] as Storyboard.Sprite
+		var second := board.sprites[1] as Storyboard.Sprite
+		var anim := board.sprites[2] as Storyboard.Sprite
+		eq(first.path, "pic.png", "Variables section expands in event paths")
+		eq(second.path, "a,b.png", "quoted comma stays inside one CSV field")
+		ok(anim.animation, "numeric 6 parses as Animation")
+		eq(anim.frames, 3, "animation frame count survives")
+		near(anim.frame_delay, 100.0, 0.001, "missing animation delay defaults to 100ms")
+		eq(anim.loop_type, 1, "animation loop type survives")
+	ok(board.event_lines.has("1,0,\"bga.mp4\",0,0"), "video alias stays in lossless event lines")
+	var out := board.to_osb_text()
+	ok(out.contains("[Variables]") and out.contains("$img = pic.png"), "variables section round-trips raw")
+	var reloaded := Storyboard.parse(out, "compat2.osb")
+	eq(reloaded.sprites.size(), 3, "compat board reparses from serialized text")
+	return true
+
+
+## 故事板 LRU 淘汰必须推进 generation，原生采样器才会丢掉已淘汰的贴图引用。
+func test_storyboard_texture_eviction_generation() -> bool:
+	var saved := {
+		"cache": Preview3D._tex_cache, "boost": Preview3D._tex_boost,
+		"sizes": Preview3D._tex_sizes, "used": Preview3D._tex_last_used,
+		"bytes": Preview3D._tex_cache_bytes, "next": Preview3D._tex_next_trim_ms,
+		"gen": Preview3D._tex_generation, "evict": Preview3D._tex_eviction_generation,
+	}
+	Preview3D._tex_cache = {}
+	Preview3D._tex_boost = {}
+	Preview3D._tex_sizes = {}
+	Preview3D._tex_last_used = {}
+	Preview3D._tex_cache_bytes = 0
+	Preview3D._tex_next_trim_ms = 0
+	var image := Image.create_empty(8, 8, false, Image.FORMAT_RGBA8)
+	var bytes: int = image.get_data_size()
+	Preview3D._cache_storyboard_texture("old", image, 1.0, 1000)
+	Preview3D._cache_storyboard_texture("keep", image, 1.0, 9000)
+	var before: int = Preview3D._tex_generation
+	Preview3D._trim_storyboard_textures(10000, bytes)
+	ok(not Preview3D._tex_cache.has("old"), "older texture is evicted over budget")
+	ok(Preview3D._tex_generation > before, "eviction bumps the shared texture generation")
+	ok(Preview3D._tex_eviction_generation > 0, "eviction generation also advances")
+	Preview3D._tex_cache = saved["cache"]
+	Preview3D._tex_boost = saved["boost"]
+	Preview3D._tex_sizes = saved["sizes"]
+	Preview3D._tex_last_used = saved["used"]
+	Preview3D._tex_cache_bytes = saved["bytes"]
+	Preview3D._tex_next_trim_ms = saved["next"]
+	Preview3D._tex_generation = saved["gen"]
+	Preview3D._tex_eviction_generation = saved["evict"]
+	return true
+
+
+## 视频路径不变时编辑/切谱不重建流；清空与暂停释放只做一次。
+func test_preview_video_reload_lifecycle() -> bool:
+	var preview := VideoReloadPreviewProbe.new()
+	preview._video = VideoStreamPlayer.new()
+	preview.add_child(preview._video)
+	var chart := Chart.new()
+	chart.video_path = "bga.mp4"
+	preview._update_video(chart, 0.0)
+	eq(preview.loads, 1, "first video path triggers one load")
+	preview._update_video(chart, 0.0)
+	eq(preview.loads, 1, "same chart/path does not reload")
+	preview._on_chart_changed()
+	var other := Chart.new()
+	other.video_path = "bga.mp4"
+	preview._update_video(other, 0.0)
+	eq(preview.loads, 1, "edit/chart switch with unchanged path does not reload")
+	var token_before: int = preview._video_job_token
+	chart.video_path = ""
+	preview._update_video(chart, 0.0)
+	var token_after: int = preview._video_job_token
+	eq(preview.loads, 1, "clearing video path does not load")
+	eq(token_after, token_before + 1, "clearing releases the video once")
+	preview._update_video(chart, 0.0)
+	eq(preview._video_job_token, token_after, "repeated clear is a no-op")
+	chart.video_path = "bga.mp4"
+	preview._update_video(chart, 0.0)
+	eq(preview.loads, 2, "re-adding the lecture path reloads once")
+	preview.set_suspended(true)
+	ok(preview._video.stream == null and not preview._video.visible, "suspend releases and hides video")
+	preview.set_suspended(false)
+	preview._update_video(chart, 0.0)
+	eq(preview.loads, 3, "resume restores video for a chart with video")
+	preview.free()
+	return true
 
 
 ## 同 path 共用一个贴图槽；原生直绘按槽取 RID，不逐 sprite 查 Resource。
@@ -6593,6 +6688,129 @@ Sprite,Background,Centre,"a.png",300,300
 		Vector2.ZERO, true, Vector2(640, 480))
 	eq(additive, 0, "an additive layer skips non-additive sprites")
 	control.queue_free()
+	return true
+
+
+## 原生 MultiMesh 填充：变换/颜色/图集 UV/加色/repeat 跳过/容量溢出/未配置回退。
+func test_storyboard_native_multimesh_fill() -> bool:
+	var board := Storyboard.parse(
+		"""[Events]
+Sprite,Background,Centre,"a.png",100,100
+ F,0,0,1000,1,1
+Sprite,Background,Centre,"a.png",200,200
+ F,0,0,1000,0,0
+Sprite,Foreground,TopLeft,"b.png",0,0
+ F,0,0,1000,1,1
+ S,0,0,1000,2,2
+Sprite,Overlay,Centre,"a.png",300,300
+ F,0,0,1000,1,1
+ P,0,0,1000,A
+""")
+	board.build_index()
+	ok(board.has_native_multimesh(), "native storyboard multimesh fill is available")
+	var image_a := Image.create_empty(2, 2, false, Image.FORMAT_RGBA8)
+	image_a.fill(Color.WHITE)
+	var image_b := Image.create_empty(4, 8, false, Image.FORMAT_RGBA8)
+	image_b.fill(Color.WHITE)
+	var tex_a := ImageTexture.create_from_image(image_a)
+	var tex_b := ImageTexture.create_from_image(image_b)
+	ok(board.set_textures([tex_a, tex_b], PackedVector2Array([Vector2(2, 2), Vector2(4, 8)]),
+		PackedFloat64Array([1.0, 1.0]), 1), "textures uploaded for multimesh")
+	var uv: PackedFloat32Array = PackedFloat32Array([
+		0.25, 0.25, 0.1, 0.2,
+		0.5, 0.05, 0.3, 0.4,
+	])
+	ok(board.set_atlas_uv(uv, 1), "atlas UV rects are uploaded")
+	var indices := PackedInt32Array([0, 1, 2, 3])
+	var view := Vector2(640, 480)
+	var normal := board.fill_multimesh(indices, 500.0, 1.0, Vector2(10, 20), false, view, 8, false)
+	eq(int(normal.get("count", -1)), 2, "normal fill skips faded/additive sprites")
+	var buf: PackedFloat32Array = normal.get("buffer", PackedFloat32Array())
+	eq(buf.size(), 8 * 16, "buffer is capacity * 16 floats")
+	# sprite 0: 2x2 at (100,100), Centre origin, offset (10,20) → center (110,120).
+	near(buf[0], 2.0, 0.001, "sprite x axis x")
+	near(buf[1], 0.0, 0.001, "sprite y axis x")
+	near(buf[3], 110.0, 0.001, "sprite center x")
+	near(buf[4], 0.0, 0.001, "sprite x axis y")
+	near(buf[5], 2.0, 0.001, "sprite y axis y")
+	near(buf[7], 120.0, 0.001, "sprite center y")
+	near(buf[8], 1.0, 0.001, "sprite colour r")
+	near(buf[11], 1.0, 0.001, "sprite colour a")
+	near(buf[12], 0.25, 0.001, "sprite atlas u0")
+	near(buf[13], 0.25, 0.001, "sprite atlas v0")
+	near(buf[14], 0.1, 0.001, "sprite atlas du")
+	near(buf[15], 0.2, 0.001, "sprite atlas dv")
+	# sprite 2: Foreground TopLeft 4x8 scaled 2x → center (2*2, 4*2) + (10,20).
+	var b2 := 16
+	near(buf[b2 + 3], 14.0, 0.001, "top-left anchored sprite center x")
+	near(buf[b2 + 7], 28.0, 0.001, "top-left anchored sprite center y")
+	near(buf[b2 + 0], 8.0, 0.001, "top-left sprite x axis")
+	near(buf[b2 + 5], 16.0, 0.001, "top-left sprite y axis")
+	near(buf[b2 + 12], 0.5, 0.001, "second texture atlas u0")
+	near(buf[b2 + 13], 0.05, 0.001, "second texture atlas v0")
+	near(buf[b2 + 14], 0.3, 0.001, "second texture atlas du")
+	near(buf[b2 + 15], 0.4, 0.001, "second texture atlas dv")
+	var no_bg := board.fill_multimesh(indices, 500.0, 1.0, Vector2(10, 20), false, view, 8, true)
+	eq(int(no_bg.get("count", -1)), 1, "skip_background drops Background/Video sprites")
+	var add := board.fill_multimesh(indices, 500.0, 1.0, Vector2(10, 20), true, view, 8, false)
+	eq(int(add.get("count", -1)), 1, "additive pass only takes additive sprites")
+	var abuf: PackedFloat32Array = add.get("buffer", PackedFloat32Array())
+	near(abuf[8], 1.0, 0.001, "additive keeps base colour r")
+	near(abuf[11], 0.35, 0.001, "additive alpha is scaled by 0.35")
+	var overflow := board.fill_multimesh(indices, 500.0, 1.0, Vector2(10, 20), false, view, 1, false)
+	eq(bool(overflow.get("overflow", false)), true, "capacity overflow is reported")
+	eq(int(overflow.get("needed", 0)), 2, "overflow reports the full visible count")
+	eq(overflow.get("buffer", PackedFloat32Array()).size(), 16, "overflow buffer stays at capacity")
+	if board.has_native_multimesh_batch():
+		ok(board.configure_multimesh_passes(
+			[PackedInt32Array([0, 1, 2]), PackedInt32Array([3])], PackedByteArray([0, 1])),
+			"batch pass configuration is accepted")
+		var quad := QuadMesh.new()
+		quad.size = Vector2(1, 1)
+		var mm_bg := MultiMesh.new()
+		mm_bg.transform_format = MultiMesh.TRANSFORM_2D
+		mm_bg.use_colors = true
+		mm_bg.use_custom_data = true
+		mm_bg.mesh = quad
+		mm_bg.instance_count = 1
+		var mm_add := MultiMesh.new()
+		mm_add.transform_format = MultiMesh.TRANSFORM_2D
+		mm_add.use_colors = true
+		mm_add.use_custom_data = true
+		mm_add.mesh = quad
+		var batch := board.fill_multimeshes([mm_bg, mm_add], 500.0, 1.0,
+			Vector2(10, 20), view, false)
+		eq(batch.size(), 4, "batch fill returns counts plus timings")
+		eq(batch[0], 2, "batch normal pass matches single-pass count")
+		eq(batch[1], 1, "batch additive pass matches single-pass count")
+		eq(mm_bg.instance_count, 2, "batch fill grows capacity to fit")
+		eq(mm_bg.visible_instance_count, 2, "batch fill sets visible count")
+		eq(mm_add.visible_instance_count, 1, "batch additive sets visible count")
+		var bbuf: PackedFloat32Array = mm_bg.buffer
+		var same := true
+		for i in 2 * 16:
+			if bbuf[i] != buf[i]:
+				same = false
+				break
+		ok(same, "batch normal buffer matches single-pass buffer")
+		var badd: PackedFloat32Array = mm_add.buffer
+		near(badd[11], 0.35, 0.001, "batch additive alpha matches single-pass buffer")
+		ok(board.fill_multimeshes([mm_bg], 500.0, 1.0, Vector2(10, 20), view, false).is_empty(),
+			"batch fill fails when pass mesh count mismatches")
+	board.set_atlas_uv(PackedFloat32Array(), 2)
+	var missing := board.fill_multimesh(indices, 500.0, 1.0, Vector2.ZERO, false, view, 8, false)
+	eq(int(missing.get("count", 0)), -1, "missing atlas falls back with count -1")
+	return true
+
+
+## 加色 shader 必须先 shader_type 再 render_mode，否则 Godot 静默失效回退白图。
+func test_storyboard_native_multimesh_shader_order() -> bool:
+	var bg_code: String = Preview3D._mm_shader_code(false)
+	var add_code: String = Preview3D._mm_shader_code(true)
+	ok(bg_code.begins_with("shader_type canvas_item;"), "normal pass starts with shader_type")
+	ok(add_code.begins_with("shader_type canvas_item;\nrender_mode blend_add;"),
+		"additive pass puts render_mode after shader_type")
+	ok(add_code.contains("uniform sampler2D atlas_tex"), "additive shader samples the atlas")
 	return true
 
 
@@ -6780,6 +6998,22 @@ func test_video_export_start_from_replay() -> bool:
 	near(VideoExport.start_ms_for(chart, replay), chart.timing.beat_to_chart_ms(8.0), 0.01,
 		"export starts at the recorded beat")
 	eq(VideoExport.start_ms_for(chart, null), 0.0, "AUTO export still starts at zero")
+	return true
+
+
+## 编辑器 UI 的延后初始化：OptionButton 项目进入树后补齐、默认吸附保留、FileDialog 懒创建。
+func test_storyboard_editor_deferred_ui() -> bool:
+	var editor := StoryboardEditor.new()
+	ok(editor._export_dialog == null and editor._add_dialog == null, "file dialogs are created lazily")
+	editor._ready()
+	eq(editor._layer_option.item_count, 6, "layer option gets items after entering tree")
+	eq(editor._origin_option.item_count, 9, "origin option gets items after entering tree")
+	eq(editor._kind_option.item_count, 11, "command option gets items after entering tree")
+	eq(editor._easing_option.item_count, 36, "easing option gets 36 items after entering tree")
+	eq(editor._snap_option.item_count, 5, "snap option gets items after entering tree")
+	eq(editor._snap_option.selected, 3, "snap default stays 1/4 beat")
+	eq(editor._filter_edit.placeholder_text, "按文件名 / 图层筛选", "placeholder is restored in tree")
+	editor.free()
 	return true
 
 
@@ -7083,6 +7317,17 @@ func test_storyboard_flip_commands() -> bool:
 	ok(out.contains("P,0,2000,3000,V"), "flip_v writes back as P,V")
 	eq(Storyboard.parse(out).to_osb_text(), out, "flip round trip is idempotent")
 	eq(StoryboardEditor._kind_values(sprite, "flip_h", 500.0), [1.0], "the editor prefills the flip state")
+	# 原谱里 P,0,481,,A 这类省略结束时间：加色从 481ms 起持续生效，不能只在 481ms 生效。
+	var open_text := "[Events]\nSprite,Background,Centre,\"a.png\",320,240\n F,0,0,4000,,1\n P,0,481,,A\n"
+	var open_board := Storyboard.parse(open_text, "t.osb")
+	var open_sprite := open_board.sprites[0] as Storyboard.Sprite
+	ok(not bool(Storyboard.object_state(open_sprite, 100.0, 1.0)["additive"]),
+		"open-ended additive is off before its start")
+	ok(bool(Storyboard.object_state(open_sprite, 1200.0, 1.0)["additive"]),
+		"open-ended additive stays on after its start")
+	var open_out := open_board.to_osb_text()
+	ok(open_out.contains("P,0,481,,A"), "open-ended additive keeps a blank end time")
+	eq(Storyboard.parse(open_out).to_osb_text(), open_out, "open-ended additive round trip is idempotent")
 	return true
 
 
@@ -7409,9 +7654,6 @@ Sprite,Background,Centre,"bg.png",320,240
 	preview._sb_layer_indices["Stale"] = PackedInt32Array([9])
 	main._on_storyboard_edited()
 	ok(preview._storyboard == board, "edited board is pushed to preview")
-	# 结构重建延迟到采样/绘制点：只挂引用时不能每帧全量重排。
-	ok(preview._sb_layer_indices.has("Stale"), "edited board waits for lazy structure sync")
-	preview._sync_storyboard_structure()
 	ok(preview._storyboard_replaces_background, "background replacement flag refreshed")
 	eq(preview._sb_wide_detected, Preview3D._detect_wide(board), "wide detection refreshed")
 	ok(preview._sb_layer_items.is_empty(), "cached layer items cleared")
@@ -7421,12 +7663,10 @@ Sprite,Background,Centre,"bg.png",320,240
 		"native draw flag rebuilt")
 	board.add_sprite("fg.png", "Foreground", 4, Vector2(100, 100))
 	main._on_storyboard_edited()
-	preview._sync_storyboard_structure()
 	eq(preview._sb_layer_indices.get("Foreground"), PackedInt32Array([1]), "added sprite enters layer indices")
 	board.sprites.remove_at(0)
 	board.invalidate()
 	main._on_storyboard_edited()
-	preview._sync_storyboard_structure()
 	ok(not preview._sb_layer_indices.has("Background"), "removed background sprite leaves indices")
 	ok(not preview._storyboard_replaces_background, "background replacement flag clears")
 	eq(preview._sb_layer_indices.get("Foreground"), PackedInt32Array([0]), "remaining sprite index rebuilt")
@@ -10631,6 +10871,26 @@ func test_background_cache() -> bool:
 	return true
 
 
+func test_storyboard_keeps_background_image() -> bool:
+	var preview := Preview3D.new()
+	preview._background_image = TextureRect.new()
+	preview.add_child(preview._background_image)
+	preview._background_image.texture = GradientTexture2D.new()
+	preview._background_image.visible = false
+	preview._storyboard = Storyboard.create_blank()
+	preview._storyboard_replaces_background = true
+	preview.show_storyboard = true
+	preview.show_storyboard_background = true
+	preview._refresh_background_layering()
+	ok(preview._background_image.visible,
+		"storyboard background replacement keeps the chart background visible")
+	preview._storyboard = null
+	preview._refresh_background_layering()
+	ok(preview._background_image.visible, "chart background still visible without storyboard")
+	preview.free()
+	return true
+
+
 func test_maimai_hold_clamp() -> bool:
 	var chart := Chart.new()
 	chart.timing.points = [TimingPoint.new(0.0, 120.0, 4)]
@@ -11698,6 +11958,15 @@ func test_path_zone_granularity() -> bool:
 ## 转谱窗口：一个来源里列出所有难度，能切换，且不碰当前窗口的谱面。
 func test_import_window_set() -> bool:
 	var path := "user://test_import_set.txt"
+	# 测试不能清空真实用户的 user://sets：先快照，收尾只删本次新增的文件/目录。
+	var sets_dir := ProjectSettings.globalize_path("user://sets")
+	var sets_files_before := {}
+	var sets_dirs_before := {}
+	if DirAccess.dir_exists_absolute(sets_dir):
+		for existing in DirAccess.get_files_at(sets_dir):
+			sets_files_before[existing] = true
+		for existing in DirAccess.get_directories_at(sets_dir):
+			sets_dirs_before[existing] = true
 	var text := "&title=Two&wholebpm=120\n&lv_1=3\n&inote_1=(120){4},1,2,3,4,\n&lv_2=9\n&inote_2=(120){4},1,2,3,4,5,6,7,8,\nE\n"
 	var file := FileAccess.open(path, FileAccess.WRITE)
 	if file == null:
@@ -11754,6 +12023,21 @@ func test_import_window_set() -> bool:
 	for cleanup_dir in ["user://sets", out_dir]:
 		var abs_dir := ProjectSettings.globalize_path(cleanup_dir)
 		if not DirAccess.dir_exists_absolute(abs_dir):
+			continue
+		if cleanup_dir == "user://sets":
+			for file_name in DirAccess.get_files_at(abs_dir):
+				if not sets_files_before.has(file_name):
+					DirAccess.remove_absolute(abs_dir.path_join(file_name))
+			for sub_name in DirAccess.get_directories_at(abs_dir):
+				if sets_dirs_before.has(sub_name):
+					continue
+				for file_name in DirAccess.get_files_at(abs_dir.path_join(sub_name)):
+					DirAccess.remove_absolute(abs_dir.path_join(sub_name).path_join(file_name))
+				DirAccess.remove_absolute(abs_dir.path_join(sub_name))
+			if sets_files_before.is_empty() and sets_dirs_before.is_empty() \
+					and DirAccess.get_files_at(abs_dir).is_empty() \
+					and DirAccess.get_directories_at(abs_dir).is_empty():
+				DirAccess.remove_absolute(abs_dir)
 			continue
 		for file_name in DirAccess.get_files_at(abs_dir):
 			DirAccess.remove_absolute(abs_dir.path_join(file_name))

@@ -7,6 +7,7 @@
 #include <godot_cpp/core/math.hpp>
 
 #include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/multi_mesh.hpp>
 #include <godot_cpp/classes/geometry2d.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/core/class_db.hpp>
@@ -22,7 +23,16 @@ namespace {
 inline Vector2 project_world(const Vector3 &p_world, const Transform3D &p_camera_inv,
 		const Projection &p_projection, const Vector2 &p_viewport_size) {
 	const Vector3 local = p_camera_inv.xform(p_world);
-	const Vector4 clip = p_projection.xform(Vector4(local.x, local.y, local.z, 1.0));
+	// 与 Projection::xform(Vector4) 同一表达式，内联省掉每点一次跨编译单元调用。
+	const Vector4 clip(
+			p_projection.columns[0][0] * local.x + p_projection.columns[1][0] * local.y +
+					p_projection.columns[2][0] * local.z + p_projection.columns[3][0],
+			p_projection.columns[0][1] * local.x + p_projection.columns[1][1] * local.y +
+					p_projection.columns[2][1] * local.z + p_projection.columns[3][1],
+			p_projection.columns[0][2] * local.x + p_projection.columns[1][2] * local.y +
+					p_projection.columns[2][2] * local.z + p_projection.columns[3][2],
+			p_projection.columns[0][3] * local.x + p_projection.columns[1][3] * local.y +
+					p_projection.columns[2][3] * local.z + p_projection.columns[3][3]);
 	if (clip.w == 0.0) {
 		return Vector2();
 	}
@@ -48,6 +58,48 @@ inline bool sample_ring(const PackedVector2Array &p_ring, const PackedByteArray 
 	const real_t q = (real_t)(u - Math::floor(u));
 	r_point = p_ring[index].lerp(p_ring[(index + 1) % count], q) * (real_t)p_scale;
 	return true;
+}
+
+// Vector2 的 length/normalized/dot/cross 在 godot-cpp 里是跨编译单元函数；热路径改用同一
+// 公式的内联版，逐位结果相同，省掉每点多次函数调用。
+inline real_t v2_length_squared(const Vector2 &p_v) {
+	return p_v.x * p_v.x + p_v.y * p_v.y;
+}
+
+inline real_t v2_length(const Vector2 &p_v) {
+	return Math::sqrt(p_v.x * p_v.x + p_v.y * p_v.y);
+}
+
+inline real_t v2_distance_to(const Vector2 &p_a, const Vector2 &p_b) {
+	return Math::sqrt((p_a.x - p_b.x) * (p_a.x - p_b.x) +
+			(p_a.y - p_b.y) * (p_a.y - p_b.y));
+}
+
+inline Vector2 v2_normalized(const Vector2 &p_v) {
+	Vector2 out = p_v;
+	real_t l = out.x * out.x + out.y * out.y;
+	if (l != 0) {
+		l = Math::sqrt(l);
+		out.x /= l;
+		out.y /= l;
+	}
+	return out;
+}
+
+inline real_t v2_dot(const Vector2 &p_a, const Vector2 &p_b) {
+	return p_a.x * p_b.x + p_a.y * p_b.y;
+}
+
+inline real_t v2_cross(const Vector2 &p_a, const Vector2 &p_b) {
+	return p_a.x * p_b.y - p_a.y * p_b.x;
+}
+
+inline bool v2_is_zero_approx(const Vector2 &p_v) {
+	return Math::is_zero_approx(p_v.x) && Math::is_zero_approx(p_v.y);
+}
+
+inline bool v2_is_equal_approx(const Vector2 &p_a, const Vector2 &p_b) {
+	return Math::is_equal_approx(p_a.x, p_b.x) && Math::is_equal_approx(p_a.y, p_b.y);
 }
 
 // ── 抗锯齿折线批 ──────────────────────────────────────────────────
@@ -80,6 +132,8 @@ struct StripBuf {
 	std::vector<Vector2> pts;
 	std::vector<Color> cols;
 	std::vector<Vector2> uvs;
+	// 条带长度累计的临时缓冲，跟着条带复用，避免每条带分配一次 PackedFloat32Array。
+	std::vector<float> walked;
 
 	void clear() {
 		pts.clear();
@@ -99,6 +153,10 @@ struct DrawBatch {
 	real_t uv_v = 0.0f;
 	// 单条折线的临时缓冲，跨折线复用。
 	StripBuf scratch;
+	// AA 折线的左右羽化带和弧点缓冲，也跨调用复用。
+	StripBuf left_scratch;
+	StripBuf right_scratch;
+	std::vector<Vector2> arc_points;
 
 	int append_verts(const StripBuf &p_strip);
 	// triangle strip 展开（引擎的 AA 三带）。
@@ -196,17 +254,18 @@ Dictionary DrawBatch::to_dict() const {
 
 // 与 compute_polyline_edge_offset_clamped 逐位相同。
 inline Vector2 polyline_edge_offset_clamped(const Vector2 &p_segment_dir, const Vector2 &p_prev_dir) {
-	Vector2 bisector = (p_prev_dir * p_segment_dir.length() - p_segment_dir * p_prev_dir.length()).normalized();
+	Vector2 bisector = v2_normalized(p_prev_dir * v2_length(p_segment_dir) -
+			p_segment_dir * v2_length(p_prev_dir));
 	float length = 1.0f;
-	const float angle = std::atan2(bisector.cross(p_prev_dir), bisector.dot(p_prev_dir));
+	const float angle = std::atan2(v2_cross(bisector, p_prev_dir), v2_dot(bisector, p_prev_dir));
 	const float sin_angle = std::sin(angle);
-	if (!Math::is_zero_approx(sin_angle) && !p_segment_dir.is_equal_approx(p_prev_dir)) {
+	if (!Math::is_zero_approx(sin_angle) && !v2_is_equal_approx(p_segment_dir, p_prev_dir)) {
 		length = 1.0f / sin_angle;
 		length = CLAMP(length, -3.0f, 3.0f);
 	} else {
 		bisector = p_segment_dir.orthogonal();
 	}
-	if (bisector.is_zero_approx()) {
+	if (v2_is_zero_approx(bisector)) {
 		bisector = p_segment_dir.orthogonal();
 	}
 	return bisector * length;
@@ -218,8 +277,8 @@ inline Vector2 polyline_segment_dir(const Vector2 *p_points, int p_count, int p_
 	if (p_index == p_count - 1) {
 		return p_prev_dir;
 	}
-	Vector2 dir = (p_points[p_index + 1] - p_points[p_index]).normalized();
-	if (dir.is_zero_approx()) {
+	Vector2 dir = v2_normalized(p_points[p_index + 1] - p_points[p_index]);
+	if (v2_is_zero_approx(dir)) {
 		dir = p_prev_dir;
 	}
 	return dir;
@@ -233,18 +292,18 @@ void DrawBatch::add_polyline(const Vector2 *p_points, int p_count, const Color *
 	if (p_aa) {
 		p_width = compensated_aa_width(p_width);
 	}
-	const bool loop = p_points[0].is_equal_approx(p_points[p_count - 1]);
+	const bool loop = v2_is_equal_approx(p_points[0], p_points[p_count - 1]);
 	Vector2 first_segment_dir;
 	Vector2 last_segment_dir;
 	for (int i = 1; i < p_count; ++i) {
-		first_segment_dir = (p_points[i] - p_points[i - 1]).normalized();
-		if (!first_segment_dir.is_zero_approx()) {
+		first_segment_dir = v2_normalized(p_points[i] - p_points[i - 1]);
+		if (!v2_is_zero_approx(first_segment_dir)) {
 			break;
 		}
 	}
 	for (int i = p_count - 1; i >= 1; --i) {
-		last_segment_dir = (p_points[i] - p_points[i - 1]).normalized();
-		if (!last_segment_dir.is_zero_approx()) {
+		last_segment_dir = v2_normalized(p_points[i] - p_points[i - 1]);
+		if (!v2_is_zero_approx(last_segment_dir)) {
 			break;
 		}
 	}
@@ -253,8 +312,8 @@ void DrawBatch::add_polyline(const Vector2 *p_points, int p_count, const Color *
 	const int main_count = p_aa ? (loop ? p_count * 2 : p_count * 2 + 4) : p_count * 2;
 	const int side_count = p_aa ? (loop ? p_count * 2 : p_count * 2 + 5) : 0;
 	StripBuf &mid = scratch;
-	StripBuf left;
-	StripBuf right;
+	StripBuf &left = left_scratch;
+	StripBuf &right = right_scratch;
 	mid.pts.assign(main_count, Vector2());
 	mid.cols.assign(main_count, Color());
 	if (p_aa) {
@@ -372,36 +431,92 @@ void build_band_strip_raw(const Vector2 *p_points, int count, real_t p_half, boo
 	}
 	r_strip.pts.resize(count * 2);
 	r_strip.uvs.resize(count * 2);
-	PackedFloat32Array walked;
-	walked.resize(count);
 	double total = 0.0;
-	for (int i = 0; i < count; ++i) {
-		if (i > 0) {
-			total += p_points[i - 1].distance_to(p_points[i]);
+	if (p_u < 0.0) {
+		r_strip.walked.resize(count);
+		for (int i = 0; i < count; ++i) {
+			if (i > 0) {
+				total += v2_distance_to(p_points[i - 1], p_points[i]);
+			}
+			r_strip.walked[i] = (float)total;
 		}
-		walked[i] = (float)total;
 	}
 	for (int i = 0; i < count; ++i) {
 		const Vector2 prev = p_closed ? p_points[(i - 1 + count) % count] : p_points[MAX(i - 1, 0)];
 		const Vector2 next = p_closed ? p_points[(i + 1) % count] : p_points[MIN(i + 1, count - 1)];
-		const Vector2 tangent = (next - prev).normalized();
+		const Vector2 tangent = v2_normalized(next - prev);
 		Vector2 normal = Vector2(-tangent.y, tangent.x);
 		real_t miter = 1.0;
 		if (i > 0 && i < count - 1) {
-			const Vector2 incoming = (p_points[i] - p_points[i - 1]).normalized();
-			const Vector2 outgoing = (p_points[i + 1] - p_points[i]).normalized();
+			const Vector2 incoming = v2_normalized(p_points[i] - p_points[i - 1]);
+			const Vector2 outgoing = v2_normalized(p_points[i + 1] - p_points[i]);
 			const Vector2 average = Vector2(-(incoming.y + outgoing.y), incoming.x + outgoing.x);
-			if (average.length_squared() > 0.0001) {
-				normal = average.normalized();
-				miter = (real_t)CLAMP(1.0 / MAX(0.4, (double)normal.dot(Vector2(-outgoing.y, outgoing.x))), 1.0, 1.8);
+			if (v2_length_squared(average) > 0.0001) {
+				normal = v2_normalized(average);
+				miter = (real_t)CLAMP(1.0 / MAX(0.4, (double)v2_dot(normal, Vector2(-outgoing.y, outgoing.x))), 1.0, 1.8);
 			}
 		}
 		const Vector2 offset = normal * p_half * miter;
 		r_strip.pts[i * 2] = p_points[i] + offset;
 		r_strip.pts[i * 2 + 1] = p_points[i] - offset;
-		const double u = p_u >= 0.0 ? (double)p_u : (total > 0.0 ? (double)walked[i] / total : 0.0);
+		const double u = p_u >= 0.0 ? (double)p_u : (total > 0.0 ? (double)r_strip.walked[i] / total : 0.0);
 		r_strip.uvs[i * 2] = Vector2((real_t)u, p_v_plus);
 		r_strip.uvs[i * 2 + 1] = Vector2((real_t)u, p_v_minus);
+	}
+}
+
+// 同一组点同时展开两条等宽条带（音符色芯 + 白边）：切线/法线/miter 只算一次，
+// 每个条带的顶点公式和 build_band_strip_raw 逐位相同。
+void build_two_band_strips_raw(const Vector2 *p_points, int count,
+		real_t p_half_a, real_t p_v_plus_a, real_t p_v_minus_a, real_t p_u_a, StripBuf &r_a,
+		real_t p_half_b, real_t p_v_plus_b, real_t p_v_minus_b, real_t p_u_b, StripBuf &r_b) {
+	if (count < 2) {
+		return;
+	}
+	r_a.pts.resize(count * 2);
+	r_a.uvs.resize(count * 2);
+	r_b.pts.resize(count * 2);
+	r_b.uvs.resize(count * 2);
+	double total = 0.0;
+	if (p_u_a < 0.0 || p_u_b < 0.0) {
+		r_a.walked.resize(count);
+		for (int i = 0; i < count; ++i) {
+			if (i > 0) {
+				total += v2_distance_to(p_points[i - 1], p_points[i]);
+			}
+			r_a.walked[i] = (float)total;
+		}
+	}
+	for (int i = 0; i < count; ++i) {
+		const Vector2 prev = p_points[MAX(i - 1, 0)];
+		const Vector2 next = p_points[MIN(i + 1, count - 1)];
+		const Vector2 tangent = v2_normalized(next - prev);
+		Vector2 normal = Vector2(-tangent.y, tangent.x);
+		real_t miter = 1.0;
+		if (i > 0 && i < count - 1) {
+			const Vector2 incoming = v2_normalized(p_points[i] - p_points[i - 1]);
+			const Vector2 outgoing = v2_normalized(p_points[i + 1] - p_points[i]);
+			const Vector2 average = Vector2(-(incoming.y + outgoing.y), incoming.x + outgoing.x);
+			if (v2_length_squared(average) > 0.0001) {
+				normal = v2_normalized(average);
+				miter = (real_t)CLAMP(1.0 / MAX(0.4, (double)v2_dot(normal, Vector2(-outgoing.y, outgoing.x))), 1.0, 1.8);
+			}
+		}
+		const Vector2 point = p_points[i];
+		const Vector2 offset_a = normal * p_half_a * miter;
+		r_a.pts[i * 2] = point + offset_a;
+		r_a.pts[i * 2 + 1] = point - offset_a;
+		const Vector2 offset_b = normal * p_half_b * miter;
+		r_b.pts[i * 2] = point + offset_b;
+		r_b.pts[i * 2 + 1] = point - offset_b;
+		const double u_a = p_u_a >= 0.0 ? (double)p_u_a
+				: (total > 0.0 ? (double)r_a.walked[i] / total : 0.0);
+		r_a.uvs[i * 2] = Vector2((real_t)u_a, p_v_plus_a);
+		r_a.uvs[i * 2 + 1] = Vector2((real_t)u_a, p_v_minus_a);
+		const double u_b = p_u_b >= 0.0 ? (double)p_u_b
+				: (total > 0.0 ? (double)r_a.walked[i] / total : 0.0);
+		r_b.uvs[i * 2] = Vector2((real_t)u_b, p_v_plus_b);
+		r_b.uvs[i * 2 + 1] = Vector2((real_t)u_b, p_v_minus_b);
 	}
 }
 
@@ -446,7 +561,8 @@ inline void batch_add_arc(DrawBatch &r_batch, const Vector2 &p_center, double p_
 		bool p_aa) {
 	const int count = MAX(p_count, 2);
 	const real_t delta = (real_t)CLAMP(p_end - p_start, -Math_TAU, Math_TAU);
-	std::vector<Vector2> points(count);
+	std::vector<Vector2> &points = r_batch.arc_points;
+	points.resize(count);
 	for (int i = 0; i < count; ++i) {
 		const real_t theta = ((real_t)i / (real_t)(count - 1)) * delta + (real_t)p_start;
 		points[i] = p_center + Vector2((real_t)p_radius * Math::cos(theta),
@@ -714,19 +830,12 @@ Dictionary TamakiDraw::bar_instances(const PackedVector2Array &p_boundary,
 	const Transform3D camera_inv = p_camera_transform.affine_inverse();
 	buffer.resize(p_capacity * stride);
 	float *dst = buffer.ptrw();
-	for (int i = 0; i < p_capacity * stride; ++i) {
-		dst[i] = 0.0f;
-	}
+	memset(dst, 0, (size_t)p_capacity * stride * sizeof(float));
 	int count = 0;
-	PackedVector2Array scaled;
-	scaled.resize(point_count);
 	for (int b = 0; b < bars && count < p_capacity; ++b) {
 		const double progress = p_progresses[b];
 		const Color color = p_colors[b];
 		const real_t progress_f = (real_t)progress;
-		for (int i = 0; i < point_count; ++i) {
-			scaled[i] = p_boundary[i] * progress_f;
-		}
 		bool previous_valid = false;
 		Vector2 previous;
 		for (int i = 0; i < point_count && count < p_capacity; ++i) {
@@ -734,7 +843,7 @@ Dictionary TamakiDraw::bar_instances(const PackedVector2Array &p_boundary,
 				previous_valid = false;
 				continue;
 			}
-			const Vector2 design = scaled[i];
+			const Vector2 design = p_boundary[i] * progress_f;
 			Vector2 point;
 			if (!Math::is_finite(design.x) || !Math::is_finite(design.y)) {
 				point = Vector2(INFINITY, INFINITY);
@@ -750,20 +859,22 @@ Dictionary TamakiDraw::bar_instances(const PackedVector2Array &p_boundary,
 			}
 			if (previous_valid) {
 				const Vector2 delta = point - previous;
-				const real_t length = delta.length();
+				const real_t length = v2_length(delta);
 				if (length >= 0.01f) {
-					const Transform2D xf(delta.angle(), Vector2(length + 1.0f, 3.0f), 0.0f,
-							(previous + point) * 0.5f);
-					const Vector2 c0 = xf.columns[0];
-					const Vector2 c1 = xf.columns[1];
-					const Vector2 origin = xf.columns[2];
+					// 与 Transform2D(angle, scale, skew=0, origin) 同一组公式；cos/sin 只算一次。
+					const real_t angle = Math::atan2(delta.y, delta.x);
+					const real_t cr = Math::cos(angle);
+					const real_t sr = Math::sin(angle);
+					const real_t sx = length + 1.0f;
+					const real_t sy = 3.0f;
+					const Vector2 origin = (previous + point) * 0.5f;
 					const int base = count * stride;
-					dst[base + 0] = c0.x;
-					dst[base + 1] = c1.x;
+					dst[base + 0] = cr * sx;
+					dst[base + 1] = -sr * sy;
 					dst[base + 2] = 0.0f;
 					dst[base + 3] = origin.x;
-					dst[base + 4] = c0.y;
-					dst[base + 5] = c1.y;
+					dst[base + 4] = sr * sx;
+					dst[base + 5] = cr * sy;
 					dst[base + 6] = 0.0f;
 					dst[base + 7] = origin.y;
 					dst[base + 8] = color.r;
@@ -780,6 +891,68 @@ Dictionary TamakiDraw::bar_instances(const PackedVector2Array &p_boundary,
 	out["count"] = count;
 	out["buffer"] = buffer;
 	return out;
+}
+
+
+void TamakiDraw::fill_caps(Object *p_shell, Object *p_core, const PackedVector2Array &p_pos,
+		const PackedFloat32Array &p_rad, const PackedColorArray &p_col,
+		const PackedFloat32Array &p_alpha) const {
+	MultiMesh *shell = Object::cast_to<MultiMesh>(p_shell);
+	MultiMesh *core = Object::cast_to<MultiMesh>(p_core);
+	if (shell == nullptr || core == nullptr) {
+		return;
+	}
+	const int count = MIN(p_pos.size(), MIN(p_rad.size(), MIN(p_col.size(), p_alpha.size())));
+	const int capacity = shell->get_instance_count();
+	if (capacity >= count && capacity > 0) {
+		// 一次写两个 2D Transform+Color 缓冲（布局同 bar_instances），比逐实例调用省。
+		PackedFloat32Array shell_buf;
+		PackedFloat32Array core_buf;
+		shell_buf.resize(capacity * 12);
+		core_buf.resize(capacity * 12);
+		float *sh = shell_buf.ptrw();
+		float *co = core_buf.ptrw();
+		for (int i = 0; i < count; ++i) {
+			const real_t diameter = (real_t)((double)p_rad[i] * 2.0);
+			const real_t alpha = (real_t)(double)p_alpha[i];
+			const int base = i * 12;
+			sh[base + 0] = diameter;
+			sh[base + 1] = 0.0f;
+			sh[base + 2] = 0.0f;
+			sh[base + 3] = p_pos[i].x;
+			sh[base + 4] = 0.0f;
+			sh[base + 5] = diameter;
+			sh[base + 6] = 0.0f;
+			sh[base + 7] = p_pos[i].y;
+			sh[base + 8] = 1.0f;
+			sh[base + 9] = 1.0f;
+			sh[base + 10] = 1.0f;
+			sh[base + 11] = alpha;
+			const Color c = p_col[i];
+			memcpy(co + base, sh + base, 8 * sizeof(float));
+			co[base + 8] = c.r;
+			co[base + 9] = c.g;
+			co[base + 10] = c.b;
+			co[base + 11] = alpha;
+		}
+		shell->set_buffer(shell_buf);
+		core->set_buffer(core_buf);
+		return;
+	}
+	for (int i = 0; i < count; ++i) {
+		const real_t diameter = (real_t)((double)p_rad[i] * 2.0);
+		// 等价于 Transform2D(0, Vector2(d, d), 0, pos)，直接填列省掉构造函数里的 4 次三角。
+		Transform2D xf;
+		xf.columns[0] = Vector2(diameter, (real_t)0.0);
+		xf.columns[1] = Vector2((real_t)0.0, diameter);
+		xf.columns[2] = p_pos[i];
+		const real_t alpha = (real_t)(double)p_alpha[i];
+		shell->set_instance_transform_2d(i, xf);
+		shell->set_instance_color(i, Color(1, 1, 1, alpha));
+		core->set_instance_transform_2d(i, xf);
+		const Color c = p_col[i];
+		core->set_instance_color(i, Color(c.r, c.g, c.b, alpha));
+	}
 }
 
 
@@ -867,11 +1040,15 @@ Dictionary TamakiDraw::arc_runs_layer(const PackedVector2Array &p_ring,
 		const Transform3D &p_ring_transform, const Transform3D &p_camera_transform,
 		const Projection &p_projection, const Vector2 &p_viewport_size) const {
 	const int elements = MIN(p_starts.size(), p_spans.size());
-	std::vector<Vector2> points;
-	std::vector<int32_t> offsets;
-	std::vector<int32_t> runs;
+	std::vector<Vector2> &points = arc_layer_points;
+	std::vector<int32_t> &offsets = arc_layer_offsets;
+	std::vector<int32_t> &runs = arc_layer_runs;
+	std::vector<Vector2> &run = arc_layer_run;
+	points.clear();
+	offsets.clear();
+	runs.clear();
+	run.clear();
 	offsets.push_back(0);
-	std::vector<Vector2> run;
 	const Transform3D camera_inv = p_camera_transform.affine_inverse();
 	const Vector2 center = project_world(p_ring_transform.xform(Vector3(0, 0, 0)), camera_inv,
 			p_projection, p_viewport_size);
@@ -1491,6 +1668,7 @@ Dictionary TamakiDraw::draw_batch(const Array &p_ops, double p_uv_u, double p_uv
 	DrawBatch batch;
 	batch.uv_u = (real_t)p_uv_u;
 	batch.uv_v = (real_t)p_uv_v;
+	StripBuf band_buf;
 	for (int i = 0; i < p_ops.size(); ++i) {
 		const Dictionary op = p_ops[i];
 		const String kind = String(op.get("t", String()));
@@ -1513,7 +1691,7 @@ Dictionary TamakiDraw::draw_batch(const Array &p_ops, double p_uv_u, double p_uv
 			if (points.size() < 2) {
 				continue;
 			}
-			StripBuf buf;
+			StripBuf &buf = band_buf;
 			build_band_strip(points, (real_t)(double)op.get("half", 0.0),
 					(bool)op.get("closed", false), (real_t)(double)op.get("vp", 1.0),
 					(real_t)(double)op.get("vm", 0.0), (real_t)(double)op.get("u", 0.5), buf);
@@ -1658,6 +1836,19 @@ Dictionary TamakiDraw::draw_batch(const Array &p_ops, double p_uv_u, double p_uv
 // 不再把顶点/索引数组回传 GDScript。与 draw_batch(ops) 的逐图元代码一一对应。
 struct BatchState {
 	DrawBatch batch;
+	StripBuf band_buf;
+	StripBuf band_buf2;
+	// note_layer / pops_layer 的临时数组跨帧复用，避免每帧多次堆分配。
+	std::vector<Vector2> cap_pos;
+	std::vector<real_t> cap_rad;
+	std::vector<Color> cap_col;
+	std::vector<real_t> cap_alpha;
+	std::vector<Vector2> centers;
+	std::vector<Vector2> run;
+	std::vector<Vector2> pop_scaled;
+	std::vector<Vector2> pop_centers;
+	std::vector<real_t> pop_radii;
+	std::vector<Color> pop_tints;
 };
 
 TamakiDrawBatch::TamakiDrawBatch() {
@@ -1786,7 +1977,8 @@ void TamakiDrawBatch::band_runs(const PackedVector2Array &p_points,
 		const PackedInt32Array &p_offsets, const PackedFloat64Array &p_halves,
 		const PackedColorArray &p_colors, const PackedFloat64Array &p_us,
 		const PackedFloat64Array &p_vms, const PackedFloat64Array &p_vps) {
-	DrawBatch &b = batch_state(state)->batch;
+	BatchState *s = batch_state(state);
+	DrawBatch &b = s->batch;
 	const int bands = MAX(0, p_offsets.size() - 1);
 	for (int i = 0; i < bands; ++i) {
 		const int start = CLAMP(p_offsets[i], 0, p_points.size());
@@ -1795,7 +1987,7 @@ void TamakiDrawBatch::band_runs(const PackedVector2Array &p_points,
 		if (count < 2) {
 			continue;
 		}
-		StripBuf buf;
+		StripBuf &buf = s->band_buf;
 		build_band_strip_raw(p_points.ptr() + start, count,
 				(real_t)(p_halves.is_empty() ? 1.0 : p_halves[MIN(i, p_halves.size() - 1)]), false,
 				(real_t)(p_vps.is_empty() ? 1.0 : p_vps[MIN(i, p_vps.size() - 1)]),
@@ -1813,7 +2005,8 @@ void TamakiDrawBatch::band_merged_runs(const PackedVector2Array &p_points,
 		const PackedColorArray &p_edge_colors, const PackedFloat64Array &p_glow_widths,
 		const PackedColorArray &p_glow_colors, double p_core_u, double p_core_v,
 		double p_edge_u, double p_edge_vm, double p_edge_vp) {
-	DrawBatch &b = batch_state(state)->batch;
+	BatchState *s = batch_state(state);
+	DrawBatch &b = s->batch;
 	const int runs = MAX(0, p_offsets.size() - 1);
 	for (int i = 0; i < runs; ++i) {
 		const int start = CLAMP(p_offsets[i], 0, p_points.size());
@@ -1833,7 +2026,7 @@ void TamakiDrawBatch::band_merged_runs(const PackedVector2Array &p_points,
 					: p_glow_colors[MIN(i, p_glow_colors.size() - 1)];
 			b.add_polyline(p_points.ptr() + start, count, &glow_color, 1, (real_t)glow_width, false);
 		}
-		StripBuf buf;
+		StripBuf &buf = s->band_buf;
 		build_band_strip_raw(p_points.ptr() + start, count,
 				(real_t)(p_core_halves.is_empty() ? 1.0
 						: p_core_halves[MIN(i, p_core_halves.size() - 1)]), false,
@@ -1973,27 +2166,52 @@ Dictionary TamakiDrawBatch::note_layer(const PackedVector2Array &p_ring,
 		double p_link_width, double p_cap_scale, const Dictionary &p_glyphs,
 		const Transform3D &p_ring_transform, const Transform3D &p_camera_transform,
 		const Projection &p_projection, const Vector2 &p_viewport_size) {
-	DrawBatch &b = batch_state(state)->batch;
+	BatchState *s = batch_state(state);
+	DrawBatch &b = s->batch;
 	const int count = MIN(p_starts.size(), p_spans.size());
-	std::vector<Vector2> cap_pos;
-	std::vector<real_t> cap_rad;
-	std::vector<Color> cap_col;
-	std::vector<real_t> cap_alpha;
-	std::vector<Vector2> centers;
-	std::vector<Vector2> run;
+	std::vector<Vector2> &cap_pos = s->cap_pos;
+	std::vector<real_t> &cap_rad = s->cap_rad;
+	std::vector<Color> &cap_col = s->cap_col;
+	std::vector<real_t> &cap_alpha = s->cap_alpha;
+	std::vector<Vector2> &centers = s->centers;
+	std::vector<Vector2> &run = s->run;
+	StripBuf &strip_buf = s->band_buf;
+	StripBuf &strip_buf2 = s->band_buf2;
+	cap_pos.clear();
+	cap_rad.clear();
+	cap_col.clear();
+	cap_alpha.clear();
+	centers.clear();
+	run.clear();
 	const Transform3D camera_inv = p_camera_transform.affine_inverse();
 	const Vector2 screen_center = project_world(p_ring_transform.xform(Vector3(0, 0, 0)),
 			camera_inv, p_projection, p_viewport_size);
 	const bool has_glow = p_glow > 0.01 && p_glow_mul > 0.01;
 	const double glow_width = has_glow ? p_band_width + 18.0 * p_glow_mul : 0.0;
-	const Rect2 anchor_fill_uv = p_glyphs.get("anchor_fill_uv", Rect2(0, 0, 1, 1));
-	const Vector2 anchor_fill_size = p_glyphs.get("anchor_fill_size", Vector2(0, 0));
-	const Rect2 anchor_shell_uv = p_glyphs.get("anchor_shell_uv", Rect2(0, 0, 1, 1));
-	const Vector2 anchor_shell_size = p_glyphs.get("anchor_shell_size", Vector2(0, 0));
-	const Rect2 bell_fill_uv = p_glyphs.get("bell_fill_uv", Rect2(0, 0, 1, 1));
-	const Vector2 bell_fill_size = p_glyphs.get("bell_fill_size", Vector2(0, 0));
-	const Rect2 bell_shell_uv = p_glyphs.get("bell_shell_uv", Rect2(0, 0, 1, 1));
-	const Vector2 bell_shell_size = p_glyphs.get("bell_shell_size", Vector2(0, 0));
+	// 菱形图块只在真的有 Anchor/Bell 时才从 Dictionary 取，纯 Tap 层省掉 8 次字典查询。
+	bool glyphs_ready = false;
+	Rect2 anchor_fill_uv;
+	Vector2 anchor_fill_size;
+	Rect2 anchor_shell_uv;
+	Vector2 anchor_shell_size;
+	Rect2 bell_fill_uv;
+	Vector2 bell_fill_size;
+	Rect2 bell_shell_uv;
+	Vector2 bell_shell_size;
+	const auto ensure_glyphs = [&]() {
+		if (glyphs_ready) {
+			return;
+		}
+		anchor_fill_uv = p_glyphs.get("anchor_fill_uv", Rect2(0, 0, 1, 1));
+		anchor_fill_size = p_glyphs.get("anchor_fill_size", Vector2(0, 0));
+		anchor_shell_uv = p_glyphs.get("anchor_shell_uv", Rect2(0, 0, 1, 1));
+		anchor_shell_size = p_glyphs.get("anchor_shell_size", Vector2(0, 0));
+		bell_fill_uv = p_glyphs.get("bell_fill_uv", Rect2(0, 0, 1, 1));
+		bell_fill_size = p_glyphs.get("bell_fill_size", Vector2(0, 0));
+		bell_shell_uv = p_glyphs.get("bell_shell_uv", Rect2(0, 0, 1, 1));
+		bell_shell_size = p_glyphs.get("bell_shell_size", Vector2(0, 0));
+		glyphs_ready = true;
+	};
 	const auto flush_run = [&](int p_element, int &r_longest, Vector2 &r_center) {
 		if (run.size() >= 2) {
 			if ((int)run.size() >= r_longest) {
@@ -2012,15 +2230,17 @@ Dictionary TamakiDrawBatch::note_layer(const PackedVector2Array &p_ring,
 				b.add_polyline(run.data(), (int)run.size(), &glow_color, 1,
 						(real_t)glow_width, false);
 			}
-			StripBuf buf;
-			build_band_strip_raw(run.data(), (int)run.size(), (real_t)p_core_half, false,
-					(real_t)p_white_v, (real_t)p_white_v, (real_t)p_white_u, buf);
-			buf.cols.assign(buf.pts.size(), core);
-			b.add_band(buf);
-			build_band_strip_raw(run.data(), (int)run.size(), (real_t)p_edge_half, false,
-					(real_t)p_edge_v1, (real_t)p_edge_v0, (real_t)p_edge_u, buf);
-			buf.cols.assign(buf.pts.size(), edge);
-			b.add_band(buf);
+			StripBuf &buf_core = strip_buf;
+			StripBuf &buf_edge = strip_buf2;
+			build_two_band_strips_raw(run.data(), (int)run.size(),
+					(real_t)p_core_half, (real_t)p_white_v, (real_t)p_white_v,
+					(real_t)p_white_u, buf_core,
+					(real_t)p_edge_half, (real_t)p_edge_v1, (real_t)p_edge_v0,
+					(real_t)p_edge_u, buf_edge);
+			buf_core.cols.assign(buf_core.pts.size(), core);
+			b.add_band(buf_core);
+			buf_edge.cols.assign(buf_edge.pts.size(), edge);
+			b.add_band(buf_edge);
 			cap_pos.push_back(run[0]);
 			cap_pos.push_back(run[run.size() - 1]);
 			cap_rad.push_back((real_t)(12.0 * p_cap_scale));
@@ -2084,6 +2304,7 @@ Dictionary TamakiDrawBatch::note_layer(const PackedVector2Array &p_ring,
 			cap_col.push_back(tint);
 			cap_alpha.push_back((real_t)alpha);
 			if (kind == 1 || kind == 2) {
+				ensure_glyphs();
 				const Rect2 fill_uv = kind == 1 ? anchor_fill_uv : bell_fill_uv;
 				const Vector2 fill_size = kind == 1 ? anchor_fill_size : bell_fill_size;
 				const Rect2 shell_uv = kind == 1 ? anchor_shell_uv : bell_shell_uv;
@@ -2236,7 +2457,9 @@ void TamakiDrawBatch::hold_cap_layer(const PackedVector2Array &p_a,
 		const PackedVector2Array &p_b, const PackedFloat64Array &p_fades,
 		const PackedColorArray &p_tints, const PackedByteArray &p_highlight, double p_band_w,
 		double p_outer_w, double p_ns, const Dictionary &p_atlas) {
-	DrawBatch &b = batch_state(state)->batch;
+	BatchState *s = batch_state(state);
+	DrawBatch &b = s->batch;
+	StripBuf &cap_buf = s->band_buf;
 	const int count = MIN(p_a.size(), p_b.size());
 	const Rect2 hold_uv = p_atlas.get("hold_cap", Rect2(0, 0, 1, 1));
 	const Vector2 white = p_atlas.get("white", Vector2(0.5, 0.5));
@@ -2258,7 +2481,7 @@ void TamakiDrawBatch::hold_cap_layer(const PackedVector2Array &p_a,
 		}
 		const Color cap_color(1, 1, 1, (real_t)fade);
 		const Vector2 points[2] = { a, c };
-		StripBuf buf;
+		StripBuf &buf = cap_buf;
 		build_band_strip_raw(points, 2, (real_t)(p_outer_w * 0.5), false,
 				(real_t)hold_uv.position.y, (real_t)(hold_uv.position.y + hold_uv.size.y),
 				(real_t)hold_uv.get_center().x, buf);
@@ -2288,12 +2511,13 @@ void TamakiDrawBatch::pops_layer(const PackedVector2Array &p_points,
 		const PackedFloat64Array &p_widths,
 		const PackedFloat64Array &p_caps, const PackedColorArray &p_colors,
 		double p_scale_max, double p_flash_sec) {
-	DrawBatch &b = batch_state(state)->batch;
+	BatchState *s = batch_state(state);
+	DrawBatch &b = s->batch;
 	const int pops = MAX(0, p_offsets.size() - 1);
-	std::vector<Vector2> scaled;
-	std::vector<Vector2> centers;
-	std::vector<real_t> radii;
-	std::vector<Color> tints;
+	std::vector<Vector2> &scaled = s->pop_scaled;
+	std::vector<Vector2> &centers = s->pop_centers;
+	std::vector<real_t> &radii = s->pop_radii;
+	std::vector<Color> &tints = s->pop_tints;
 	for (int i = 0; i < pops; ++i) {
 		const int start = CLAMP(p_offsets[i], 0, p_points.size());
 		const int end = CLAMP(p_offsets[i + 1], start, p_points.size());
@@ -2664,6 +2888,8 @@ void TamakiDraw::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("bar_instances", "boundary", "gaps", "progresses", "colors",
 			"capacity", "ring_transform", "camera_transform", "projection", "viewport_size"),
 			&TamakiDraw::bar_instances);
+	ClassDB::bind_method(D_METHOD("fill_caps", "shell", "core", "pos", "rad", "col", "alpha"),
+			&TamakiDraw::fill_caps);
 	ClassDB::bind_method(D_METHOD("local_points", "ring", "gaps", "locals", "ring_transform",
 			"camera_transform", "projection", "viewport_size"), &TamakiDraw::local_points);
 	ClassDB::bind_method(D_METHOD("arc_runs", "ring", "gaps", "start_deg", "span_deg", "steps",

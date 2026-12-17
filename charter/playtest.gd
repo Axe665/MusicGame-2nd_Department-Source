@@ -699,7 +699,13 @@ func _process_ready(delta: float) -> void:
 				_preview.end_shader_warmup()
 				_shader_warmup_done = true
 	var opening_end_ms: float = _timeline_start_ms - chart.offset_ms + 2000.0 * playback_rate
-	var storyboard_ready: bool = _preview == null or _preview.preload_storyboard_textures(opening_end_ms)
+	var storyboard_ready := true
+	if _preview != null:
+		# 超过等待上限后不再为 READY 层反复扫故事板：开打后的常规管线会继续分批加载。
+		if _ready_phase == "load" or Time.get_ticks_msec() < _storyboard_ready_deadline_ms:
+			storyboard_ready = _preview.preload_storyboard_textures(opening_end_ms)
+		else:
+			storyboard_ready = false
 	if _ready_phase == "load":
 		# 音频仍在准备，先保留加载画面。
 		_ready_layer.queue_redraw()
@@ -5207,6 +5213,11 @@ func _exit() -> void:
 
 
 func _exit_tree() -> void:
+	_setup_token += 1
+	if _preview != null:
+		_preview.set_suspended(true)
+	if _audio != null:
+		_audio.stop()
 	if _hitch_log != null:
 		_hitch_log.close()
 		_hitch_log = null

@@ -15,12 +15,19 @@
 #include <godot_cpp/variant/projection.hpp>
 #include <godot_cpp/variant/transform3d.hpp>
 
+#include <vector>
+
 namespace godot {
 
 class TamakiDraw : public Object {
 	GDCLASS(TamakiDraw, Object)
 
 	static TamakiDraw *singleton;
+	// arc_runs_layer 的整层临时缓冲跨帧复用（只在主线程调用）。
+	mutable std::vector<Vector2> arc_layer_points;
+	mutable std::vector<int32_t> arc_layer_offsets;
+	mutable std::vector<int32_t> arc_layer_runs;
+	mutable std::vector<Vector2> arc_layer_run;
 
 protected:
 	static void _bind_methods();
@@ -51,6 +58,11 @@ public:
 			const PackedFloat64Array &p_progresses, const PackedColorArray &p_colors,
 			int p_capacity, const Transform3D &p_ring_transform, const Transform3D &p_camera_transform,
 			const Projection &p_projection, const Vector2 &p_viewport_size) const;
+
+	// 把本帧圆头参数（位置/半径/颜色/alpha）直接写进两个 MultiMesh，省掉 GDScript 逐实例调用。
+	void fill_caps(Object *p_shell, Object *p_core, const PackedVector2Array &p_pos,
+			const PackedFloat32Array &p_rad, const PackedColorArray &p_col,
+			const PackedFloat32Array &p_alpha) const;
 
 	PackedVector2Array local_points(const PackedVector2Array &p_ring, const PackedByteArray &p_gaps,
 			const PackedVector2Array &p_locals, const Transform3D &p_ring_transform,

@@ -204,6 +204,10 @@ var mouse_screen: Vector2 = Vector2.ZERO
 var mouse_inside: bool = false
 ## AUTO 自动演示时的合成光标：有限值就盖掉真实鼠标，INF 表示用真鼠标。
 var auto_cursor: Vector2 = Vector2.INF
+## 最近一次鼠标事件/查询的本地坐标：避免每帧走 X11 同步查询（实测 ~35µs/帧）。
+var _local_mouse: Vector2 = Vector2.ZERO
+var _local_mouse_valid: bool = false
+var _auto_cursor_active: bool = false
 
 var _bg: TextureRect
 var _background_image: TextureRect
@@ -220,6 +224,10 @@ const STORYBOARD_BOARD_CACHE_LIMIT: int = 4
 const STORYBOARD_TEXTURE_BUDGET: int = 128 * 1024 * 1024
 const STORYBOARD_TEXTURE_ENTRY_LIMIT: int = 512
 const STORYBOARD_TEXTURE_GRACE_MS: int = 2000
+const STORYBOARD_DECODE_CONCURRENCY: int = 4
+const STORYBOARD_UPLOAD_BUDGET_USEC: int = 2500
+const STORYBOARD_UPLOAD_MAX: int = 8
+const STORYBOARD_ASSET_CACHE_LIMIT: int = 4096
 static var _tex_sizes: Dictionary[String, int] = {}
 static var _tex_last_used: Dictionary[String, int] = {}
 static var _tex_cache_bytes: int = 0
@@ -264,18 +272,75 @@ var _sb_additive_layer_items: Dictionary = {}
 ## 原生直绘：每层只传索引，求值/剔除/变换/贴图都在 C++。测试可关掉走回退。
 var _use_native_storyboard_draw := true
 var _sb_native_draw := false
+## 原生图集 MultiMesh 故事板：后台构建图集，默认走原生批量绘制；失败自动回退。
+var use_native_multimesh_storyboard := true
+const MM_ATLAS_MAX := 4096
+const MM_ATLAS_PAD := 2
+const MM_SHADER_BODY := """shader_type canvas_item;
+uniform sampler2D atlas_tex : filter_linear, repeat_disable;
+varying vec4 sb_uv;
+void vertex() {
+	sb_uv = INSTANCE_CUSTOM;
+}
+void fragment() {
+	// QuadMesh 的 UV.y 朝上，canvas 纹理 v=0 在上；翻转 v 才和 draw_texture 一致。
+	vec2 uv = sb_uv.xy + vec2(UV.x, 1.0 - UV.y) * sb_uv.zw;
+	vec4 t = texture(atlas_tex, uv);
+	COLOR = vec4(COLOR.rgb * t.rgb, COLOR.a * t.a);
+}
+"""
+const MM_PASS_KEYS := ["bg", "add_bg", "fg", "top", "add_fg"]
+var _mm_nodes: Dictionary = {}
+var _mm_meshes: Dictionary = {}
+var _mm_capacities: Dictionary = {}
+var _mm_indices: Dictionary = {}
+var _mm_mesh_list: Array = []
+var _mm_node_list: Array = []
+var _mm_sampler: Object = null
+var _mm_batch_supported := false
+var _mm_atlas_texture: ImageTexture = null
+var _mm_white_texture: ImageTexture = null
+var _mm_atlas_uv := PackedFloat32Array()
+var _mm_atlas_task := -1
+var _mm_atlas_build_id := 0
+var _mm_atlas_ready := false
+var _mm_atlas_failed := false
+var _mm_atlas_failure_logged := false
+## 后台图集构建结果：由 WorkerThreadPool 线程写入，主线程轮询取走。
+static var _mm_atlas_done: Dictionary = {}
+static var _mm_atlas_mutex := Mutex.new()
+static var _mm_atlas_next_id := 1
+var _mm_active := false
+var _mm_last_ms := NAN
+var _mm_last_gen := -1
+var _mm_last_view := Vector2.ZERO
+var _mm_last_scale := NAN
+var _mm_last_offset := Vector2.INF
+var _mm_last_skip_bg := false
+var _mm_last_field_w := -1.0
+var _mm_layout_view := Vector2.ZERO
+var _mm_layout_scale := NAN
+var _mm_layout_offset := Vector2.INF
+## 调试/基准统计（us）：
+var mm_update_us: int = 0
+var mm_fill_us: int = 0
+var mm_apply_us: int = 0
+var mm_legacy_draw: bool = false
 var _sb_native_paths := PackedStringArray()
+var _sb_sprite_slots := PackedInt32Array()
 var _sb_native_textures: Array = []
 var _sb_native_sizes := PackedVector2Array()
 var _sb_native_boost := PackedFloat64Array()
 var _sb_native_tex_generation := -1
+## 原生图集预取扫描的输入签名：缓存/待解码队列没变就不重复遍历 134 条路径。
+var _sb_native_prefetch_gen := -1
+var _sb_native_prefetch_pending := -1
+var _sb_native_prefetch_count := -1
+var _sb_keepalive_paths := PackedStringArray()
+var _sb_keepalive_live_ms: float = -INF
+var _sb_keepalive_show_bg: bool = true
 ## 图层名 → 该层 sprite 下标（文件顺序）。
 var _sb_layer_indices: Dictionary = {}
-## 最近一次同步到原生层/索引的故事板结构与目录；只改命令时
-## structure_version 不变，不会在这里触发全量重建。
-var _sb_synced_board: Storyboard = null
-var _sb_synced_version := -1
-var _sb_synced_dir := ""
 ## 引用文件的全路径只拼一次（以前每帧每张图都要 get_file() + 拼接）。
 var _sb_priority: PackedStringArray = PackedStringArray()
 var _sb_priority_index: int = 0
@@ -305,6 +370,15 @@ var _storyboard_fg: Control = null
 var _storyboard_top: Control = null
 ## 背景调暗层：盖住背景和 storyboard，但压在 3D 判定环下面（osu 的 Background dim）。
 var _video: VideoStreamPlayer
+## Stage 1 native media helper output (addons/tamaki_media). Drawn in the same
+## slot as _video; exactly one of the two is visible.
+var _video_helper: TextureRect = null
+var _media: Object = null
+var _media_active: bool = false
+var _media_failed_path: String = ""
+var _media_texture: ImageTexture = null
+var _media_paused: bool = true
+var _media_rate: float = 1.0
 var _viewport_container: SubViewportContainer
 var _subviewport: SubViewport
 var _world: Node3D
@@ -371,6 +445,14 @@ var _mesh_dirty: bool = true
 var _last_chart_ref: Chart = null
 var _last_video_path: String = ""
 var _video_load_failed: bool = false
+var _video_loading: bool = false
+var _suspended: bool = false
+var _video_tex_size := Vector2.ZERO
+var _video_layout_size := Vector2.ZERO
+var _video_layout_tex_size := Vector2.ZERO
+## 播放中漂移 seek 的节流（对照 RhyDive：>0.2s 漂移且距上次 seek 超过 600ms）。
+var _video_last_seek_ms: int = -1000000
+const VIDEO_SEEK_COOLDOWN_MS: int = 600
 ## 静图默认 32% 不透明度；改成全局系数后由设置推动。
 ## 谱面背景（静图/BGA）的基准不透明度。osu 里背景是实心的，暗度只由「背景明暗」控制，
 ## 所以这里不再乘一个 0.32 的基准值——那个值会让默认设置下背景几乎看不见。
@@ -650,8 +732,49 @@ var _chart_ms_value: float = 0.0
 var _group_ratio_chart: Chart = null
 var _group_ratio_version: int = -1
 var _group_ratio_value: float = 1.0
+## 分组透明度和预读窗口每帧被各层重复查询：缓存住避免重复换算。
+var _group_alpha_chart: Chart = null
+var _group_alpha_version: int = -1
+var _group_alpha_gid: int = -999
+var _group_alpha_value: float = 1.0
+var _pre_ms_chart: Chart = null
+var _pre_ms_flow: float = NAN
+var _pre_ms_value: float = 0.0
+var _pre_beats_chart: Chart = null
+var _pre_beats_beat: float = NAN
+var _pre_beats_flow: float = NAN
+var _pre_beats_value: float = 0.0
+## 轨道/特效层的按需失效状态。
+var _track_mode_prev := false
+var _track_content_prev := false
+var _track_pressed_prev := false
+var _track_particles_prev := false
+var _track_angle_cache_ok := false
+var _track_angle_mouse := Vector2(INF, INF)
+var _track_angle_view_key := ""
+var _track_angle_fit_key := ""
+var _track_angle_size := Vector2(NAN, NAN)
+var _track_angle_radius := NAN
+var _track_angle_playtest := false
+var _fx_content_prev := false
 var _last_view_key: String = ""
 var _last_fit_key: String = ""
+## 原始浮点快照：值没变时不拼格式化 key（每帧省 ~8µs）。
+var _last_view_raw_ok := false
+var _last_view_rot := NAN
+var _last_view_tx := NAN
+var _last_view_ty := NAN
+var _last_view_zoom := NAN
+var _last_view_ellipse := NAN
+var _last_view_dolly := NAN
+var _last_view_tilt_x := NAN
+var _last_view_tilt_y := NAN
+var _last_fit_raw_ok := false
+var _last_fit_zoom := NAN
+var _last_fit_ellipse := NAN
+var _last_fit_dolly := NAN
+var _last_fit_playtest := false
+var _last_fit_size := Vector2(NAN, NAN)
 var _last_mesh_key: String = ""
 var _last_mesh_usec: int = 0
 var _last_process_time: float = -9999.0
@@ -700,6 +823,12 @@ const STAR_BLUE_PALETTE: Array[Color] = [
 ]
 var _avg_radius_cache: float = 100.0
 var _avg_radius_key: String = ""
+var _avg_radius_serial: int = 0
+var _avg_radius_mesh_key: String = ""
+var _avg_radius_view_key: String = ""
+var _avg_radius_size := Vector2(NAN, NAN)
+var _avg_radius_note_version := -1
+var _avg_radius_ring_version := -1
 var _last_overlay_time: float = -9999.0
 var _render_mode: int = -1
 var _tilt: Vector2 = Vector2.ZERO
@@ -779,6 +908,7 @@ var _jline_active := false
 var _jline_color := Color(0.62, 0.64, 0.68)
 var _jline_alpha := 1.0
 var _last_jline_key := ""
+var _jline_default_applied := false
 var _ring_rotating: bool = false
 var _ring_rot_last: float = 0.0
 var _drawing_path: bool = false
@@ -786,6 +916,17 @@ var _drawing_path: bool = false
 var _path_points: Array[Vector2] = []
 ## 每帧复用的可见音符缓冲，避免 _draw_notes 每次都新建数组。
 var _visible_notes_buf: Array[Note] = []
+## _draw_notes_native 的整层输入缓冲（按帧清空复用，避免每帧 10 个 Packed 数组分配）。
+var _note_starts := PackedFloat64Array()
+var _note_spans := PackedFloat64Array()
+var _note_steps := PackedInt32Array()
+var _note_scales := PackedFloat64Array()
+var _note_kinds := PackedInt32Array()
+var _note_tints := PackedColorArray()
+var _note_alphas := PackedFloat64Array()
+var _note_link_a := PackedVector2Array()
+var _note_link_b := PackedVector2Array()
+var _note_partner_alphas := PackedFloat64Array()
 ## 扫键串里要补画判定圈的铃（_draw_notes_native 收集，原生层之后画）。
 var _sweep_bells_buf: Array[Note] = []
 ## 可见 Path 缓冲：_visible_paths 每次清空重填，_draw_paths 用完即弃。
@@ -831,6 +972,8 @@ func _ready() -> void:
 func _exit_tree() -> void:
 	if not playtest_mode:
 		Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
+	_stop_video(true)
+	_clear_storyboard_native_textures()
 
 
 ## 画质档：0 = 全开，1 = 省电（只降 3D 背景的渲染分辨率，音符永远按全画质画）。
@@ -985,6 +1128,15 @@ func freeze_ring_3d(frozen: bool) -> void:
 
 func set_suspended(suspended: bool) -> void:
 	set_process(not suspended)
+	_suspended = suspended
+	if suspended:
+		# Hidden previews must not keep decoding/uploading video or holding textures.
+		_stop_video(true)
+		if _video != null:
+			_video.visible = false
+		if _video_helper != null:
+			_video_helper.visible = false
+		_drop_storyboard_native_texture_refs()
 	if _subviewport == null:
 		return
 	if suspended:
@@ -1059,6 +1211,9 @@ func _update_storyboard_clip_rects() -> void:
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_RESIZED and is_node_ready():
 		_update_storyboard_clip_rects()
+	elif what == NOTIFICATION_WM_WINDOW_FOCUS_IN and is_node_ready():
+		_local_mouse = get_local_mouse_position()
+		_local_mouse_valid = true
 
 
 func _build_layers() -> void:
@@ -1099,6 +1254,15 @@ func _build_layers() -> void:
 	_video.volume_db = -80.0
 	add_child(_video)
 	_video.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+
+	_video_helper = TextureRect.new()
+	_video_helper.name = "VideoHelper"
+	_video_helper.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_video_helper.visible = false
+	_video_helper.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_video_helper.stretch_mode = TextureRect.STRETCH_SCALE
+	add_child(_video_helper)
+	_video_helper.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
 	_viewport_container = SubViewportContainer.new()
 	_viewport_container.name = "ViewportContainer"
@@ -1393,18 +1557,28 @@ func _process(_delta: float) -> void:
 			_set_filter_visible(false)
 	var chart := get_chart()
 	if chart == null:
+		if not _last_video_path.is_empty() or _video_loading or _video_load_failed \
+				or _media_active or _media != null or _video_visible() or _has_video():
+			_stop_video(true)
+			_refresh_background_layering()
 		_trim_storyboard_textures(Time.get_ticks_msec())
 		_update_filter_visibility(null, 0.0)
 		return
 	if follow_app and _app != null and _app.chart != _last_chart_ref:
 		_last_chart_ref = _app.chart
 		_mesh_dirty = true
-		_last_video_path = ""
-		_last_background_path = ""
-		_video_load_failed = false
 		_last_fit_key = ""
 		_last_mesh_key = ""
-	var local_mouse := auto_cursor if auto_cursor.is_finite() else get_local_mouse_position()
+	var auto_on := auto_cursor.is_finite()
+	if auto_on != _auto_cursor_active:
+		_auto_cursor_active = auto_on
+		if not auto_on:
+			_local_mouse = get_local_mouse_position()
+			_local_mouse_valid = true
+	if not _local_mouse_valid:
+		_local_mouse = get_local_mouse_position()
+		_local_mouse_valid = true
+	var local_mouse := auto_cursor if auto_on else _local_mouse
 	_update_mouse_tilt(_delta, local_mouse)
 	_update_hud_bake()
 	var track_lights_live := false
@@ -1414,6 +1588,7 @@ func _process(_delta: float) -> void:
 			_track_press_flashes.remove_at(i)
 		else:
 			track_lights_live = true
+	var prev_track_angle := _track_last_angle
 	if playtest_mode and track_glow:
 		var hover_angle := _track_cursor_angle()
 		var hover_target := 1.0 if not is_nan(hover_angle) else 0.0
@@ -1431,6 +1606,8 @@ func _process(_delta: float) -> void:
 		track_lights_live = true
 	if track_lights_live:
 		_invalidate_layers(["track"])
+	var track_angle_changed := _track_last_angle != prev_track_angle \
+		and not (is_nan(_track_last_angle) and is_nan(prev_track_angle))
 	for i in range(_pulses.size() - 1, -1, -1):
 		_pulses[i]["age"] = float(_pulses[i].get("age", 0.0)) + _delta
 		if float(_pulses[i]["age"]) > maxf(0.42, float(_pulses[i].get("fx_sec", FX_BURST_SEC))):
@@ -1538,12 +1715,28 @@ func _process(_delta: float) -> void:
 	var trail_changed := _update_cursor_trail(_delta)
 	# 场景层只在时间/几何/特效变化时重绘；鼠标移动只触发光标层。
 	# 分层后：时间/镜头变化重画所有场景层；只有特效在动时只重画特效层。
-	var scene_dirty := _playhead_redraw_pending or time_changed or view_changed or flat_dirty
+	var redraw_pending := _playhead_redraw_pending
+	var scene_dirty := redraw_pending or time_changed or view_changed or flat_dirty
 	_playhead_redraw_pending = false
 	var fx_live := not _pulses.is_empty() or not _note_pops.is_empty() \
 		or not _track_hits.is_empty()
 	if scene_dirty:
-		_invalidate_layers(OVERLAY_SCENE_LAYERS)
+		# 大部分层依赖时间推进必须重画；轨道光/特效/空层只在真有内容或
+		# 状态变化时重画（静止画面每帧省下 track 楔形重建与空层调度）。
+		for layer in OVERLAY_SCENE_LAYERS:
+			if layer == "track" or layer == "fx" or layer == "bars":
+				continue
+			if layer == "stage" and use_3d_ring and chart != null and chart.commands.is_empty():
+				continue
+			if layer == "limit" and chart != null and chart.regions.is_empty():
+				continue
+			if layer == "seek" and chart != null and not _chart_has_seek(chart):
+				continue
+			if layer == "preview" and playtest_mode:
+				continue
+			var layer_node: Control = _layer_nodes.get(layer)
+			if layer_node != null:
+				layer_node.queue_redraw()
 		# HUD 跟场景同帧重画，但只有显示值真的变了才重画：数值在变化的当帧就刷新，
 		# 静止帧不再白算两条弧和文字。连击走单独的 combo 层，仍然同帧。
 		# 试玩还会在写完 HUD 值之后自己调一次（判定发生在 _process 之后，只靠这里会晚一帧）。
@@ -1558,13 +1751,36 @@ func _process(_delta: float) -> void:
 	elif fx_live:
 		_invalidate_layers(["fx", "path"] if _path_pops_alive() else ["fx"])
 		_perf_frames += 1
+	var track_mode := playtest_mode and track_glow
+	var track_has_content := track_mode and (_track_hover_fade > 0.001 or track_pressed \
+		or not _track_hits.is_empty() or not _track_press_flashes.is_empty() \
+		or (track_particles and not _track_sparks.is_empty()))
+	var track_dirty := track_lights_live or track_angle_changed \
+		or mouse_screen != _last_mouse_screen \
+		or view_changed or mesh_changed or flat_dirty or redraw_pending \
+		or track_mode != _track_mode_prev or track_has_content != _track_content_prev \
+		or track_pressed != _track_pressed_prev or track_particles != _track_particles_prev \
+		or not _track_hits.is_empty() or not _track_press_flashes.is_empty()
+	if track_dirty:
+		_invalidate_layers(["track"])
+	_track_mode_prev = track_mode
+	_track_content_prev = track_has_content
+	_track_pressed_prev = track_pressed
+	_track_particles_prev = track_particles
+	var fx_content := fx_live or (chart != null and not chart.commands.is_empty()) or ring_edit_mode
+	if fx_content or _fx_content_prev:
+		_invalidate_layers(["fx"])
+	_fx_content_prev = fx_content
+	var sb_ms := NAN
 	if show_storyboard and _storyboard != null and (time_changed or _sb_queued_ms < -1.0e8):
 		# 故事板有自己的 2D 坐标，环的形变/镜头变化不会影响它。
-		var sb_ms := chart.timing.beat_to_chart_ms(t) - chart.offset_ms
+		sb_ms = chart.timing.beat_to_chart_ms(t) - chart.offset_ms
 		_sb_sample_interval = _storyboard_sample_interval()
 		if absf(sb_ms - _sb_queued_ms) >= maxf(0.0001, _sb_sample_interval):
 			_sb_queued_ms = sb_ms
-			_queue_storyboard_redraw()
+			if not _mm_active:
+				_queue_storyboard_redraw()
+	_update_storyboard_mm(chart, t, sb_ms)
 	if mouse_moved or time_changed or view_changed or trail_changed or not _cursor_trail.is_empty():
 		_cursor_layer.queue_redraw()
 	var render_playfield: bool = use_3d_ring and show_playfield
@@ -1599,6 +1815,9 @@ var _mesh_key_beat := NAN
 var _mesh_key_version := -1
 var _mesh_key_shape := ""
 var _mesh_key_value := ""
+var _mesh_key_from := ""
+var _mesh_key_to := ""
+var _mesh_key_p := NAN
 
 
 func _mesh_key(chart: Chart, beat: float) -> String:
@@ -1609,18 +1828,32 @@ func _mesh_key(chart: Chart, beat: float) -> String:
 	if chart == _mesh_key_chart and beat == _mesh_key_beat and chart.ring_version == _mesh_key_version 			and chart.default_shape_id == _mesh_key_shape:
 		return _mesh_key_value
 	var pair := _pair_at(chart, beat)
+	var from_id := ""
+	var to_id := ""
+	var p := 0.0
+	if not pair.is_empty():
+		var from_shape: BoundaryShape = pair.get("from")
+		var to_shape: BoundaryShape = pair.get("to")
+		from_id = from_shape.id if from_shape != null else "?"
+		to_id = to_shape.id if to_shape != null else "?"
+		p = float(pair.get("p", 0.0))
+	if _mesh_key_version == chart.ring_version and _mesh_key_shape == chart.default_shape_id \
+			and _mesh_key_from == from_id and _mesh_key_to == to_id and _mesh_key_p == p \
+			and not _mesh_key_value.is_empty():
+		_mesh_key_chart = chart
+		_mesh_key_beat = beat
+		return _mesh_key_value
 	if pair.is_empty():
 		_mesh_key_value = "%d:base:%s" % [chart.ring_version, chart.default_shape_id]
 	else:
-		var from_shape: BoundaryShape = pair.get("from")
-		var to_shape: BoundaryShape = pair.get("to")
-		var from_id := from_shape.id if from_shape != null else "?"
-		var to_id := to_shape.id if to_shape != null else "?"
-		_mesh_key_value = "%d:%s>%s:%.4f" % [chart.ring_version, from_id, to_id, float(pair.get("p", 0.0))]
+		_mesh_key_value = "%d:%s>%s:%.4f" % [chart.ring_version, from_id, to_id, p]
 	_mesh_key_chart = chart
 	_mesh_key_beat = beat
 	_mesh_key_version = chart.ring_version
 	_mesh_key_shape = chart.default_shape_id
+	_mesh_key_from = from_id
+	_mesh_key_to = to_id
+	_mesh_key_p = p
 	return _mesh_key_value
 
 
@@ -1702,21 +1935,43 @@ func _update_transform(beat: float) -> bool:
 		tilt_x = 0.0
 		tilt_y = 0.0
 		ellipse = 1.0
-	var key := "%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f" % [rotation, tilt_x, tilt_y, zoom, ellipse, dolly, _tilt.x, _tilt.y]
-	var fit_key := "%.3f|%.3f|%.3f|%d|%.0f|%.0f|%.1f" % [zoom, ellipse, dolly, 1 if playtest_mode else 0, size.x, size.y,
-		0.0]
-	var view_changed := key != _last_view_key
-	var fit_changed := fit_key != _last_fit_key
-	if not view_changed and not fit_changed:
-		return false
-	if view_changed:
-		_last_view_key = key
-		_ring_root.transform = ring_transform(rotation, tilt_x, tilt_y, zoom * PLAY_RING_SCALE, ellipse, _tilt)
-	# 取景 key 也要单独触发：换谱/拖形状后 view key 可能不变，但最大半径已变。
-	if fit_changed:
-		_last_fit_key = fit_key
-		_update_camera_fit(chart, zoom, ellipse, dolly)
-	return true
+	var view_changed := false
+	if not (_last_view_raw_ok and rotation == _last_view_rot and tilt_x == _last_view_tx \
+			and tilt_y == _last_view_ty and zoom == _last_view_zoom and ellipse == _last_view_ellipse \
+			and dolly == _last_view_dolly and _tilt.x == _last_view_tilt_x \
+			and _tilt.y == _last_view_tilt_y):
+		_last_view_raw_ok = true
+		_last_view_rot = rotation
+		_last_view_tx = tilt_x
+		_last_view_ty = tilt_y
+		_last_view_zoom = zoom
+		_last_view_ellipse = ellipse
+		_last_view_dolly = dolly
+		_last_view_tilt_x = _tilt.x
+		_last_view_tilt_y = _tilt.y
+		var key := "%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f" % [rotation, tilt_x, tilt_y, zoom, ellipse, dolly, _tilt.x, _tilt.y]
+		view_changed = key != _last_view_key
+		if view_changed:
+			_last_view_key = key
+			_ring_root.transform = ring_transform(rotation, tilt_x, tilt_y, zoom * PLAY_RING_SCALE, ellipse, _tilt)
+	var fit_changed := false
+	if not (_last_fit_raw_ok and not _last_fit_key.is_empty() and zoom == _last_fit_zoom \
+			and ellipse == _last_fit_ellipse and dolly == _last_fit_dolly \
+			and playtest_mode == _last_fit_playtest and size == _last_fit_size):
+		_last_fit_raw_ok = true
+		_last_fit_zoom = zoom
+		_last_fit_ellipse = ellipse
+		_last_fit_dolly = dolly
+		_last_fit_playtest = playtest_mode
+		_last_fit_size = size
+		var fit_key := "%.3f|%.3f|%.3f|%d|%.0f|%.0f|%.1f" % [zoom, ellipse, dolly, 1 if playtest_mode else 0, size.x, size.y,
+			0.0]
+		fit_changed = fit_key != _last_fit_key
+		# 取景 key 也要单独触发：换谱/拖形状后 view key 可能不变，但最大半径已变。
+		if fit_changed:
+			_last_fit_key = fit_key
+			_update_camera_fit(chart, zoom, ellipse, dolly)
+	return view_changed or fit_changed
 
 
 ## 谱面里最大的形状半径（舞台读数 / 相机取景共用）。
@@ -1839,12 +2094,16 @@ static func _jline_key(state: Dictionary) -> String:
 func _apply_jline(state: Dictionary) -> void:
 	_jline_active = bool(state.get("active", false))
 	if _jline_active:
+		_jline_default_applied = false
 		_jline_color = state.get("color", Color.WHITE)
 		_jline_alpha = clampf(float(state.get("alpha", 1.0)), 0.0, 1.0)
 		_ring_line_width = clampf(float(state.get("width", RING_WIDTH)), 0.5, 24.0)
 		_ring_glow_width = maxf(GLOW_WIDTH, _ring_line_width * 3.0 + float(state.get("expand", 0.0)) * 24.0)
 		_ring_material.albedo_color = Color(_jline_color.r, _jline_color.g, _jline_color.b, _jline_alpha)
 		return
+	if _jline_default_applied:
+		return
+	_jline_default_applied = true
 	_ring_line_width = RING_WIDTH
 	_ring_glow_width = GLOW_WIDTH
 	_ring_material.albedo_color = Color(0.62, 0.64, 0.68, 0.95)
@@ -2061,7 +2320,7 @@ func _update_background(chart: Chart) -> void:
 		if image != null and image.get_width() > 0 and image.get_height() > 0:
 			texture = ImageTexture.create_from_image(image)
 	_background_image.texture = texture
-	_background_image.visible = background_image_visible(texture != null, _video != null and _video.stream != null)
+	_background_image.visible = background_image_visible(texture != null, _has_video())
 	_background_image.modulate = Color(1, 1, 1, background_alpha(background_brightness))
 
 
@@ -2094,6 +2353,10 @@ func set_background_brightness(value: float) -> void:
 	for layer in [_storyboard_bg, _storyboard_add_bg, _storyboard_fg, _storyboard_top, _storyboard_add_fg]:
 		if layer != null:
 			(layer as CanvasItem).self_modulate = tint
+	# self_modulate 不会传给子节点：MultiMesh 子节点单独吃同一个系数。
+	for node in _mm_nodes.values():
+		if node != null:
+			(node as CanvasItem).self_modulate = tint
 
 
 ## 暂停时连 BGA 一起停；恢复后 _update_video 会把播放位置重新对齐。
@@ -2101,48 +2364,119 @@ func set_video_paused(value: bool) -> void:
 	video_paused = value
 	if _video != null:
 		_video.paused = value
+	if _media_active and _media != null:
+		_media_paused = value
+		_media.call("pause" if value else "play")
+
+
+## 旧 VideoStreamPlayer 路径或新 helper 路径目前是否有视频内容。
+func _has_video() -> bool:
+	return (_video != null and _video.stream != null) or _media_active
+
+
+func _video_visible() -> bool:
+	return (_video != null and _video.visible) or (_video_helper != null and _video_helper.visible)
 
 
 ## VideoStreamPlayer 4.7 没有 stretch_mode；按视频纹理尺寸给一个 cover 矩形，
 ## 和曲绘的 STRETCH_KEEP_ASPECT_COVERED 一致，避免 4:3/21:9 把 BGA 拉扁。
 func _update_video_aspect() -> void:
-	var texture := _video.get_video_texture()
-	if texture == null:
+	var control: Control = _video_helper if _media_active and _video_helper != null else _video
+	if control == null:
 		return
-	var video_size := texture.get_size()
-	if video_size.x <= 0.0 or video_size.y <= 0.0 or size.x <= 0.0 or size.y <= 0.0:
+	if _video_tex_size.x <= 0.0 or _video_tex_size.y <= 0.0:
+		if _media_active or _video == null:
+			return
+		var texture := _video.get_video_texture()
+		if texture == null:
+			return
+		var queried := texture.get_size()
+		if queried.x <= 0.0 or queried.y <= 0.0:
+			return
+		_video_tex_size = queried
+		_video_layout_size = Vector2.ZERO
+	if size.x <= 0.0 or size.y <= 0.0:
 		return
-	_video.set_anchors_and_offsets_preset(Control.PRESET_TOP_LEFT)
-	var scale := maxf(size.x / video_size.x, size.y / video_size.y)
-	var draw_size := video_size * scale
-	_video.position = (size - draw_size) * 0.5
-	_video.size = draw_size
+	if _video_layout_size == size and _video_layout_tex_size == _video_tex_size:
+		return
+	_video_layout_size = size
+	_video_layout_tex_size = _video_tex_size
+	control.set_anchors_and_offsets_preset(Control.PRESET_TOP_LEFT)
+	var scale := maxf(size.x / _video_tex_size.x, size.y / _video_tex_size.y)
+	var draw_size := _video_tex_size * scale
+	control.position = (size - draw_size) * 0.5
+	control.size = draw_size
+
+
+func _resolve_video_path(chart: Chart) -> String:
+	var path := chart.video_path
+	if path.is_empty():
+		return ""
+	if not path.begins_with("res://") and not path.begins_with("user://") and not path.is_absolute_path():
+		if _app != null and not _app.chart_path.is_empty():
+			return ChartIO.resolve_path(_app.chart_path, path)
+	return path
+
+
+## Stops playback, drops the stream/decoder and invalidates any pending async load.
+func _stop_video(clear_path: bool) -> void:
+	_video_job_token += 1
+	_video_loading = false
+	_video_tex_size = Vector2.ZERO
+	_video_layout_size = Vector2.ZERO
+	_video_layout_tex_size = Vector2.ZERO
+	_video_last_seek_ms = -1000000
+	if _video != null:
+		_video.stop()
+		_video.stream = null
+		_video.visible = false
+		_video.paused = false
+	if _media != null:
+		_media.call("stop")
+		_media = null
+	_media_active = false
+	_media_paused = true
+	_media_rate = 1.0
+	_media_texture = null
+	if _video_helper != null:
+		_video_helper.texture = null
+		_video_helper.visible = false
+	if clear_path:
+		_last_video_path = ""
+		_video_load_failed = false
+		_media_failed_path = ""
 
 
 func _update_video(chart: Chart, beat: float) -> void:
-	var path := chart.video_path
-	if path.is_empty():
-		_video_job_token += 1
-		_video.visible = false
-		_video.stream = null
-		_refresh_background_layering()
+	var resolved := _resolve_video_path(chart)
+	if resolved.is_empty():
+		if not _last_video_path.is_empty() or _video_loading or _video_load_failed \
+				or _media_active or _media != null or _video_visible() or _has_video():
+			_stop_video(true)
+			_refresh_background_layering()
 		return
-	if path != _last_video_path:
-		_last_video_path = path
+	if resolved != _last_video_path:
+		_stop_video(false)
+		_last_video_path = resolved
 		_video_load_failed = false
-		_video.stream = null
-		_video.visible = false
-		_video_job_token += 1
-		var resolved := path
-		if not path.begins_with("res://") and not path.begins_with("user://") and not path.is_absolute_path():
-			if _app != null and not _app.chart_path.is_empty():
-				resolved = ChartIO.resolve_path(_app.chart_path, path)
+		_video_loading = true
 		_start_video_load(resolved, _video_job_token)
+	elif _video != null and _video.stream == null and not _media_active \
+			and not _video_loading and not _video_load_failed:
+		_stop_video(false)
+		_video_loading = true
+		_start_video_load(resolved, _video_job_token)
+	_poll_video_helper()
 	_refresh_background_layering()
-	if _video.stream == null:
+	if _media_active:
+		_update_video_helper_playback(chart, beat)
+		return
+	if _video == null or _video.stream == null:
 		return
 	_video.modulate = Color(1, 1, 1, video_alpha(chart.video_opacity, background_brightness))
 	_update_video_aspect()
+	# 纹理 changed 回调已断开，主线程自己刷新视频矩形；内容仍由同一 RID 更新。
+	_video.queue_redraw()
 	if not is_equal_approx(_video.speed_scale, playback_rate):
 		_video.speed_scale = maxf(0.1, playback_rate)
 	if video_paused:
@@ -2156,11 +2490,82 @@ func _update_video(chart: Chart, beat: float) -> void:
 		_video.paused = true
 		if absf(_video.stream_position - seconds) > 0.05:
 			_video.stream_position = seconds
+			_video_last_seek_ms = Time.get_ticks_msec()
 	elif _video.paused:
 		_video.paused = false
 		_video.stream_position = seconds
-	elif absf(_video.stream_position - seconds) > 0.20:
+		_video_last_seek_ms = Time.get_ticks_msec()
+	elif absf(_video.stream_position - seconds) > 0.20 \
+			and Time.get_ticks_msec() - _video_last_seek_ms >= VIDEO_SEEK_COOLDOWN_MS:
 		_video.stream_position = seconds
+		_video_last_seek_ms = Time.get_ticks_msec()
+
+
+## Feeds frames from the tamaki_media helper ring into _video_helper. On helper
+## failure it marks the path so the next load falls back to gdffmpeg/transcode.
+func _poll_video_helper() -> void:
+	if not _media_active or _media == null:
+		return
+	var alive: bool = _media.call("is_alive")
+	if not alive or bool(_media.call("has_error")):
+		var failed_path := _last_video_path
+		_stop_video(false)
+		_media_failed_path = failed_path
+		_video_load_failed = false
+		_video_loading = true
+		if not failed_path.is_empty() and not _suspended:
+			_start_video_load(failed_path, _video_job_token)
+		return
+	var img: Image = _media.call("poll_frame")
+	if img != null and img.get_width() > 0 and img.get_height() > 0:
+		if _video_helper == null:
+			return
+		var frame_size := Vector2(float(img.get_width()), float(img.get_height()))
+		if _media_texture == null or _media_texture.get_size() != frame_size:
+			_media_texture = ImageTexture.create_from_image(img)
+			_video_helper.texture = _media_texture
+			_video_tex_size = frame_size
+			_video_layout_size = Vector2.ZERO
+			_video_layout_tex_size = Vector2.ZERO
+		else:
+			_media_texture.update(img)
+		_video_helper.visible = true
+
+
+func _update_video_helper_playback(chart: Chart, beat: float) -> void:
+	if _media == null or _video_helper == null:
+		return
+	_video_helper.modulate = Color(1, 1, 1, video_alpha(chart.video_opacity, background_brightness))
+	_update_video_aspect()
+	var want_rate := maxf(0.1, playback_rate)
+	if not is_equal_approx(_media_rate, want_rate):
+		_media_rate = want_rate
+		_media.call("set_rate", want_rate)
+	if video_paused:
+		if not _media_paused:
+			_media_paused = true
+			_media.call("pause")
+		return
+	var ms := chart.timing.beat_to_chart_ms(beat) - chart.offset_ms + chart.video_offset_ms
+	var seconds := maxf(0.0, ms / 1000.0)
+	var pos := float(int(_media.call("get_position_ms"))) / 1000.0
+	if not playing:
+		if not _media_paused:
+			_media_paused = true
+			_media.call("pause")
+			pos = float(int(_media.call("get_position_ms"))) / 1000.0
+		if absf(pos - seconds) > 0.05:
+			_media.call("seek_ms", int(round(seconds * 1000.0)))
+			_video_last_seek_ms = Time.get_ticks_msec()
+	elif _media_paused:
+		_media_paused = false
+		_media.call("play")
+		_media.call("seek_ms", int(round(seconds * 1000.0)))
+		_video_last_seek_ms = Time.get_ticks_msec()
+	elif absf(pos - seconds) > 0.20 \
+			and Time.get_ticks_msec() - _video_last_seek_ms >= VIDEO_SEEK_COOLDOWN_MS:
+		_media.call("seek_ms", int(round(seconds * 1000.0)))
+		_video_last_seek_ms = Time.get_ticks_msec()
 
 
 ## 有 BGA 时不叠加谱面背景图：两张背景一起画既脏又浪费。
@@ -2174,46 +2579,127 @@ func _refresh_background_layering() -> void:
 		_bg.modulate = Color(0.0, 0.0, 0.0, 1.0) if sb_active else Color.WHITE
 	# 和 lazer 的 Storyboard.ReplacesBackground 一致：storyboard 的 Background 层里有谱面背景图时，
 	# 静态背景层要关掉——否则故事板想做的「黑屏 / 淡入」永远被一张不漏的底图垫住。
-	if sb_active and _storyboard_replaces_background and show_storyboard_background:
-		_background_image.visible = false
-		return
-	_background_image.visible = background_image_visible(_background_image.texture != null, _video.stream != null)
+	if _background_image != null:
+		# 谱面背景图始终垫在故事板下面（stable 行为）：即使 storyboard 的 Background
+		# 层引用了同一张图也不能隐藏，否则那张图淡入前或被设为透明时整屏会黑。
+		_background_image.visible = background_image_visible(_background_image.texture != null,
+			_has_video())
 
 
 ## 优先直接解码（gdffmpeg）：mp4 / webm 等不再转码；解码库缺失才退回转码缓存。
 func _start_video_load(resolved: String, token: int) -> void:
+	if token != _video_job_token or _suspended:
+		return
+	if resolved != _media_failed_path and _attach_video_helper(resolved, token):
+		return
 	var direct := ChartIO.video_stream_from_path(resolved)
 	if direct != null:
-		_attach_video(direct)
+		_attach_video(direct, token)
 		return
 	if MediaIO.is_native_video(resolved):
+		_video_loading = false
 		_video_load_failed = true
 		notice.emit("视频无法解码：%s" % resolved.get_file(), "warning")
 		return
 	if FileAccess.file_exists(MediaIO.video_cache_path(resolved)):
-		_attach_video(ChartIO.video_stream_from_path(MediaIO.video_cache_path(resolved)))
+		_attach_video(ChartIO.video_stream_from_path(MediaIO.video_cache_path(resolved)), token)
 		return
 	var tree := get_tree()
 	if tree == null:
+		_video_loading = false
 		return
 	notice.emit("没有直接解码库，后台转码中（不阻塞编辑）：%s" % resolved.get_file(), "info")
 	var result := await MediaIO.prepare_video_async(resolved, tree)
-	if token != _video_job_token or not is_inside_tree():
+	if token != _video_job_token or not is_inside_tree() or _suspended:
 		return
 	if result.is_empty():
+		_video_loading = false
 		_video_load_failed = true
 		notice.emit("视频不可用：%s" % MediaIO.last_error, "warning")
 		return
-	_attach_video(ChartIO.video_stream_from_path(result))
+	_attach_video(ChartIO.video_stream_from_path(result), token)
 
 
-func _attach_video(stream: VideoStream) -> void:
+## 第一阶段原生媒体 helper；打开失败/扩展缺失时返回 false 走原 gdffmpeg 路径。
+func _attach_video_helper(resolved: String, token: int) -> bool:
+	if not MediaIO.media_helper_available():
+		return false
+	var media: Object = ClassDB.instantiate("TamakiMedia")
+	if media == null:
+		return false
+	var helper_path := resolved
+	if helper_path.begins_with("user://") or helper_path.begins_with("res://"):
+		helper_path = ProjectSettings.globalize_path(helper_path)
+	var ok: bool = media.call("open", helper_path, false)
+	if not ok:
+		var err := String(media.call("get_error"))
+		media.call("stop")
+		_media_failed_path = resolved
+		if not err.is_empty():
+			print_verbose("tamaki_media fallback %s: %s" % [resolved.get_file(), err])
+		return false
+	if token != _video_job_token or _suspended:
+		media.call("stop")
+		return true
+	_media = media
+	_media_active = true
+	_media_failed_path = ""
+	_media_texture = null
+	_media_paused = true
+	_media_rate = maxf(0.1, playback_rate)
+	media.call("set_rate", _media_rate)
+	media.call("pause")
+	_video_loading = false
+	_video_tex_size = Vector2(float(int(media.call("get_width"))), float(int(media.call("get_height"))))
+	_video_layout_size = Vector2.ZERO
+	_video_layout_tex_size = Vector2.ZERO
+	if _video != null:
+		_video.stop()
+		_video.stream = null
+		_video.visible = false
+		_video.paused = false
+	if _video_helper != null:
+		_video_helper.texture = null
+		_video_helper.visible = true
+	_refresh_background_layering()
+	return true
+
+
+## Godot 4.7 的 VideoStreamPlayer 会监听纹理 changed；FFmpeg 插件的 Texture2DRD
+## 在渲染线程换 RID 时触发这个信号，queue_redraw/update_minimum_size 就会从错误线程调用。
+## 我们自己每帧在主线程 queue_redraw，断掉该回调，视频内容仍按同一 RID 原地更新。
+func _detach_video_texture_signal() -> void:
+	if _video == null:
+		return
+	var texture := _video.get_video_texture()
+	if texture == null:
+		return
+	for connection in texture.changed.get_connections():
+		var callback: Callable = connection.get("callable", Callable())
+		if callback.is_valid() and callback.get_object() == _video:
+			texture.changed.disconnect(callback)
+
+
+func _attach_video(stream: VideoStream, token: int = -1) -> void:
+	if token >= 0 and token != _video_job_token:
+		return
+	_video_loading = false
+	if _suspended or _video == null:
+		return
 	if stream == null:
 		_video_load_failed = true
 		_video.visible = false
 		notice.emit("视频无法解码；保留路径，不影响编辑。", "warning")
 		return
+	_video_tex_size = Vector2.ZERO
+	_video_layout_size = Vector2.ZERO
+	_video_layout_tex_size = Vector2.ZERO
+	if _video_helper != null:
+		_video_helper.visible = false
+		_video_helper.texture = null
+	_media_texture = null
 	_video.stream = stream
+	_detach_video_texture_signal()
 	_video.visible = true
 	_video.play()
 	_video.paused = true
@@ -2300,10 +2786,7 @@ func _on_chart_changed() -> void:
 	_max_design_radius = -1.0
 	_avg_radius_key = ""
 	_mesh_dirty = true
-	_last_video_path = ""
-	_video_job_token += 1
 	video_paused = false
-	_last_background_path = ""
 	_last_fit_key = ""
 	_last_mesh_key = ""
 	_force_3d_frame = true
@@ -2382,7 +2865,11 @@ func _on_tool_changed(_tool: String) -> void:
 
 func _on_resized() -> void:
 	_last_fit_key = ""
+	_local_mouse = get_local_mouse_position()
+	_local_mouse_valid = true
 	_avg_radius_key = ""
+	_video_layout_size = Vector2.ZERO
+	_video_layout_tex_size = Vector2.ZERO
 	_render_mode = -1
 	_force_3d_frame = true
 	if _subviewport != null:
@@ -2396,6 +2883,8 @@ func _on_resized() -> void:
 
 func _on_mouse_entered() -> void:
 	mouse_inside = true
+	_local_mouse = get_local_mouse_position()
+	_local_mouse_valid = true
 	if not playtest_mode:
 		Input.set_mouse_mode(Input.MOUSE_MODE_HIDDEN)
 	_update_cursor()
@@ -2410,6 +2899,9 @@ func _on_mouse_exited() -> void:
 
 
 func _gui_input(event: InputEvent) -> void:
+	if event is InputEventMouse:
+		_local_mouse = event.position
+		_local_mouse_valid = true
 	if ring_edit_mode and event is InputEventMouseButton and event.pressed:
 		if event.button_index == MOUSE_BUTTON_WHEEL_UP:
 			ring_zoom.emit(0.02)
@@ -3119,15 +3611,37 @@ func _split_segment() -> void:
 	_mesh_dirty = true
 
 
+func _group_alpha(chart: Chart, group_id: int) -> float:
+	if chart == _group_alpha_chart and chart.version == _group_alpha_version \
+			and group_id == _group_alpha_gid:
+		return _group_alpha_value
+	_group_alpha_chart = chart
+	_group_alpha_version = chart.version
+	_group_alpha_gid = group_id
+	_group_alpha_value = float(chart.group_alpha(group_id)) / 255.0
+	return _group_alpha_value
+
+
 func _pre_read_beats(chart: Chart, beat: float) -> float:
 	# 飞行时长换算成拍：只用于取窗口/画箭头，判定仍按毫秒。
-	return _pre_read_ms(chart, beat) / 60000.0 * chart.timing.bpm_at(beat)
+	if chart == _pre_beats_chart and beat == _pre_beats_beat and flow_scale == _pre_beats_flow:
+		return _pre_beats_value
+	_pre_beats_chart = chart
+	_pre_beats_beat = beat
+	_pre_beats_flow = flow_scale
+	_pre_beats_value = _pre_read_ms(chart, beat) / 60000.0 * chart.timing.bpm_at(beat)
+	return _pre_beats_value
 
 
 ## 音符从出现到该打的时间（毫秒）：固定 1 秒 ÷ 音符速度倍率。
 ## 不随 BPM 变——高 BPM 只代表谱面更密，不代表要读得更快。
 func _pre_read_ms(chart: Chart, _beat: float = 0.0) -> float:
-	return maxf(30.0, chart.note_fall_ms() / maxf(0.05, flow_scale))
+	if chart == _pre_ms_chart and flow_scale == _pre_ms_flow:
+		return _pre_ms_value
+	_pre_ms_chart = chart
+	_pre_ms_flow = flow_scale
+	_pre_ms_value = maxf(30.0, chart.note_fall_ms() / maxf(0.05, flow_scale))
+	return _pre_ms_value
 
 
 ## 这个音符开始从圆心飞出的拍号（毫秒反推，变 BPM 处连续）。
@@ -3253,10 +3767,17 @@ func _ensure_avg_radius(chart: Chart, beat: float) -> float:
 	if _camera != null and not _camera.is_inside_tree():
 		return _avg_radius_cache
 	var mesh_key := _mesh_key(chart, beat)
-	var average_key := "%s|%s|%.0f|%.0f|%d|%d" % [mesh_key, _last_view_key,
-		size.x, size.y, chart.note_version, chart.ring_version]
-	if average_key != _avg_radius_key:
-		_avg_radius_key = average_key
+	if _avg_radius_key.is_empty() or mesh_key != _avg_radius_mesh_key \
+			or _last_view_key != _avg_radius_view_key or size != _avg_radius_size \
+			or chart.note_version != _avg_radius_note_version \
+			or chart.ring_version != _avg_radius_ring_version:
+		_avg_radius_serial += 1
+		_avg_radius_key = str(_avg_radius_serial)
+		_avg_radius_mesh_key = mesh_key
+		_avg_radius_view_key = _last_view_key
+		_avg_radius_size = size
+		_avg_radius_note_version = chart.note_version
+		_avg_radius_ring_version = chart.ring_version
 		var center_pt := project_design(Vector2.ZERO)
 		var total := 0.0
 		var counted := 0
@@ -3274,12 +3795,13 @@ func _update_cursor() -> void:
 	var chart := get_chart()
 	if chart == null:
 		return
-	var t := get_time_beat()
-	_ensure_avg_radius(chart, t)
 	if playtest_mode:
 		# 试玩完全按鼠标屏幕位置判定（osu 式自由移动），不再反解环上角度。
+		# 平均半径每帧已在 _process 里算过，这里不再重复缓存检查。
 		cursor_valid = true
 		return
+	var t := get_time_beat()
+	_ensure_avg_radius(chart, t)
 	# 鼠标和边界几何都没变时，直接复用上一帧的 u，避免每帧 96 次反解。
 	var cache_key := "%s|%.1f|%.1f|%s" % [_mesh_key(chart, t), mouse_screen.x, mouse_screen.y, _last_view_key]
 	if cache_key == _cursor_cache_key:
@@ -3536,6 +4058,10 @@ func draw_layer(layer: String, canvas: Control) -> void:
 
 
 var _atlases := {}
+var _atlas_rev: int = 0
+var _note_setup_rev: int = -1
+var _note_setup_ns := NAN
+var _note_setup: Dictionary = {}
 var _atlas_ready := false
 var _atlas_native := -1
 var _atlas_skin_id := ""
@@ -3595,6 +4121,7 @@ func _draw_atlas() -> Dictionary:
 	_atlas_bell_key = bell_key
 	_atlases = NoteSkin.draw_atlas(skin, {"note": note_w, "path": path_w, "hold": hold_w,
 		"anchor": anchor_r, "bell": bell_r})
+	_atlas_rev += 1
 	return _atlases
 
 
@@ -3870,7 +4397,9 @@ func hitch_snapshot() -> Dictionary:
 	for i in _perf_sections.size():
 		sections.append(float(_perf_sections[i]) / float(frames) / 1000.0)
 	var video_pos := -1.0
-	if _video != null and _video.stream != null:
+	if _media_active and _media != null:
+		video_pos = float(int(_media.call("get_position_ms"))) / 1000.0
+	elif _video != null and _video.stream != null:
 		video_pos = _video.stream_position
 	var vp := get_viewport() if is_inside_tree() else null
 	var calls := 0
@@ -3886,7 +4415,7 @@ func hitch_snapshot() -> Dictionary:
 		"pipeline": _compile_snapshot(),
 		"tex_cache": _tex_cache.size(),
 		"tex_pending": _tex_pending.size(),
-		"video_visible": _video != null and _video.visible,
+		"video_visible": _video_visible(),
 		"video_pos": video_pos,
 		"storyboard": _storyboard != null,
 		"sparks": _track_sparks.size(),
@@ -3942,9 +4471,13 @@ static func bar_line_beats(timing: TimingMap, beat: float, pre: float) -> Array[
 	var result: Array[float] = []
 	if pre <= 0.0:
 		return result
-	for entry in timing.beat_lines(beat, beat + pre):
-		if bool(entry["bar_line"]):
-			result.append(float(entry["beat"]))
+	# 打包版逐拍数组：不建中间 Dictionary（每帧 query 实测 ~15µs → ~3µs）。
+	var packed := timing.beat_lines_packed(beat, beat + pre)
+	var beats: PackedFloat64Array = packed[0]
+	var flags: PackedByteArray = packed[4]
+	for i in beats.size():
+		if flags[i] != 0:
+			result.append(beats[i])
 	return result
 
 
@@ -4002,6 +4535,8 @@ func _draw_bar_lines(canvas: Control, chart: Chart, beat: float, _pre: float) ->
 ## 逐段四边形 + 着色器做 1.2px 抗锯齿，替代每条线一根 AA polyline。
 var _bar_boundary := PackedVector2Array()
 var _bar_gaps := PackedByteArray()
+var _bar_progresses := PackedFloat64Array()
+var _bar_colors := PackedColorArray()
 var _bar_boundary_key: String = ""
 var _bar_boundary_chart: Chart = null
 
@@ -4041,8 +4576,10 @@ func _update_bar_multimesh(chart: Chart, beat: float, shape_key: String) -> void
 		_bars_multi.instance_count = _bars_capacity
 	# 原生一次算完 145 点缩放/投影/Transform2D 并直接写 MultiMesh 缓冲，GDScript 只按拍算 alpha。
 	if NativeDraw.available() and _camera != null and _ring_root != null and _camera.is_inside_tree():
-		var progresses := PackedFloat64Array()
-		var colors := PackedColorArray()
+		_bar_progresses.clear()
+		_bar_colors.clear()
+		var progresses := _bar_progresses
+		var colors := _bar_colors
 		for target in bars:
 			var progress := chart.timing.approach(target, beat, pre_ms)
 			var alpha := 0.92 * smoothstep(0.0, 0.15, progress)
@@ -4163,17 +4700,19 @@ func _flush_caps() -> void:
 		return
 	var count := _cap_pos.size()
 	if _cap_capacity < count:
-		_cap_capacity = maxi(512, maxi(count, _cap_capacity * 2))
+		_cap_capacity = maxi(64, maxi(count, _cap_capacity * 2))
 		_cap_shell_multi.instance_count = _cap_capacity
 		_cap_core_multi.instance_count = _cap_capacity
-	for i in count:
-		var diameter := _cap_rad[i] * 2.0
-		var xf := Transform2D(0.0, Vector2(diameter, diameter), 0.0, _cap_pos[i])
-		_cap_shell_multi.set_instance_transform_2d(i, xf)
-		_cap_shell_multi.set_instance_color(i, Color(1, 1, 1, _cap_alpha[i]))
-		_cap_core_multi.set_instance_transform_2d(i, xf)
-		var c := _cap_col[i]
-		_cap_core_multi.set_instance_color(i, Color(c.r, c.g, c.b, _cap_alpha[i]))
+	if not NativeDraw.fill_caps(_cap_shell_multi, _cap_core_multi, _cap_pos, _cap_rad,
+			_cap_col, _cap_alpha):
+		for i in count:
+			var diameter := _cap_rad[i] * 2.0
+			var xf := Transform2D(0.0, Vector2(diameter, diameter), 0.0, _cap_pos[i])
+			_cap_shell_multi.set_instance_transform_2d(i, xf)
+			_cap_shell_multi.set_instance_color(i, Color(1, 1, 1, _cap_alpha[i]))
+			_cap_core_multi.set_instance_transform_2d(i, xf)
+			var c := _cap_col[i]
+			_cap_core_multi.set_instance_color(i, Color(c.r, c.g, c.b, _cap_alpha[i]))
 	_cap_shell_multi.visible_instance_count = count
 	_cap_core_multi.visible_instance_count = count
 	_cap_pos.resize(0)
@@ -4237,7 +4776,6 @@ func set_storyboard_visible(on: bool) -> void:
 
 ## 编辑 / 换谱后重画所有故事板层（暂停时没有 time_changed，不会自动重绘）。
 func refresh_storyboard_layers() -> void:
-	_sync_storyboard_structure()
 	# 宽屏/普通场是解析完才确定的，安全框矩形要跟着重算，否则会停在 640×480。
 	_update_storyboard_clip_rects()
 	# 换谱/解析完成时相机取景半径可能还没算过，这里补一次（和故事板开关无关）。
@@ -4255,83 +4793,95 @@ func _queue_storyboard_redraw() -> void:
 			layer.queue_redraw()
 
 
-## 原生直绘的静态索引：素材路径去重、每层 sprite 下标。换谱时建一次。
-func _build_storyboard_native_draw() -> void:
-	_sb_native_draw = false
-	_sb_native_paths = PackedStringArray()
-	_sb_native_textures = []
+## Drops GDScript texture refs and tells the native sampler to forget its RIDs.
+func _drop_storyboard_native_texture_refs() -> void:
+	var had_native := _sb_native_tex_generation >= 0
+	_sb_native_textures.clear()
 	_sb_native_sizes = PackedVector2Array()
 	_sb_native_boost = PackedFloat64Array()
 	_sb_native_tex_generation = -1
+	if _storyboard != null and had_native:
+		# Sampler skips set_textures when the version matches; bump so it clears.
+		_tex_generation += 1
+		_storyboard.set_textures([], PackedVector2Array(), PackedFloat64Array(), _tex_generation)
+
+
+## Drops texture refs and the cached per-storyboard path/slot index.
+func _clear_storyboard_native_textures() -> void:
+	_drop_storyboard_native_texture_refs()
+	_mm_reset()
+	_sb_native_prefetch_gen = -1
+	_sb_native_prefetch_pending = -1
+	_sb_native_prefetch_count = -1
+	_sb_native_paths = PackedStringArray()
+	_sb_sprite_slots = PackedInt32Array()
+	_mm_indices.clear()
+	_sb_keepalive_paths = PackedStringArray()
+	_sb_keepalive_live_ms = -INF
+
+
+## 原生直绘的静态索引：素材路径去重、每层 sprite 下标。换谱时建一次。
+func _build_storyboard_native_draw() -> void:
+	_clear_storyboard_native_textures()
+	_sb_native_draw = false
 	_sb_layer_indices.clear()
 	if _storyboard == null:
 		return
 	var refs := _storyboard.texture_paths()
 	_sb_native_paths.resize(refs.size())
+	var slots: Dictionary = {}
 	for i in refs.size():
 		_sb_native_paths[i] = _storyboard_asset_path(refs[i])
+		slots[refs[i]] = i
 	var buckets: Dictionary = {}
-	for i in _storyboard.sprites.size():
-		var layer_name: String = (_storyboard.sprites[i] as Storyboard.Sprite).layer
+	var sprites := _storyboard.sprites
+	_sb_sprite_slots.resize(sprites.size())
+	for i in sprites.size():
+		var sprite := sprites[i] as Storyboard.Sprite
+		_sb_sprite_slots[i] = int(slots.get(sprite.path, -1))
+		var layer_name: String = sprite.layer
 		if not buckets.has(layer_name):
 			buckets[layer_name] = []
 		(buckets[layer_name] as Array).append(i)
 	for layer_name in buckets:
 		_sb_layer_indices[layer_name] = PackedInt32Array(buckets[layer_name])
+	_mm_build_pass_indices()
 	_sb_native_draw = _use_native_storyboard_draw and _storyboard.has_native_draw()
 
 
-## 结构（增删/改属性/换谱）变化时在这里重建一次；绘制和贴图更新都会先调用，
-## 因此保存/拖拽后的重建从每帧的 _on_storyboard_edited 移到了真正的采样点。
-func _sync_storyboard_structure() -> void:
-	if _storyboard == null:
-		_sb_synced_board = null
-		_sb_synced_version = -1
-		_sb_synced_dir = ""
-		return
-	if _sb_synced_board == _storyboard \
-			and _sb_synced_version == _storyboard.structure_version \
-			and _sb_synced_dir == _storyboard_dir:
-		return
-	_sb_synced_board = _storyboard
-	_sb_synced_version = _storyboard.structure_version
-	_sb_synced_dir = _storyboard_dir
-	_sb_paths.clear()
-	_sb_all_textures_cached = false
-	_sb_priority_ms = INF
-	_sb_priority.clear()
-	_sb_priority_index = 0
-	_sb_priority_until = -INF
-	_sb_sample_ms = -1.0e9
-	_sb_queued_ms = -1.0e9
-	_sb_render_items = []
-	_sb_layer_items.clear()
-	_sb_additive_layer_items.clear()
-	_sb_wide_detected = _detect_wide(_storyboard)
-	var chart := get_chart()
-	_storyboard_replaces_background = _storyboard.replaces_background(
-		String(chart.metadata.get("background", "")) if chart != null else "")
-	_storyboard.warm_native()
-	_build_storyboard_native_draw()
-	_refresh_background_layering()
-	_update_storyboard_clip_rects()
-	_queue_storyboard_redraw()
-
-
-## 编辑器把正在编辑的 board 交给预览：只换引用，结构重建延迟到
-## _sync_storyboard_structure 的采样/绘制点。
-func attach_editor_storyboard(board: Storyboard, dir: String, chart: Chart) -> void:
-	var same := board == _storyboard and dir == _storyboard_dir and chart == _storyboard_chart
-	if not same:
-		_sb_synced_board = null
-		_sb_synced_version = -1
-		_sb_synced_dir = ""
-	_storyboard = board
-	_storyboard_dir = dir
-	_storyboard_chart = chart
-	_sb_waiting_dir = ""
-	_sb_sample_ms = -1.0e9
-	_sb_queued_ms = -1.0e9
+## 每个 MultiMesh pass 的 sprite 顺序：必须和 legacy 的图层循环顺序一致。
+func _mm_build_pass_indices() -> void:
+	_mm_indices.clear()
+	var defs := [
+		["bg", ["Video", "Background", "Fail", "Pass"]],
+		["add_bg", ["Video", "Background", "Fail", "Pass"]],
+		["fg", ["Foreground"]],
+		["top", ["Overlay"]],
+		["add_fg", ["Foreground", "Overlay"]],
+	]
+	for entry in defs:
+		var merged := PackedInt32Array()
+		var only_additive: bool = String(entry[0]).begins_with("add_")
+		for layer_name in entry[1]:
+			var layer_indices: PackedInt32Array = _sb_layer_indices.get(layer_name, PackedInt32Array())
+			if not only_additive:
+				merged.append_array(layer_indices)
+				continue
+			for idx in layer_indices:
+				var sprite := _storyboard.sprites[idx] as Storyboard.Sprite
+				if sprite.timeline.has("additive"):
+					merged.append(idx)
+		_mm_indices[entry[0]] = merged
+	_mm_batch_supported = false
+	_mm_sampler = null
+	if _storyboard != null and _storyboard.has_native_multimesh_batch():
+		var pass_lists: Array = []
+		for key in MM_PASS_KEYS:
+			pass_lists.append(_mm_indices.get(key, PackedInt32Array()))
+		_mm_batch_supported = _storyboard.configure_multimesh_passes(
+			pass_lists, PackedByteArray([0, 1, 0, 0, 1]))
+		if _mm_batch_supported:
+			_mm_sampler = _storyboard.native_sampler()
 
 
 ## 贴图缓存有变化时重排一次；数量是去重后的素材数，不是 sprite 数。
@@ -4339,21 +4889,36 @@ func _refresh_storyboard_native_textures() -> void:
 	if _sb_native_tex_generation == _tex_generation:
 		return
 	_sb_native_tex_generation = _tex_generation
-	_sb_native_textures.clear()
-	_sb_native_sizes.resize(_sb_native_paths.size())
-	_sb_native_boost.resize(_sb_native_paths.size())
-	for i in _sb_native_paths.size():
-		var texture: Texture2D = storyboard_texture(_sb_native_paths[i], false)
-		_sb_native_textures.append(texture)
-		_sb_native_sizes[i] = texture.get_size() if texture != null else Vector2.ZERO
-		_sb_native_boost[i] = float(_tex_boost.get(_sb_native_paths[i], 1.0))
-	_storyboard.set_textures(_sb_native_textures, _sb_native_sizes, _sb_native_boost,
-		_sb_native_tex_generation)
+	var count := _sb_native_paths.size()
+	if _sb_native_textures.size() != count:
+		_sb_native_textures.resize(count)
+		_sb_native_sizes.resize(count)
+		_sb_native_boost.resize(count)
+	var changed := false
+	for i in count:
+		var full := _sb_native_paths[i]
+		var texture: Texture2D = storyboard_texture(full, false)
+		if _sb_native_textures[i] != texture:
+			changed = true
+			_sb_native_textures[i] = texture
+		var texture_size := texture.get_size() if texture != null else Vector2.ZERO
+		if _sb_native_sizes[i] != texture_size:
+			changed = true
+			_sb_native_sizes[i] = texture_size
+		var boost := float(_tex_boost.get(full, 1.0))
+		if not is_equal_approx(_sb_native_boost[i], boost):
+			changed = true
+			_sb_native_boost[i] = boost
+	if changed and _storyboard != null:
+		_storyboard.set_textures(_sb_native_textures, _sb_native_sizes, _sb_native_boost,
+			_sb_native_tex_generation)
 
 
 ## 谱面切换时重建 storyboard 缓存。
 ## 换谱/切标签后把故事板缓存清掉并重画（否则会一直显示上一个谱的故事板层）。
 func invalidate_storyboard() -> void:
+	_stop_video(true)
+	_clear_storyboard_native_textures()
 	_storyboard_chart = null
 	_storyboard = null
 	_storyboard_dir = ""
@@ -4362,6 +4927,7 @@ func invalidate_storyboard() -> void:
 	_sb_sample_ms = -1.0e9
 	_sb_queued_ms = -1.0e9
 	_sb_priority_ms = INF
+	_sb_priority_until = -INF
 	_sb_all_textures_cached = false
 	_sb_paths.clear()
 	_sb_render_items = []
@@ -4369,9 +4935,6 @@ func invalidate_storyboard() -> void:
 	_sb_additive_layer_items.clear()
 	_sb_native_draw = false
 	_sb_layer_indices.clear()
-	_sb_synced_board = null
-	_sb_synced_version = -1
-	_sb_synced_dir = ""
 	_refresh_background_layering()
 	_update_storyboard_clip_rects()
 	# 五个故事板层都要重画：以前漏了 add_fg，切谱后加色元素会留在画面上。
@@ -4383,6 +4946,7 @@ func invalidate_storyboard() -> void:
 func _ensure_storyboard(chart: Chart) -> void:
 	if chart == _storyboard_chart:
 		return
+	_clear_storyboard_native_textures()
 	_storyboard_chart = chart
 	_storyboard = null
 	_storyboard_dir = ""
@@ -4398,11 +4962,6 @@ func _ensure_storyboard(chart: Chart) -> void:
 	_sb_paths.clear()
 	_sb_layer_items.clear()
 	_sb_additive_layer_items.clear()
-	_sb_native_draw = false
-	_sb_layer_indices.clear()
-	_sb_synced_board = null
-	_sb_synced_version = -1
-	_sb_synced_dir = ""
 	if chart == null:
 		_refresh_background_layering()
 		_queue_storyboard_redraw()
@@ -4426,6 +4985,8 @@ func _ensure_storyboard(chart: Chart) -> void:
 	_sb_wide_detected = _detect_wide(board)
 	_update_storyboard_clip_rects()
 	_storyboard_replaces_background = _storyboard.replaces_background(String(chart.metadata.get("background", "")))
+	_storyboard.warm_native()
+	_build_storyboard_native_draw()
 	_refresh_background_layering()
 
 ## READY 等待开场素材。后续素材跟着时间轴提前请求。
@@ -4443,28 +5004,47 @@ func _update_storyboard_textures(chart: Chart, beat: float, opening_end_ms: floa
 		return true
 	_finish_storyboard_parses()
 	_ensure_storyboard(chart)
-	_take_parsed_board()
-	_sync_storyboard_structure()
+	if not _sb_waiting_dir.is_empty():
+		_take_parsed_board()
 	if _storyboard == null:
 		_trim_storyboard_textures(now)
 		return _sb_waiting_dir.is_empty()
-	var ms: float = chart.timing.beat_to_chart_ms(beat) - chart.offset_ms
 	if now - _sb_keepalive_ms >= 500:
 		_sb_keepalive_ms = now
 		# CanvasItem keeps its draw commands while paused, so a visible
 		# sprite can remain on screen without touching the texture getter.
-		var hidden: Dictionary = {}
-		if not show_storyboard_background:
-			hidden["Background"] = true
-			hidden["Video"] = true
-		if _sb_native_paths.size() != _storyboard.texture_paths().size():
-			_build_storyboard_native_draw()
-		var slots := _storyboard.visible_texture_indices(ms, hidden)
-		for slot in slots:
-			if slot >= 0 and slot < _sb_native_paths.size():
-				keep_storyboard_texture(_sb_native_paths[slot], now)
+		if _sb_native_draw:
+			var live_ms: float = chart.timing.beat_to_chart_ms(beat) - chart.offset_ms
+			# Reuse the visible path list while time/layer visibility is unchanged.
+			if live_ms != _sb_keepalive_live_ms or _sb_keepalive_show_bg != show_storyboard_background:
+				_sb_keepalive_live_ms = live_ms
+				_sb_keepalive_show_bg = show_storyboard_background
+				_sb_keepalive_paths = PackedStringArray()
+				for state: Storyboard.State in _storyboard.sample_flat(live_ms).states:
+					if show_storyboard_background or state.layer not in ["Background", "Video"]:
+						_sb_keepalive_paths.append(_storyboard_asset_path(state.path))
+			for full in _sb_keepalive_paths:
+				keep_storyboard_texture(full, now)
+		else:
+			for state: Storyboard.State in _sb_render_items:
+				if show_storyboard_background or state.layer not in ["Background", "Video"]:
+					keep_storyboard_texture(_storyboard_asset_path(state.path), now)
 		for full in _sb_priority:
 			keep_storyboard_texture(full, now)
+	if use_native_multimesh_storyboard \
+			and (_tex_generation != _sb_native_prefetch_gen \
+				or _tex_pending.size() != _sb_native_prefetch_pending \
+				or _sb_native_paths.size() != _sb_native_prefetch_count):
+		# 图集需要整份故事板的全部素材；提前把没请求过的槽排进解码队列。
+		for full in _sb_native_paths:
+			if Preview3D._tex_cache.has(full) or Preview3D._tex_pending.has(full):
+				continue
+			if Preview3D._tex_pending.size() >= STORYBOARD_DECODE_CONCURRENCY:
+				break
+			request_storyboard_texture(full)
+		_sb_native_prefetch_gen = _tex_generation
+		_sb_native_prefetch_pending = _tex_pending.size()
+		_sb_native_prefetch_count = _sb_native_paths.size()
 	pump_storyboard_textures()
 	if _sb_texture_generation != _tex_generation:
 		_sb_texture_generation = _tex_generation
@@ -4475,6 +5055,7 @@ func _update_storyboard_textures(chart: Chart, beat: float, opening_end_ms: floa
 		_sb_all_textures_cached = false
 	if _sb_all_textures_cached:
 		return true
+	var ms: float = chart.timing.beat_to_chart_ms(beat) - chart.offset_ms
 	if absf(ms - _sb_priority_ms) >= Storyboard.BUCKET_MS or opening_end_ms > _sb_priority_until:
 		_sb_priority_ms = ms
 		_sb_priority.clear()
@@ -4483,32 +5064,54 @@ func _update_storyboard_textures(chart: Chart, beat: float, opening_end_ms: floa
 		_sb_priority_until = end_ms
 		var seen: Dictionary = {}
 		var has_missing_texture: bool = false
-		for sprite: Storyboard.Sprite in _storyboard.sprites:
-			if sprite.commands.is_empty():
-				continue
-			var full: String = _storyboard_asset_path(sprite.path)
-			var cached: bool = _tex_cache.has(full)
-			has_missing_texture = has_missing_texture or not cached
-			if not show_storyboard_background and sprite.layer in ["Background", "Video"]:
-				continue
-			if sprite.start_time > end_ms or sprite.end_time < ms:
-				continue
-			if cached:
-				_tex_last_used[full] = now
-				continue
-			if not seen.has(full):
-				seen[full] = true
-				_sb_priority.append(full)
+		if use_native_multimesh_storyboard and not _sb_native_paths.is_empty():
+			# 原生图集需要全部素材，按去重后的路径表检查（134 条 vs 3936 个 sprite，
+			# 一次 500ms 扫描从 ~3.4ms 降到 ~10µs）；同时刷新它们的 LRU，避免图集被逐出重建。
+			for full in _sb_native_paths:
+				if _tex_cache.has(full):
+					_tex_last_used[full] = now
+				else:
+					has_missing_texture = true
+					if not seen.has(full):
+						seen[full] = true
+						_sb_priority.append(full)
+		else:
+			var sprites := _storyboard.sprites
+			for i in sprites.size():
+				var sprite := sprites[i] as Storyboard.Sprite
+				if sprite.commands.is_empty():
+					continue
+				var full: String = _sb_sprite_full_path(i)
+				var cached: bool = _tex_cache.has(full)
+				has_missing_texture = has_missing_texture or not cached
+				if not show_storyboard_background and sprite.layer in ["Background", "Video"]:
+					continue
+				if sprite.start_time > end_ms or sprite.end_time < ms:
+					continue
+				if cached:
+					_tex_last_used[full] = now
+					continue
+				if not seen.has(full):
+					seen[full] = true
+					_sb_priority.append(full)
 		_sb_all_textures_cached = not has_missing_texture
-	while _sb_priority_index < _sb_priority.size():
-		var full: String = _sb_priority[_sb_priority_index]
-		if _tex_cache.has(full):
-			_sb_priority_index += 1
-			continue
-		for i in range(_sb_priority_index, mini(_sb_priority_index + 2, _sb_priority.size())):
-			request_storyboard_texture(_sb_priority[i])
-		return false
-	return true
+	while _sb_priority_index < _sb_priority.size() and _tex_cache.has(_sb_priority[_sb_priority_index]):
+		_sb_priority_index += 1
+	if _sb_priority_index >= _sb_priority.size():
+		return true
+	for i in range(_sb_priority_index, mini(_sb_priority_index + STORYBOARD_DECODE_CONCURRENCY, _sb_priority.size())):
+		request_storyboard_texture(_sb_priority[i])
+	return false
+
+
+func _sb_sprite_full_path(index: int) -> String:
+	if index >= 0 and index < _sb_sprite_slots.size():
+		var slot := _sb_sprite_slots[index]
+		if slot >= 0 and slot < _sb_native_paths.size():
+			return _sb_native_paths[slot]
+	if _storyboard == null or index < 0 or index >= _storyboard.sprites.size():
+		return ""
+	return _storyboard_asset_path((_storyboard.sprites[index] as Storyboard.Sprite).path)
 
 
 ## 故事板图片路径：先按相对路径找（osu 的 sb/jpReg/x.png），找不到再退回扁平文件名
@@ -4525,10 +5128,14 @@ static func storyboard_asset_path(dir: String, reference: String) -> String:
 		return cached
 	var full := dir.path_join(reference)
 	if FileAccess.file_exists(full):
+		if _sb_asset_cache.size() >= STORYBOARD_ASSET_CACHE_LIMIT:
+			_sb_asset_cache.erase(_sb_asset_cache.keys()[0])
 		_sb_asset_cache[key] = full
 		return full
 	var flat := dir.path_join(reference.get_file())
 	if FileAccess.file_exists(flat):
+		if _sb_asset_cache.size() >= STORYBOARD_ASSET_CACHE_LIMIT:
+			_sb_asset_cache.erase(_sb_asset_cache.keys()[0])
 		_sb_asset_cache[key] = flat
 		return flat
 	return full
@@ -4573,6 +5180,8 @@ static func _parse_board(dir: String) -> void:
 
 
 static func _finish_storyboard_parses() -> void:
+	if _parse_pending.is_empty():
+		return
 	for dir: String in _parse_pending.keys():
 		var job: Dictionary = _parse_pending[dir]
 		var task: int = job["task"]
@@ -4602,12 +5211,14 @@ func _take_parsed_board() -> void:
 	_storyboard = board
 	_storyboard_dir = dir
 	_sb_wide_detected = _detect_wide(board)
+	_storyboard.warm_native()
+	_build_storyboard_native_draw()
 	var chart := get_chart()
 	if chart != null:
 		_storyboard_replaces_background = _storyboard.replaces_background(String(chart.metadata.get("background", "")))
 	_refresh_background_layering()
 	_update_storyboard_clip_rects()
-	_sync_storyboard_structure()
+	_queue_storyboard_redraw()
 
 
 static func _cache_storyboard(dir: String, board: Storyboard) -> void:
@@ -4674,6 +5285,8 @@ static func _trim_storyboard_textures(now: int, byte_budget: int = STORYBOARD_TE
 		_tex_boost.erase(full)
 		_tex_cache.erase(full)
 		_tex_eviction_generation += 1
+		# Invalidate native sampler/texture arrays so evicted textures can be freed.
+		_tex_generation += 1
 		if _tex_cache_bytes <= byte_budget and _tex_cache.size() <= STORYBOARD_TEXTURE_ENTRY_LIMIT:
 			break
 
@@ -4682,19 +5295,26 @@ static func _trim_storyboard_textures(now: int, byte_budget: int = STORYBOARD_TE
 static func request_storyboard_texture(full: String) -> void:
 	if _tex_cache.has(full) or _tex_pending.has(full):
 		return
-	if _tex_pending.size() >= 2:
+	if _tex_pending.size() >= STORYBOARD_DECODE_CONCURRENCY:
 		return
 	_tex_pending[full] = WorkerThreadPool.add_task(_decode_texture.bind(full), false, "storyboard texture")
 
 
-## 限制所有消费者合计每帧只上传一张大图，解码完成的任务也占队列位置。
+## 所有消费者合计每帧按时间预算上传一批，避免开场/首帧一张一张等几秒。
 static func pump_storyboard_textures() -> void:
 	var now: int = Time.get_ticks_msec()
 	_trim_storyboard_textures(now)
+	if _tex_pending.is_empty():
+		return
 	var frame: int = Engine.get_process_frames()
 	if _tex_upload_frame == frame:
 		return
+	var start := Time.get_ticks_usec()
+	var uploads := 0
 	for full: String in _tex_pending.keys():
+		if uploads > 0 and (uploads >= STORYBOARD_UPLOAD_MAX \
+				or Time.get_ticks_usec() - start >= STORYBOARD_UPLOAD_BUDGET_USEC):
+			break
 		var task: int = _tex_pending[full]
 		if not WorkerThreadPool.is_task_completed(task):
 			continue
@@ -4708,8 +5328,8 @@ static func pump_storyboard_textures() -> void:
 		var boost: float = float(entry[1]) if image != null else 1.0
 		_cache_storyboard_texture(full, image, boost, now)
 		if image != null:
+			uploads += 1
 			_tex_upload_frame = frame
-			return
 
 
 static func _decode_texture(full: String) -> void:
@@ -4758,6 +5378,431 @@ func _storyboard_layout(view_size: Vector2) -> Dictionary:
 	var field_center := Vector2(Storyboard.FIELD_WIDTH, Storyboard.FIELD_HEIGHT) * 0.5
 	var offset := view_size * 0.5 - field_center * scale
 	return {"scale": scale, "offset": offset}
+
+
+## 加色 shader 必须先 shader_type 再 render_mode，否则 Godot 静默失效回退白图。
+static func _mm_shader_code(additive: bool) -> String:
+	return MM_SHADER_BODY.replace("shader_type canvas_item;",
+		"shader_type canvas_item;\nrender_mode blend_add;") if additive else MM_SHADER_BODY
+
+
+## ── 原生 MultiMesh 故事板（opt-in） ──────────────────────────────
+## 贴图先合成一张带复制边的图集，C++ 直接按精灵顺序填写
+## (TRANSFORM_2D + COLOR + CUSTOM_DATA 图集 UV) 缓冲；每个绘制 pass 一个
+## MultiMeshInstance2D，挂在对应故事板绘制节点下，裁剪和层序由原节点保证。
+func _mm_setup_nodes() -> void:
+	if not _mm_nodes.is_empty() or _storyboard_bg == null:
+		return
+	var hosts := {
+		"bg": _storyboard_bg, "add_bg": _storyboard_add_bg,
+		"fg": _storyboard_fg, "top": _storyboard_top, "add_fg": _storyboard_add_fg,
+	}
+	var tint := Color(background_brightness, background_brightness, background_brightness, 1.0)
+	if _mm_white_texture == null:
+		# 4x4：1x1 的 CanvasItem texture 在这条路径下会被跳过不画（实测 4.7.2）。
+		var white := Image.create_empty(4, 4, false, Image.FORMAT_RGBA8)
+		white.fill(Color.WHITE)
+		_mm_white_texture = ImageTexture.create_from_image(white)
+	for key in MM_PASS_KEYS:
+		var host: Control = hosts.get(key)
+		if host == null:
+			continue
+		var additive: bool = key.begins_with("add_")
+		var shader := Shader.new()
+		shader.code = _mm_shader_code(additive)
+		var material := ShaderMaterial.new()
+		material.shader = shader
+		var quad := QuadMesh.new()
+		quad.size = Vector2(1.0, 1.0)
+		var mm := MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_2D
+		mm.use_colors = true
+		mm.use_custom_data = true
+		mm.mesh = quad
+		mm.instance_count = 0
+		mm.visible_instance_count = 0
+		var node := MultiMeshInstance2D.new()
+		node.name = "StoryboardMultiMesh_" + key
+		node.multimesh = mm
+		node.material = material
+		# 给 CanvasItem 一张 4x4 白图：shader 自己采样图集 uniform，built-in TEXTURE 保持中性。
+		node.texture = _mm_white_texture
+		node.self_modulate = tint
+		# 先隐藏再在首次填缓冲后显示：instance_count 从 0 变非 0 时 4.7.2 不会
+		# 自动把 CanvasItem 挂进渲染列表，可见性切一次才会真正开始画。
+		node.visible = false
+		host.add_child(node)
+		_mm_nodes[key] = node
+		_mm_meshes[key] = mm
+		_mm_capacities[key] = 0
+	_mm_mesh_list.clear()
+	_mm_node_list.clear()
+	for key in MM_PASS_KEYS:
+		var list_mm := _mm_meshes.get(key) as MultiMesh
+		if list_mm != null:
+			_mm_mesh_list.append(list_mm)
+		_mm_node_list.append(_mm_nodes.get(key))
+
+
+func _mm_reset() -> void:
+	var was_active := _mm_active
+	_mm_active = false
+	_mm_batch_supported = false
+	_mm_sampler = null
+	for key in _mm_meshes:
+		var mm := _mm_meshes[key] as MultiMesh
+		if mm != null:
+			mm.visible_instance_count = 0
+	for key in _mm_nodes:
+		var node := _mm_nodes[key] as MultiMeshInstance2D
+		if node != null:
+			node.visible = false
+			(node.material as ShaderMaterial).set_shader_parameter("atlas_tex", null)
+	_mm_cancel_atlas_build()
+	_mm_atlas_texture = null
+	_mm_atlas_uv = PackedFloat32Array()
+	_mm_atlas_ready = false
+	_mm_atlas_failed = false
+	_mm_atlas_failure_logged = false
+	_mm_last_ms = NAN
+	_mm_last_gen = -1
+	_mm_last_view = Vector2.ZERO
+	_mm_last_scale = NAN
+	_mm_last_offset = Vector2.INF
+	_mm_last_skip_bg = false
+	_mm_last_field_w = -1.0
+	if was_active and is_inside_tree():
+		_queue_storyboard_redraw()
+
+
+func _mm_deactivate(restore_legacy: bool) -> void:
+	var was_active := _mm_active
+	_mm_active = false
+	for key in _mm_meshes:
+		var mm := _mm_meshes[key] as MultiMesh
+		if mm != null and mm.visible_instance_count != 0:
+			mm.visible_instance_count = 0
+	for key in _mm_nodes:
+		var node := _mm_nodes[key] as MultiMeshInstance2D
+		if node != null:
+			node.visible = false
+	_mm_last_ms = NAN
+	if restore_legacy and was_active and is_inside_tree():
+		_queue_storyboard_redraw()
+
+
+## 货架打包：按高度降序，每个图块外圈留 MM_ATLAS_PAD 像素复制边。
+static func _mm_shelf_pack(items: Array, side: int) -> Array:
+	var placements: Array = []
+	var x := 0
+	var y := 0
+	var row_h := 0
+	var pad := MM_ATLAS_PAD
+	for item in items:
+		var w: int = int(item["w"])
+		var h: int = int(item["h"])
+		var rw := w + pad * 2
+		var rh := h + pad * 2
+		if rw > side:
+			return []
+		if x + rw > side:
+			x = 0
+			y += row_h
+			row_h = 0
+		if y + rh > side:
+			return []
+		placements.append([int(item["slot"]), x, y, w, h])
+		x += rw
+		row_h = maxi(row_h, rh)
+	return placements
+
+
+## 后台线程：直接从磁盘解码整份故事板素材并合成图集，避免主线程同步 50ms+ 卡顿。
+## 结果放进 static _mm_atlas_done[build_id]，主线程只做最后的 4096² 纹理上传。
+static func _mm_build_atlas_worker(paths: PackedStringArray, build_id: int) -> void:
+	var result := {"ok": false}
+	var count := paths.size()
+	if count > 0:
+		var items: Array = []
+		var images: Dictionary = {}
+		for i in count:
+			var full := String(paths[i])
+			var img: Image = null
+			if not full.is_empty() and FileAccess.file_exists(full):
+				img = Image.load_from_file(ProjectSettings.globalize_path(full))
+			if img == null or img.is_empty():
+				continue
+			var longest := maxi(img.get_width(), img.get_height())
+			if longest > STORYBOARD_TEX_MAX:
+				var ratio := float(STORYBOARD_TEX_MAX) / float(longest)
+				img.resize(maxi(1, roundi(float(img.get_width()) * ratio)),
+					maxi(1, roundi(float(img.get_height()) * ratio)), Image.INTERPOLATE_BILINEAR)
+			if img.is_compressed():
+				img.decompress()
+			if img.get_format() != Image.FORMAT_RGBA8:
+				img.convert(Image.FORMAT_RGBA8)
+			var w := img.get_width()
+			var h := img.get_height()
+			if w <= 0 or h <= 0:
+				continue
+			items.append({"slot": i, "w": w, "h": h})
+			images[i] = img
+		if not items.is_empty():
+			items.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+				if int(a["h"]) != int(b["h"]):
+					return int(a["h"]) > int(b["h"])
+				return int(a["w"]) > int(b["w"]))
+			var side := 0
+			var placements: Array = []
+			for candidate in [1024, 2048, MM_ATLAS_MAX]:
+				placements = _mm_shelf_pack(items, candidate)
+				if not placements.is_empty():
+					side = candidate
+					break
+			if side > 0:
+				var atlas := Image.create_empty(side, side, false, Image.FORMAT_RGBA8)
+				if atlas != null and not atlas.is_empty():
+					atlas.fill(Color(0, 0, 0, 0))
+					var pad := MM_ATLAS_PAD
+					var uv := PackedFloat32Array()
+					uv.resize(count * 4)
+					for p in placements:
+						var slot: int = int(p[0])
+						var ax: int = int(p[1])
+						var ay: int = int(p[2])
+						var w: int = int(p[3])
+						var h: int = int(p[4])
+						var img: Image = images[slot]
+						var cx := ax + pad
+						var cy := ay + pad
+						atlas.blit_rect(img, Rect2i(0, 0, w, h), Vector2i(cx, cy))
+						for k in pad:
+							var top_y := cy - 1 - k
+							var bot_y := cy + h + k
+							var left_x := cx - 1 - k
+							var right_x := cx + w + k
+							atlas.blit_rect(img, Rect2i(0, 0, w, 1), Vector2i(cx, top_y))
+							atlas.blit_rect(img, Rect2i(0, h - 1, w, 1), Vector2i(cx, bot_y))
+							atlas.blit_rect(img, Rect2i(0, 0, 1, h), Vector2i(left_x, cy))
+							atlas.blit_rect(img, Rect2i(w - 1, 0, 1, h), Vector2i(right_x, cy))
+							atlas.blit_rect(img, Rect2i(0, 0, 1, 1), Vector2i(left_x, top_y))
+							atlas.blit_rect(img, Rect2i(w - 1, 0, 1, 1), Vector2i(right_x, top_y))
+							atlas.blit_rect(img, Rect2i(0, h - 1, 1, 1), Vector2i(left_x, bot_y))
+							atlas.blit_rect(img, Rect2i(w - 1, h - 1, 1, 1), Vector2i(right_x, bot_y))
+						var inv := 1.0 / float(side)
+						uv[slot * 4] = float(cx) * inv
+						uv[slot * 4 + 1] = float(cy) * inv
+						uv[slot * 4 + 2] = float(w) * inv
+						uv[slot * 4 + 3] = float(h) * inv
+					result = {"ok": true, "image": atlas, "uv": uv, "side": side}
+	_mm_atlas_mutex.lock()
+	_mm_atlas_done[build_id] = result
+	_mm_atlas_mutex.unlock()
+
+
+func _mm_cancel_atlas_build() -> void:
+	if _mm_atlas_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_mm_atlas_task)
+		_mm_atlas_task = -1
+	if _mm_atlas_build_id != 0:
+		Preview3D._mm_atlas_mutex.lock()
+		Preview3D._mm_atlas_done.erase(_mm_atlas_build_id)
+		Preview3D._mm_atlas_mutex.unlock()
+		_mm_atlas_build_id = 0
+
+
+func _mm_start_atlas_build() -> void:
+	_mm_cancel_atlas_build()
+	_mm_atlas_ready = false
+	_mm_atlas_failed = false
+	_mm_atlas_failure_logged = false
+	_mm_atlas_texture = null
+	_mm_atlas_uv = PackedFloat32Array()
+	if _sb_native_paths.is_empty():
+		_mm_atlas_failed = true
+		return
+	var id := Preview3D._mm_atlas_next_id
+	Preview3D._mm_atlas_next_id = id + 1
+	_mm_atlas_build_id = id
+	var paths := _sb_native_paths.duplicate()
+	_mm_atlas_task = WorkerThreadPool.add_task(
+		_mm_build_atlas_worker.bind(paths, id), false, "storyboard atlas build")
+
+
+## 返回 1=图集就绪，0=后台仍在构建，-1=失败。
+func _mm_poll_atlas_build() -> int:
+	if _mm_atlas_ready:
+		return 1
+	if _mm_atlas_failed:
+		return -1
+	if _mm_atlas_task < 0:
+		return 0
+	if not WorkerThreadPool.is_task_completed(_mm_atlas_task):
+		return 0
+	WorkerThreadPool.wait_for_task_completion(_mm_atlas_task)
+	_mm_atlas_task = -1
+	var id := _mm_atlas_build_id
+	_mm_atlas_build_id = 0
+	var result: Dictionary = {}
+	Preview3D._mm_atlas_mutex.lock()
+	result = Preview3D._mm_atlas_done.get(id, {})
+	Preview3D._mm_atlas_done.erase(id)
+	Preview3D._mm_atlas_mutex.unlock()
+	var image: Image = result.get("image", null) as Image
+	var uv: PackedFloat32Array = result.get("uv", PackedFloat32Array())
+	if not bool(result.get("ok", false)) or image == null or image.is_empty() or uv.is_empty() \
+			or _storyboard == null or not _storyboard.set_atlas_uv(uv, id):
+		_mm_atlas_failed = true
+		return -1
+	var texture := ImageTexture.create_from_image(image)
+	if texture == null:
+		_mm_atlas_failed = true
+		return -1
+	_mm_atlas_texture = texture
+	_mm_atlas_uv = uv
+	_mm_atlas_ready = true
+	_mm_last_ms = NAN
+	for key in _mm_nodes:
+		var node := _mm_nodes[key] as MultiMeshInstance2D
+		if node != null:
+			(node.material as ShaderMaterial).set_shader_parameter("atlas_tex", texture)
+	return 1
+
+
+func _update_storyboard_mm(chart: Chart, beat: float, sb_ms: float = NAN) -> void:
+	if not use_native_multimesh_storyboard:
+		if _mm_active:
+			_mm_deactivate(true)
+		return
+	if not show_storyboard or _storyboard == null or chart == null:
+		if _mm_active:
+			_mm_deactivate(false)
+		return
+	if _mm_nodes.is_empty():
+		_mm_setup_nodes()
+		if _mm_nodes.is_empty():
+			return
+	if not _storyboard.has_native_multimesh():
+		if _mm_active:
+			_mm_deactivate(true)
+		return
+	if _sb_native_tex_generation != _tex_generation:
+		_refresh_storyboard_native_textures()
+	var gen := _sb_native_tex_generation
+	if not _mm_atlas_ready:
+		if not _mm_atlas_failed and _mm_atlas_task < 0:
+			_mm_start_atlas_build()
+		# 后台仍在构建时继续走旧的原生 canvas 绘制，不阻塞主线程。
+		var atlas_state := _mm_poll_atlas_build()
+		if atlas_state < 0:
+			if not _mm_atlas_failure_logged:
+				_mm_atlas_failure_logged = true
+				print("[storyboard] MultiMesh atlas failed; falling back to legacy canvas")
+			if _mm_active:
+				_mm_deactivate(true)
+			return
+		if atlas_state == 0:
+			if _mm_active:
+				_mm_deactivate(true)
+			return
+	var view_size := _storyboard_bg_clip.size if _storyboard_bg_clip != null else size
+	if view_size.x <= 0.0 or view_size.y <= 0.0:
+		return
+	# 布局只跟视口尺寸走：缓存住，避免每帧建 Dictionary。
+	if view_size != _mm_layout_view:
+		_mm_layout_view = view_size
+		_mm_layout_scale = view_size.y / Storyboard.FIELD_HEIGHT
+		var field_center := Vector2(Storyboard.FIELD_WIDTH, Storyboard.FIELD_HEIGHT) * 0.5
+		_mm_layout_offset = view_size * 0.5 - field_center * _mm_layout_scale
+	var field_scale: float = _mm_layout_scale
+	var offset: Vector2 = _mm_layout_offset
+	var ms: float = sb_ms if not is_nan(sb_ms) else chart.timing.beat_to_chart_ms(beat) - chart.offset_ms
+	var skip_bg: bool = not show_storyboard_background
+	var field_w: float = Storyboard.FIELD_WIDTH_WIDE if (bool(chart.metadata.get("widescreen", false)) or _sb_wide_detected) else Storyboard.FIELD_WIDTH
+	if _mm_active and ms == _mm_last_ms and gen == _mm_last_gen \
+			and view_size == _mm_last_view and field_scale == _mm_last_scale \
+			and offset == _mm_last_offset and skip_bg == _mm_last_skip_bg \
+			and field_w == _mm_last_field_w:
+		return
+	var t0 := Time.get_ticks_usec()
+	if not _mm_active:
+		_mm_active = true
+		# 清掉旧 canvas 命令；之后这个 CanvasItem 的 _draw 什么也不画。
+		_queue_storyboard_redraw()
+	if _mm_batch_supported:
+		var res: PackedInt32Array = _mm_sampler.fill_multimeshes(_mm_mesh_list, ms,
+			field_scale, offset, view_size, skip_bg)
+		if res.is_empty():
+			_mm_deactivate(true)
+			return
+		mm_fill_us += int(res[res.size() - 2])
+		mm_apply_us += int(res[res.size() - 1])
+		for i in MM_PASS_KEYS.size():
+			if int(res[i]) > 0:
+				var node: MultiMeshInstance2D = _mm_node_list[i] as MultiMeshInstance2D
+				if node != null and not node.visible:
+					node.visible = true
+	else:
+		for key in MM_PASS_KEYS:
+			var node: MultiMeshInstance2D = _mm_nodes.get(key) as MultiMeshInstance2D
+			var mm: MultiMesh = _mm_meshes.get(key) as MultiMesh
+			if node == null or mm == null:
+				continue
+			var indices: PackedInt32Array = _mm_indices.get(key, PackedInt32Array())
+			if indices.is_empty():
+				if mm.visible_instance_count != 0:
+					mm.visible_instance_count = 0
+				continue
+			var additive: bool = key.begins_with("add_")
+			var cap: int = int(_mm_capacities.get(key, 0))
+			if cap <= 0:
+				cap = mini(indices.size(), 512)
+				if cap <= 0:
+					cap = 1
+			var done := false
+			for _attempt in 2:
+				if mm.instance_count != cap:
+					mm.visible_instance_count = 0
+					mm.instance_count = cap
+					_mm_capacities[key] = cap
+				var t_fill := Time.get_ticks_usec()
+				var fill_res: Dictionary = _storyboard.fill_multimesh(indices, ms, field_scale, offset,
+					additive, view_size, cap, skip_bg)
+				mm_fill_us += Time.get_ticks_usec() - t_fill
+				var count := int(fill_res.get("count", -1))
+				if count < 0:
+					fill_res.clear()
+					_mm_deactivate(true)
+					return
+				if bool(fill_res.get("overflow", false)):
+					var needed := int(fill_res.get("needed", cap * 2))
+					cap = maxi(needed, cap * 2)
+					if cap > indices.size():
+						cap = maxi(indices.size(), 1)
+					fill_res.clear()
+					continue
+				if count > 0:
+					var t_apply := Time.get_ticks_usec()
+					mm.buffer = fill_res.get("buffer", PackedFloat32Array())
+					mm.visible_instance_count = count
+					mm_apply_us += Time.get_ticks_usec() - t_apply
+					if not node.visible:
+						node.visible = true
+				elif mm.visible_instance_count != 0:
+					mm.visible_instance_count = 0
+				fill_res.clear()
+				done = true
+				break
+			if not done:
+				mm.visible_instance_count = 0
+	_mm_last_ms = ms
+	_mm_last_gen = gen
+	_mm_last_view = view_size
+	_mm_last_scale = field_scale
+	_mm_last_offset = offset
+	_mm_last_skip_bg = skip_bg
+	_mm_last_field_w = field_w
+	mm_update_us += Time.get_ticks_usec() - t0
 
 
 ## osu 的宽屏故事板是 854x480，普通的是 640x480；用错会让整张图右移 107 单位。
@@ -4838,10 +5883,12 @@ func draw_storyboard_additive_front(canvas: Control) -> void:
 func _draw_storyboard_layers(canvas: Control, chart: Chart, t: float, layers: Array, additive_only: bool = false) -> void:
 	if not show_storyboard:
 		return
+	if _mm_active:
+		# MultiMesh 路径：真正的绘制在子 MultiMeshInstance2D，CanvasItem 只清空旧命令。
+		return
 	_ensure_storyboard(chart)
 	if _storyboard == null:
 		return
-	_sync_storyboard_structure()
 	var skip_background := not show_storyboard_background
 	var ms := chart.timing.beat_to_chart_ms(t) - chart.offset_ms
 	var view_size := canvas.size
@@ -5158,10 +6205,24 @@ func _queue_track_poly(points: PackedVector2Array, colors: PackedColorArray) -> 
 func _track_cursor_angle() -> float:
 	if not custom_cursor_visible or not mouse_inside:
 		return NAN
+	if _track_angle_cache_ok and mouse_screen == _track_angle_mouse \
+			and _last_view_key == _track_angle_view_key \
+			and _last_fit_key == _track_angle_fit_key \
+			and size == _track_angle_size and _max_design_radius == _track_angle_radius \
+			and playtest_mode == _track_angle_playtest:
+		return _track_last_angle
 	var angle := _design_angle_at(mouse_screen, _screen_affine())
 	if is_nan(angle):
+		_track_angle_cache_ok = false
 		return NAN
 	_track_last_angle = fposmod(rad_to_deg(angle), 360.0)
+	_track_angle_cache_ok = true
+	_track_angle_mouse = mouse_screen
+	_track_angle_view_key = _last_view_key
+	_track_angle_fit_key = _last_fit_key
+	_track_angle_size = size
+	_track_angle_radius = _max_design_radius
+	_track_angle_playtest = playtest_mode
 	return _track_last_angle
 
 
@@ -7270,7 +8331,7 @@ func _draw_holds(canvas: DrawSink, chart: Chart, t: float, pre: float) -> void:
 			continue
 		var state := note_state(note.id)
 		var tint := st.tint
-		var group_mul := chart.group_alpha(note.group_id) / 255.0
+		var group_mul := _group_alpha(chart, note.group_id)
 		var fade_beats := st.end_fade
 		var fade := 1.0
 		if state == "hit":
@@ -7440,40 +8501,66 @@ func _draw_notes_native(canvas: DrawSink, chart: Chart, t: float,
 	if canvas.atlas.is_empty() or not _ring_arc_ready(chart, t):
 		return false
 	var ns := _note_scale()
-	var skin := _skin()
-	var band_width := 18.0 * ns * float(skin["scale"]) * float(skin["band"])
-	var core_half := maxf(3.0, band_width * 0.62) * 0.5
-	var edge_half := NoteSkin.band_outer(skin, band_width) * 0.5
-	var cap_scale := ns * float(skin["scale"])
-	var anchor_r := 9.0 * maxf(1.0, ns)
-	var bell_r := 9.0 * ns
-	var white := canvas.white_uv()
-	var edge_v := canvas.section_v("note_edge")
-	var edge_u := canvas.section_u("note_edge")
-	var anchor_fill := NoteSkin.diamond_fill(anchor_r * 0.40)
-	var anchor_shell := NoteSkin.diamond_shell(anchor_r)
-	var bell_fill := NoteSkin.diamond_fill(bell_r * 0.40)
-	var bell_shell := NoteSkin.diamond_shell(bell_r)
-	var glyphs := {
-		"anchor_fill_uv": canvas.atlas["tile"]["diamond_fill"],
-		"anchor_fill_size": anchor_fill.get_size(),
-		"anchor_shell_uv": canvas.atlas["tile"]["diamond_shell"],
-		"anchor_shell_size": anchor_shell.get_size(),
-		"bell_fill_uv": canvas.atlas["tile"]["diamond_fill_bell"],
-		"bell_fill_size": bell_fill.get_size(),
-		"bell_shell_uv": canvas.atlas["tile"]["diamond_shell_bell"],
-		"bell_shell_size": bell_shell.get_size(),
-	}
-	var starts := PackedFloat64Array()
-	var spans := PackedFloat64Array()
-	var steps := PackedInt32Array()
-	var scales := PackedFloat64Array()
-	var kinds := PackedInt32Array()
-	var tints := PackedColorArray()
-	var alphas := PackedFloat64Array()
-	var link_a := PackedVector2Array()
-	var link_b := PackedVector2Array()
-	var partner_alphas := PackedFloat64Array()
+	if _note_setup_rev != _atlas_rev or _note_setup_ns != ns or _note_setup.is_empty():
+		var skin := _skin()
+		var band_width := 18.0 * ns * float(skin["scale"]) * float(skin["band"])
+		var anchor_r := 9.0 * maxf(1.0, ns)
+		var bell_r := 9.0 * ns
+		var anchor_fill := NoteSkin.diamond_fill(anchor_r * 0.40)
+		var anchor_shell := NoteSkin.diamond_shell(anchor_r)
+		var bell_fill := NoteSkin.diamond_fill(bell_r * 0.40)
+		var bell_shell := NoteSkin.diamond_shell(bell_r)
+		_note_setup = {
+			"band_width": band_width,
+			"core_half": maxf(3.0, band_width * 0.62) * 0.5,
+			"edge_half": NoteSkin.band_outer(skin, band_width) * 0.5,
+			"cap_scale": ns * float(skin["scale"]),
+			"glow": float(skin["glow"]),
+			"white": canvas.white_uv(),
+			"edge_v": canvas.section_v("note_edge"),
+			"edge_u": canvas.section_u("note_edge"),
+			"glyphs": {
+				"anchor_fill_uv": canvas.atlas["tile"]["diamond_fill"],
+				"anchor_fill_size": anchor_fill.get_size(),
+				"anchor_shell_uv": canvas.atlas["tile"]["diamond_shell"],
+				"anchor_shell_size": anchor_shell.get_size(),
+				"bell_fill_uv": canvas.atlas["tile"]["diamond_fill_bell"],
+				"bell_fill_size": bell_fill.get_size(),
+				"bell_shell_uv": canvas.atlas["tile"]["diamond_shell_bell"],
+				"bell_shell_size": bell_shell.get_size(),
+			},
+		}
+		_note_setup_rev = _atlas_rev
+		_note_setup_ns = ns
+	var band_width: float = _note_setup["band_width"]
+	var core_half: float = _note_setup["core_half"]
+	var edge_half: float = _note_setup["edge_half"]
+	var cap_scale: float = _note_setup["cap_scale"]
+	var glow: float = _note_setup["glow"]
+	var white: Vector2 = _note_setup["white"]
+	var edge_v: Vector2 = _note_setup["edge_v"]
+	var edge_u: float = _note_setup["edge_u"]
+	var glyphs: Dictionary = _note_setup["glyphs"]
+	var starts := _note_starts
+	var spans := _note_spans
+	var steps := _note_steps
+	var scales := _note_scales
+	var kinds := _note_kinds
+	var tints := _note_tints
+	var alphas := _note_alphas
+	var link_a := _note_link_a
+	var link_b := _note_link_b
+	var partner_alphas := _note_partner_alphas
+	starts.clear()
+	spans.clear()
+	steps.clear()
+	scales.clear()
+	kinds.clear()
+	tints.clear()
+	alphas.clear()
+	link_a.clear()
+	link_b.clear()
+	partner_alphas.clear()
 	var current_ms := _chart_ms_at(chart, t)
 	var sweep_bells: Array[Note] = _sweep_bells_buf
 	sweep_bells.clear()
@@ -7493,7 +8580,7 @@ func _draw_notes_native(canvas: DrawSink, chart: Chart, t: float,
 		if width <= 0.05:
 			return false
 		var tint: Color = st.tint
-		var alpha: float = chart.group_alpha(note.group_id) / 255.0
+		var alpha: float = _group_alpha(chart, note.group_id)
 		var partner_alpha := 0.0
 		var la := Vector2(INF, INF)
 		var lb := Vector2(INF, INF)
@@ -7509,7 +8596,7 @@ func _draw_notes_native(canvas: DrawSink, chart: Chart, t: float,
 					var inset: Vector2 = offset.limit_length(68.0 * maxf(1.0, ns)) * 0.25
 					la = landing + inset
 					lb = partner_point - inset
-					partner_alpha = chart.group_alpha(partner.group_id) / 255.0
+					partner_alpha = _group_alpha(chart, partner.group_id)
 		starts.append(angle - width * 0.5)
 		spans.append(width)
 		steps.append(st.steps)
@@ -7524,7 +8611,7 @@ func _draw_notes_native(canvas: DrawSink, chart: Chart, t: float,
 		return false
 	var result := canvas.note_layer(_fx_table_points, _fx_table_gaps, starts, spans, steps,
 		scales, kinds, tints, alphas, link_a, link_b, partner_alphas, core_half, edge_half,
-		band_width, float(skin["glow"]), 0.35 if note_glow else 0.0, white.x, white.y,
+		band_width, glow, 0.35 if note_glow else 0.0, white.x, white.y,
 		edge_u, edge_v.x, edge_v.y, ANCHOR_LINK_WIDTH * maxf(1.0, ns), cap_scale, glyphs,
 		_ring_root.transform, _camera.get_camera_transform(),
 		_camera.get_camera_projection(), _camera.get_viewport().get_visible_rect().size)
@@ -7534,8 +8621,11 @@ func _draw_notes_native(canvas: DrawSink, chart: Chart, t: float,
 	var cap_rad: PackedFloat64Array = result["cap_rad"]
 	var cap_col: PackedColorArray = result["cap_col"]
 	var cap_alpha: PackedFloat64Array = result["cap_alpha"]
-	for i in cap_pos.size():
-		_queue_cap(cap_pos[i], cap_rad[i], cap_col[i], cap_alpha[i])
+	_cap_pos.append_array(cap_pos)
+	_cap_col.append_array(cap_col)
+	for i in cap_rad.size():
+		_cap_rad.append(cap_rad[i])
+		_cap_alpha.append(cap_alpha[i])
 	# 扫键串的铃判定圈仍在这里补画（原生层没有判定状态）。
 	for note in sweep_bells:
 		var alpha := chart.group_alpha(note.group_id) / 255.0
@@ -7567,13 +8657,14 @@ func _collect_draw_notes(chart: Chart, t: float, tail_beats: float, out: Array[N
 	var cache := _sorted_notes_cache
 	for i in range(slice.y - 1, slice.x - 1, -1):
 		var note: Note = cache[i]
-		if note.type in ["path", "hold", "seek"]:
+		var kind := note.type
+		if kind == "path" or kind == "hold" or kind == "seek":
 			continue
 		if t < _note_static(chart, note).spawn_beat or t > note.beat + tail_beats:
 			continue
-		var rank := _note_layer_rank(note.type)
 		var at := out.size()
 		if at > 0 and is_equal_approx(out[at - 1].beat, note.beat):
+			var rank := _note_layer_rank(note.type)
 			while at > 0:
 				var prev: Note = out[at - 1]
 				if not is_equal_approx(prev.beat, note.beat) or _note_layer_rank(prev.type) <= rank:
@@ -8720,6 +9811,8 @@ func _path_pops_alive() -> bool:
 
 
 func _draw_note_pops(target: Control) -> void:
+	if _note_pops.is_empty():
+		return
 	# 所有爆点攒成一份几何，一次 triangle_array 提交（顺序就是原来的叠放顺序）。
 	# 原生路径整层一次 pops_layer；Anchor/Bell 的菱形贴图仍走旧路径（纹理按半径烘）。
 	var canvas := _draw_sink("note_pops", target)
@@ -9405,7 +10498,7 @@ func _draw_editor_hud(canvas: Control, chart: Chart, t: float) -> void:
 	var start := -PI * 0.5 - PI / 6.0
 	var end := -PI * 0.5 + PI / 6.0
 	var third := (end - start) / 3.0
-	if _video != null and _video.visible:
+	if _video_visible():
 		canvas.draw_rect(Rect2(cx - radius - 24, cy - radius - 18, radius * 2.0 + 48, radius * 1.25 + 54), Color(0, 0, 0, 0.26))
 	canvas.draw_arc(Vector2(cx, cy), radius, start, end, 48, Color(0, 0, 0, 0.55), 30.0, false)
 	for i in 3:
