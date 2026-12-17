@@ -250,8 +250,9 @@ func _initialize() -> void:
 		"test_storyboard_build_recomputes_bounds",
 		"test_storyboard_command_cursor",
 		"test_storyboard_fast_state_matches_object_state",
-		"test_storyboard_native_sample_matches",
-		"test_storyboard_native_draw_layer",
+	"test_storyboard_native_sample_matches",
+	"test_storyboard_incremental_sampler_and_pick",
+	"test_storyboard_native_draw_layer",
 		"test_storyboard_native_multimesh_fill",
 		"test_storyboard_native_multimesh_shader_order",
 		"test_storyboard_native_time_buckets",
@@ -265,6 +266,7 @@ func _initialize() -> void:
 		"test_storyboard_timeline_snap_offset",
 		"test_storyboard_timeline_mouse",
 		"test_storyboard_timeline_playhead_only_redraws_overlay",
+		"test_storyboard_timeline_selection_and_drag_overlays",
 		"test_storyboard_layer_toggle_reversible",
 		"test_storyboard_escape_cancels",
 		"test_storyboard_drag_cancel_restores",
@@ -6437,6 +6439,67 @@ Animation,Foreground,Centre,"anim.png",10,10,4,120,1
 	return true
 
 
+## 单 sprite 数值修改原地同步（不重建原生求值器）与原生拾取。
+func test_storyboard_incremental_sampler_and_pick() -> bool:
+	var board := Storyboard.parse(
+		"""[Events]
+Sprite,Background,Centre,"a.png",100,100
+ M,0,0,1000,100,100,300,240
+ F,0,0,1000,,1
+Sprite,Overlay,TopLeft,"a.png",0,0
+ F,0,0,1000,,1
+""")
+	board.build_index()
+	ok(board.has_native_draw(), "native storyboard draw is available")
+	ok(board.has_native_update(), "native storyboard library supports incremental update")
+	ok(board.has_native_pick(), "native storyboard library supports native pick")
+	ok(board.has_native_layer_api(), "native storyboard library supports per-layer active indices")
+	if not board.has_native_update() or not board.has_native_pick() or not board.has_native_layer_api():
+		# 旧预编译库会在这一步显式失败，不能把缺少原生接口当成通过。
+		return false
+	var image := Image.create(20, 20, false, Image.FORMAT_RGBA8)
+	image.fill(Color.WHITE)
+	var texture := ImageTexture.create_from_image(image)
+	ok(board.set_textures([texture], PackedVector2Array([Vector2(20, 20)]),
+		PackedFloat64Array([1.0]), 1), "textures are uploaded")
+	var before := board.sample_sprite(0, 500.0)
+	ok(bool(before.get("visible", false)), "sprite is visible at mid time")
+	ok((before.get("pos", Vector2.ZERO) as Vector2).distance_to(Vector2(200, 170)) < 0.01,
+		"initial native position is interpolated")
+	eq(board.pick_layer_id(1, Vector2(200, 170), 500.0, 1.0,
+		Vector2.ZERO, Vector2(640, 480)), 0, "layer pick hits Background sprite")
+	eq(board.pick_layer_id(5, Vector2(10, 10), 500.0, 1.0,
+		Vector2.ZERO, Vector2(640, 480)), 1, "layer pick hits Overlay sprite")
+	eq(board.counts_native(500.0, 0), Vector2i(2, 2), "native counts report all visible sprites")
+	eq(board.counts_native(500.0, 1 << 5), Vector2i(1, 2), "hidden mask removes Overlay from visible count")
+	eq(board.counts_native(1500.0, 0), Vector2i(0, 0), "native counts respect sprite time range")
+	var sprite := board.sprites[0] as Storyboard.Sprite
+	var move: Storyboard.Command = null
+	for raw in sprite.commands:
+		var command := raw as Storyboard.Command
+		if command.kind_name == "move":
+			move = command
+			break
+	ok(move != null, "move command parsed")
+	move.from = [200.0, 100.0]
+	move.to = [400.0, 240.0]
+	sprite.build()
+	board.invalidate_sprites([0])
+	eq(board.native_ready(), true, "value-only edit keeps the native sampler prepared")
+	var after := board.sample_sprite(0, 500.0)
+	ok((after.get("pos", Vector2.ZERO) as Vector2).distance_to(Vector2(300, 170)) < 0.01,
+		"native sampler picks up shifted command values without a rebuild")
+	eq(board.pick(Vector2(300, 170), PackedInt32Array([0]), 500.0, 1.0,
+		Vector2.ZERO, Vector2(640, 480)), 0, "native pick hits the moved sprite")
+	eq(board.pick(Vector2(0, 0), PackedInt32Array([0]), 500.0, 1.0,
+		Vector2.ZERO, Vector2(640, 480)), -1, "native pick misses outside the sprite")
+	eq(board.pick_layer_id(1, Vector2(300, 170), 500.0, 1.0,
+		Vector2.ZERO, Vector2(640, 480)), 0, "layer pick sees the incrementally moved sprite")
+	eq(board.pick_layer_id(1, Vector2(200, 170), 500.0, 1.0,
+		Vector2.ZERO, Vector2(640, 480)), -1, "layer pick misses the old position")
+	return true
+
+
 ## RhyDive 时间桶：跨桶边界、短命对象和长驻对象都必须与 GDScript 回退逐项一致。
 func test_storyboard_native_time_buckets() -> bool:
 	var board := Storyboard.parse("""[Events]
@@ -6638,6 +6701,13 @@ Sprite,Background,Centre,"a.png",300,300
 	var additive := board.draw_layer(control.get_canvas_item(), indices, 500.0, 1.0,
 		Vector2.ZERO, true, Vector2(640, 480))
 	eq(additive, 0, "an additive layer skips non-additive sprites")
+	if board.has_native_layer_api():
+		eq(board.draw_layer_id(control.get_canvas_item(), 1, 500.0, 1.0,
+			Vector2.ZERO, false, Vector2(640, 480)), expected,
+			"layer draw submits every visible sprite through the active layer list")
+		eq(board.draw_layer_id(control.get_canvas_item(), 1, 500.0, 1.0,
+			Vector2.ZERO, true, Vector2(640, 480)), 0,
+			"layer draw additive pass skips non-additive sprites")
 	control.queue_free()
 	return true
 
@@ -6874,6 +6944,53 @@ func test_storyboard_timeline_playhead_only_redraws_overlay() -> bool:
 	timeline.set_playhead(10000.0)
 	eq(timeline._static_invalidations, static_before + 1, "follow scrolling invalidates static content")
 	eq(timeline._playhead_invalidations, overlay_before + 1, "follow scrolling also updates the overlay")
+	timeline.free()
+	return true
+
+
+## 选中与拖命令只刷新覆盖层，静态轨道行只在布局/范围变化时重画。
+func test_storyboard_timeline_selection_and_drag_overlays() -> bool:
+	var board := Storyboard.create_blank()
+	var sprite := board.add_sprite("a.png", "Background", 4, Vector2(320, 240))
+	var command: Storyboard.Command = board.add_command(
+		sprite, "move", 0, 0.0, 4000.0, [100.0, 100.0], [500.0, 300.0])
+	var timeline := StoryboardTimeline.new()
+	timeline.size = Vector2(800.0, 250.0)
+	ok(timeline._selection_overlay != null, "timeline creates a selection overlay")
+	ok(timeline._drag_overlay != null, "timeline creates a drag overlay")
+	eq(timeline._selection_overlay.mouse_filter, Control.MOUSE_FILTER_IGNORE,
+		"selection overlay does not intercept timeline input")
+	eq(timeline._drag_overlay.mouse_filter, Control.MOUSE_FILTER_IGNORE,
+		"drag overlay does not intercept timeline input")
+	timeline.set_board(board)
+	timeline.expanded["Background"] = true
+	timeline._rebuild_rows()
+	timeline.set_selected(0)
+	var static_before := timeline._static_invalidations
+	var selection_before := timeline._selection_invalidations
+	timeline.set_selected(0)
+	eq(timeline._static_invalidations, static_before, "selection does not invalidate static rows")
+	eq(timeline._selection_invalidations, selection_before + 1,
+		"selection invalidates only the selection overlay")
+	timeline._drag_mode = 2
+	timeline._drag_sprite = sprite
+	timeline._drag_command = command
+	timeline._drag_index = 0
+	timeline._drag_origin_start = command.start
+	timeline._drag_origin_end = command.end
+	timeline._drag_start_ms = 0.0
+	var drag_before := timeline._drag_invalidations
+	static_before = timeline._static_invalidations
+	timeline._drag_to(Vector2(600.0, timeline._rows_top() + 7.0 * timeline.ROW_H))
+	ok(timeline._drag_command.start > 0.0, "dragging the command bar updates its start time")
+	eq(timeline._static_invalidations, static_before, "dragging a command does not invalidate static rows")
+	eq(timeline._drag_invalidations, drag_before + 1, "dragging a command invalidates only the drag overlay")
+	static_before = timeline._static_invalidations
+	ok(timeline.cancel_drag(), "command drag can be cancelled")
+	eq(timeline._drag_command, null, "cancelling clears the dragged command")
+	near(command.start, 0.0, 0.01, "cancelling restores the command start")
+	eq(timeline._static_invalidations, static_before + 1,
+		"cancelling a command drag invalidates static rows once")
 	timeline.free()
 	return true
 

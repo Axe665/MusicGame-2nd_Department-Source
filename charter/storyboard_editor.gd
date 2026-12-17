@@ -105,6 +105,8 @@ var _syncing_selection := false
 ## 撤销/重做快照：只存受影响的 sprite 状态或对象表引用，不再整谱序列化/重解析。
 var _undo: Array = []
 var _redo: Array = []
+## 命令面板缓存：按 sprite 下标缓存最近一次生成的描述文本，命中 generation 才复用。
+var _command_text_cache: Dictionary = {}
 ## 拖动期间合并 edited 信号，松手时只通知主界面一次。
 var _edited_pending := false
 var _snap_option: OptionButton = null
@@ -327,8 +329,7 @@ func _clear_selection() -> void:
 		_canvas.selected_items.clear()
 		_canvas.queue_redraw()
 	if _timeline != null:
-		_timeline.selected_index = -1
-		_timeline.queue_redraw()
+		_timeline.set_selected(-1)
 	_commands.clear()
 	_cmd_map.clear()
 	_inspector.visible = false
@@ -369,6 +370,10 @@ func _end_drag_snapshot(emit_pending_edited: bool = true) -> void:
 		_flush_edited()
 	else:
 		_edited_pending = false
+	if _board != null and _board.use_native and not _board.native_ready():
+		# 拖动新增命令/改时间会整体 invalidate 原生求值器；拖完只重建一次。
+		_board.warm_native()
+		_canvas.queue_redraw()
 
 
 func _queue_edited() -> void:
@@ -404,6 +409,7 @@ func _finish_drag_cancel() -> void:
 func _select_sprite(index: int, jump: bool = false) -> void:
 	if _board == null or index < 0 or index >= _board.sprites.size():
 		return
+	var changed := _selected != index
 	_selected = index
 	_object_pending_select = -1
 	var list_index := _list_index_of(index)
@@ -414,15 +420,18 @@ func _select_sprite(index: int, jump: bool = false) -> void:
 		_syncing_selection = false
 	elif list_index >= 0:
 		_object_pending_select = list_index
-	_fill_inspector(index)
-	_timeline.set_selected(index)
-	_timeline.queue_redraw()
-	if _canvas != null:
-		_canvas.ensure_selected(index)
-	_refresh_commands()
+	if changed:
+		_fill_inspector(index)
+		_timeline.set_selected(index)
+		if _canvas != null:
+			_canvas.ensure_selected(index)
+		_refresh_commands()
+	elif _timeline.selected_index != index:
+		_timeline.set_selected(index)
 	if jump:
 		_jump_to_sprite(index)
-	_update_readout()
+	if changed:
+		_update_readout()
 
 
 ## 属性面板回填（选中对象时）。
@@ -432,11 +441,18 @@ func _fill_inspector(index: int) -> void:
 		return
 	_inspector.visible = true
 	var sprite := _board.sprites[index] as Storyboard.Sprite
-	_path_edit.text = sprite.path
-	_layer_option.selected = maxi(0, LAYERS.find(sprite.layer))
-	_origin_option.selected = clampi(sprite.origin, 0, ORIGINS.size() - 1)
-	_pos_x.value = sprite.pos.x
-	_pos_y.value = sprite.pos.y
+	if _path_edit.text != sprite.path:
+		_path_edit.text = sprite.path
+	var layer_index := maxi(0, LAYERS.find(sprite.layer))
+	if _layer_option.selected != layer_index:
+		_layer_option.selected = layer_index
+	var origin_index := clampi(sprite.origin, 0, ORIGINS.size() - 1)
+	if _origin_option.selected != origin_index:
+		_origin_option.selected = origin_index
+	if not is_equal_approx(_pos_x.value, sprite.pos.x):
+		_pos_x.value = sprite.pos.x
+	if not is_equal_approx(_pos_y.value, sprite.pos.y):
+		_pos_y.value = sprite.pos.y
 
 
 ## 对象被播放头甩出生命周期时跳到它出现的位置，否则画布一片空白。
@@ -450,7 +466,8 @@ func _jump_to_sprite(index: int) -> void:
 
 
 func _on_timeline_command(index: int, command: Storyboard.Command) -> void:
-	_select_sprite(index)
+	if _selected != index:
+		_select_sprite(index)
 	if _selected < 0 or _selected >= _board.sprites.size():
 		return
 	var sprite := _board.sprites[_selected] as Storyboard.Sprite
@@ -891,6 +908,7 @@ func open_for(chart: Chart, can_open: Callable = Callable()) -> void:
 	_board = board
 	if _board == null:
 		_board = Storyboard.create_blank()
+	_command_text_cache.clear()
 	_selected = -1
 	_timeline.hidden_layers.clear()
 	_timeline.locked_layers.clear()
@@ -945,6 +963,7 @@ func _show_opening_shell(chart: Chart, directory: String) -> void:
 	_chart = chart
 	_dir = directory
 	_board = Storyboard.create_blank()
+	_command_text_cache.clear()
 	_selected = -1
 	_timeline.hidden_layers.clear()
 	_timeline.locked_layers.clear()
@@ -1032,6 +1051,7 @@ func _refresh_objects(rebuild_timeline: bool = true) -> void:
 	else:
 		_object_chunk_cursor = 0
 	if rebuild_timeline:
+		_command_text_cache.clear()
 		if _timeline != null:
 			_timeline.set_board(_board)
 			_timeline.set_selected(-1)
@@ -1114,23 +1134,50 @@ static func _fmt_ms(ms: float) -> String:
 	return "%.1fs" % (ms / 1000.0)
 
 func _refresh_commands() -> void:
-	_commands.clear()
-	_cmd_map.clear()
 	_cmd_editing = -1
 	if _apply_button != null:
 		_apply_button.text = "添加命令"
+	_commands.deselect_all()
 	if _selected < 0 or _selected >= _board.sprites.size():
+		_commands.clear()
+		_cmd_map.clear()
 		_reset_command_fields()
 		return
 	var sprite := _board.sprites[_selected] as Storyboard.Sprite
-	for i in sprite.commands.size():
-		var command := sprite.commands[i] as Storyboard.Command
-		# L 展开出来的副本不单独列出（它们在时间轴上仍然参与绘制）。
-		if command.in_block:
-			continue
-		_cmd_map.append(i)
-		_commands.add_item(_describe(command))
-	var blocks := sprite.loops.size()
+	var generation := _board.generation
+	var command_count := sprite.commands.size()
+	var entry: Dictionary = _command_text_cache.get(_selected, {})
+	if entry.is_empty() or int(entry.get("generation", -1)) != generation \
+			or int(entry.get("command_count", -1)) != command_count:
+		var texts: Array[String] = []
+		var map: Array[int] = []
+		for i in command_count:
+			var command := sprite.commands[i] as Storyboard.Command
+			# L 展开出来的副本不单独列出（它们在时间轴上仍然参与绘制）。
+			if command.in_block:
+				continue
+			map.append(i)
+			texts.append(_describe(command))
+		entry = {
+			"generation": generation,
+			"command_count": command_count,
+			"blocks": sprite.loops.size(),
+			"map": map,
+			"texts": texts,
+		}
+		_command_text_cache[_selected] = entry
+	var map: Array[int] = entry["map"]
+	var texts: Array[String] = entry["texts"]
+	_cmd_map.assign(map)
+	if _commands.item_count != texts.size():
+		_commands.clear()
+		for text in texts:
+			_commands.add_item(text)
+	else:
+		for i in texts.size():
+			if _commands.get_item_text(i) != texts[i]:
+				_commands.set_item_text(i, texts[i])
+	var blocks := int(entry.get("blocks", 0))
 	if blocks > 0:
 		_status.text = "这个对象还有 %d 个 L 循环块（只读，原样保存）" % blocks
 	_reset_command_fields()
@@ -1224,8 +1271,10 @@ func _update_readout(ms: float = -1.0) -> void:
 	var mouse_text := "x — y —"
 	if _canvas != null and _canvas.mouse_design.x >= 0.0:
 		mouse_text = "x %d  y %d" % [roundi(_canvas.mouse_design.x), roundi(_canvas.mouse_design.y)]
-	_readout.text = "  %s  %s  可见 %d / %d  缩放 %d%%" % [
+	var text := "  %s  %s  可见 %d / %d  缩放 %d%%" % [
 		_fmt_ms(at), mouse_text, count, total, roundi(zoom * 100.0)]
+	if _readout.text != text:
+		_readout.text = text
 
 
 func _refresh_library() -> void:
@@ -1456,9 +1505,10 @@ func _on_canvas_drag(indices: Array, _bases: Array, delta: Vector2) -> void:
 	if timing_changed:
 		_board.invalidate()
 	else:
-		_board.invalidate_values()
+		_board.invalidate_sprites(indices)
 	_sync_inspector_labels(indices)
-	_timeline.queue_redraw()
+	if timing_changed:
+		_timeline.queue_redraw()
 	_canvas.queue_redraw()
 	_queue_edited()
 
@@ -1469,8 +1519,10 @@ func _sync_inspector_labels(indices: Array) -> void:
 	if index < 0 or index >= _board.sprites.size():
 		return
 	var sprite := _board.sprites[index] as Storyboard.Sprite
-	_pos_x.value = sprite.pos.x
-	_pos_y.value = sprite.pos.y
+	if not is_equal_approx(_pos_x.value, sprite.pos.x):
+		_pos_x.value = sprite.pos.x
+	if not is_equal_approx(_pos_y.value, sprite.pos.y):
+		_pos_y.value = sprite.pos.y
 
 
 ## 返回 true 表示新增了命令（时间索引变了，需要完整 invalidate）。

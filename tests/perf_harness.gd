@@ -26,6 +26,8 @@ extends Control
 ## 两段相加。不含引擎主循环的地板，也不含系统调度等待——所以不会被偶发卡顿放大。
 
 const PerfChart = preload("res://tests/perf_chart.gd")
+## 200 个 sprite（Background/Pass/Foreground/Overlay）的故事板夹具。
+const STORYBOARD_FIXTURE := "res://tests/fixtures/storyboard"
 
 
 ## 在 _draw 里把 5 个 storyboard 图层各画一遍并计时（draw_* 只能在 _draw 内调）。
@@ -194,7 +196,9 @@ func _scenario_list() -> Array[String]:
 	if requested == "all":
 		return ["editor_idle", "editor_scrub", "editor_drag", "editor_zoom",
 			"ring_idle", "ring_scrub", "ring_playback", "ring_all_zoom", "ring_key_drag",
-			"playtest", "playtest_swipe", "playtest_fx", "pause",
+			"playtest", "playtest_swipe", "playtest_fx",
+			"storyboard", "storyboard_editor", "storyboard_editor_drag", "storyboard_editor_select",
+			"pause",
 			"results", "browser", "calibration"]
 	var result: Array[String] = []
 	for name in requested.split(",", false):
@@ -271,6 +275,14 @@ func _run(scenario: String) -> void:
 			await _with_playtest_swipe()
 		"playtest_fx":
 			await _with_playtest_fx()
+		"storyboard":
+			await _with_storyboard()
+		"storyboard_editor":
+			await _with_storyboard_editor("scrub")
+		"storyboard_editor_drag":
+			await _with_storyboard_editor("drag")
+		"storyboard_editor_select":
+			await _with_storyboard_editor("select")
 		"pause":
 			await _with_pause()
 		"results":
@@ -599,6 +611,98 @@ func _with_playtest_fx() -> void:
 	# 分层画布后 draw_overlay 不再被调用，overlay_ms/draws 永远是 0；只看 sections。
 	print("PERF playtest_fx.sections %s" % preview.summary())
 	preview.queue_free()
+	await _frames(4)
+
+
+## 故事板画布单独拖动播放头：不建整棵编辑器，只量画布采样/绘制。
+func _with_storyboard() -> void:
+	var board: Storyboard = Storyboard.load_file(STORYBOARD_FIXTURE.path_join("storyboard.osb"))
+	if board == null or board.sprites.is_empty():
+		print("PERF_FAIL storyboard fixture failed to load")
+		return
+	var canvas := StoryboardCanvas.new()
+	add_child(canvas)
+	canvas.size = Vector2(1280, 720)
+	canvas.set_chart(Chart.new())
+	canvas.set_board(board, STORYBOARD_FIXTURE)
+	canvas.fit_field()
+	# 贴图是后台解码的：采样前必须都进缓存，否则量的是空画布。
+	var a_full := Preview3D.storyboard_asset_path(STORYBOARD_FIXTURE, "a.png")
+	var b_full := Preview3D.storyboard_asset_path(STORYBOARD_FIXTURE, "b.png")
+	for i in 600:
+		if Preview3D._tex_cache.has(a_full) and Preview3D._tex_cache.has(b_full):
+			break
+		await get_tree().process_frame
+	await _frames(_warmup)
+	await _sample("storyboard", func(index: int) -> void:
+		canvas.set_playhead(fposmod(float(index) * 37.0, 4000.0)))
+	print("PERF storyboard.sprites=%d textures=%d" % [board.sprites.size(), Preview3D._tex_cache.size()])
+	canvas.queue_free()
+	await _frames(4)
+
+
+## 真实故事板编辑器：scrub=拖播放头，drag=画布拖对象，select=逐帧拾取并切换选中。
+func _with_storyboard_editor(mode: String) -> void:
+	var app := get_node_or_null("/root/App")
+	var chart := _chart()
+	chart.metadata["storyboard"] = STORYBOARD_FIXTURE
+	app.chart = chart
+	app.chart_path = ""
+	# 前面的 ring_* 场景直接 queue_free 了 Main，没走关闭工作区，全局标志会残留，
+	# 导致 open_for 的 can_open 检查失败、editor._board 为空。
+	app.ring_editor_open = false
+	_main = load("res://charter/main.tscn").instantiate()
+	add_child(_main)
+	await _frames(_warmup)
+	await _main._open_storyboard_editor()
+	var editor: StoryboardEditor = _main._sb_editor
+	if editor == null or editor._board == null:
+		print("PERF_FAIL storyboard editor did not open")
+		_main.queue_free()
+		_main = null
+		return
+	# 和画布场景一样，先等夹具贴图异步上传完成。
+	var a_full := Preview3D.storyboard_asset_path(STORYBOARD_FIXTURE, "a.png")
+	var b_full := Preview3D.storyboard_asset_path(STORYBOARD_FIXTURE, "b.png")
+	if mode != "scrub":
+		editor._seek_to(1000.0)
+	for i in 600:
+		if Preview3D._tex_cache.has(a_full) and Preview3D._tex_cache.has(b_full):
+			break
+		await get_tree().process_frame
+	await _frames(_warmup)
+	match mode:
+		"drag":
+			editor._select_sprite(0)
+			await _frames(2)
+			# _on_canvas_drag() 的 delta 是相对按下点的总位移；首个事件建立 undo 快照。
+			await _sample("storyboard_editor_drag", func(index: int) -> void:
+				editor._on_canvas_drag([0], [Vector2.ZERO],
+					Vector2(float(index) * 0.5, float(index) * 0.25)))
+			editor._end_drag_snapshot()
+		"select":
+			var board: Storyboard = editor._board
+			if board.use_native and not board.has_native_pick():
+				print("PERF_WARN storyboard_editor_select.fallback=stale GDExtension lacks native pick")
+			var layout: Dictionary = editor._canvas._layout()
+			var scale: float = layout["scale"]
+			var offset: Vector2 = layout["offset"]
+			var hit_count: Array[int] = [0]
+			await _sample("storyboard_editor_select", func(index: int) -> void:
+				var sprite_index := index % board.sprites.size()
+				var state := board.sample_sprite(sprite_index, editor._timeline.playhead_ms)
+				var design: Vector2 = (state["pos"] as Vector2) if not state.is_empty() \
+					else (board.sprites[sprite_index] as Storyboard.Sprite).pos
+				var hit: int = editor._canvas._hit(offset + design * scale)
+				if hit >= 0:
+					hit_count[0] += 1
+					editor._select_sprite(hit))
+			print("PERF storyboard_editor_select.hits=%d" % hit_count[0])
+		_:
+			await _sample("storyboard_editor", func(index: int) -> void:
+				editor._seek_to(fposmod(float(index) * 37.0, 4000.0)))
+	_main.queue_free()
+	_main = null
 	await _frames(4)
 
 

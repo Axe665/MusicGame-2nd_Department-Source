@@ -23,6 +23,9 @@ Godot 4.7 GDExtension：把编辑器/试玩每帧重建的绘制几何和故事�
 | `project_points(points, ring_xform, camera_xform, projection, viewport)` | `PackedVector2Array` 屏幕点（非有限输入为 `Vector2.INF`） | `Preview3D.project_design` 逐点 |
 | `sparks(ring, gaps, angles, radii, sizes, ages, lives, colors, octagon, ring_xform, camera_xform, projection, viewport)` | `{points, colors, indices}` | `Preview3D._draw_track_sparks` |
 | `TamakiStoryboardSampler.setup(sprites, texture_index)` / `.sample(ms)` | `{count, indices, pos, scale, rotation, alpha, colour, frame, additive}` | `Storyboard.sample_flat()` 的逐帧状态求值 |
+| `.update_sprite(index, sprite, texture_index)` / `.sample_sprite(index, ms)` | 单只 sprite 的增量更新/采样（拖动时用） | 编辑器/预览的增量求值 |
+| `.counts(ms, hidden_mask)` / `.visible_texture_indices(ms, hidden_mask)` | 可见计数与去重贴图槽 | 编辑器读数与贴图保活 |
+| `.pick(point, ms, layer_mask)` / `.pick_rect(rect, ms, layer_mask)` | 原生命中/框选 | 编辑器画布拾取 |
 | `.set_textures(textures, sizes, boost, version)` / `.draw_layer(canvas, indices, ms, ...)` | 直接向 CanvasItem 提交一层故事板 | `Preview3D._draw_storyboard_layers` 的原生直绘 |
 | `.set_atlas_uv(uv_rects, version)` / `.fill_multimesh(indices, ms, field_scale, field_offset, additive_only, view_size, capacity, skip_background)` | `{count, needed, overflow, buffer}`：`TRANSFORM_2D + COLOR + CUSTOM_DATA`（图集 UV `u0,v0,du,dv`）16 float/实例直写 MultiMesh 缓冲 | `Preview3D` 的 opt-in 多贴图图集 MultiMesh 故事板路径（`use_native_multimesh_storyboard`） |
 | `.fill_caps(mesh_shell, mesh_core, pos, rad, col, alpha)` | 把本帧音符圆头两点一起写进两个 `TRANSFORM_2D + COLOR` MultiMesh 缓冲；扩展缺失时返回 false 回退逐实例写 | `Preview3D._flush_caps` |

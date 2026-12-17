@@ -39,7 +39,11 @@
     "storyboard.work_p50_ms": 1.72,
     "storyboard.work_p90_ms": 1.87,
     "storyboard_editor.work_p50_ms": 0.8,
-    "storyboard_editor.work_p90_ms": 1.4
+    "storyboard_editor.work_p90_ms": 1.4,
+    "storyboard_editor_drag.work_p50_ms": 1.99,
+    "storyboard_editor_drag.work_p90_ms": 2.79,
+    "storyboard_editor_select.work_p50_ms": 1.44,
+    "storyboard_editor_select.work_p90_ms": 2.07
   },
   "note": "10k 音符 / 200 关键帧，headless。work_* 是帧内计时（节点 _process + 绘制阶段），不含主循环地板与系统调度等待；容差 2× 再按 calibration_ms 缩放。换机器或换 runner 后请用 --write-baseline 重记。",
   "recorded_on": "Linux",

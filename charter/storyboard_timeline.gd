@@ -39,6 +39,17 @@ class PlayheadOverlay:
 			timeline.call("_draw_playhead_overlay", self)
 
 
+class OverlayLayer:
+	extends Control
+
+	var timeline: Control = null
+	var method := ""
+
+	func _draw() -> void:
+		if timeline != null and is_instance_valid(timeline):
+			timeline.call(method, self)
+
+
 var board: Storyboard = null
 var chart: Chart = null
 var span_ms := 60000.0
@@ -54,9 +65,13 @@ var follow_playhead := true
 var show_blocks := true
 var _menu: MenuButton = null
 var _playhead_overlay: Control = null
+var _selection_overlay: Control = null
+var _drag_overlay: Control = null
 ## 计数供性能测试确认播放头更新不会失效静态轨道。
 var _static_invalidations := 0
 var _playhead_invalidations := 0
+var _selection_invalidations := 0
+var _drag_invalidations := 0
 
 ## 图层状态（只在编辑器里生效，不写回 .osb）。
 var hidden_layers: Dictionary = {}
@@ -68,9 +83,15 @@ var _scroll := 0.0
 var _rows: Array[Dictionary] = []
 var _layer_spans: Dictionary = {}
 var _layer_counts: Dictionary = {}
+## 层 -> sprite 下标列表；展开/折叠行时只用缓存重建行表，不重扫 sprite 命令。
+var _layer_sprites: Dictionary = {}
 ## 展开图层里的 sprite 下标本行下标（-1 = 不在 _rows 里），避免选中时线性扫整张表。
 var _row_by_sprite := PackedInt32Array()
+## 每 sprite 命令按 start 排序的索引与可见范围查询缓存（按 board.generation 失效）。
+var _command_cache_epoch := -1
+var _command_cache: Dictionary = {}
 var _drag_mode := 0  # 0=none 1=playhead 2=move 3=left 4=right 5=pan 6=hscroll
+var _drag_index := -1
 var _drag_sprite: Storyboard.Sprite = null
 var _drag_command: Storyboard.Command = null
 var _drag_start_ms := 0.0
@@ -82,6 +103,8 @@ var _drag_origin_scroll := 0.0
 
 
 func _init() -> void:
+	_selection_overlay = _create_overlay("SelectionOverlay", "_draw_selection_overlay")
+	_drag_overlay = _create_overlay("DragOverlay", "_draw_drag_overlay")
 	var overlay := PlayheadOverlay.new()
 	overlay.name = "PlayheadOverlay"
 	overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -89,6 +112,17 @@ func _init() -> void:
 	overlay.timeline = self
 	add_child(overlay)
 	_playhead_overlay = overlay
+
+
+func _create_overlay(overlay_name: String, method: String) -> Control:
+	var overlay := OverlayLayer.new()
+	overlay.name = overlay_name
+	overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	overlay.timeline = self
+	overlay.method = method
+	add_child(overlay)
+	return overlay
 
 
 func _ready() -> void:
@@ -137,7 +171,21 @@ func _layout_menu() -> void:
 func _queue_timeline_redraw() -> void:
 	_static_invalidations += 1
 	queue_redraw()
+	_queue_selection_redraw()
+	_queue_drag_redraw()
 	_queue_playhead_redraw()
+
+
+func _queue_selection_redraw() -> void:
+	_selection_invalidations += 1
+	if _selection_overlay != null and is_instance_valid(_selection_overlay):
+		_selection_overlay.queue_redraw()
+
+
+func _queue_drag_redraw() -> void:
+	_drag_invalidations += 1
+	if _drag_overlay != null and is_instance_valid(_drag_overlay):
+		_drag_overlay.queue_redraw()
 
 
 func _queue_playhead_redraw() -> void:
@@ -168,12 +216,12 @@ func _on_menu(id: int) -> void:
 		6:
 			for layer in LAYER_ORDER:
 				expanded[layer] = true
-			_rebuild_rows()
+			_rebuild_rows_from_cache()
 			_queue_timeline_redraw()
 		7:
 			for layer in LAYER_ORDER:
 				expanded[layer] = false
-			_rebuild_rows()
+			_rebuild_rows_from_cache()
 			_queue_timeline_redraw()
 
 
@@ -191,13 +239,21 @@ func set_board(value: Storyboard) -> void:
 
 func set_selected(index: int) -> void:
 	selected_index = index
+	var layout_changed := false
 	if index >= 0 and board != null and index < board.sprites.size():
 		var layer := (board.sprites[index] as Storyboard.Sprite).layer
 		if not expanded.get(layer, false):
 			expanded[layer] = true
-			_rebuild_rows()
+			_rebuild_rows_from_cache()
+			layout_changed = true
+	var old_scroll := _scroll
 	_ensure_visible(index)
-	_queue_timeline_redraw()
+	if not is_equal_approx(_scroll, old_scroll):
+		layout_changed = true
+	if layout_changed:
+		_queue_timeline_redraw()
+	else:
+		_queue_selection_redraw()
 
 
 func set_playhead(ms: float) -> void:
@@ -252,40 +308,119 @@ func _rebuild_rows() -> void:
 	_rows.clear()
 	_layer_spans.clear()
 	_layer_counts.clear()
+	_layer_sprites.clear()
+	_command_cache.clear()
+	_command_cache_epoch = -1
 	if board == null:
 		_row_by_sprite = PackedInt32Array()
 		return
 	var buckets: Dictionary = {}
-	var layer_rows: Dictionary = {}
 	for i in board.sprites.size():
 		var sprite := board.sprites[i] as Storyboard.Sprite
 		var layer := sprite.layer if sprite.layer in LAYER_ORDER else "Background"
 		_layer_counts[layer] = int(_layer_counts.get(layer, 0)) + 1
-		if expanded.get(layer, false):
-			if not layer_rows.has(layer):
-				layer_rows[layer] = []
-			(layer_rows[layer] as Array).append(i)
+		if not _layer_sprites.has(layer):
+			_layer_sprites[layer] = []
+		(_layer_sprites[layer] as Array).append(i)
 		if sprite.commands.is_empty():
 			continue
 		if not buckets.has(layer):
 			buckets[layer] = []
 		(buckets[layer] as Array).append(Vector2(sprite.start_time, sprite.end_time))
+	for layer in LAYER_ORDER:
+		_layer_spans[layer] = _merge_spans(buckets.get(layer, []))
+	_recompute_span()
+	_rebuild_rows_from_cache()
+
+
+## 只用已缓存的层内 sprite 列表和展开状态重排行表；展开/折叠/首次选中不再扫全部命令。
+func _rebuild_rows_from_cache() -> void:
+	_rows.clear()
+	if board == null:
+		_row_by_sprite = PackedInt32Array()
+		return
 	_row_by_sprite.resize(board.sprites.size())
 	_row_by_sprite.fill(-1)
 	for layer in LAYER_ORDER:
-		var spans: Array = buckets.get(layer, [])
-		_layer_spans[layer] = _merge_spans(spans)
 		_rows.append({"type": "layer", "layer": layer})
 		if not expanded.get(layer, false):
 			continue
-		for i in layer_rows.get(layer, []):
+		for i in _layer_sprites.get(layer, []):
 			var index := int(i)
-			var sprite := board.sprites[index] as Storyboard.Sprite
-			if sprite.layer != layer:
-				continue
 			_row_by_sprite[index] = _rows.size()
 			_rows.append({"type": "sprite", "layer": layer, "index": index})
-	_recompute_span()
+
+
+func _ensure_command_cache() -> void:
+	var epoch := board.generation if board != null else -1
+	if epoch != _command_cache_epoch:
+		_command_cache.clear()
+		_command_cache_epoch = epoch
+
+
+## 按命令 start 排序并缓存前缀最大 end；查询可见命令时可以二分跳过视野外命令。
+func _sprite_command_index(index: int) -> Dictionary:
+	_ensure_command_cache()
+	if _command_cache.has(index):
+		return _command_cache[index] as Dictionary
+	if board == null or index < 0 or index >= board.sprites.size():
+		return {}
+	var sprite := board.sprites[index] as Storyboard.Sprite
+	var order: Array = []
+	for i in sprite.commands.size():
+		order.append(i)
+	order.sort_custom(func(a: int, b: int) -> bool:
+		return (sprite.commands[a] as Storyboard.Command).start < (sprite.commands[b] as Storyboard.Command).start)
+	var packed := PackedInt32Array()
+	var starts := PackedFloat64Array()
+	var prefix_end := PackedFloat64Array()
+	packed.resize(order.size())
+	starts.resize(order.size())
+	prefix_end.resize(order.size())
+	var max_end := -INF
+	for k in order.size():
+		var real_index := int(order[k])
+		var c := sprite.commands[real_index] as Storyboard.Command
+		packed[k] = real_index
+		starts[k] = c.start
+		max_end = maxf(max_end, c.end)
+		prefix_end[k] = max_end
+	var entry := {"order": packed, "starts": starts, "prefix_end": prefix_end}
+	_command_cache[index] = entry
+	return entry
+
+
+static func _lower_bound(values: PackedFloat64Array, target: float) -> int:
+	var lo := 0
+	var hi := values.size()
+	while lo < hi:
+		var mid := (lo + hi) >> 1
+		if values[mid] < target:
+			lo = mid + 1
+		else:
+			hi = mid
+	return lo
+
+
+func _visible_command_indices(index: int, from_ms: float, to_ms: float) -> PackedInt32Array:
+	var result := PackedInt32Array()
+	var entry := _sprite_command_index(index)
+	if entry.is_empty():
+		return result
+	var order: PackedInt32Array = entry["order"]
+	if order.is_empty():
+		return result
+	var starts: PackedFloat64Array = entry["starts"]
+	var prefix_end: PackedFloat64Array = entry["prefix_end"]
+	var sprite := board.sprites[index] as Storyboard.Sprite
+	var k := _lower_bound(prefix_end, from_ms)
+	while k < order.size() and starts[k] <= to_ms:
+		var real_index := int(order[k])
+		var c := sprite.commands[real_index] as Storyboard.Command
+		if c.end >= from_ms and c.start <= to_ms:
+			result.append(real_index)
+		k += 1
+	return result
 
 
 ## 图层行只画合并后的覆盖区间：3936 个 sprite 各自画一条会把时间轴拖慢。
@@ -431,6 +566,68 @@ func _draw_playhead_overlay(canvas: CanvasItem) -> void:
 		Color(0.45, 0.49, 0.54, 1.0))
 
 
+func _draw_selection_overlay(canvas: CanvasItem) -> void:
+	if board == null or selected_index < 0 or selected_index >= board.sprites.size():
+		return
+	if selected_index >= _row_by_sprite.size():
+		return
+	var row := _row_by_sprite[selected_index]
+	if row < 0:
+		return
+	var y := _row_y(row)
+	if y + ROW_H < _rows_top() or y > _rows_bottom():
+		return
+	canvas.draw_rect(Rect2(0.0, y, size.x, ROW_H), Color(0.20, 0.23, 0.28, 0.55))
+	var sprite := board.sprites[selected_index] as Storyboard.Sprite
+	var locked := locked_layers.has(sprite.layer)
+	var from_ms := view_from_ms
+	var to_ms := view_from_ms + visible_span()
+	for raw_index in _visible_command_indices(selected_index, from_ms, to_ms):
+		var c := sprite.commands[int(raw_index)] as Storyboard.Command
+		if c.in_block and not show_blocks:
+			continue
+		if _drag_mode >= 2 and _drag_mode <= 4 and c == _drag_command:
+			continue
+		var x0 := _ms_to_x(c.start)
+		var x1 := maxf(x0 + 1.5, _ms_to_x(c.end))
+		var rect := Rect2(maxf(x0, GUTTER), y + 2.0, maxf(2.0, x1 - maxf(x0, GUTTER)), ROW_H - 5.0)
+		canvas.draw_rect(rect, Color(1.0, 0.85, 0.35, 0.95 if not locked else 0.5), false, 1.5)
+
+
+func _draw_drag_overlay(canvas: CanvasItem) -> void:
+	if _drag_mode < 2 or _drag_mode > 4 or _drag_command == null or _drag_sprite == null:
+		return
+	if board == null or _drag_index < 0 or _drag_index >= _row_by_sprite.size():
+		return
+	var row := _row_by_sprite[_drag_index]
+	if row < 0:
+		return
+	var y := _row_y(row)
+	if y + ROW_H < _rows_top() or y > _rows_bottom():
+		return
+	var c := _drag_command
+	if c.in_block and not show_blocks:
+		return
+	var x0 := _ms_to_x(c.start)
+	var x1 := maxf(x0 + 1.5, _ms_to_x(c.end))
+	var rect := Rect2(maxf(x0, GUTTER), y + 2.0, maxf(2.0, x1 - maxf(x0, GUTTER)), ROW_H - 5.0)
+	var colour := _kind_colour(c.kind_name)
+	colour.a = 0.92
+	if locked_layers.has(_drag_sprite.layer):
+		colour.a *= 0.45
+	canvas.draw_rect(rect, colour)
+	var cy := y + ROW_H * 0.5
+	var locked := locked_layers.has(_drag_sprite.layer)
+	canvas.draw_colored_polygon(PackedVector2Array([
+		Vector2(x0, cy - 3.0), Vector2(x0 + 3.0, cy), Vector2(x0, cy + 3.0), Vector2(x0 - 3.0, cy),
+	]), Color(0.98, 0.98, 1.0, 0.9 if not locked else 0.4))
+	if x1 > x0 + 2.0:
+		canvas.draw_colored_polygon(PackedVector2Array([
+			Vector2(x1, cy - 3.0), Vector2(x1 + 3.0, cy), Vector2(x1, cy + 3.0), Vector2(x1 - 3.0, cy),
+		]), Color(0.98, 0.98, 1.0, 0.55 if not locked else 0.25))
+	canvas.draw_rect(rect, Color(1.0, 0.9, 0.4, 1.0), false, 1.5)
+
+
 func _draw_layer_row(data: Dictionary, row: int, y: float) -> void:
 	var layer := String(data["layer"])
 	var row_rect := Rect2(0.0, y, size.x, ROW_H)
@@ -472,22 +669,20 @@ func _draw_sprite_row(data: Dictionary, row: int, y: float) -> void:
 	var sprite := board.sprites[index] as Storyboard.Sprite
 	var layer := sprite.layer
 	var locked := locked_layers.has(layer)
-	var selected := index == selected_index
-	var row_rect := Rect2(0.0, y, size.x, ROW_H)
-	if selected:
-		draw_rect(row_rect, Color(0.20, 0.23, 0.28, 1.0))
 	# 缩进 + 文件名
 	var label := sprite.path.get_file() if not sprite.path.is_empty() else "(未填路径)"
 	if sprite.commands.is_empty():
 		label += "  ⚠"
 	draw_string(UITheme.FONT_REGULAR, Vector2(66.0, y + 12.5), label, HORIZONTAL_ALIGNMENT_LEFT, 122.0, 9,
-		Color(0.48, 0.52, 0.57, 1.0) if locked else (Color(0.96, 0.98, 1.0, 1.0) if selected else Color(0.7, 0.74, 0.79, 1.0)))
+		Color(0.48, 0.52, 0.57, 1.0) if locked else Color(0.7, 0.74, 0.79, 1.0))
 	# 命令条
-	for command in sprite.commands:
-		var c := command as Storyboard.Command
+	var from_ms := view_from_ms
+	var to_ms := view_from_ms + visible_span()
+	for raw_index in _visible_command_indices(index, from_ms, to_ms):
+		var c := sprite.commands[int(raw_index)] as Storyboard.Command
 		if c.in_block and not show_blocks:
 			continue
-		if c.end < view_from_ms or c.start > view_from_ms + visible_span():
+		if _drag_mode >= 2 and _drag_mode <= 4 and c == _drag_command:
 			continue
 		var x0 := _ms_to_x(c.start)
 		var x1 := maxf(x0 + 1.5, _ms_to_x(c.end))
@@ -503,7 +698,7 @@ func _draw_sprite_row(data: Dictionary, row: int, y: float) -> void:
 				sx += step
 			continue
 		var colour := _kind_colour(c.kind_name)
-		colour.a = 0.92 if selected else 0.6
+		colour.a = 0.6
 		if locked:
 			colour.a *= 0.45
 		draw_rect(rect, colour)
@@ -511,8 +706,6 @@ func _draw_sprite_row(data: Dictionary, row: int, y: float) -> void:
 		_draw_diamond(Vector2(x0, y + ROW_H * 0.5), 3.0, Color(0.98, 0.98, 1.0, 0.9 if not locked else 0.4))
 		if x1 > x0 + 2.0:
 			_draw_diamond(Vector2(x1, y + ROW_H * 0.5), 3.0, Color(0.98, 0.98, 1.0, 0.55 if not locked else 0.25))
-		if c == _drag_command:
-			draw_rect(rect, Color(1.0, 0.9, 0.4, 1.0), false, 1.5)
 	draw_line(Vector2(0.0, y + ROW_H), Vector2(size.x, y + ROW_H), Color(0.13, 0.15, 0.18, 0.6), 1.0)
 
 
@@ -655,6 +848,7 @@ func _gui_input(event: InputEvent) -> void:
 				_drag_mode = 0
 				_drag_command = null
 				_drag_sprite = null
+				_drag_index = -1
 				_recompute_span()
 				drag_finished.emit()
 				if redraw_static:
@@ -713,7 +907,7 @@ func _begin_drag(pos: Vector2, double_click: bool = false) -> void:
 			layer_lock_changed.emit(layer, locked_layers.has(layer))
 		elif pos.x < GUTTER:
 			expanded[layer] = not bool(expanded.get(layer, false))
-			_rebuild_rows()
+			_rebuild_rows_from_cache()
 		else:
 			_drag_mode = 1
 			playhead_ms = snap_ms(_x_to_ms(pos.x))
@@ -733,8 +927,8 @@ func _begin_drag(pos: Vector2, double_click: bool = false) -> void:
 	var ms := _x_to_ms(pos.x)
 	var row_y := _row_y(row)
 	# 点命令条：选中对象 + 选中命令；拖条改时间。
-	for command in sprite.commands:
-		var c := command as Storyboard.Command
+	for raw_index in _visible_command_indices(index, view_from_ms, view_from_ms + visible_span()):
+		var c := sprite.commands[int(raw_index)] as Storyboard.Command
 		var x0 := _ms_to_x(c.start)
 		var x1 := maxf(x0 + 1.5, _ms_to_x(c.end))
 		# 瞬时命令（start == end）只有 1.5px 宽，给它一个 8px 的可点范围。
@@ -745,17 +939,19 @@ func _begin_drag(pos: Vector2, double_click: bool = false) -> void:
 		command_picked.emit(index, c)
 		if c.in_block:
 			# L 块展开副本只读，不拖。
-			_queue_timeline_redraw()
+			_queue_selection_redraw()
 			accept_event()
 			return
 		if double_click:
 			# 双击命令条：跳到这条命令的起点，而不是跟着拖动改时间。
 			playhead_ms = c.start
 			seek.emit(c.start)
-			_queue_timeline_redraw()
+			_queue_selection_redraw()
+			_queue_playhead_redraw()
 			accept_event()
 			return
 		drag_started.emit()
+		_drag_index = index
 		_drag_sprite = sprite
 		_drag_command = c
 		_drag_origin_start = c.start
@@ -775,7 +971,8 @@ func _begin_drag(pos: Vector2, double_click: bool = false) -> void:
 	sprite_picked.emit(index)
 	playhead_ms = snap_ms(ms)
 	seek.emit(playhead_ms)
-	_queue_timeline_redraw()
+	_queue_selection_redraw()
+	_queue_playhead_redraw()
 	accept_event()
 
 
@@ -792,6 +989,7 @@ func cancel_drag() -> bool:
 	_drag_mode = 0
 	_drag_command = null
 	_drag_sprite = null
+	_drag_index = -1
 	if redraw_static:
 		_queue_timeline_redraw()
 	else:
@@ -835,7 +1033,7 @@ func _drag_to(pos: Vector2) -> void:
 		4:
 			_drag_command.end = maxf(_drag_command.start, snap_ms(_drag_origin_end + delta))
 	_drag_sprite.build()
-	_queue_timeline_redraw()
+	_queue_drag_redraw()
 	changed.emit()
 
 

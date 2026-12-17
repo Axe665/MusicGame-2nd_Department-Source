@@ -751,6 +751,8 @@ var generation := 0
 var use_native := true
 var _sampler: Object = null
 var _sampler_ready := false
+## 已修改但还没同步进原生求值器的 sprite 下标。
+var _sampler_dirty: Dictionary = {}
 ## 每建一次原生求值器加一；画布用它在重建后重传贴图。
 var sampler_serial := 0
 ## 每个 sprite 的贴图编号；同一条 path 共用一个编号，贴图按编号打包传给原生层。
@@ -793,6 +795,7 @@ func invalidate() -> void:
 	_flat_frame.count = 0
 	_sampler = null
 	_sampler_ready = false
+	_sampler_dirty.clear()
 	_texture_paths = PackedStringArray()
 	_texture_index = PackedInt32Array()
 
@@ -811,6 +814,43 @@ func invalidate_values() -> void:
 	_flat_frame.count = 0
 	_sampler = null
 	_sampler_ready = true
+
+
+## 只改了少量 sprite 的命令数值（画布拖动位置等，命令条数和时间段没变）：
+## 保留原生求值器，标记脏 sprite，下次采样前用 C++ update_sprite() 原地同步。
+## 结构变了（加/删命令、改时间）仍要调用 invalidate() 重建索引。
+func invalidate_sprite(index: int) -> void:
+	if index < 0 or index >= sprites.size():
+		return
+	generation += 1
+	_cache_ms = -INF
+	_cache_result = []
+	_flat_ms = -INF
+	_flat_states.clear()
+	_flat_sprites.clear()
+	_flat_frame.count = 0
+	if _sampler != null and _sampler_ready:
+		_sampler_dirty[index] = true
+
+
+func invalidate_sprites(indices: Array) -> void:
+	var any := false
+	for raw in indices:
+		var index := int(raw)
+		if index < 0 or index >= sprites.size():
+			continue
+		if _sampler != null and _sampler_ready:
+			_sampler_dirty[index] = true
+		any = true
+	if not any:
+		return
+	generation += 1
+	_cache_ms = -INF
+	_cache_result = []
+	_flat_ms = -INF
+	_flat_states.clear()
+	_flat_sprites.clear()
+	_flat_frame.count = 0
 
 
 ## 原生求值器当前是否就绪（不触发 60ms 级别的懒建）。
@@ -847,6 +887,14 @@ func has_native_draw() -> bool:
 	if not _ensure_sampler():
 		return false
 	return _sampler.has_method("draw_layer")
+
+
+## 当前原生库是否支持按图层号取活跃对象（新版 GDExtension；旧库走全量 indices 回退）。
+func has_native_layer_api() -> bool:
+	if _sampler == null:
+		return false
+	return _sampler.has_method("draw_layer_id") and _sampler.has_method("pick_layer_id") \
+		and _sampler.has_method("counts_visible")
 
 
 ## 当前库是否支持原生 MultiMesh 缓冲填充（图集 UV 进 CUSTOM_DATA）。
@@ -922,6 +970,61 @@ func draw_layer(canvas_rid: RID, indices: PackedInt32Array, ms: float,
 		additive_only, view_size))
 
 
+## 原生层只遍历该图层的活跃对象直接绘制；旧库返回 -1，由调用方走 draw_layer/GDScript 回退。
+func draw_layer_id(canvas_rid: RID, layer: int, ms: float, field_scale: float,
+		field_offset: Vector2, additive_only: bool, view_size: Vector2) -> int:
+	if not has_native_layer_api():
+		return -1
+	return int(_sampler.call("draw_layer_id", canvas_rid, layer, ms, field_scale, field_offset,
+		additive_only, view_size))
+
+
+## 按图层号在原生活跃列表里拾取；旧库返回 -1。
+func pick_layer_id(layer: int, point: Vector2, ms: float, field_scale: float,
+		field_offset: Vector2, view_size: Vector2) -> int:
+	if not _ensure_sampler() or not has_native_layer_api():
+		return -1
+	return int(_sampler.call("pick_layer_id", point, layer, ms, field_scale, field_offset,
+		view_size))
+
+
+## 原生读数：隐藏位掩码按 Storyboard.LAYERS 顺序；返回 (visible, total)，不可用返回 (-1, -1)。
+func counts_native(ms: float, hidden_mask: int) -> Vector2i:
+	if not _ensure_sampler() or not has_native_layer_api():
+		return Vector2i(-1, -1)
+	var counts: PackedInt32Array = _sampler.call("counts_visible", ms, hidden_mask)
+	if counts.size() < 2:
+		return Vector2i(-1, -1)
+	return Vector2i(counts[0], counts[1])
+
+
+## 原生层是否支持把单个 sprite 的数值修改原地同步（不重建求值器）。
+func has_native_update() -> bool:
+	if not _ensure_sampler() or _sampler == null:
+		return false
+	return _sampler.has_method("update_sprite")
+
+
+## 原生层是否支持按坐标拾取（编辑器画布命中）。
+func has_native_pick() -> bool:
+	return use_native and _sampler_ready and _sampler != null and _sampler.has_method("pick")
+
+
+## 在一层 sprite 下标里按坐标拾取最上层对象；未命中返回 -1。
+func pick(point: Vector2, indices: PackedInt32Array, ms: float, field_scale: float,
+		field_offset: Vector2, view_size: Vector2) -> int:
+	if not _ensure_sampler() or _sampler == null or not _sampler.has_method("pick"):
+		return -1
+	return int(_sampler.call("pick", point, indices, ms, field_scale, field_offset, view_size))
+
+
+## 原生求一个 sprite 在当前时刻的状态（测试/读数用）；没有原生层返回空字典。
+func sample_sprite(index: int, ms: float) -> Dictionary:
+	if not _ensure_sampler() or _sampler == null or not _sampler.has_method("sample_sprite"):
+		return {}
+	return _sampler.call("sample_sprite", index, ms)
+
+
 ## 换谱/准备阶段预热原生求值器：大谱面 setup 要几十毫秒，别留到第一帧游玩。
 func warm_native() -> void:
 	if _sampler_ready and _sampler == null:
@@ -932,6 +1035,9 @@ func warm_native() -> void:
 ## 懒建原生求值器：解析完成后第一次采样时 setup 一次，之后每帧 sample。
 func _ensure_sampler() -> bool:
 	if _sampler_ready:
+		if _sampler != null and not _sampler_dirty.is_empty():
+			if not _flush_sampler_dirty():
+				return false
 		return _sampler != null
 	_sampler_ready = true
 	if not use_native:
@@ -943,7 +1049,36 @@ func _ensure_sampler() -> bool:
 	if not bool(sampler.setup(sprites, _texture_index)):
 		return false
 	_sampler = sampler
+	_sampler_dirty.clear()
 	sampler_serial += 1
+	return true
+
+
+func _flush_sampler_dirty() -> bool:
+	if _sampler == null:
+		return false
+	if not _sampler.has_method("update_sprite"):
+		# 旧版 GDExtension 没有增量接口：退回完整重建。
+		_sampler = null
+		_sampler_ready = false
+		_sampler_dirty.clear()
+		return false
+	_ensure_texture_index()
+	var dirty: Dictionary = _sampler_dirty
+	_sampler_dirty = {}
+	for raw in dirty.keys():
+		var index := int(raw)
+		if index < 0 or index >= sprites.size():
+			continue
+		if _texture_index.size() <= index:
+			_sampler = null
+			_sampler_ready = false
+			return false
+		if not bool(_sampler.call("update_sprite", index, sprites[index], _texture_index[index])):
+			# 结构或时间段变了，增量同步不适用：下次采样走回退，等 warm_native()/重建。
+			_sampler = null
+			_sampler_ready = true
+			return false
 	return true
 
 
